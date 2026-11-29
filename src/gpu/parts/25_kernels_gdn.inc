@@ -2114,3 +2114,218 @@ __global__ __launch_bounds__(512) void k_gdnf_pre(
   }
   if (t == 0) atomicExch(cnt, 0);
 }
+
+// ---- Batched GDN verify front fusion (P <= 16 / vseg) -----------------------
+// Replaces 7 launches per GDN layer:
+//   gemm(in_proj_a) + gemm(in_proj_b) + k_gdn_conv_l2n_b + k_convst_snap +
+//   k_convst_update + k_gdn_gates + k_gdn_rowsave
+// with 1 launch (256 threads/block):
+//   blocks 0..15:  Q/K heads h=0..15 (conv + silu + l2norm + csnap + convst + grow K)
+//   blocks 16..39: V channels 4096..10239 (conv + silu + csnap + convst + grow V)
+//   blocks 40..40+P-1: in_proj_a + in_proj_b + gates + grow (g, beta) for row p
+// Bit-identical to the unfused sequence (same fmaf contraction, 128-tree L2 norm,
+// q4cp warp reduction, and softplus/sigmoid math).
+__device__ __forceinline__ void gdnf_conv_seg_body(
+    int b, int P, const float* __restrict__ qkvb, const float* __restrict__ cw,
+    float* __restrict__ convst, float* __restrict__ convb, float* __restrict__ csnap,
+    size_t csnap_rs, float* __restrict__ grow, size_t grow_rs, float qscale) {
+  const int t = threadIdx.x;
+  constexpr int NQKV = 10240;
+  if (b < 16) {
+    __shared__ float sm[128];
+    const int qch = b * 128 + t;
+    const int kch = 2048 + b * 128 + t;
+    float qs0 = 0.f, qs1 = 0.f, qs2 = 0.f, qc0 = 0.f, qc1 = 0.f, qc2 = 0.f, qc3 = 0.f;
+    float ks0 = 0.f, ks1 = 0.f, ks2 = 0.f, kc0 = 0.f, kc1 = 0.f, kc2 = 0.f, kc3 = 0.f;
+    if (t < 128) {
+      qs0 = convst[qch]; qs1 = convst[NQKV + qch]; qs2 = convst[2 * NQKV + qch];
+      qc0 = cw[qch * 4 + 0]; qc1 = cw[qch * 4 + 1]; qc2 = cw[qch * 4 + 2]; qc3 = cw[qch * 4 + 3];
+      ks0 = convst[kch]; ks1 = convst[NQKV + kch]; ks2 = convst[2 * NQKV + kch];
+      kc0 = cw[kch * 4 + 0]; kc1 = cw[kch * 4 + 1]; kc2 = cw[kch * 4 + 2]; kc3 = cw[kch * 4 + 3];
+    }
+    for (int p = 0; p < P; p++) {
+      float qv = 0.f, kv = 0.f, qc = 0.f, kc = 0.f;
+      if (t < 128) {
+        qc = qkvb[(size_t)p * NQKV + qch];
+        const float qa = fmaf(qc3, qc, fmaf(qc2, qs2, fmaf(qc0, qs0, qc1 * qs1)));
+        qv = qa * (1.f / (1.f + expf(-qa)));
+        kc = qkvb[(size_t)p * NQKV + kch];
+        const float ka = fmaf(kc3, kc, fmaf(kc2, ks2, fmaf(kc0, ks0, kc1 * ks1)));
+        kv = ka * (1.f / (1.f + expf(-ka)));
+        sm[t] = qv * qv;
+      }
+      __syncthreads();
+      for (int off = 64; off > 0; off >>= 1) {
+        if (t < off) sm[t] += sm[t + off];
+        __syncthreads();
+      }
+      const float iq = rsqrtf(sm[0] + 1e-6f);
+      __syncthreads();
+      if (t < 128) sm[t] = kv * kv;
+      __syncthreads();
+      for (int off = 64; off > 0; off >>= 1) {
+        if (t < off) sm[t] += sm[t + off];
+        __syncthreads();
+      }
+      const float ik = rsqrtf(sm[0] + 1e-6f);
+      if (t < 128) {
+        const float q_out = qv * iq * qscale;
+        const float k_out = kv * ik;
+        convb[(size_t)p * NQKV + qch] = q_out;
+        convb[(size_t)p * NQKV + kch] = k_out;
+        if (grow) grow[(size_t)p * grow_rs + qch] = k_out;
+        qs0 = qs1; qs1 = qs2; qs2 = qc;
+        ks0 = ks1; ks1 = ks2; ks2 = kc;
+        if (csnap) {
+          float* cs = csnap + (size_t)p * csnap_rs;
+          cs[qch] = qs0; cs[NQKV + qch] = qs1; cs[2 * NQKV + qch] = qs2;
+          cs[kch] = ks0; cs[NQKV + kch] = ks1; cs[2 * NQKV + kch] = ks2;
+        }
+      }
+      __syncthreads();
+    }
+    if (t < 128) {
+      convst[qch] = qs0; convst[NQKV + qch] = qs1; convst[2 * NQKV + qch] = qs2;
+      convst[kch] = ks0; convst[NQKV + kch] = ks1; convst[2 * NQKV + kch] = ks2;
+    }
+  } else {
+    const int ch = 4096 + (b - 16) * 256 + t;
+    float s0 = convst[ch], s1 = convst[NQKV + ch], s2 = convst[2 * NQKV + ch];
+    const float c0 = cw[ch * 4 + 0], c1 = cw[ch * 4 + 1], c2 = cw[ch * 4 + 2], c3 = cw[ch * 4 + 3];
+    for (int p = 0; p < P; p++) {
+      const float c = qkvb[(size_t)p * NQKV + ch];
+      const float a = fmaf(c3, c, fmaf(c2, s2, fmaf(c0, s0, c1 * s1)));
+      const float v_out = a * (1.f / (1.f + expf(-a)));
+      convb[(size_t)p * NQKV + ch] = v_out;
+      if (grow) grow[(size_t)p * grow_rs + (ch - 2048)] = v_out;
+      s0 = s1; s1 = s2; s2 = c;
+      if (csnap) {
+        float* cs = csnap + (size_t)p * csnap_rs;
+        cs[ch] = s0; cs[NQKV + ch] = s1; cs[2 * NQKV + ch] = s2;
+      }
+    }
+    convst[ch] = s0; convst[NQKV + ch] = s1; convst[2 * NQKV + ch] = s2;
+  }
+}
+
+__device__ __forceinline__ void gdnf_ab_gates_slice(
+    int slice, const uint8_t* __restrict__ ac, const uint8_t* __restrict__ as_,
+    const float* __restrict__ acb, uint64_t a_ss, const uint8_t* __restrict__ bc,
+    const uint8_t* __restrict__ bs, const float* __restrict__ bcb, uint64_t b_ss,
+    const float* __restrict__ x_row, int cols, float* __restrict__ ga_row,
+    float* __restrict__ gb_row, const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias, float* __restrict__ grow_row) {
+  const int t = threadIdx.x;
+  __shared__ float xs[2560];
+  __shared__ float cbf_a[16], cbf_b[16];
+  __shared__ float sa[16], sb[16];
+  for (int i = t; i < cols; i += 256) xs[i] = x_row[i];
+  if (t < 16) { cbf_a[t] = acb[t]; cbf_b[t] = bcb[t]; }
+  __syncthreads();
+  const int w = t >> 5, lane = t & 31;
+  const int rbase = slice * 16;
+  const uint64_t groups_per_row = (uint64_t)cols / 32;
+  for (int k = 0; k < 2; k++) {
+    const int lrow = w + k * 8;
+    const uint64_t row = (uint64_t)(rbase + lrow);
+    const uint8_t* rca = ac + row * (cols / 2);
+    const uint8_t* rsa = as_ + row * a_ss;
+    const uint8_t* rcb = bc + row * (cols / 2);
+    const uint8_t* rsb = bs + row * b_ss;
+    float acc_a = 0.f, acc_b = 0.f;
+    for (uint64_t g = lane; g < groups_per_row; g += 32) {
+      const uint4 pka = *(const uint4*)(rca + g * 16);
+      const float sc_a = __half2float(*(const __half*)(rsa + g * 2));
+      const uint4 pkb = *(const uint4*)(rcb + g * 16);
+      const float sc_b = __half2float(*(const __half*)(rsb + g * 2));
+      const float* xg = xs + g * 32;
+      float xv[32];
+#pragma unroll
+      for (int i = 0; i < 8; i++) {
+        const float4 q = *(const float4*)(xg + i * 4);
+        xv[i * 4] = q.x; xv[i * 4 + 1] = q.y; xv[i * 4 + 2] = q.z; xv[i * 4 + 3] = q.w;
+      }
+      const uint32_t wa[4] = {pka.x, pka.y, pka.z, pka.w};
+      const uint32_t wb[4] = {pkb.x, pkb.y, pkb.z, pkb.w};
+      float aa = 0.f, ab = 0.f;
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        uint32_t va = wa[i], vb = wb[i];
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+          aa = fmaf(cbf_a[va & 0xf], xv[i * 8 + j], aa);
+          ab = fmaf(cbf_b[vb & 0xf], xv[i * 8 + j], ab);
+          va >>= 4; vb >>= 4;
+        }
+      }
+      acc_a = fmaf(aa, sc_a, acc_a);
+      acc_b = fmaf(ab, sc_b, acc_b);
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+      acc_a += __shfl_down(acc_a, off, 32);
+      acc_b += __shfl_down(acc_b, off, 32);
+    }
+    if (lane == 0) { sa[lrow] = acc_a; sb[lrow] = acc_b; }
+  }
+  __syncthreads();
+  if (t < 16) {
+    const int row = rbase + t;
+    float sp = sa[t] + dt_bias[row];
+    sp = sp > 20.f ? sp : log1pf(expf(sp));
+    const float gv = -expf(A_log[row]) * sp;
+    const float bv = 1.f / (1.f + expf(-sb[t]));
+    ga_row[row] = gv;
+    gb_row[row] = bv;
+    if (grow_row) { grow_row[8192 + row] = gv; grow_row[8240 + row] = bv; }
+  }
+}
+
+__global__ __launch_bounds__(256) void k_gdnf_verify_pre_b(
+    const float* __restrict__ qkvb, const float* __restrict__ cw, float* __restrict__ convst,
+    float* __restrict__ convb, float* __restrict__ csnap, size_t csnap_rs,
+    float* __restrict__ grow, size_t grow_rs, float qscale,
+    const uint8_t* __restrict__ ac, const uint8_t* __restrict__ as_,
+    const float* __restrict__ acb, uint64_t a_ss, const uint8_t* __restrict__ bc,
+    const uint8_t* __restrict__ bs, const float* __restrict__ bcb, uint64_t b_ss,
+    const float* __restrict__ xb, int cols, float* __restrict__ g48b,
+    float* __restrict__ beta48b, const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias, int P) {
+  const int bid = blockIdx.x;
+  if (bid < 40) {
+    gdnf_conv_seg_body(bid, P, qkvb, cw, convst, convb, csnap, csnap_rs, grow, grow_rs, qscale);
+  } else {
+    const int idx = bid - 40;
+    const int p = idx / 3, sl = idx % 3;
+    if (p < P)
+      gdnf_ab_gates_slice(sl, ac, as_, acb, a_ss, bc, bs, bcb, b_ss, xb + (size_t)p * cols, cols,
+                          g48b + (size_t)p * 48, beta48b + (size_t)p * 48, A_log, dt_bias,
+                          grow ? grow + (size_t)p * grow_rs : nullptr);
+  }
+}
+
+__global__ __launch_bounds__(256) void k_gdnf_vseg_pre(
+    const float* __restrict__ qkvb, const float* __restrict__ cw, float* __restrict__ convb,
+    GdnVSegs sg, size_t csnap_rs, float* __restrict__ grow, size_t grow_rs, float qscale,
+    const uint8_t* __restrict__ ac, const uint8_t* __restrict__ as_,
+    const float* __restrict__ acb, uint64_t a_ss, const uint8_t* __restrict__ bc,
+    const uint8_t* __restrict__ bs, const float* __restrict__ bcb, uint64_t b_ss,
+    const float* __restrict__ xb, int cols, float* __restrict__ g48b,
+    float* __restrict__ beta48b, const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias, int R) {
+  const int bid = blockIdx.x;
+  const int nconv = sg.n * 40;
+  if (bid < nconv) {
+    const int s = bid / 40, b = bid % 40;
+    const GdnVSeg& g = sg.s[s];
+    gdnf_conv_seg_body(b, g.P, qkvb + (size_t)g.r0 * 10240, cw, g.convst,
+                       convb + (size_t)g.r0 * 10240, g.csnap, csnap_rs,
+                       grow + (size_t)g.r0 * grow_rs, grow_rs, qscale);
+  } else {
+    const int idx = bid - nconv;
+    const int r = idx / 3, sl = idx % 3;
+    if (r < R)
+      gdnf_ab_gates_slice(sl, ac, as_, acb, a_ss, bc, bs, bcb, b_ss, xb + (size_t)r * cols, cols,
+                          g48b + (size_t)r * 48, beta48b + (size_t)r * 48, A_log, dt_bias,
+                          grow + (size_t)r * grow_rs);
+  }
+}

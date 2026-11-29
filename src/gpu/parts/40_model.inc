@@ -5534,7 +5534,7 @@ struct GpuModel {
   // Row-invariant gemv (ktest ri_*): a row's result does not depend on P, so
   // one R-row call equals per-segment calls bit for bit.
   void gdn_proj_in_b(int l, int P, float* xb, float* qkvb, float* g48b,
-                     float* beta48b, float* zb) {
+                     float* beta48b, float* zb, bool skip_ab = false) {
     char buf[128];
     KP_SUB("gdn:proj");
     int npu_z_nr = 0;  // M3：NPU 覆盖的 z 行数（0 = 全 GPU）
@@ -5543,10 +5543,12 @@ struct GpuModel {
 #endif
     snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_qkv.weight", l);
     gemm(wview(ckpt.at(buf)), xb, qkvb, P);
-    snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_a.weight", l);
-    gemm(wview(ckpt.at(buf)), xb, g48b, P);
-    snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_b.weight", l);
-    gemm(wview(ckpt.at(buf)), xb, beta48b, P);
+    if (!skip_ab) {
+      snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_a.weight", l);
+      gemm(wview(ckpt.at(buf)), xb, g48b, P);
+      snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_b.weight", l);
+      gemm(wview(ckpt.at(buf)), xb, beta48b, P);
+    }
     snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_z.weight", l);
 #ifdef QWENOX_NPU
     if (npu_z_nr > 0) {
@@ -5575,8 +5577,19 @@ struct GpuModel {
   // segment; bodies shared with the per-segment kernels -> bit-identical).
   // Returns false (caller runs the per-segment loop) unless every segment is
   // on that path. Projections are the caller's (gdn_proj_in_b/out_b).
+  bool gdn_vpre_ok(int l, int P) const {
+    static const bool on = !env_zero("QWENOX_GDN_VPRE");
+    if (!on || !gdnf_on_ || gdn_loop || P < 1 || P > 64) return false;
+    char ba[128], bb[128];
+    snprintf(ba, sizeof ba, "layers.%d.linear_attn.in_proj_a.weight", l);
+    snprintf(bb, sizeof bb, "layers.%d.linear_attn.in_proj_b.weight", l);
+    const Tensor *ta = ckpt.find(ba), *tb = ckpt.find(bb);
+    if (!ta || !tb) return false;
+    const WView aw = wview(*ta), bw = wview(*tb);
+    return gdnf_ok(aw, bw) && aw.cols == 2560;
+  }
   bool gdn_state_vseg(int l, int gi, const int* Ps, const int* sl,
-                      const int* voffs, int nseg, int R) {
+                      const int* voffs, int nseg, int R, bool fused_ab = false) {
     static const bool off = env_zero("QWENOX_VSEG_GDN_BATCH");
     static const bool convl2 = !env_zero("QWENOX_GDN_CONVL2");
     if (off || gdn_loop || !convl2 || ngram_legacy_gdn || nseg < 2 || R > 64)
@@ -5604,20 +5617,34 @@ struct GpuModel {
     const float* gnw = d_gdnnorm + (size_t)gi * 128;
     const float qscale = 1.f / sqrtf(128.f);
     KP_SUB("gdn:conv");
-    k_gdn_conv_l2n_vseg<<<dim3(10, (unsigned)R), 256, 0, g_str>>>(
-        d_qkvb, cw, d_convb, sg, 10240, 16, qscale);
-    k_convst_snap_vseg<<<(unsigned)R, 512, 0, g_str>>>(
-        d_qkvb, sg, 10240, (size_t)ngdn * 3 * 10240);
-    k_convst_update_vseg<<<dim3((10240 + 255) / 256, (unsigned)nseg), 256, 0,
-                           g_str>>>(d_qkvb, sg, 10240);
-    k_gdn_gates<<<(unsigned)R, 64, 0, g_str>>>(d_g48b, d_beta48b, Alog, dtb,
-                                               d_g48b, d_beta48b, 48, 48);
-    KP_SUB_END();
-    // replay inputs of every row (batch row r -> d_grow row r: segment s's
-    // vsnap_row0_ == its batch offset), then the read-only verify
-    k_gdn_rowsave<<<(unsigned)R, 256, 0, g_str>>>(
-        d_convb, d_g48b, d_beta48b, d_grow + (size_t)gi * kGdnRowF,
-        (size_t)ngdn * kGdnRowF, R);
+    if (fused_ab) {
+      char ba[128], bb[128];
+      snprintf(ba, sizeof ba, "layers.%d.linear_attn.in_proj_a.weight", l);
+      snprintf(bb, sizeof bb, "layers.%d.linear_attn.in_proj_b.weight", l);
+      const WView aw = wview(ckpt.at(ba)), bw = wview(ckpt.at(bb));
+      k_gdnf_vseg_pre<<<(unsigned)(nseg * 40 + R * 3), 256, 0, g_str>>>(
+          d_qkvb, cw, d_convb, sg, (size_t)ngdn * 3 * 10240,
+          d_grow + (size_t)gi * kGdnRowF, (size_t)ngdn * kGdnRowF, qscale,
+          aw.data + 64, aw.data + 64 + aw.rows * aw.cols / 2, (const float*)aw.data, aw.scale_stride,
+          bw.data + 64, bw.data + 64 + bw.rows * bw.cols / 2, (const float*)bw.data, bw.scale_stride,
+          d_xb, (int)aw.cols, d_g48b, d_beta48b, Alog, dtb, R);
+      KP_SUB_END();
+    } else {
+      k_gdn_conv_l2n_vseg<<<dim3(10, (unsigned)R), 256, 0, g_str>>>(
+          d_qkvb, cw, d_convb, sg, 10240, 16, qscale);
+      k_convst_snap_vseg<<<(unsigned)R, 512, 0, g_str>>>(
+          d_qkvb, sg, 10240, (size_t)ngdn * 3 * 10240);
+      k_convst_update_vseg<<<dim3((10240 + 255) / 256, (unsigned)nseg), 256, 0,
+                             g_str>>>(d_qkvb, sg, 10240);
+      k_gdn_gates<<<(unsigned)R, 64, 0, g_str>>>(d_g48b, d_beta48b, Alog, dtb,
+                                                 d_g48b, d_beta48b, 48, 48);
+      KP_SUB_END();
+      // replay inputs of every row (batch row r -> d_grow row r: segment s's
+      // vsnap_row0_ == its batch offset), then the read-only verify
+      k_gdn_rowsave<<<(unsigned)R, 256, 0, g_str>>>(
+          d_convb, d_g48b, d_beta48b, d_grow + (size_t)gi * kGdnRowF,
+          (size_t)ngdn * kGdnRowF, R);
+    }
     KP_SUB("gdn:scan");
     k_gdn_verify_vseg<<<dim3(48, (unsigned)nseg), 512, 0, g_str>>>(
         d_convb, d_g48b, d_beta48b, sg, 10240);
@@ -5662,7 +5689,8 @@ struct GpuModel {
     auto vgd_g = [&](const char* tag, const void* p, size_t bytes) {
       if (l == vgl) vg_dump_buf(tag, P, p, bytes);
     };
-    if (!state_only) gdn_proj_in_b(l, P, xb, qkvb, g48b, beta48b, zb);
+    const bool vpre = !state_only && usnap && !cutr && P <= 16 && vgl != l && gdn_vpre_ok(l, P);
+    if (!state_only) gdn_proj_in_b(l, P, xb, qkvb, g48b, beta48b, zb, vpre);
     vgd_g("gq", qkvb, (size_t)P * 10240 * 4);
     vgd_g("ga", g48b, (size_t)P * 48 * 4);
     vgd_g("bt", beta48b, (size_t)P * 48 * 4);
@@ -5679,6 +5707,22 @@ struct GpuModel {
     float qscale = 1.f / sqrtf(128.f);
     if (!gdn_loop) {
       KP_SUB("gdn:conv");
+      const int ngdn = g_cfg.layers - g_cfg.layers / 4;
+      if (vpre) {
+        char ba[128], bb[128];
+        snprintf(ba, sizeof ba, "layers.%d.linear_attn.in_proj_a.weight", l);
+        snprintf(bb, sizeof bb, "layers.%d.linear_attn.in_proj_b.weight", l);
+        const WView aw = wview(ckpt.at(ba)), bw = wview(ckpt.at(bb));
+        k_gdnf_verify_pre_b<<<(unsigned)(40 + P * 3), 256, 0, g_str>>>(
+            qkvb, cw, convst, convb,
+            d_csnap + ((size_t)vrow0 * ngdn + gi) * 3 * 10240, (size_t)ngdn * 3 * 10240,
+            d_grow + ((size_t)vrow0 * ngdn + gi) * kGdnRowF, (size_t)ngdn * kGdnRowF,
+            qscale,
+            aw.data + 64, aw.data + 64 + aw.rows * aw.cols / 2, (const float*)aw.data, aw.scale_stride,
+            bw.data + 64, bw.data + 64 + bw.rows * bw.cols / 2, (const float*)bw.data, bw.scale_stride,
+            xb, (int)aw.cols, g48b, beta48b, Alog, dtb, P);
+        KP_SUB_END();
+      } else {
       // conv+silu and the q/k l2norm in one pass (k_gdn_conv_l2n_b, bit-exact
       // vs the pair, tools/convl2_verify.sh); opt-out QWENOX_GDN_CONVL2=0.
       static const bool convl2 = !env_zero("QWENOX_GDN_CONVL2");
@@ -5691,7 +5735,6 @@ struct GpuModel {
         k_gdn_conv_b<<<(unsigned)((tot + 255) / 256), 256, 0, g_str>>>(
             qkvb, cw, convst, convb, P, 10240);
       if (usnap) {
-        int ngdn = g_cfg.layers - g_cfg.layers / 4;
         k_convst_snap<<<P, 512, 0, g_str>>>(
             qkvb, convst,
             d_csnap + ((size_t)vrow0 * ngdn + gi) * 3 * 10240, P, 10240,
@@ -5709,6 +5752,7 @@ struct GpuModel {
       k_gdn_gates<<<P, 64, 0, g_str>>>(g48b, beta48b, Alog, dtb, g48b, beta48b,
                                        48, 48);
       KP_SUB_END();
+      }
       vgd_g("gc", convb, (size_t)P * 10240 * 4);
       vgd_g("ga2", g48b, (size_t)P * 48 * 4);
       vgd_g("bt2", beta48b, (size_t)P * 48 * 4);
@@ -5741,9 +5785,10 @@ struct GpuModel {
       // acceptance is known -- rollback and full accept alike.
       if (usnap && P <= 65) {
         const int ngdn = g_cfg.layers - g_cfg.layers / 4;
-        k_gdn_rowsave<<<P, 256, 0, g_str>>>(
-            convb, g48b, beta48b, d_grow + ((size_t)vrow0 * ngdn + gi) * kGdnRowF,
-            (size_t)ngdn * kGdnRowF, P);
+        if (!vpre)
+          k_gdn_rowsave<<<P, 256, 0, g_str>>>(
+              convb, g48b, beta48b, d_grow + ((size_t)vrow0 * ngdn + gi) * kGdnRowF,
+              (size_t)ngdn * kGdnRowF, P);
         if (d_S_bf16 && gdn_state_bf16_on() && bs == bound_) {
           if (!vg_capturing_ && !s_bf16_valid) gdn_s_to_bf16(g_str);
           k_gdn_verify_ro_bf16<<<48, 512, 0, g_str>>>(
@@ -9284,8 +9329,17 @@ struct GpuModel {
     } else {
       const int gi = l - (l + 1) / 4;
       if (hoist) {
-        gdn_proj_in_b(l, R, d_xb, d_qkvb, d_g48b, d_beta48b, d_zb);
-        if (!gdn_state_vseg(l, gi, Ps, sl, voffs, nseg, R))
+        static const bool vseg_batch_on = !env_zero("QWENOX_VSEG_GDN_BATCH");
+        static const bool convl2_on = !env_zero("QWENOX_GDN_CONVL2");
+        bool vseg_ok = vseg_batch_on && convl2_on && !ngram_legacy_gdn && nseg >= 2 &&
+                       R <= 64 && gdn_vpre_ok(l, R);
+        for (int s = 0; vseg_ok && s < nseg; s++) {
+          const int t = sl[s];
+          if (!slot_spec_snap(t) || slot_ngram_verify_active(t) || slot_cut_r_(t) || Ps[s] > 65)
+            vseg_ok = false;
+        }
+        gdn_proj_in_b(l, R, d_xb, d_qkvb, d_g48b, d_beta48b, d_zb, vseg_ok);
+        if (!gdn_state_vseg(l, gi, Ps, sl, voffs, nseg, R, vseg_ok))
           for (int s = 0; s < nseg; s++)
             gdn_b(l, gi, Ps[s], sl[s], voffs[s], /*state_only=*/true);
         gdn_proj_out_b(l, R, d_convb, d_yb, d_xbf16b);
@@ -12358,13 +12412,32 @@ struct GpuModel {
         fprintf(stderr, "\n");
       }
       if (!adapt) return;
-      if (strstr(tag, "sample") && spec_conf() > 0) {
-        // QWENOX_SPEC_CONF drove the draft lengths: hist is per-round γ.
-        fprintf(stderr, "%s spec-conf θ=%.2f: rounds per γ", tag, spec_conf());
-        for (int G = 1; G <= 8; G++)
-          if (hist[G]) fprintf(stderr, " %d:%d", G, hist[G]);
-        fprintf(stderr, "\n");
-        return;
+      if (strstr(tag, "sample")) {
+        const char* mr = getenv("QWENOX_MTP_GATE_RULE");
+        const char* ms = getenv("QWENOX_SAMPLED_GATE");
+        if ((mr && !strcmp(mr, "cost")) || (ms && !strcmp(ms, "cost"))) {
+          fprintf(stderr, "%s cost-gate: rounds per γ", tag);
+          for (int G = 1; G <= 8; G++)
+            if (hist[G]) fprintf(stderr, " %d:%d", G, hist[G]);
+          fprintf(stderr, "\n");
+          return;
+        }
+        if (sampled_gate(0) > 0.f) {
+          fprintf(stderr, "%s sampled-gate (%.2f,%.2f): rounds per γ", tag,
+                  sampled_gate(0), sampled_gate(1));
+          for (int G = 1; G <= 8; G++)
+            if (hist[G]) fprintf(stderr, " %d:%d", G, hist[G]);
+          fprintf(stderr, "\n");
+          return;
+        }
+        if (spec_conf() > 0) {
+          // QWENOX_SPEC_CONF drove the draft lengths: hist is per-round γ.
+          fprintf(stderr, "%s spec-conf θ=%.2f: rounds per γ", tag, spec_conf());
+          for (int G = 1; G <= 8; G++)
+            if (hist[G]) fprintf(stderr, " %d:%d", G, hist[G]);
+          fprintf(stderr, "\n");
+          return;
+        }
       }
       fprintf(stderr, "%s gamma-adapt: rounds per γ", tag);
       for (int G = 1; G <= 8; G++)
