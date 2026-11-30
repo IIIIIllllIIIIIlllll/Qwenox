@@ -1315,6 +1315,8 @@ struct GpuModel {
   };
   std::array<VGraph, kVGMaxP - 1> vg_{};
   std::array<int, kVGMaxP - 1> vg_warm_{};  // eager rounds per P (descriptor warmup)
+  std::array<hipGraphExec_t, 2> mg_exec_{}; // per-slot MTP step graphs (0=d_R, 1=d_mR)
+  std::array<int8_t, 2> mg_state_{};        // 0=cold, 1=warmed, 2=ready, -1=failed
 #define QWENOX_SLOT_FIELDS(X)                                                    \
   X(pos) X(ple_ringpos) X(chist) X(ngram) X(jx_ngram) X(ng_gate) X(ng_cs) X(mtp_pos)     \
   X(kv_seq) X(d_ptab)                                                         \
@@ -1328,7 +1330,7 @@ struct GpuModel {
   X(last_spec_proposed) X(last_ng_rounds) X(last_ng_proposed)                \
   X(last_ng_accepted) X(live_spec_rounds) X(live_spec_commits)                \
   X(live_spec_proposed) X(g1_exec) X(g2_exec) X(gall_exec) X(gall_samp_exec)   \
-  X(gall_pipe_exec) X(gall_pipe_exec2) X(vg_) X(vg_warm_) X(d_S) X(d_S_bf16) X(s_bf16_valid) X(d_convst) X(d_ring) X(d_iraw) X(d_R) X(d_pos) X(d_ringpos) \
+  X(gall_pipe_exec) X(gall_pipe_exec2) X(vg_) X(vg_warm_) X(mg_exec_) X(mg_state_) X(d_S) X(d_S_bf16) X(s_bf16_valid) X(d_convst) X(d_ring) X(d_iraw) X(d_R) X(d_pos) X(d_ringpos) \
   X(d_miraw) X(d_mpos) X(d_ckpt) X(d_mring_ckpt)
   struct SeqState {
 #define QWENOX_SLOT_DECL(f) decltype(GpuModel::f) f{};
@@ -10539,12 +10541,12 @@ struct GpuModel {
   }
 
   template <typename KVT>
-  void mtp_qsa_attn(const KVT* kc, const KVT* vc) {
+  void mtp_qsa_attn(const KVT* kc, const KVT* vc, const float* gs = nullptr) {
     k_qsa_flash<true, false, KVT, true><<<dim3(QSA_DEC_NSPLIT, 2), 128, 0, g_str>>>(
         d_qs, kc, vc, d_attn, 1, 256, 2, 24, qsa_dense ? nullptr : d_iselected, 0,
         d_mpos, d_pacc, d_pml, 0, kvpt());
     k_qsa_flash_combine<<<dim3(12, 2), 64, 0, g_str>>>(d_pml, d_pacc, d_attn, 12,
-                                                       256, d_mpos);
+                                                       256, d_mpos, gs);
   }
 
   // One QSA attention step for the MTP layer (mirrors qsa()).
@@ -10555,18 +10557,30 @@ struct GpuModel {
     if (!qsa_dense) {
       snprintf(buf, sizeof buf, "%s.indexer.index_qk_proj.weight", pfx);
       gemv(wview(ckpt.at(buf)), x, d_iproj);
-      k_index_q<<<dim3(1, 4), 128, 0, g_str>>>(d_iproj, d_minorm, d_iq, 1,
-                                               g_cfg.norm_eps, g_cfg.rope_theta,
-                                               d_mpos, 0, nullptr, d_rdelta);
-      k_index_append<<<1, 128, 0, g_str>>>(d_iproj, d_minorm + 128, d_miraw,
-                                           d_mik, d_mpos, g_cfg.norm_eps,
-                                           g_cfg.rope_theta, d_rdelta, kvpt(),
-                                           d_ikh ? d_ikh + (size_t)(g_cfg.layers / 4) *
-                                                       ik_layer_blocks * 128
-                                                 : nullptr);
-      k_index_scores<<<(index_blocks + 3) / 4, 128, 0, g_str>>>(
-          d_iq, d_mik, d_iscores, index_blocks, d_mpos, kvpt());
-      index_select(d_iscores, index_blocks, d_iselected, 0, 1, d_mpos);
+      uint16_t* keys16 =
+          d_ikh ? d_ikh + (size_t)(g_cfg.layers / 4) * ik_layer_blocks * 128
+                : nullptr;
+      static const bool idx_fast = !env_zero("QWENOX_INDEX_DEC_FAST");
+      if (idx_fast) {
+        k_index_qa_p1<<<5, 128, 0, g_str>>>(d_iproj, d_minorm, d_iq, d_miraw,
+                                            d_mik, d_mpos, g_cfg.norm_eps,
+                                            g_cfg.rope_theta, d_rdelta, kvpt(),
+                                            keys16);
+        k_index_scores_p1<<<80, 256, 0, g_str>>>(d_iq, d_mik, d_iscores, d_mpos,
+                                                 kvpt());
+        k_index_select_p1<<<1, 256, 0, g_str>>>(d_iscores, d_iselected, d_mpos);
+      } else {
+        k_index_q<<<dim3(1, 4), 128, 0, g_str>>>(d_iproj, d_minorm, d_iq, 1,
+                                                 g_cfg.norm_eps, g_cfg.rope_theta,
+                                                 d_mpos, 0, nullptr, d_rdelta);
+        k_index_append<<<1, 128, 0, g_str>>>(d_iproj, d_minorm + 128, d_miraw,
+                                             d_mik, d_mpos, g_cfg.norm_eps,
+                                             g_cfg.rope_theta, d_rdelta, kvpt(),
+                                             keys16);
+        k_index_scores<<<(index_blocks + 3) / 4, 128, 0, g_str>>>(
+            d_iq, d_mik, d_iscores, index_blocks, d_mpos, kvpt());
+        index_select(d_iscores, index_blocks, d_iselected, 0, 1, d_mpos);
+      }
     }
     snprintf(buf, sizeof buf, "%s.q_proj.weight", pfx);
     gemv(wview(ckpt.at(buf)), x, d_qg);
@@ -10582,6 +10596,35 @@ struct GpuModel {
     float* qnw = ensure_norm256(buf);
     snprintf(buf, sizeof buf, "%s.k_norm.weight", pfx);
     float* knw = ensure_norm256(buf);
+    static const bool qsa_fuse = !env_zero("QWENOX_QSA_FUSE") && g_cfg.rotary_dim == 64;
+    if (qsa_fuse) {
+      if (qsa_kv_q8) {
+        k_qsa_prep_p1<3><<<26, 256, 0, g_str>>>(d_qg, qnw, d_qs, d_gs, d_kb, d_vb, knw,
+                                                d_mkcq, d_mvcq, nullptr, kvpt(), d_mpos,
+                                                d_rdelta, g_cfg.norm_eps);
+        mtp_qsa_attn(d_mkcq, d_mvcq, d_gs);
+      } else if (qsa_kv_fp16) {
+        auto* kc = reinterpret_cast<__half*>(d_mkcb);
+        auto* vc = reinterpret_cast<__half*>(d_mvcb);
+        k_qsa_prep_p1<1><<<26, 256, 0, g_str>>>(d_qg, qnw, d_qs, d_gs, d_kb, d_vb, knw,
+                                                kc, vc, nullptr, kvpt(), d_mpos,
+                                                d_rdelta, g_cfg.norm_eps);
+        mtp_qsa_attn(kc, vc, d_gs);
+      } else if (qsa_kv_fp32) {
+        k_qsa_prep_p1<2><<<26, 256, 0, g_str>>>(d_qg, qnw, d_qs, d_gs, d_kb, d_vb, knw,
+                                                d_mkcf, d_mvcf, nullptr, kvpt(), d_mpos,
+                                                d_rdelta, g_cfg.norm_eps);
+        mtp_qsa_attn(d_mkcf, d_mvcf, d_gs);
+      } else {
+        k_qsa_prep_p1<0><<<26, 256, 0, g_str>>>(d_qg, qnw, d_qs, d_gs, d_kb, d_vb, knw,
+                                                d_mkcb, d_mvcb, nullptr, kvpt(), d_mpos,
+                                                d_rdelta, g_cfg.norm_eps);
+        mtp_qsa_attn(d_mkcb, d_mvcb, d_gs);
+      }
+      snprintf(buf, sizeof buf, "%s.o_proj.weight", pfx);
+      gemv(wview(ckpt.at(buf)), d_attn, y);
+      return;
+    }
     k_qsa_qsplit<<<dim3(24, 1), 256, 0, g_str>>>(d_qg, qnw, d_qs, d_gs, 256,
                                                  g_cfg.norm_eps);
     k_rmsnorm_zc_grouped<<<2, 256, 0, g_str>>>(d_kb, knw, d_kb, 256,
@@ -10749,6 +10792,22 @@ struct GpuModel {
     }
   }
 
+  // Full-vocab MTP draft body (capturable into per-slot mg_exec_[0/1]: every
+  // kernel reads d_mpos/d_mtok/d_ptab on device and uses static grids).
+  void mtp_step_body(const float* tap, bool capturing) {
+    mtp_input_1(tap);
+    if (!capturing) win_kick();
+    mtp_gr_read("mtp.layers.0.attn_hyper_connection", d_x);
+    mtp_qsa(d_x, d_y);
+    mtp_gr_write("mtp.layers.0.attn_hyper_connection", d_y);
+    mtp_gr_read("mtp.layers.0.mlp_hyper_connection", d_x);
+    mtp_moe(d_x, d_y);
+    mtp_gr_write("mtp.layers.0.mlp_hyper_connection", d_y);
+    mtp_gr_read("mtp.hyper_connection_mixer", d_x);
+    WView lm = dlm_on ? w_dlm : wview(ckpt.at("lm_head.weight"));
+    gemv(lm, d_x, d_logits);
+  }
+
   // One full MTP draft step: appends (tap, tok) at mtp_pos. Greedy callers get
   // the argmax; sampling callers request the full logits instead.
   // d_tok_in: read the input token from this device pointer instead of the
@@ -10768,15 +10827,6 @@ struct GpuModel {
       iset.v[iset.n++] = tok;
     }
     k_set_i32<<<1, 32, 0, g_str>>>(iset);
-    mtp_input_1(tap);
-    win_kick();
-    mtp_gr_read("mtp.layers.0.attn_hyper_connection", d_x);
-    mtp_qsa(d_x, d_y);
-    mtp_gr_write("mtp.layers.0.attn_hyper_connection", d_y);
-    mtp_gr_read("mtp.layers.0.mlp_hyper_connection", d_x);
-    mtp_moe(d_x, d_y);
-    mtp_gr_write("mtp.layers.0.mlp_hyper_connection", d_y);
-    mtp_gr_read("mtp.hyper_connection_mixer", d_x);
     WView lm = dlm_on ? w_dlm : wview(ckpt.at("lm_head.weight"));
     // 子词表草稿头（QDV1 文件）：只算选中行的 logits，argmax 后经 k_dv_map
     // 映回全局 id。采样路径（host_logits / argmax_out=false）需要完整分布，
@@ -10785,12 +10835,79 @@ struct GpuModel {
     const int dvn =
         (!dvl && draft_vocab > 0 && !host_logits) ? std::min(draft_vocab, g_cfg.vocab)
                                                   : 0;
-    if (dvl)
-      gemv(w_dv, d_x, d_logits, 0, (uint64_t)n_dv);
-    else if (dvn)  // q4cp scales sit behind a codes region sized by lm.rows; nrows
-      gemv(lm, d_x, d_logits, 0, (uint64_t)dvn);  // keeps that base intact
-    else
-      gemv(lm, d_x, d_logits);
+    static const bool mgraph_off = env_zero("QWENOX_MGRAPH");
+    const bool can_mg = !mgraph_off && !dvl && dvn == 0 &&
+                        (tap == d_R || tap == d_mR) && !dbg && !perf &&
+                        !g_kprof_on && !ws_lent_;
+    bool ran_graph = false;
+    if (can_mg) {
+      const int gk = (tap == d_mR) ? 1 : 0;
+      if (mg_state_[gk] == 2) {
+        xf16_src = nullptr;
+        CK(hipGraphLaunch(mg_exec_[gk], g_str));
+        xf16_src = nullptr;
+        ran_graph = true;
+      } else if (mg_state_[gk] == 1) {
+        hipStream_t cap = nullptr;
+        bool ok = hipStreamCreate(&cap) == hipSuccess;
+        if (ok) {
+          hipStream_t save = g_str;
+          g_str = cap;
+          g_kprof_mute = true;
+          xf16_src = nullptr;
+          if (hipStreamBeginCapture(cap, hipStreamCaptureModeGlobal) == hipSuccess) {
+            mtp_step_body(tap, true);
+            hipGraph_t gr = nullptr;
+            if (hipStreamEndCapture(cap, &gr) == hipSuccess && gr) {
+              ok = hipGraphInstantiate(&mg_exec_[gk], gr, nullptr, nullptr, 0) ==
+                   hipSuccess;
+              (void)hipGraphDestroy(gr);
+            } else {
+              ok = false;
+            }
+          } else {
+            ok = false;
+          }
+          g_kprof_mute = false;
+          g_str = save;
+          xf16_src = nullptr;
+          (void)hipStreamDestroy(cap);
+        }
+        if (ok) {
+          mg_state_[gk] = 2;
+          fprintf(stderr, "mtp graph captured (slot %d, tap=%s)\n", bound_,
+                  gk ? "mR" : "R");
+          CK(hipGraphLaunch(mg_exec_[gk], g_str));
+          xf16_src = nullptr;
+          ran_graph = true;
+        } else {
+          mg_state_[gk] = -1;
+          fprintf(stderr, "mtp graph: capture failed (slot %d, tap=%s), staying eager\n",
+                  bound_, gk ? "mR" : "R");
+        }
+      } else if (mg_state_[gk] == 0) {
+        mtp_step_body(tap, false);
+        mg_state_[gk] = 1;  // warmed lazy norms and GEMM descriptors
+        ran_graph = true;
+      }
+    }
+    if (!ran_graph) {
+      mtp_input_1(tap);
+      win_kick();
+      mtp_gr_read("mtp.layers.0.attn_hyper_connection", d_x);
+      mtp_qsa(d_x, d_y);
+      mtp_gr_write("mtp.layers.0.attn_hyper_connection", d_y);
+      mtp_gr_read("mtp.layers.0.mlp_hyper_connection", d_x);
+      mtp_moe(d_x, d_y);
+      mtp_gr_write("mtp.layers.0.mlp_hyper_connection", d_y);
+      mtp_gr_read("mtp.hyper_connection_mixer", d_x);
+      if (dvl)
+        gemv(w_dv, d_x, d_logits, 0, (uint64_t)n_dv);
+      else if (dvn)  // q4cp scales sit behind a codes region sized by lm.rows; nrows
+        gemv(lm, d_x, d_logits, 0, (uint64_t)dvn);  // keeps that base intact
+      else
+        gemv(lm, d_x, d_logits);
+    }
     int id = -1;
     if (host_logits) {
       host_logits->resize(g_cfg.vocab);
