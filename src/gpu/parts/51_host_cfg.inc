@@ -2634,10 +2634,13 @@ static int g_reserve_decode = 4096;
 
 // Idle slot for a prompt: the longest hist that is a strict prefix (live
 // continuation), else an empty slot, else the least recently used one whose
-// connection is gone (owner 0), else the least recently used one.
+// connection is gone (owner 0), else an idle slot that shares >=75% of its
+// live tokens with this prompt (same conversation whose tail diverged, e.g.
+// stripped <think> or re-rendered tool call -- reuse its own stale slot
+// instead of evicting another active conversation), else the LRU idle slot.
 static int pick_slot(const std::vector<int>& ids) {
-  int best = -1, empty = -1, lru = -1, orphan = -1;
-  size_t bestn = 0;
+  int best = -1, empty = -1, lru = -1, orphan = -1, same = -1;
+  size_t bestn = 0, samel = 0;
   for (int i = 0; i < (int)g_slots.size(); i++) {
     const Slot& s = g_slots[(size_t)i];
     if (s.busy) continue;
@@ -2654,8 +2657,21 @@ static int pick_slot(const std::vector<int>& ids) {
     if (lru < 0 || s.last_use < g_slots[(size_t)lru].last_use) lru = i;
     if (s.owner == 0 && (orphan < 0 || s.last_use < g_slots[(size_t)orphan].last_use))
       orphan = i;
+    size_t l = 0;
+    const size_t lim = std::min(n, ids.size());
+    while (l < lim && s.hist[l] == ids[l]) l++;
+    if (l >= 256 && l * 4 >= n * 3 &&
+        (same < 0 || l > samel ||
+         (l == samel && s.last_use < g_slots[(size_t)same].last_use))) {
+      same = i;
+      samel = l;
+    }
   }
-  return best >= 0 ? best : empty >= 0 ? empty : orphan >= 0 ? orphan : lru;
+  return best >= 0 ? best
+       : empty >= 0 ? empty
+       : orphan >= 0 ? orphan
+       : same >= 0 ? same
+                   : lru;
 }
 
 // Admission miss diagnostic (under g_sm, before claiming `chosen`): when no
@@ -3866,6 +3882,13 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
       for (size_t cc : {g.snap2, g.snap})
         if (cc > base && cc < g.ids.size() && cc >= kvs.min_tokens)
           cuts.push_back(cc);
+      // With SSD kvsnap off under concurrent slots, keep only the latest
+      // message boundary cut (plus fork_cut below) so one multi-turn prompt
+      // does not flood the shared rckpt deque and evict peer conversations.
+      if (kvs.dir.empty() && m.nslots > 1 && cuts.size() > 1) {
+        std::sort(cuts.begin(), cuts.end());
+        cuts.erase(cuts.begin(), cuts.end() - 1);
+      }
       if (g.mrope_grids.empty())
         if (size_t cc = fork_cut(g.ids, sl.fork_lcp, base, kvs.min_tokens, (long long)g.req))
           cuts.push_back(cc);
@@ -3954,8 +3977,11 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
         const bool mtp_cut = want_mtp && mtp_hit;
         rec.mtp_cut = mtp_cut;
         std::vector<int> chist(g.ids.begin(), g.ids.begin() + abs);
+        const size_t rckpt_budget =
+            m.nslots > 1 ? std::min<size_t>(2, std::max<size_t>(1, rckpt::cap() / (size_t)m.nslots))
+                         : rckpt::cap();
         const bool will_evict = rckpt::enabled() &&
-                                (inpass_recs.size() - (size_t)idx > rckpt::cap());
+                                (inpass_recs.size() - (size_t)idx > rckpt_budget);
         if (!will_evict)
           rec.saved_rckpt = rckpt::save_pre_s(m, chist, mtp_cut, std::move(rec.s_buf));
         if (!rec.saved_rckpt && !kvs.dir.empty() && rec.s_buf.data())
@@ -4670,6 +4696,14 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     }
     perfsnap::write_idle();  // tooltip 下一轮轮询即回归纯地址
     viz::finish(s);
+    // Concurrent paged pool: save an end-of-turn RAM checkpoint so a
+    // conversation later evicted from its live slot (e.g. more active clients
+    // than PARALLEL with kvsnap off) can still resume from its full turn state
+    // in the shared KV pool.
+    if (m.nslots > 1 && m.kv_paged && rckpt::enabled()) {
+      if (m.s_bf16_valid) m.gdn_s_to_f32();
+      rckpt::save(m, hist, mtp_live);
+    }
     // SSD prompt cache: capture the end-of-turn state, then commit it with
     // the cut captures (new pages + MTP sections + checkpoints go to the
     // background writer). Cancelled turns are valid too -- hist tracks
@@ -5032,6 +5066,8 @@ static int run(GpuModel& m, const std::string& host, int port) {
       if (g_vr_wait_ms > 5000) g_vr_wait_ms = 5000;
     }
   }
+  rckpt::scale_for_slots(m.nslots,
+                         m.kv_paged && m.kv_lpages > 0 ? m.kv_pool_pages / m.kv_lpages : 1);
   rckpt::prewarm(m.kv_nl > g_cfg.layers / 4);  // pinned checkpoint pool, background
   fprintf(stderr, "serve: listening on %s:%d (maxctx %d, %d slot%s)\n", host.c_str(), port,
           m.maxctx, m.nslots, m.nslots > 1 ? "s" : "");

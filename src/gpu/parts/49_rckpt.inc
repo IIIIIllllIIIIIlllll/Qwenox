@@ -145,7 +145,7 @@ struct Ck {
   std::vector<std::array<int, 3>> grids;
 };
 
-static const size_t g_cap = [] {
+static size_t g_cap = [] {
   const char* v = getenv("QWENOX_RCKPT_MAX");
   return v ? (size_t)std::max(0, atoi(v)) : 8;
 }();
@@ -198,6 +198,25 @@ static bool prefix_of(const std::vector<int>& t,
 
 bool enabled() { return g_on; }
 size_t cap() { return g_on ? g_cap : 0; }
+
+// Scale the RAM checkpoint cap for concurrent serving / enlarged KV pools when
+// QWENOX_RCKPT_MAX was left unset or at the single-slot default (8), so
+// concurrent conversations do not flush each other's checkpoints. Call before
+// prewarm().
+void scale_for_slots(int nslots, int pool_seqs) {
+  if (!g_on) return;
+  const int eff = std::max(nslots, pool_seqs);
+  if (eff <= 1) return;
+  const size_t want = std::min<size_t>(32, (size_t)eff * 4);
+  if (g_cap < want) {
+    const char* v = getenv("QWENOX_RCKPT_MAX");
+    if (!v || atoi(v) == 8) {
+      g_cap = want;
+      fprintf(stderr, "rckpt: scaled cap to %zu (%d slots, %d-seq KV pool)\n",
+              g_cap, nslots, pool_seqs);
+    }
+  }
+}
 
 // Background-fill the pinned pool with enough buffer sets for g_cap + in-pass chunk cuts.
 void prewarm(bool with_mtp) {
