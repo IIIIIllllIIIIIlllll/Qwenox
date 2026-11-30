@@ -1300,6 +1300,21 @@ struct GpuModel {
   // members, so every kernel path runs unchanged on the bound slot.
   // mrope_gen_ is NOT per slot: it is a global generation for the ropecs
   // cache key (bind also drops that cache).
+  static constexpr int kVGMaxP = 16;   // graphs for P in [2, 16]
+  static constexpr int kVGMaxSeg = 16; // 1 + layers/4 QSA segments
+  struct VGraph {
+    hipGraphExec_t seg[kVGMaxSeg] = {};
+    int nseg = 0;  // 0 = not built, -1 = capture failed (permanent fallback)
+    // Host-side HC inject-partials pipeline state as the captured sequence
+    // left it after each segment (graph replay runs no host code, so
+    // vgraph_run restores this after each launch; otherwise the eager
+    // inter-segment norm would misjudge have_p and recompute the inject
+    // GEMM — same math, different summation order, different bits).
+    int bnd_injp_cur[kVGMaxSeg] = {};
+    std::string bnd_injp_for[kVGMaxSeg];
+  };
+  std::array<VGraph, kVGMaxP - 1> vg_{};
+  std::array<int, kVGMaxP - 1> vg_warm_{};  // eager rounds per P (descriptor warmup)
 #define QWENOX_SLOT_FIELDS(X)                                                    \
   X(pos) X(ple_ringpos) X(chist) X(ngram) X(jx_ngram) X(ng_gate) X(ng_cs) X(mtp_pos)     \
   X(kv_seq) X(d_ptab)                                                         \
@@ -1313,7 +1328,7 @@ struct GpuModel {
   X(last_spec_proposed) X(last_ng_rounds) X(last_ng_proposed)                \
   X(last_ng_accepted) X(live_spec_rounds) X(live_spec_commits)                \
   X(live_spec_proposed) X(g1_exec) X(g2_exec) X(gall_exec) X(gall_samp_exec)   \
-  X(gall_pipe_exec) X(gall_pipe_exec2) X(d_S) X(d_S_bf16) X(s_bf16_valid) X(d_convst) X(d_ring) X(d_iraw) X(d_R) X(d_pos) X(d_ringpos) \
+  X(gall_pipe_exec) X(gall_pipe_exec2) X(vg_) X(vg_warm_) X(d_S) X(d_S_bf16) X(s_bf16_valid) X(d_convst) X(d_ring) X(d_iraw) X(d_R) X(d_pos) X(d_ringpos) \
   X(d_miraw) X(d_mpos) X(d_ckpt) X(d_mring_ckpt)
   struct SeqState {
 #define QWENOX_SLOT_DECL(f) decltype(GpuModel::f) f{};
@@ -14701,21 +14716,6 @@ struct GpuModel {
   // base is bit-identical to the eager path: same kernels, same inputs, same
   // order — only the base scalar moved to device memory. The PLE gather, KV
   // page backing, indexer and the pos/argmax readback stay eager per round.
-  static constexpr int kVGMaxP = 16;   // graphs for P in [2, 16]
-  static constexpr int kVGMaxSeg = 16; // 1 + layers/4 QSA segments
-  struct VGraph {
-    hipGraphExec_t seg[kVGMaxSeg] = {};
-    int nseg = 0;  // 0 = not built, -1 = capture failed (permanent fallback)
-    // Host-side HC inject-partials pipeline state as the captured sequence
-    // left it after each segment (graph replay runs no host code, so
-    // vgraph_run restores this after each launch; otherwise the eager
-    // inter-segment norm would misjudge have_p and recompute the inject
-    // GEMM — same math, different summation order, different bits).
-    int bnd_injp_cur[kVGMaxSeg] = {};
-    std::string bnd_injp_for[kVGMaxSeg];
-  };
-  VGraph vg_[kVGMaxP - 1];
-  int vg_warm_[kVGMaxP - 1] = {};  // eager rounds per P (descriptor warmup)
   bool vg_capturing_ = false;      // suppresses capture-illegal side ops
   int* p_vgtok = nullptr;          // pinned token staging for seg 0's H2D node
   int* p_vgbase = nullptr;         // pinned base staging for the d_vbase write
@@ -14739,8 +14739,10 @@ struct GpuModel {
     if (ple_on && ple_loop) return rej("ple_loop");
     if (ngram_verify_active || ws_lent_ || prog_total > 0)
       return rej("ngram/lent/prog");
-    // graphs bake this slot's pointers (d_ptab, d_R, ...): single-slot only
-    if (nslots > 1) return rej("nslots");
+    // Per-slot graphs live in QWENOX_SLOT_FIELDS (each slot bakes its own
+    // d_ptab, d_R, d_S, ...). When concurrent peers are active, let the
+    // rendezvous batched verify (vseg_pool_fn) take them instead.
+    if (vseg_active_fn && vseg_active_fn() > 1) return rej("vseg-peers");
     if (injp_cur >= 0 || !hcw_site_.empty()) return rej("injp/hcw");
     if (getenv("QWENOX_VCT_CHECK") || getenv("QWENOX_ATTN_HASH") ||
         getenv("QWENOX_VCT_TAILZERO"))
@@ -15010,7 +15012,8 @@ struct GpuModel {
                 P);
         return false;
       }
-      fprintf(stderr, "verify graphs captured (P=%d, %d segments)\n", P, G.nseg);
+      fprintf(stderr, "verify graphs captured (slot %d, P=%d, %d segments)\n",
+              bound_, P, G.nseg);
       crashdiag::note("verify graphs captured P=%d base=%d", P, base);
       // QWENOX_VGRAPH_NOLAUNCH (debug): capture once, then stay eager forever —
       // isolates capture-time side effects from replay effects.
@@ -15042,7 +15045,8 @@ struct GpuModel {
                 P);
         return false;
       }
-      fprintf(stderr, "verify graphs captured (P=%d, %d segments)\n", P, G.nseg);
+      fprintf(stderr, "verify graphs captured (slot %d, P=%d, %d segments)\n",
+              bound_, P, G.nseg);
       crashdiag::note("verify graphs captured P=%d base=%d", P, base);
       if (getenv("QWENOX_VGRAPH_NOLAUNCH")) {
         for (int s = 0; s < G.nseg; s++) (void)hipGraphExecDestroy(G.seg[s]);
