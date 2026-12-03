@@ -105,9 +105,11 @@ wrapper pointing to `build.sh api`.
 ## Kernel unit tests (no model loaded)
 
 `bash build.sh test` compiles and runs `tools/pipeline/ktest.cu`; the expected output
-ends with `ALL PASS`. These are kernel unit tests and do not replace
-full-model numerical and performance regression (for the full regression see
-the "Reproduction" section of NGRAM_EN.md).
+ends with `ALL PASS`. The same target runs the host-side GGUF i4r embed/loader
+round-trip (`tools/gguf/gguf_i4r_embed_test.py`), whose expected output ends with
+`GGUF I4R EMBED TEST: PASS`. These tests do not replace full-model numerical and
+performance regression (for the full regression see the "Reproduction" section of
+NGRAM_EN.md).
 
 ## Starting the Service
 
@@ -130,6 +132,12 @@ Engine listen-address regression (no model needed):
 
 ```bash
 build/engine_host_test
+```
+
+Qwenox-specific GGUF i4r embed/loader round-trip (no GPU or model needed):
+
+```bash
+python3 tools/gguf/gguf_i4r_embed_test.py --cxx g++
 ```
 
 ## Windows (TheRock)

@@ -683,6 +683,7 @@ build_settings_tui() {
 
 build_test() {
     python tools/pipeline/cvec_config_test.py --bash "$BASH"
+    python tools/gguf/gguf_i4r_embed_test.py --cxx "$TR/lib/llvm/bin/clang++.exe"
     python tools/kv/kv_admission_test.py --cxx "$TR/lib/llvm/bin/clang++.exe"
     python tools/kv/kv_page_test.py --cxx "$TR/lib/llvm/bin/clang++.exe"
     echo "[Compiling] build/ktest-win.exe"

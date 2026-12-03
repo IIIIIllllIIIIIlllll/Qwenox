@@ -36,6 +36,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "gguf.h"
@@ -511,6 +512,80 @@ inline size_t build(hgn::Checkpoint& ck, const gguf::File& g, const gguf::File* 
     add_f32v(ck, "mtp.hyper_connection_mixer.hc_norm.weight",
              norm_vec(m.at(N + "hc_head_norm.weight"), o.fold_hc), {10240});
     build_layer(ck, m, bl, "mtp.layers.0", true, o);
+  }
+  return ck.synthetic_count() - n0;
+}
+
+// Qwenox-specific GGUF extension: the file itself carries HGN-compatible i4r
+// routed-expert payloads and f16 rotation sidecars. Expose them as borrowed
+// hgn::Tensor views so the normal arena, v2_init, wview and MoE paths are shared
+// with an external HGN patch. The gguf::File must outlive the checkpoint views.
+inline bool has_i4r(const gguf::File& g) {
+  return g.kv_i("qwenox.i4r.version", 0) != 0;
+}
+inline size_t build_i4r(hgn::Checkpoint& ck, const gguf::File& g) {
+  const int version = (int)g.kv_i("qwenox.i4r.version", 0);
+  if (!version) return 0;
+  need(version == 1, "unsupported qwenox.i4r.version " + std::to_string(version));
+  const int layers = (int)g.kv_i("qwenox.i4r.layers", 0);
+  const int experts = (int)g.kv_i("qwenox.i4r.experts", 0);
+  need(layers > 0 && experts > 0, "missing qwenox.i4r.layers/experts");
+  const size_t n0 = ck.synthetic_count();
+  std::unordered_set<std::string> weights, added;
+  auto add_sidecar = [&](const std::string& name, uint64_t want) {
+    if (added.count(name)) return;
+    need(!ck.find(name), "embedded i4r sidecar conflicts with an overlay: " + name);
+    const gguf::Tensor& s = g.at(name);
+    need(s.type == gguf::F16 && s.nd == 1 && s.ne[0] == want && s.nbytes == want * 2,
+         "embedded i4r sidecar shape/type: " + name);
+    hgn::Tensor d = desc(name, 2, {want});
+    d.data = s.data;
+    d.data_size = s.nbytes;
+    ck.add_view(d);
+    added.insert(name);
+  };
+  for (const auto& item : g.tensors()) {
+    const gguf::Tensor& t = item.second;
+    if (t.type != gguf::QWENOX_I4R) continue;
+    const std::string& name = t.name;
+    need(t.nd == 3 && name.rfind("layers.", 0) == 0,
+         "embedded i4r weight shape/name: " + name);
+    const size_t pos = name.find(".mlp.experts.");
+    need(pos != std::string::npos, "embedded i4r weight name: " + name);
+    const std::string role = name.substr(pos + 13);
+    need(role == "gate_up_proj.weight" || role == "down_proj.weight",
+         "embedded i4r expert role: " + name);
+    size_t consumed = 0;
+    const int layer = std::stoi(name.substr(7, pos - 7), &consumed);
+    need(consumed == pos - 7 && layer >= 0 && layer < layers,
+         "embedded i4r layer: " + name);
+    const uint64_t K = t.ne[0], O = t.ne[1], E = t.ne[2];
+    need(E == (uint64_t)experts && K % 128 == 0 && O % 128 == 0,
+         "embedded i4r weight grid: " + name);
+    need(t.nbytes == t.numel() / 128 * 66, "embedded i4r payload size: " + name);
+    need(!ck.find(name), "embedded i4r weights conflict with an external patch: " + name);
+    hgn::Tensor d = desc(name, 23, {E, O, K});
+    d.data = t.data;
+    d.data_size = t.nbytes;
+    ck.add_view(d);
+    weights.insert(name);
+
+    std::string base = name.substr(0, name.size() - 7);  // strip .weight
+    if (const gguf::Tensor* in = g.find(base + ".suh")) {
+      (void)in;
+      add_sidecar(base + ".suh", K);
+    } else {
+      const size_t dot = base.rfind('.');
+      need(dot != std::string::npos, "embedded i4r input sidecar: " + name);
+      add_sidecar(base.substr(0, dot) + ".su", K);
+    }
+    add_sidecar(base + ".svh", O);
+  }
+  need((int)weights.size() == layers * 2, "embedded i4r layer/role coverage");
+  for (int l = 0; l < layers; l++) {
+    const std::string p = "layers." + std::to_string(l) + ".mlp.experts.";
+    need(weights.count(p + "gate_up_proj.weight") && weights.count(p + "down_proj.weight"),
+         "embedded i4r missing expert role at layer " + std::to_string(l));
   }
   return ck.synthetic_count() - n0;
 }

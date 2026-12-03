@@ -17,7 +17,7 @@ into an i4r patch, so prefill can run on `v_wmma_i32_16x16x16_iu4`
 The Python script compiles the helper automatically when it is missing:
 
 ```bash
-g++ -O2 -std=c++17 -Isrc tools/gguf/gguf_expert_rows.cpp -o tools/gguf/gguf_expert_rows
+g++ -O2 -std=c++17 -Isrc/engine tools/gguf/gguf_expert_rows.cpp -o tools/gguf/gguf_expert_rows
 ```
 
 ## Conversion
@@ -31,13 +31,102 @@ python3 tools/gguf/gguf_i4r_patch.py \
   --workers 12
 ```
 
-- `--sidecar-src` provides the 192 `su/svh` sidecars (essentially ±1 on
-  expert weights); all i4r weights come from `--gguf`.
+- **Purpose and inputs**: convert all routed experts in the 48-layer, 512-expert
+  GGUF into a complete i4r patch. `--sidecar-src` provides the 192 `su/svh`
+  sidecars (essentially ±1 on expert weights); all i4r weights come from `--gguf`.
+  A BF16 GGUF can produce a higher-quality patch that still runs with a quantized
+  GGUF backbone of the same architecture; layer counts, expert counts and tensor
+  shapes must match.
+- **Dependencies**: Python 3, NumPy, g++, a reference v2 HGN and enough disk space
+  for the output. Gate/up conversion needs about 2–4 GiB RAM per worker; choose the
+  worker count to fit available memory.
 - **`OMP_NUM_THREADS=1` is required**: otherwise the BLAS threads contend
   with each other and the run slows down noticeably.
-- Data volume: reads 46.84 GiB (48 layers × 512 experts on this model),
-  writes 58.01 GiB.
-- Measured: 12 workers / 679 s, rel-L2 mean 0.09690, max 0.09718.
+- Each i4r weight uses a 4-bit code plus one f16 scale per 128 weights, or
+  4.125 bits/weight in total. Source precision, worker count and `MOE_A4` do not
+  change the patch size.
+- A full patch for this 48-layer, 512-expert model is 62,286,136,448 B
+  (58.008 GiB). Conversion reads 46.84 GiB of expert data from the quantized
+  GGUF source, or 225 GiB from the BF16 source.
+- **Pass criteria**: exit status is zero and the final `done:` byte count equals the
+  full size above. Rel-L2 is a conversion diagnostic, not a model-quality test.
+- **Artifacts and failure cleanup**: the converter preallocates and writes `--out`
+  directly. Never run an incomplete output after failure or interruption; delete it
+  before retrying. Input GGUF and sidecar sources are always read-only.
+- Quantized-GGUF source measurement: 12 workers / 679 s, rel-L2 mean 0.09690,
+  max 0.09718.
+- BF16-source measurement (gfx1151): 8 workers / 1272 s, rel-L2
+  mean 0.09689, max 0.09720; the output is also 62,286,136,448 B.
+
+## Qwenox-specific GGUF with embedded i4r
+
+`tools/gguf/gguf_i4r_embed.py` embeds a complete patch into a new Qwenox-specific
+GGUF, replacing the original routed-expert tensors so no external patch is needed:
+
+```bash
+python3 tools/gguf/gguf_i4r_embed.py \
+  --gguf models/<shard1>.gguf \
+  --patch /path/to/i4r-expert-patch.hgn \
+  --out /path/to/model-i4r.gguf
+```
+
+The input can be the first shard of a multi-shard GGUF; output is one merged file.
+The source GGUF and patch are read-only, and non-expert tensor bytes are preserved.
+Output is written to `<out>.partial` and atomically renamed after success. Existing
+output or `.partial` files are never overwritten, and the output name must not look
+like one shard of a multi-file model. `--dry-run` reports tensor and metadata counts
+and the exact output size without writing a file.
+
+The format uses three uint32 metadata keys: `qwenox.i4r.version=1`,
+`qwenox.i4r.layers` and `qwenox.i4r.experts`. I4R weights use custom GGUF tensor
+type 256 with dimensions `[K,O,E]` in GGUF order. Their payload remains the HGN
+i4r `[all codes][all scales]` layout; sidecars use F16 tensors. The loader exposes
+these as existing HGN dtype 23/2 views, sharing the arena, MoE, WMMA and control-vector
+paths. This is a Qwenox extension, not a standard quantized model for llama.cpp.
+
+Set `GGUF_FILE` to the new file and keep `GGUF_I4R_PATCH=""`; no second positional
+model argument is used. Combining embedded experts with an external patch is
+rejected. This version does not accept native GGUF MTP experts alongside embedded
+i4r, so keep `GGUF_MTP_FILE=""`. `MOE_A4` semantics are unchanged.
+
+### Real IQ4-model validation
+
+Validation used a Ryzen AI MAX+ 395, Radeon 8060S (gfx1151),
+Linux, TheRock 10.1.0 and Python 3.13 / NumPy 2.5.3. A four-shard UD-IQ4_XS model
+was converted in 682 s, with rel-L2 mean 0.09690 and max 0.09718. The embedded
+single-file GGUF is 95,573,589,376 B (89.010 GiB), with 1368 tensors and 67
+metadata values.
+
+With the same input and A4=0, the original IQ4 GGUF plus external patch and the
+embedded GGUF each wrote `--kld-save` logits. The files are byte-identical, with
+SHA-256 `c2237dcf362e0e8bc10cb6d563f06cc511f39a51fd702f8f10cf21a6289676ef`
+and PPL 38.256525. The embedded loader reports 96 i4r experts and 192 sidecars.
+
+The same embedded file generated successfully with A4=3 and a project control
+vector on layers 4..44. CVEC probes at layer 20 passed for both prefills. With the
+probe disabled, decode-graph capture and generation also succeeded. Real-model
+validation currently covers only this Linux / gfx1151 environment; Windows has
+not been tested.
+
+### Format and loader regression
+
+- **Purpose**: verify payload preservation, read-only inputs and mapping of embedded
+  experts into the existing i4r runtime.
+- **Scenarios**: a toy IQ4-source GGUF, metadata arrays, original-expert removal,
+  non-expert preservation, HGN/GGUF dimension conversion, sidecar type/size,
+  deterministic regeneration, existing-output rejection and duplicate-embedding/
+  external-patch conflicts. Real-model validation covers generation and control-vector
+  execution.
+- **Dependencies**: Python 3 standard library and a C++17 compiler; no GPU or real
+  model is needed.
+- **Run**: from the repository root on Linux, run
+  `python3 tools/gguf/gguf_i4r_embed_test.py --cxx g++`; on Windows, run in Git Bash:
+  `python tools/gguf/gguf_i4r_embed_test.py --cxx /c/therock-dist-windows-gfx1151-10.1.0/lib/llvm/bin/clang++.exe`.
+  `bash build.sh test` / `bash build_win.sh test` also include it.
+- **Pass criteria**: both processes return zero and print `GGUF I4R LOADER TEST: PASS`
+  and `GGUF I4R EMBED TEST: PASS`.
+- **Artifacts and cleanup**: synthetic inputs, output and the test binary live under
+  `build/tmp/gguf_i4r_embed_*` and are deleted on exit; model directories are untouched.
 
 ## Running
 
@@ -98,22 +187,42 @@ Measured startup log (`MAX_CONTEXT=262144`, 4 streams, patch enabled):
 `gpu-accessible committed 82.10 GiB`; `MEMORY_CAP_GB=110` starts fine, the
 default 86 is not recommended.
 
-## Measurements (gfx1151, single stream, real qsa-oracle tokens)
+### Conversion source and weight error
 
-| prompt | pure GGUF | A4=2 | A4=3 | A4=3 gain |
-|---:|---:|---:|---:|---:|
-| 1K | 1101.1 | 1280.0 | 1383.8 | +25.7% |
-| 4K | 1489.5 | 1678.7 | 1845.0 | +23.9% |
-| 8K | 1609.4 | 1777.0 | 1969.2 | +22.4% |
-| 16K | 1651.6 | 1810.4 | 1985.9 | +20.2% |
-| 32K | 1649.1 | 1778.9 | 1948.2 | +18.1% |
-| 64K | 1607.1 | 1725.5 | 1893.0 | +17.8% |
-| 128K | 1550.8 | 1665.9 | 1822.0 | +17.5% |
+The controlled comparison used a Ryzen AI MAX+ 395, Radeon 8060S
+(gfx1151), Linux and TheRock 10.1.0. llama.cpp 0.4.0-dev generated the BF16
+baseline from `Qwen3.8-Flash-Next-BF16.gguf`; the BF16-derived patch used the same
+file. All three candidates used the same Swift quantized GGUF backbone, BF16 KV and
+A4=0. The 8×512 KLD run covers 2040 positions. The pure-GGUF candidate used no patch.
 
-Unit: tok/s. Decode (8K + 64 tokens): pure GGUF 27.7 tok/s, patch 27.1
-tok/s.
+| Expert source | Mean KLD | 99.9% KLD | Same top p | PPL(Q) |
+|---|---:|---:|---:|---:|
+| Pure quantized GGUF | 0.217587 ± 0.012636 | 4.835950 | 90.294% | 1.830781 |
+| Quantized GGUF → i4r patch | 0.271951 ± 0.015522 | 5.340174 | 89.265% | 1.872220 |
+| BF16 GGUF → i4r patch | **0.123617 ± 0.007754** | **3.176421** | **92.255%** | **1.750752** |
 
-Quality cost (8×512 KLD, bf16 baseline):
+The baseline has PPL(base) 1.754368. The BF16-derived patch reduces Mean KLD by
+about 54.5% versus the quantized-source patch and by 43.2% versus pure quantized
+GGUF. Its PPL is close to the BF16 baseline, but this does not establish
+superiority to BF16. KLD remains clearly non-zero, so BF16-source conversion is
+not lossless.
+
+The weight round-trip check covered selected experts in layers 0, 23 and 47, for
+14,745,600 BF16 weights in total. Only 12 values were bit-identical after
+rotation, i4r encoding, decoding and inverse rotation; aggregate rel-L2 was
+0.0968829. Rotation/inverse rotation alone had maximum absolute error around
+`1.19e-7`, while the sampled full i4r round trip reached about `0.00836`. Int4
+quantization is therefore the dominant error source.
+
+BF16 and quantized sources have almost identical rel-L2 but very different KLD.
+Rel-L2 is a conversion diagnostic only, not a substitute for KLD, PPL or
+target-task evaluation.
+
+### A4 activation-mode cost
+
+The following table uses a quantized-GGUF-source patch and reports 8×512 KLD and
+qsa 2048 PPL. Its baseline file and runtime configuration differ from the table
+above; do not compute increments across the two tables.
 
 | Config | Mean KLD | PPL (qsa 2048) |
 |---|---:|---:|
@@ -121,9 +230,10 @@ Quality cost (8×512 KLD, bf16 baseline):
 | A4=2 | 0.281927 | 15.2020 (+0.06%) |
 | A4=3 | 0.290159 | 15.9580 (+5.03%) |
 
-The conversion itself contributes most of the KLD increase (A4=0 already
-adds +0.048); A4=3 is the sharpest speed/quality trade-off. Before rolling
-out, run the full 64-chunk KLD and target-task evaluations.
+For these quantized-source weights, conversion itself contributes most of the
+KLD increase (A4=0 already adds +0.048); A4=3 is the sharpest speed/quality
+trade-off. Both the source and A4 comparisons above use 8 chunks. Run the full
+64-chunk KLD and target-task evaluations before choosing default sources or modes.
 
 ## Limitations
 

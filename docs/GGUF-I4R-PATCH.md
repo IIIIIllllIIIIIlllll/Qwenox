@@ -16,7 +16,7 @@
 helper 不存在时 Python 脚本会自动编译：
 
 ```bash
-g++ -O2 -std=c++17 -Isrc tools/gguf/gguf_expert_rows.cpp -o tools/gguf/gguf_expert_rows
+g++ -O2 -std=c++17 -Isrc/engine tools/gguf/gguf_expert_rows.cpp -o tools/gguf/gguf_expert_rows
 ```
 
 ## 转换
@@ -30,11 +30,86 @@ python3 tools/gguf/gguf_i4r_patch.py \
   --workers 12
 ```
 
-- `--sidecar-src` 提供 192 个 `su/svh` sidecar（专家上基本是 ±1）；
-  i4r 权重全部来自 `--gguf`。
+- **用途与输入**：把 48 层、512 专家的 GGUF routed experts 转成完整 i4r 补丁。
+  `--sidecar-src` 提供 192 个 `su/svh` sidecar（专家上基本是 ±1），i4r 权重全部
+  来自 `--gguf`。可以使用 BF16 GGUF 生成质量更高的补丁，运行时仍与同架构的
+  量化 GGUF 本体组合；两者的层数、专家数和张量形状必须一致。
+- **前置依赖**：Python 3、NumPy、g++、参考 v2 HGN，以及足够存放输出的磁盘。
+  gate/up 转换约需每 worker 2–4 GiB RAM；workers 应按可用内存调整。
 - **必须加 `OMP_NUM_THREADS=1`**：否则 BLAS 线程互相抢，明显变慢。
-- 数据量：读 46.84 GiB（本模型 48 层 × 512 专家），写 58.01 GiB。
-- 实测：12 workers / 679 s，rel-L2 mean 0.09690，max 0.09718。
+- i4r 每个权重占 4 bit code，再加每 128 个权重一个 f16 scale，合计
+  4.125 bit/权重。源权重精度、workers 和 `MOE_A4` 都不改变补丁大小。
+- 本模型 48 层 × 512 专家的完整补丁为 62,286,136,448 B（58.008 GiB）。
+  量化 GGUF 来源需读 46.84 GiB 专家数据；BF16 来源需读 225 GiB。
+- **完成判定**：进程退出码为 0，末尾 `done:` 中的字节数等于上述完整大小；
+  rel-L2 只用于转换诊断，不能代替模型质量测试。
+- **产物与失败清理**：转换器直接预分配并写入 `--out`，失败或中断留下的文件
+  不得用于启动，应删除该输出后重跑。输入 GGUF 和 sidecar 来源始终只读。
+- 量化 GGUF 来源实测：12 workers / 679 s，rel-L2 mean 0.09690，max 0.09718。
+- BF16 来源实测（gfx1151）：8 workers / 1272 s，rel-L2
+  mean 0.09689，max 0.09720；输出大小同为 62,286,136,448 B。
+
+## 内嵌 i4r 的专用 GGUF
+
+`tools/gguf/gguf_i4r_embed.py` 可把完整补丁合并进一个新的 Qwenox 专用 GGUF，
+替换原 routed-expert 张量，不再保留外挂补丁：
+
+```bash
+python3 tools/gguf/gguf_i4r_embed.py \
+  --gguf models/<shard1>.gguf \
+  --patch /path/to/i4r-expert-patch.hgn \
+  --out /path/to/model-i4r.gguf
+```
+
+输入 GGUF 可以是多分片的第一片；输出是合并后的单文件。原 GGUF 和补丁只读，
+非专家张量逐字节保留。输出先写 `<out>.partial`，成功后原子改名；输出或
+`.partial` 已存在时拒绝覆盖，输出名也不能伪装成多分片之一。`--dry-run`
+只计算张量数、元数据数和输出大小。
+
+格式使用三个 `uint32` 元数据键：`qwenox.i4r.version=1`、`qwenox.i4r.layers`、
+`qwenox.i4r.experts`。i4r 权重使用自定义 GGUF tensor type 256，dims 按 GGUF
+约定写成 `[K,O,E]`；payload 仍是 HGN i4r 的 `[全部 codes][全部 scales]`。
+sidecar 使用 F16 tensor。加载器把这些数据映射为现有 HGN dtype 23/2 视图，
+因此 arena、MoE、WMMA 和控制向量继续共用原路径。这是 Qwenox 专用扩展，
+普通 llama.cpp 不能把它当作标准量化模型运行。
+
+运行时把 `GGUF_FILE` 指向新文件，`GGUF_I4R_PATCH=""`，不再传第二个位置参数。
+内嵌专家与外挂补丁同时存在会明确报错。当前版本不支持再给这种文件添加原生
+GGUF MTP 专家，需保持 `GGUF_MTP_FILE=""`；`MOE_A4` 的含义不变。
+
+### 真实 IQ4 模型验证
+
+验证环境为 Ryzen AI MAX+ 395、Radeon 8060S（gfx1151）、Linux、
+TheRock 10.1.0、Python 3.13 / NumPy 2.5.3；模型为 UD-IQ4_XS 四分片权重。
+转换耗时 682 s，rel-L2 mean 0.09690、max 0.09718。嵌入后的单文件 GGUF 为
+95,573,589,376 B（89.010 GiB），含 1368 个张量和 67 个元数据项。
+
+同一输入、A4=0 下，原 IQ4 GGUF 加外挂补丁与内嵌 GGUF 各写出一份
+`--kld-save` logits；两个文件逐字节一致，SHA-256 均为
+`c2237dcf362e0e8bc10cb6d563f06cc511f39a51fd702f8f10cf21a6289676ef`，
+PPL 均为 38.256525。内嵌加载日志确认 96 个 i4r 专家和 192 个 sidecar。
+
+同一内嵌文件在 A4=3 + project 控制向量（4..44 层）下成功生成。第 20 层
+两个 prefill 的 CVEC probe 均为 PASS；关闭 probe 后 decode graph 正常捕获，
+生成也正常。真实模型验证目前只覆盖上述 Linux / gfx1151 环境，Windows 尚未
+实机验证。
+
+### 格式与加载回归
+
+- **目的**：验证嵌入前后 payload 不变、原输入不变，以及内嵌专家能映射到
+  现有 i4r 运行时。
+- **场景**：微小 IQ4 来源 GGUF、元数据数组、原专家删除、非专家保留、HGN dims
+  与 GGUF dims 转换、sidecar 类型/大小、重复生成确定性、已有输出拒绝覆盖、
+  重复嵌入或外挂冲突；真实模型验证覆盖生成和控制向量运行。
+- **依赖**：Python 3 标准库、支持 C++17 的编译器；不需要 GPU 或真实模型。
+- **运行**：Linux 在仓库根目录执行
+  `python3 tools/gguf/gguf_i4r_embed_test.py --cxx g++`；Windows 在 Git Bash 执行
+  `python tools/gguf/gguf_i4r_embed_test.py --cxx /c/therock-dist-windows-gfx1151-10.1.0/lib/llvm/bin/clang++.exe`。
+  `bash build.sh test` / `bash build_win.sh test` 也包含该测试。
+- **判定**：两个程序退出码均为 0，末尾为 `GGUF I4R LOADER TEST: PASS` 和
+  `GGUF I4R EMBED TEST: PASS`。
+- **产物与清理**：测试在 `build/tmp/gguf_i4r_embed_*` 创建合成输入、输出和
+  测试二进制，退出时自动删除；不会写入模型目录。
 
 ## 运行
 
@@ -90,21 +165,35 @@ CMD .../qwenox-engine ...-00001-of-00002.gguf ...-i4r-expert-patch.hgn --serve .
 `process RSS 63.98 GiB`, `gpu-accessible committed 82.10 GiB`；`MEMORY_CAP_GB=110`
 可以正常启动，默认 86 不建议。
 
-## 实测（gfx1151，单流，真实 qsa-oracle token）
+### 转换来源与权重误差
 
-| prompt | 纯 GGUF | A4=2 | A4=3 | A4=3 提升 |
-|---:|---:|---:|---:|---:|
-| 1K | 1101.1 | 1280.0 | 1383.8 | +25.7% |
-| 4K | 1489.5 | 1678.7 | 1845.0 | +23.9% |
-| 8K | 1609.4 | 1777.0 | 1969.2 | +22.4% |
-| 16K | 1651.6 | 1810.4 | 1985.9 | +20.2% |
-| 32K | 1649.1 | 1778.9 | 1948.2 | +18.1% |
-| 64K | 1607.1 | 1725.5 | 1893.0 | +17.8% |
-| 128K | 1550.8 | 1665.9 | 1822.0 | +17.5% |
+同基准对照环境为 Ryzen AI MAX+ 395、Radeon 8060S（gfx1151）、
+Linux、TheRock 10.1.0；llama.cpp 0.4.0-dev 从 `Qwen3.8-Flash-Next-BF16.gguf`
+生成 BF16 基准，BF16 来源补丁也来自该文件。三个候选使用同一个 Swift 量化
+GGUF 本体、BF16 KV、A4=0，统计 8×512 KLD 的 2040 个位置。纯 GGUF 候选不使用补丁。
 
-单位 tok/s。decode（8K + 64 token）：纯 GGUF 27.7 tok/s，补丁 27.1 tok/s。
+| 专家来源 | Mean KLD | 99.9% KLD | Same top p | PPL(Q) |
+|---|---:|---:|---:|---:|
+| 纯量化 GGUF | 0.217587 ± 0.012636 | 4.835950 | 90.294% | 1.830781 |
+| 量化 GGUF → i4r 补丁 | 0.271951 ± 0.015522 | 5.340174 | 89.265% | 1.872220 |
+| BF16 GGUF → i4r 补丁 | **0.123617 ± 0.007754** | **3.176421** | **92.255%** | **1.750752** |
 
-质量代价（8×512 KLD，bf16 基准）：
+该基准的 PPL(base) 为 1.754368。BF16 补丁相对量化来源补丁的 Mean KLD
+降低约 54.5%，相对纯量化 GGUF 降低约 43.2%；PPL 与 BF16 基准接近，但不能
+据此宣称优于 BF16。KLD 仍明确非零，因此 BF16 来源转换不是无损转换。
+
+权重往返检查覆盖第 0、23、47 层的不同专家，共 14,745,600 个 BF16 权重。
+经过旋转、i4r 编码、解码和反旋转后只有 12 个值逐位一致，汇总 rel-L2 为
+0.0968829。单纯旋转/反旋转的最大绝对误差约为 `1.19e-7`，完整 i4r 往返的
+抽样最大绝对误差约为 `0.00836`，主要误差来自 int4 量化。
+
+BF16 来源与量化来源的 rel-L2 几乎相同，但 KLD 差异很大；rel-L2 只能作为
+转换诊断指标，不能代替 KLD、PPL 或目标任务评测。
+
+### A4 激活档位代价
+
+下表是量化 GGUF 来源补丁的 8×512 KLD 与 qsa 2048 PPL。它与上表使用不同的
+基准文件和运行配置，不能交叉计算增量。
 
 | 配置 | Mean KLD | PPL (qsa 2048) |
 |---|---:|---:|
@@ -112,8 +201,9 @@ CMD .../qwenox-engine ...-00001-of-00002.gguf ...-i4r-expert-patch.hgn --serve .
 | A4=2 | 0.281927 | 15.2020 (+0.06%) |
 | A4=3 | 0.290159 | 15.9580 (+5.03%) |
 
-转换本身贡献大部分 KLD 增量（A4=0 已 +0.048）；A4=3 在速度和质量之间
-取舍最大。上线前建议跑完整 64-chunk KLD 和目标任务评测。
+对这组量化来源权重，转换本身贡献大部分 KLD 增量（A4=0 已 +0.048）；A4=3
+在速度和质量之间取舍最大。上述来源对照和 A4 对照均为 8 chunk；选择默认来源
+和档位前，需要跑完整 64-chunk KLD 和目标任务评测。
 
 ## 限制
 

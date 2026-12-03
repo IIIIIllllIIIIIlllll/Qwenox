@@ -44,9 +44,13 @@ v2 主模型已包含 MTP 草稿头，不需要独立的 `qwen38-flash-next-mtp.
 选择 GGUF 前需要注意：
 
 - `UD-Q4_K_XL` 对显存要求较高。Windows 的可用显存可能无法满足 256K 上下文，因此不推荐使用这一量化版本。
-- GGUF 量化通常有较高精度，但 GGUF 路径无法使用本引擎的 4-bit WMMA 加速，性能上限不如 HGN。追求性能时优先选择 HGN；也可以根据自己对精度、显存和权重复用的偏好选择 GGUF。
+- 标准 GGUF 路径无法使用本引擎的 4-bit WMMA 加速，性能上限不如 HGN。内嵌 i4r 专家的 Qwenox 专用 GGUF 可以走这条加速路径；制作和兼容性限制见 [GGUF → i4r 专家补丁](GGUF-I4R-PATCH.md)。
 
 GGUF 主模型已包含词表，不需要 `models/tokenizer/`。主模型的所有分片必须放在同一目录。在网页启动器中将权重类型切换为 GGUF，并填写第一个分片的路径。MTP sidecar 和视觉塔 `mmproj` 按需准备；不使用时，清空对应路径。
+
+使用内嵌 i4r 的专用 GGUF 时，直接把它作为 `GGUF_FILE`，同时保持
+`GGUF_I4R_PATCH=""` 和 `GGUF_MTP_FILE=""`。这种文件只能由 Qwenox 的当前
+扩展加载器使用，不能替代通用 GGUF 分发。
 
 文件名或目录与默认配置不同时，可以直接在网页启动器中修改，也可以编辑 `service.conf`。
 

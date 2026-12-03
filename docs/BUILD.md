@@ -91,7 +91,7 @@ bash build.sh test
 该目标不只运行 kernel 单测，它会：
 
 1. 编译 `build/ktest` 和 `api-tests` 目标中的组件测试程序。
-2. 运行服务进程识别、CVEC 启动配置、KV 准入和 KV 页记账回归。
+2. 运行服务进程识别、CVEC 启动配置、GGUF i4r 嵌入/加载、KV 准入和 KV 页记账回归。
 3. 编译并运行 `tools/pipeline/ktest.cu` 中的 GPU kernel 单测，预期末尾为 `== ALL PASS ==`。
 
 这些测试不加载模型权重；CVEC、KV 等主机侧测试不需要 GPU，但 `ktest` 需要可用的 `gfx1151` GPU。kernel 单测不能代替完整模型的数值和性能回归，完整回归见 [NGRAM.md](NGRAM.md) 的“复现”一节。
@@ -107,6 +107,7 @@ bash build.sh api-tests
 ```bash
 build/toolparse_test                         # 工具调用解析，无需词表或模型
 build/engine_host_test                       # 监听地址解析与实际 bind/connect
+python3 tools/gguf/gguf_i4r_embed_test.py --cxx g++  # 专用 GGUF 嵌入/加载往返
 build/vision_test --decode-only              # PNG/JPEG/WebP 解码，无需模型或词表
 build/inject_test ./models/tokenizer 100     # 注入防护；需要真实 tokenizer.json
 build/snap_cuts_test ./models/tokenizer 100  # SNAPS 切点；需要真实 tokenizer.json

@@ -517,6 +517,7 @@ build_test() {
   build_api_tests || return 1
   run 1 30 bash tools/pipeline/service_processes_test.sh || return 1
   run 1 30 python3 tools/pipeline/cvec_config_test.py --bash "$BASH" || return 1
+  run 8 180 python3 tools/gguf/gguf_i4r_embed_test.py --cxx "$CXX" || return 1
   run 8 180 python3 tools/kv/kv_admission_test.py --cxx "$CXX" || return 1
   run 8 180 python3 tools/kv/kv_page_test.py --cxx "$CXX" || return 1
   # ktest.cu 内嵌 qwenox.cpp（含 qxbench），需要 tokenizer 符号；与

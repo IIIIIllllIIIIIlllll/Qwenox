@@ -42,6 +42,10 @@ enum Type : uint32_t {
   IQ4_NL = 20, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, I8 = 24, I16 = 25, I32 = 26, I64 = 27,
   F64 = 28, IQ1_M = 29, BF16 = 30, MXFP4 = 39,
   Q2_0 = 42,
+  // Qwenox extension: [all 4-bit codes][all per-128 f16 scales], HGN dtype 23.
+  // The block entry below is for whole-tensor size accounting only; payloads are
+  // planar, not row-interleaved, and dequant_row deliberately does not accept it.
+  QWENOX_I4R = 256,
 };
 
 // (elements per block, bytes per block); {0,0} = unsupported.
@@ -71,6 +75,7 @@ inline void block_info(uint32_t t, uint32_t& be, uint32_t& bb) {
     case IQ3_XXS: be = 256; bb = 98; return;
     case IQ2_S: be = 256; bb = 82; return;
     case Q2_0: be = 64; bb = 18; return;
+    case QWENOX_I4R: be = 128; bb = 66; return;
     default: be = 0; bb = 0; return;
   }
 }
@@ -86,7 +91,7 @@ inline const char* type_name(uint32_t t) {
     case IQ2_XXS: return "IQ2_XXS"; case IQ2_XS: return "IQ2_XS"; case IQ3_XXS: return "IQ3_XXS";
     case IQ1_S: return "IQ1_S"; case IQ2_S: return "IQ2_S"; case IQ1_M: return "IQ1_M";
     case MXFP4: return "MXFP4";
-    case Q2_0: return "Q2_0";
+    case Q2_0: return "Q2_0"; case QWENOX_I4R: return "QWENOX_I4R";
     case I32: return "I32"; case I64: return "I64";
     default: return "?";
   }

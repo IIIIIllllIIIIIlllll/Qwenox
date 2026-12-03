@@ -554,6 +554,17 @@ static bool is_gguf_experts(const std::string& n) {
 static void gguf_experts_open() {
   const char* path = getenv("QWENOX_GGUF");
   if (!path || !*path || gg_on()) return;
+  if (!g_gguf) g_gguf = new gguf::File(path);  // may be open already (gguf_dense_apply)
+  if (gguf_map::has_i4r(*g_gguf)) {
+    // The embedded views are registered by gguf_dense_apply. An external patch
+    // would conflict with them; native GGUF MTP experts are not mixed into this
+    // version because gg_on() and the i4r runtime share different workspaces.
+    if (const char* mp = getenv("QWENOX_GGUF_MTP"); mp && *mp)
+      throw std::runtime_error("Qwenox i4r GGUF: set QWENOX_GGUF_MTP empty; "
+                               "external patches and native MTP experts are unsupported");
+    fprintf(stderr, "gguf experts: embedded i4r (Qwenox extension)\n");
+    return;
+  }
   // QWENOX_GGUF_EXPERTS=0: keep the hgn routed experts (trunk + MTP) and take
   // only the dense tensors from the GGUF (QWENOX_GGUF_DENSE=1). Quality probe.
   if (const char* e = getenv("QWENOX_GGUF_EXPERTS"); e && !strcmp(e, "0")) {
@@ -561,7 +572,6 @@ static void gguf_experts_open() {
     return;
   }
   auto t0 = std::chrono::steady_clock::now();
-  if (!g_gguf) g_gguf = new gguf::File(path);  // may be open already (gguf_dense_apply)
   gguf_expert_count_apply(*g_gguf);
   struct Range { uintptr_t a, b; };
   std::vector<Range> rs;
@@ -745,6 +755,8 @@ static void gguf_dense_apply(Checkpoint& ck) {
     gguf_map::g_dense_q6 = q6 && q6[0] == '1' && q6[1] == 0;
   }
   size_t n = gguf_map::build(ck, *g_gguf, g_gguf_mtp);
+  if (size_t ni = gguf_map::build_i4r(ck, *g_gguf))
+    fprintf(stderr, "gguf i4r: embedded experts and rotation sidecars (%zu views)\n", ni);
   // PLE n-gram table: a hgn base keeps its fp8 table by default (KLD 0.0453
   // vs 0.0511 with the GGUF's IQ4_NL one); pure GGUF / QWENOX_GGUF_PLE=1 use IQ4_NL.
   // QWENOX_GGUF_PLE=<path> (any value other than 0/1): a standalone GGUF
