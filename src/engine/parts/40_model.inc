@@ -10372,7 +10372,8 @@ struct GpuModel {
     // QWENOX_DENSE_WMMA: k_ht_wmma takes all P <= 48 rows in one weight
     // stream (rows are independent, so == the 8-row groups bit for bit).
     // GGUF native lm_head does the same through k_ggd_wmma (QWENOX_GG_WMMA).
-    if (((lw.dtype == 16 && dense_wmma_on()) || (lw.dtype == 8 && dense_wmma_q8_on()) ||
+    if (((lw.dtype == 16 && dense_wmma_on()) || (lw.dtype == 24 && dense_wmma_hc_on()) ||
+         (lw.dtype == 8 && dense_wmma_q8_on()) ||
          (ggd_dtype(lw.dtype) && dense_wmma_gg_on())) &&
         gemv_multi_q4cp(lw, d_xb, d_logits_b, P, 2560))
       return;

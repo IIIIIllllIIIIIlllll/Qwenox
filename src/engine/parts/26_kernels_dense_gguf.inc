@@ -586,6 +586,105 @@ __global__ __launch_bounds__(256) void k_ggd_wmma(const uint8_t* __restrict__ w,
   for (int i = 0; i < NPT; i++)
 #pragma unroll
     for (int e = 0; e < 8; e++) acc[i][e] = 0.f;
+  if constexpr (T == kQ6K) {
+    // Double-buffered 128-col half-block loads: each half-block loads ql (32B),
+    // qh (16B), scales (8B) and d (2B) once per lane instead of re-reading them
+    // across all 8 K-steps, hiding DRAM latency while keeping bit-exact order.
+    struct Q6Half {
+      uint32_t ql[2][2][2];
+      uint32_t qh[2][2];
+      uint32_t sc[2];
+      float d;
+    };
+    const int bs = b0 + kw;
+    const int ni = bs < b1 ? (b1 - bs + KW - 1) / KW : 0;
+    const int nh = ni * 2;
+    auto load_q6h = [&](int idx, Q6Half& dst) {
+      const int b = bs + (idx >> 1) * KW;
+      const int hf = idx & 1;
+      const uint8_t* blk = row + (size_t)b * 210;
+      const uint8_t* qlb = blk + 64 * hf + 8 * h;
+      const uint8_t* qhb = blk + 128 + 32 * hf + 8 * h;
+      memcpy(dst.ql[0][0], qlb + 0, 8);
+      memcpy(dst.ql[0][1], qlb + 16, 8);
+      memcpy(dst.ql[1][0], qlb + 32, 8);
+      memcpy(dst.ql[1][1], qlb + 48, 8);
+      memcpy(dst.qh[0], qhb + 0, 8);
+      memcpy(dst.qh[1], qhb + 16, 8);
+      memcpy(dst.sc, blk + 192 + 8 * hf, 8);
+      uint16_t dh;
+      memcpy(&dh, blk + 208, 2);
+      dst.d = h2f(dh);
+    };
+    if (nh > 0) {
+      Q6Half cur, nxt;
+      load_q6h(0, cur);
+      const __half2 k1056 = __half2half2(__float2half(1056.f));
+      for (int idx = 0; idx < nh; idx++) {
+        if (idx + 1 < nh) load_q6h(idx + 1, nxt);
+        const int b = bs + (idx >> 1) * KW;
+        const int hf = idx & 1;
+#pragma unroll
+        for (int ks_h = 0; ks_h < 8; ks_h++) {
+          const int u1 = (ks_h >> 1) & 1, k1 = ks_h & 1;
+          const int nib = 4 * ((ks_h >> 2) & 1), qb = 2 * (ks_h >> 1);
+          const uint32_t lw[2] = {cur.ql[u1][k1][0], cur.ql[u1][k1][1]};
+          const uint32_t hw[2] = {cur.qh[k1][0], cur.qh[k1][1]};
+          const int scb = (int)(int8_t)(cur.sc[ks_h >> 2] >> (8 * (ks_h & 3)));
+          const float ds = __fmul_rn(cur.d, (float)scb);
+          uint32_t own[4];
+#pragma unroll
+          for (int j = 0; j < 4; j++) {
+            const uint32_t lb = lw[j >> 1] >> (16 * (j & 1)), hb = hw[j >> 1] >> (16 * (j & 1));
+            const uint32_t q0 = ((lb >> nib) & 0xFu) | ((((hb >> qb) & 3u)) << 4);
+            const uint32_t q1 = ((lb >> (nib + 8)) & 0xFu) | ((((hb >> (qb + 8)) & 3u)) << 4);
+            const uint32_t upk = (0x6400u | q0) | ((0x6400u | q1) << 16);
+            const __half2 hv = __hsub2(*(const __half2*)&upk, k1056);
+            own[j] = *(const uint32_t*)&hv;
+          }
+          uint32_t oth[4];
+#pragma unroll
+          for (int j = 0; j < 4; j++)
+            oth[j] = (uint32_t)__builtin_amdgcn_permlanex16((int)own[j], (int)own[j], 0x76543210,
+                                                            (int)0xfedcba98, false, false);
+          uint32_t bw[8];
+#pragma unroll
+          for (int j = 0; j < 4; j++) {
+            bw[j] = h ? oth[j] : own[j];
+            bw[4 + j] = h ? own[j] : oth[j];
+          }
+          v16h bf;
+          memcpy(&bf, bw, 32);
+          const size_t c0 = (size_t)b * 256 + (hf * 8 + ks_h) * 16;
+#pragma unroll
+          for (int pt = 0; pt < NPT; pt++) {
+            const int p = pt * 16 + qrowA;
+            uint32_t aw[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+            if (p < P) {
+              const TX* xp = x + (size_t)p * xs + c0;
+              float xv[16];
+              ldx8g(xp, xv);
+              ldx8g(xp + 8, xv + 8);
+#pragma unroll
+              for (int j = 0; j < 8; j++) {
+                const __half2 hv = __floats2half2_rn(xv[2 * j], xv[2 * j + 1]);
+                aw[j] = *(const uint32_t*)&hv;
+              }
+            }
+            v16h af;
+            memcpy(&af, aw, 32);
+            v8f d0;
+#pragma unroll
+            for (int e = 0; e < 8; e++) d0[e] = 0.f;
+            d0 = wmma(af, bf, d0);
+#pragma unroll
+            for (int e = 0; e < 8; e++) acc[pt][e] = fmaf(ds, d0[e], acc[pt][e]);
+          }
+        }
+        cur = nxt;
+      }
+    }
+  } else {
   for (int b = b0 + kw; b < b1; b += KW) {
     const uint8_t* blk = row + (size_t)b * BB;
 #pragma unroll
@@ -653,6 +752,7 @@ __global__ __launch_bounds__(256) void k_ggd_wmma(const uint8_t* __restrict__ w,
           for (int e = 0; e < 8; e++) acc[pt][e] = fmaf(ds, d[pt][e], acc[pt][e]);
       }
     }
+  }
   }
   __syncthreads();
 #pragma unroll

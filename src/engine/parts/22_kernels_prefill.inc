@@ -129,26 +129,30 @@ __global__ void k_dequant_q8g64_bf16(const uint8_t* __restrict__ w,
   for (int j = 0; j < 64; j++) o[j] = f2bf(codes[j] * s + mn);
 }
 
-// --- q8g32 planar full dequant to bf16 (one thread per 32-col group)
+// --- q8g32 planar full dequant to bf16 (8 coalesced threads per 32-col group)
 __global__ void k_dequant_q8g32_bf16(const int8_t* __restrict__ q,
                                      const __half* __restrict__ s,
                                      uint16_t* __restrict__ out, uint64_t rows,
                                      uint64_t cols) {
-  uint64_t gid = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x;
-  if (gid >= rows * (cols / 32)) return;
-  float sc = __half2float(s[gid]);  // scales are [rows][cols/32] = flat gid
-  const uint4* c = (const uint4*)(q + gid * 32);
-  uint4 a = c[0], b = c[1];
-  uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-  uint16_t r[32];
+  const uint64_t total_groups = rows * (cols / 32);
+  const uint64_t g_base = (uint64_t)blockIdx.x * 256;
+  const int tid = threadIdx.x;
+  const int sub = tid & 7;
+  const int grp_in_pass = tid >> 3;
 #pragma unroll
-  for (int i = 0; i < 8; i++)
-#pragma unroll
-    for (int k = 0; k < 4; k++)
-      r[i * 4 + k] = f2bf((float)(int8_t)(uint8_t)(w[i] >> (8 * k)) * sc);
-  uint4* o = (uint4*)(out + gid * 32);
-#pragma unroll
-  for (int i = 0; i < 4; i++) o[i] = ((const uint4*)r)[i];
+  for (int pass = 0; pass < 8; pass++) {
+    const uint64_t gid = g_base + (uint64_t)pass * 32 + (uint64_t)grp_in_pass;
+    if (gid >= total_groups) return;
+    const float sc = __half2float(s[gid]);
+    const uint32_t w = *(const uint32_t*)(q + gid * 32 + (uint64_t)sub * 4);
+    const uint16_t b0 = f2bf((float)(int8_t)(uint8_t)(w) * sc);
+    const uint16_t b1 = f2bf((float)(int8_t)(uint8_t)(w >> 8) * sc);
+    const uint16_t b2 = f2bf((float)(int8_t)(uint8_t)(w >> 16) * sc);
+    const uint16_t b3 = f2bf((float)(int8_t)(uint8_t)(w >> 24) * sc);
+    const uint2 ov = {(uint32_t)b0 | ((uint32_t)b1 << 16),
+                      (uint32_t)b2 | ((uint32_t)b3 << 16)};
+    *(uint2*)(out + gid * 32 + (uint64_t)sub * 4) = ov;
+  }
 }
 
 // --- fp32 [P,n] (row stride xs) -> compact bf16 [P,n]

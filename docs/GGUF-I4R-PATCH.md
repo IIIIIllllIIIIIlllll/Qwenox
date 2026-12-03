@@ -96,12 +96,13 @@ PPL 均为 38.256525。内嵌加载日志确认 96 个 i4r 专家和 192 个 sid
 生成也正常。
 
 同一内嵌文件搭配 `mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf`（Q4_K gate/up、Q8_0
-down，1.71 GiB）在 A4=3、BF16 KV、128-token prompt 下完成 MTP 投机验证：
-`--mtp-test 32` top-1 接受率 25/32（78.12%）；256-token greedy `--spec-gen`
-（`--gamma 0`）达 40.6 tok/s（87 轮、commit/round=2.94，depth acc
-`1:0.874 2:0.808 3:0.824 4:0.885`），对照同配置串行 `--gen` 为 32.1 tok/s；
-采样投机（`QWENOX_SPEC_SAMPLE=1.0,20,0.95,42`，自动发现同目录 `mtp-*.gguf`）
-正常运行。真实模型验证目前只覆盖上述 Linux / gfx1151 环境，Windows 尚未实机验证。
+down，1.71 GiB）在 A4=3、Q8 KV、256-token prompt 下完成 MTP 投机验证：
+256-token greedy `--spec-gen`（`--gamma 0`）达 46.4 tok/s（86 轮、
+commit/round=2.98，depth acc `1:0.872 2:0.878 3:0.816 4:0.808`），
+`P=2` verify `segsum` 为 43.4 ms、`P=256` prefill `segsum` 为 407.4 ms；
+采样投机（`QWENOX_SPEC_SAMPLE=1.0,20,0.95,42`）达 45.3 tok/s（99 轮、
+commit/round=2.59）；512-token A4=0 PPL 为 57.1892692925。真实模型验证目前
+只覆盖上述 Linux / gfx1151 环境，Windows 尚未实机验证。
 
 ### 格式与加载回归
 

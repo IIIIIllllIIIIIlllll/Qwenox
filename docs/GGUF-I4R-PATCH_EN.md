@@ -110,13 +110,14 @@ vector on layers 4..44. CVEC probes at layer 20 passed for both prefills. With t
 probe disabled, decode-graph capture and generation also succeeded.
 
 Paired with `mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf` (Q4_K gate/up, Q8_0 down,
-1.71 GiB) under A4=3, BF16 KV and a 128-token prompt, MTP speculation passed:
-`--mtp-test 32` achieved 25/32 (78.12%) top-1 acceptance; 256-token greedy
-`--spec-gen` (`--gamma 0`) reached 40.6 tok/s (87 rounds, commit/round=2.94,
-depth acc `1:0.874 2:0.808 3:0.824 4:0.885`) versus 32.1 tok/s for serial
-`--gen`; sampling speculation (`QWENOX_SPEC_SAMPLE=1.0,20,0.95,42`, with
-auto-detected `mtp-*.gguf`) also succeeded. Real-model validation currently
-covers only this Linux / gfx1151 environment; Windows has not been tested.
+1.71 GiB) under A4=3, Q8 KV and a 256-token prompt, MTP speculation passed:
+256-token greedy `--spec-gen` (`--gamma 0`) reached 46.4 tok/s (86 rounds,
+commit/round=2.98, depth acc `1:0.872 2:0.878 3:0.816 4:0.808`), with `P=2`
+verify `segsum` 43.4 ms and `P=256` prefill `segsum` 407.4 ms; sampling
+speculation (`QWENOX_SPEC_SAMPLE=1.0,20,0.95,42`) reached 45.3 tok/s (99 rounds,
+commit/round=2.59); 512-token A4=0 PPL is 57.1892692925. Real-model validation
+currently covers only this Linux / gfx1151 environment; Windows has not been
+tested.
 
 ### Format and loader regression
 
