@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-style="cassette">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title data-i18n="app.title">Qwenox 控制台</title>
+<link rel="icon" href="/favicon.ico" sizes="16x16 24x24 32x32 48x48 64x64 96x96">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<!-- 界面风格：每份皮肤的规则都挂在 <html data-style="..."> 下，全部预加载，切换只改属性（不闪屏）。
+     新增风格 = 新 skin-*.css + 这里一行 link + app.js STYLES 一项 + 下面脚本白名单一项。 -->
+<link rel="stylesheet" href="/skin-cassette.css">
+<link rel="stylesheet" href="/skin-punch.css">
+<link rel="stylesheet" href="/skin-constructivist.css">
+<link rel="stylesheet" href="/skin-aero.css">
+<link rel="stylesheet" href="/skin-faded.css">
+<style>
+/* 采样页共用排版（五套皮肤一致，只管位置/尺寸；颜色、字体、按钮外观全部继承皮肤）。
+   皮肤里同名规则带 [data-style]，优先级更高，需要时可单独覆盖。 */
+.ovr-card { container-type: inline-size; }
+.ovr-help { margin: 0 0 4px; }
+.ovr-help > summary { width: max-content; cursor: pointer; font-size: 12px; opacity: .75; }
+.ovr-help > summary:hover { opacity: 1; }
+.ovr-help[open] > summary { margin-bottom: 6px; }
+.ovr-help .ovr-hint { margin: 0 0 6px; }
+/* 方案区：第一行 = "方案" 标签名 + 另存/删除；第二行 = 方案标签条独占整宽（多了就折行，不和按钮抢位置） */
+.ovr-presets { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "label tools" "chips chips";
+  align-items: center; gap: 8px 12px; padding: 10px 0 10px; }
+.ovr-presets-label { grid-area: label; font-size: 12px; letter-spacing: .06em; }
+.ovr-chips { grid-area: chips; min-width: 0; display: flex; flex-wrap: wrap; gap: 6px 8px; }
+.ovr-chip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ovr-chip.on { outline: 2px solid currentColor; outline-offset: 2px; font-weight: 700; }
+.ovr-chip.manual { font-style: italic; }
+.ovr-chip .ovr-live-dot { display: inline-block; width: .5em; height: .5em; margin-right: .45em;
+  border-radius: 50%; background: currentColor; vertical-align: .12em; }
+.ovr-preset-tools { grid-area: tools; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.ovr-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 10px 0 12px;
+  border-top: 1px dashed color-mix(in srgb, currentColor 28%, transparent); margin-top: 0; }
+.ovr-actions .ovr-state { flex: none; font-size: 12px; font-weight: 700; padding: 2px 8px;
+  border: 1px solid currentColor; white-space: nowrap; }
+.ovr-actions .ovr-state.preview { border-style: dashed; opacity: .8; }
+.ovr-actions #ovr-status { margin-left: auto; }
+.ovr-card .form-err { margin-top: 0; margin-bottom: 10px; }
+#ovr-table td.ovr-note { white-space: normal; }
+/* 卡片窄于 760px：表格改为逐行卡片（参数 | 模式 | 值，说明另起一行）；faded 小票皮肤自带网格排版，不参与 */
+@container (max-width: 760px) {
+  html:not([data-style="faded"]) #ovr-table, html:not([data-style="faded"]) #ovr-table tbody { display: block; width: 100%; }
+  html:not([data-style="faded"]) #ovr-table thead { display: none; }
+  html:not([data-style="faded"]) #ovr-table tr { display: grid; grid-template-columns: minmax(0, 1fr) auto auto;
+    align-items: center; column-gap: 10px; padding: 8px 4px;
+    border-bottom: 1px dashed color-mix(in srgb, currentColor 22%, transparent); }
+  html:not([data-style="faded"]) #ovr-table td { padding: 0; border: 0; white-space: normal; min-width: 0; }
+  html:not([data-style="faded"]) #ovr-table td.ovr-note { grid-column: 1 / -1; min-width: 0; padding-top: 4px; }
+}
+/* 再窄（手机）：参数名独占一行，模式与值各占一半 */
+@container (max-width: 460px) {
+  html:not([data-style="faded"]) #ovr-table tr { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); row-gap: 4px; }
+  html:not([data-style="faded"]) #ovr-table td.ovr-param { grid-column: 1 / -1; }
+  html:not([data-style="faded"]) #ovr-table select, html:not([data-style="faded"]) #ovr-table input { width: 100%; }
+  .ovr-actions #ovr-status { margin-left: 0; flex-basis: 100%; }
+}
+</style>
+<script>
+  // 首帧前定好风格与明暗，避免先按默认皮肤画一帧再跳；按钮状态由 app.js initStyle/initTheme 同步
+  (function () {
+    var d = document.documentElement, s = null, t = null;
+    try { s = localStorage.getItem("qwenox-style"); t = localStorage.getItem("qwenox-theme"); } catch (e) { /* 隐私模式 */ }
+    if (s === "cassette" || s === "punch" || s === "constructivist" || s === "aero" || s === "faded") d.dataset.style = s;
+    d.dataset.theme = t || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  })();
+</script>
+</head>
+<body>
+<!-- 整页是一台机器：左屏（全部页面内容）、右侧模块、底部按键/指示灯条、铭牌。
+     卡带风格 = CRT 绿屏 + 走带模块；打孔机风格 = 连续打印纸 + 读卡机/寄存器灯板；
+     构成主义风格 = 红黑新闻纸印刷页 + 海报构图（红楔刺入白圆）；
+     Frutiger Aero = 蓝天绿地 + 玻璃面板 + 叶片和水泡；
+     褪色包装 = 晒了二十年的推理引擎包装盒（顶面 / 盒面 / 侧板 / 底封口），数据都在一张贴上去的热敏小票上。
+     app.js 只按 id / class 取元素，外壳结构纯展示；某一风格专用的装饰件带 .deco-<风格名>，其它风格下隐藏。
+     .card 上的 data-seq 是打孔机风格卡片右端序号区打的 8 个字符（app.js 生成孔位）。 -->
+<div class="chassis">
+
+<div class="crt">
+<!-- 褪色包装的盒面印刷：插画两层（褪色 / 价签下的原色，app.js buildFadedDeco 填入）、日晒、价签残留、
+     商标、角色框、卖点。印死在盒上，不随数据变；其它皮肤经 .deco-faded 隐藏 -->
+<div class="fade-face deco-faded" aria-hidden="true">
+  <div class="fade-print fade-print-old"><div class="fade-burst">NEW!</div></div>
+  <div class="fade-sun"></div>
+  <div class="fade-print fade-print-orig"><div class="fade-burst">NEW!</div></div>
+  <svg class="fade-residue" width="760" height="130">
+    <polygon points="518,12 688,6 692,102 522,108" fill="none" stroke="rgba(70,58,36,.38)" stroke-width="1.2"/>
+    <polygon points="520,14 686,8 690,100 524,106" fill="none" stroke="rgba(200,176,104,.6)" stroke-width="5" stroke-linejoin="round"/>
+    <path d="M520,14 L579,11 L574,17 L581,21 L569,25 L576,30 L560,32 L564,39 L549,41 L553,47 L537,50 L541,57 L528,63 L521,61 Z" fill="#E6E0D0"/>
+    <text x="531" y="30" fill="#C4A0A0" font-family="Bahnschrift, Arial" font-weight="700" font-size="15">¥2</text>
+    <path d="M651,103 L662,96 L666,102 L675,98 L690,100 L690,101 Z" fill="#E6E0D0"/>
+    <circle cx="611" cy="106" r="2.4" fill="rgba(200,176,104,.65)"/>
+    <circle cx="694" cy="58" r="1.8" fill="rgba(200,176,104,.6)"/>
+  </svg>
+  <span class="fade-logo">QWENOX</span>
+  <span class="fade-logo-sub">Qwen-Flash 本地推理服务器</span>
+  <span class="fade-thumb"></span>
+  <div class="fade-qwen">
+    <div class="fade-qwen-bg"></div>
+    <img src="/qwen-faded.png" alt="">
+    <span class="fade-badge">首发<br>纪念版</span>
+    <div class="fade-qwen-copy"><b>Qwen</b>全新 MoE 架构<span>支持 262K 超长上下文<br>本地运行 无需联网</span></div>
+  </div>
+  <div class="fade-feat">
+    <b>三大特点</b>
+    <p>● 混合专家架构，推理更省电</p>
+    <p>● 超长上下文，整本书一次读完</p>
+    <p>● 本地运行，数据不出门</p>
+  </div>
+</div>
+<div class="crt-glass">
+<span class="fade-tape fade-tape-l deco-faded" aria-hidden="true"></span>
+<span class="fade-tape fade-tape-r deco-faded" aria-hidden="true"></span>
+<main class="main">
+  <!-- 褪色包装：小票票头（流水号 = 累计请求数） -->
+  <header class="fade-rhead deco-faded" aria-hidden="true">
+    <span class="fade-shop">QWENOX <span class="fade-zh">推理服务</span><span class="fade-en">INFERENCE</span></span>
+    <p><span class="fade-zh">Qwen-Flash 本地推理服务器</span><span class="fade-en">Qwen-Flash local inference server</span></p>
+    <p class="muted"><span class="fade-zh">机号 GFX1151　收银员 api　流水 </span><span class="fade-en">TERM GFX1151  CASHIER api  NO. </span><span class="fade-count">000000</span></p>
+  </header>
+  <div class="fade-rrule dbl deco-faded" aria-hidden="true"></div>
+  <!-- ======================= 总览 ======================= -->
+  <section class="page" id="page-overview">
+    <header class="page-head">
+      <h1 data-i18n="nav.overview">总览</h1>
+      <span class="muted" id="overview-stamp"></span>
+    </header>
+    <div class="grid">
+      <div class="card" data-seq="OVST0010">
+        <h2 data-i18n="ov.status">服务状态</h2>
+        <dl class="kv" id="ov-status"><div class="kv-row muted" data-i18n="common.loading">加载中…</div></dl>
+      </div>
+      <div class="card" data-seq="OVMD0020">
+        <h2 data-i18n="ov.model">模型配置</h2>
+        <dl class="kv" id="ov-model"><div class="kv-row muted" data-i18n="common.loading">加载中…</div></dl>
+      </div>
+      <div class="card" data-seq="OVMM0030">
+        <h2 data-i18n="ov.mem">显存与内存</h2>
+        <div id="mem-bars" class="bars"><span class="muted" data-i18n="common.loading">加载中…</span></div>
+        <dl class="kv" id="ov-memory"></dl>
+      </div>
+      <div class="card" data-seq="OVPW0040">
+        <h2 data-i18n="ov.power">功耗</h2>
+        <dl class="kv" id="ov-power"><div class="kv-row muted" data-i18n="common.loading">加载中…</div></dl>
+      </div>
+      <div class="card" data-seq="OVTP0050">
+        <h2 data-i18n="ov.temp">温度</h2>
+        <div id="temp-bars" class="bars"><span class="muted" data-i18n="common.loading">加载中…</span></div>
+        <p class="note muted" id="temp-note"></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================= 用量 ======================= -->
+  <!-- .fill 页撑满屏幕高度：页头/筛选/分页固定，只有表格或图表区域伸缩（见 skin-*.css .page.fill） -->
+  <section class="page fill hidden" id="page-usage">
+    <header class="page-head">
+      <h1 data-i18n="nav.usage">用量</h1>
+      <div class="head-tools">
+        <label class="muted"><span data-i18n="usage.range">范围</span>
+          <select id="usage-range">
+            <option value="7" selected data-i18n="usage.d7">近 7 天</option>
+            <option value="14" data-i18n="usage.d14">近 14 天</option>
+            <option value="30" data-i18n="usage.d30">近 30 天</option>
+          </select>
+        </label>
+        <button class="btn" id="usage-refresh" data-i18n="common.refresh">刷新</button>
+        <span class="muted" id="usage-stamp"></span>
+      </div>
+    </header>
+    <div class="card fill-card">
+      <div class="totals" id="usage-totals"></div>
+      <div class="chart-box"><canvas id="usage-chart"></canvas>
+        <div id="usage-tip" class="chart-tip hidden" role="tooltip"></div></div>
+      <div class="card-foot">
+        <div class="legend"><span class="lg lg-prompt"></span>prompt
+          <span class="lg lg-gen"></span>output</div>
+        <p class="note muted" id="usage-note"></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================= 请求 ======================= -->
+  <section class="page fill hidden" id="page-requests">
+    <header class="page-head">
+      <h1 data-i18n="nav.requests">请求</h1>
+      <div class="head-tools">
+        <button class="btn" id="req-refresh" data-i18n="common.refresh">刷新</button>
+        <span class="muted" id="req-stamp"></span>
+      </div>
+    </header>
+    <div class="card fill-card">
+      <div class="filters">
+        <label><span data-i18n="req.from">起</span> <input type="date" id="req-from"></label>
+        <label><span data-i18n="req.to">止</span> <input type="date" id="req-to"></label>
+        <label>finish <select id="req-finish"><option value="" data-i18n="common.all">全部</option>
+          <option>stop</option><option>length</option><option>cancel</option>
+          <option>error</option><option>other</option></select></label>
+        <label>drafter <select id="req-drafter"><option value="" data-i18n="common.all">全部</option>
+          <option>serial</option><option>mtp</option><option>dflash2</option>
+          <option>ngram</option><option>chain</option><option>other</option></select></label>
+        <label><span data-i18n="req.size">每页</span> <select id="req-size">
+          <option>25</option><option selected>50</option><option>100</option>
+        </select></label>
+        <button class="btn" id="req-clear" data-i18n="req.clear">清除筛选</button>
+      </div>
+      <div class="table-wrap">
+      <table class="table" id="req-table">
+        <thead><tr>
+          <th data-i18n="req.time">时间</th><th class="r">prompt</th>
+          <th class="r" data-i18n="req.cache">缓存</th>
+          <th class="r">output</th><th class="r">TTFT</th><th class="r">prefill</th>
+          <th class="r">decode</th><th class="r">prefill tok/s</th>
+          <th class="r">decode tok/s <span class="th-avg" id="req-avg-decode"></span></th>
+          <th>drafter</th><th>finish</th><th class="r" data-i18n="req.accept">接受率 MTP / ngram</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+      </div>
+      <div class="card-foot pager">
+        <p class="note muted" id="req-note"></p>
+        <div class="pager-ctl">
+          <button class="btn" id="req-prev" data-i18n="req.prev_page">上一页</button>
+          <span id="req-pageinfo" class="muted"></span>
+          <button class="btn" id="req-next" data-i18n="req.next_page">下一页</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================= 采样 ======================= -->
+  <section class="page hidden" id="page-sample">
+    <header class="page-head">
+      <h1 data-i18n="nav.sample">采样</h1>
+      <span class="muted small" id="ovr-meta"></span>
+    </header>
+    <!-- 结构：方案标签条（选哪个方案）→ 操作栏（对选中方案做什么）→ 参数表（方案内容）。
+         表格随卡片宽度切换为逐行卡片（容器查询，见 head 里的共用排版）。
+         #ovr-preset 隐藏 select 仍是选中状态的唯一来源，标签条由 app.js 按它渲染。 -->
+    <div class="card ovr-card" data-seq="SMPL0010">
+      <h2 data-i18n="ovr.title">采样 / 思考参数（服务端覆盖）</h2>
+      <details class="ovr-help">
+        <summary data-i18n="ovr.help_sum">模式说明</summary>
+        <p class="note muted ovr-hint" data-i18n="ovr.hint"></p>
+      </details>
+      <div class="ovr-presets">
+        <span class="ovr-presets-label muted" data-i18n="ovr.preset_label">方案</span>
+        <div class="ovr-chips" id="ovr-chips" role="tablist"></div>
+        <div class="ovr-preset-tools">
+          <button class="btn" id="ovr-preset-save" data-i18n="ovr.preset_save">另存为方案…</button>
+          <button class="btn" id="ovr-preset-del" data-i18n="ovr.preset_del">删除方案</button>
+        </div>
+        <select id="ovr-preset" class="hidden" aria-hidden="true" tabindex="-1"></select>
+      </div>
+      <div class="ovr-actions">
+        <span class="ovr-state" id="ovr-preset-meta"></span>
+        <button class="btn primary" id="ovr-save" data-i18n="ovr.save">保存并生效</button>
+        <button class="btn" id="ovr-reload" data-i18n="ovr.reload">从服务端重新读取</button>
+        <button class="btn" id="ovr-clear" data-i18n="ovr.clear">全部改为跟随客户端</button>
+        <input id="ovr-key" type="password" class="hidden"
+               placeholder="管理密钥 (QWENOX_API_ADMIN_KEY)" data-i18n-placeholder="ovr.key_ph">
+        <span class="muted small" id="ovr-status"></span>
+      </div>
+      <p class="note form-err hidden" id="ovr-err"></p>
+      <div class="table-wrap">
+      <table class="table" id="ovr-table">
+        <thead><tr>
+          <th data-i18n="ovr.th_param">参数</th><th data-i18n="ovr.th_mode">模式</th>
+          <th data-i18n="ovr.th_value">值</th><th data-i18n="ovr.th_note">说明</th>
+        </tr></thead>
+        <tbody id="ovr-body"></tbody>
+      </table>
+      </div>
+    </div>
+  </section>
+  <!-- ======================= 引擎 / 设置 ======================= -->
+  <section class="page hidden" id="page-engine">
+    <header class="page-head">
+      <h1 data-i18n="nav.engine">引擎</h1>
+      <span class="muted" id="eng-stamp"></span>
+    </header>
+    <div class="card" data-seq="ENGS0010">
+      <h2 data-i18n="eng.status">引擎状态</h2>
+      <dl class="kv" id="eng-status"><div class="kv-row muted" data-i18n="common.loading">加载中…</div></dl>
+      <div class="head-tools eng-actions" id="eng-actions">
+        <button class="btn primary" id="eng-start" data-i18n="eng.start">启动引擎</button>
+        <button class="btn" id="eng-stop" data-i18n="eng.stop">停止引擎</button>
+      </div>
+      <p class="note muted hidden" id="eng-nocontrol" data-i18n="eng.nocontrol"></p>
+      <p class="note form-err hidden" id="eng-err"></p>
+    </div>
+    <div class="card" data-seq="ENGC0020">
+      <h2 data-i18n="cfg.title">服务配置（service.conf）</h2>
+      <p class="note muted cfg-hint" data-i18n="cfg.hint"></p>
+      <div id="cfg-form"></div>
+      <div class="head-tools cfg-actions">
+        <input id="cfg-key" type="password" class="hidden"
+               placeholder="管理密钥 (QWENOX_API_ADMIN_KEY)" data-i18n-placeholder="ovr.key_ph">
+        <button class="btn primary" id="cfg-save" data-i18n="cfg.save">保存配置</button>
+        <button class="btn" id="cfg-reload" data-i18n="cfg.reload">重新读取</button>
+        <span class="muted small" id="cfg-status"></span>
+      </div>
+      <p class="note form-err hidden" id="cfg-err"></p>
+    </div>
+  </section>
+  <!-- 褪色包装：小票票尾 -->
+  <div class="fade-rrule dbl deco-faded" aria-hidden="true"></div>
+  <footer class="fade-rfoot deco-faded" aria-hidden="true">
+    <p class="fade-rsum"><span><span class="fade-zh">累计请求</span><span class="fade-en">TOTAL REQUESTS</span></span><span><span class="fade-count">000000</span><span class="fade-zh"> 次</span></span></p>
+    <span class="fade-barcode" data-code="4901151000061"></span>
+    <p class="muted">4901151000061</p>
+    <div class="fade-rrule"></div>
+    <p><span class="fade-zh">谢谢惠顾，请妥善保管小票</span><span class="fade-en">THANK YOU, PLEASE KEEP YOUR RECEIPT</span></p>
+    <p class="muted"><span class="fade-zh">本型号已停产，配件售完即止</span><span class="fade-en">This model is discontinued. Parts while supplies last.</span></p>
+  </footer>
+</main>
+
+<!-- 文件选择弹窗：权重路径键的"浏览"按钮打开，可逐层进入项目根目录内的子目录（/admin/files，服务端限制越界） -->
+<div class="fpick-overlay hidden" id="fpick">
+  <div class="fpick">
+    <div class="fpick-head">
+      <span class="fpick-title" id="fpick-title"></span>
+      <button class="btn hidden" id="fpick-here" data-i18n="cfg.pick_here">选择此目录</button>
+      <button class="btn" id="fpick-refresh" data-i18n="common.refresh">刷新</button>
+      <button class="btn" id="fpick-close" data-i18n="common.close">关闭</button>
+    </div>
+    <div class="fpick-list" id="fpick-list"></div>
+    <p class="note muted fpick-foot" id="fpick-foot"></p>
+  </div>
+</div>
+</div>
+</div>
+
+<!-- 右侧模块（纯指示，不可点）。卡带：推理中磁带轮转动，▶ / ■ 键随忙闲自动按下。
+     打孔机：推理中读卡机一张张吸卡、寄存器灯乱闪，空闲灯停在固定图案，未启动全灭；计数器 = 累计请求数（/reqstat/page total）。
+     构成主义：推理中红楔往复推进、小方块旋转，启动中红楔闪，未启动 / 断开时红色褪成灰；大号数字同为累计请求数。
+     Frutiger Aero：推理中水泡上浮，启动中场景呼吸，未启动 / 断开时降低饱和度。 -->
+<aside class="sidebar">
+  <div class="brand">
+    <div class="fade-mast deco-faded" aria-hidden="true">QWENOX</div>
+    <div class="reel-window deco-cassette" aria-hidden="true">
+      <svg class="reel reel-l" viewBox="-50 -50 100 100"><circle r="46" fill="#151513"/><circle r="38" fill="#3a2a20"/><circle r="45" fill="none" stroke="currentColor" stroke-width="5"/><g stroke="currentColor" stroke-width="7" stroke-linecap="round"><line x2="0" y2="-42"/><line x2="36.4" y2="21"/><line x2="-36.4" y2="21"/></g><circle r="11" fill="currentColor"/><circle r="4" fill="#151513"/></svg>
+      <span class="tape-bridge"></span>
+      <svg class="reel reel-r" viewBox="-50 -50 100 100"><circle r="46" fill="#151513"/><circle r="22" fill="#3a2a20"/><circle r="45" fill="none" stroke="currentColor" stroke-width="5"/><g stroke="currentColor" stroke-width="7" stroke-linecap="round"><line x2="0" y2="-42"/><line x2="36.4" y2="21"/><line x2="-36.4" y2="21"/></g><circle r="11" fill="currentColor"/><circle r="4" fill="#151513"/></svg>
+    </div>
+    <div class="transport deco-cassette" aria-hidden="true">
+      <span class="tk">◀◀</span><span class="tk tk-play">▶</span><span class="tk tk-stop">■</span><span class="tk">▶▶</span>
+    </div>
+    <div class="reader deco-punch" aria-hidden="true">
+      <div class="reader-window">
+        <div class="hopper"><span class="dc"></span><span class="dc"></span><span class="dc"></span><span class="dc"></span><span class="dc"></span></div>
+      </div>
+      <div class="reader-caption"><span class="engr">CARD READ</span><span class="counter" id="reader-count">000000</span></div>
+    </div>
+    <div class="lampboard deco-punch" aria-hidden="true">
+      <div class="lamps" id="lamps"></div>
+      <span class="engr">REGISTER</span>
+    </div>
+    <svg class="proun deco-constructivist" viewBox="0 0 240 200" aria-hidden="true">
+      <rect class="pr-light" width="240" height="200"/>
+      <polygon class="pr-dark" points="120,0 240,0 240,200 70,200"/>
+      <circle class="pr-light" cx="160" cy="94" r="52"/>
+      <rect class="pr-dark" x="34" y="22" width="12" height="12"/>
+      <rect class="pr-dark" x="20" y="164" width="52" height="8" transform="rotate(-18 46 168)"/>
+      <line class="pr-line" x1="132" y1="178" x2="230" y2="146"/>
+      <g class="pr-wedge"><polygon class="pr-red" points="12,58 150,94 12,130"/></g>
+      <rect class="pr-red pr-spin" x="194" y="20" width="20" height="20" transform="rotate(15 204 30)"/>
+    </svg>
+    <div class="pr-count-row deco-constructivist" aria-hidden="true">
+      <span class="pr-count" id="proun-count">000000</span>
+      <span class="pr-count-label">requests</span>
+    </div>
+    <div class="aero-scene deco-aero" aria-hidden="true">
+      <img class="aero-landscape" src="/aero-landscape.svg" alt="">
+      <span class="aero-bubble b1"></span>
+      <span class="aero-bubble b2"></span>
+      <span class="aero-bubble b3"></span>
+    </div>
+    <div class="deck-label">
+      <span class="brand-name">Qwenox</span>
+      <span class="deck-sub deco-cassette" aria-hidden="true">qwenox-api / gfx1151</span>
+      <span class="deck-sub deco-punch" aria-hidden="true">SYSTEM/1151</span>
+      <span class="deck-sub deco-constructivist" aria-hidden="true">qwenox / gfx1151</span>
+      <span class="deck-sub deco-aero" aria-hidden="true">fresh intelligence / gfx1151</span>
+      <span class="deck-sub deco-faded" aria-hidden="true">本地推理服务器</span>
+    </div>
+    <!-- 褪色包装的侧板：规格 + 条码（批号 = 累计请求数） -->
+    <div class="fade-side deco-faded" aria-hidden="true">
+      <dl class="fade-spec">
+        <div><dt>架构</dt><dd>MoE</dd></div>
+        <div><dt>显卡</dt><dd>gfx1151</dd></div>
+        <div><dt>比例</dt><dd>1 : 1</dd></div>
+        <div><dt>状态</dt><dd>未拆封</dd></div>
+      </dl>
+      <div class="fade-upc">
+        <span class="fade-barcode" data-code="4901151000061"></span>
+        <div class="fade-upc-num"><span>4</span><span>901151</span><span>000061</span></div>
+        <div class="fade-lot"><span>批号（累计请求）</span><b class="fade-count">000000</b></div>
+      </div>
+    </div>
+  </div>
+</aside>
+
+<!-- 底部控制条：F 键 = 页面导航；指示灯排；旋钮 = 界面风格（每档一种）；两个拨杆开关 = 语言 / 明暗主题 -->
+<div class="console">
+  <span class="fade-perf deco-faded" aria-hidden="true"></span>
+  <span class="fade-pull deco-faded" aria-hidden="true">撕</span>
+  <nav class="nav" id="nav">
+    <button class="nav-btn" data-route="overview" data-i18n="nav.overview">总览</button>
+    <button class="nav-btn" data-route="usage" data-i18n="nav.usage">用量</button>
+    <button class="nav-btn" data-route="requests" data-i18n="nav.requests">请求</button>
+    <button class="nav-btn" data-route="sample" data-i18n="nav.sample">采样</button>
+    <button class="nav-btn" data-route="engine" data-i18n="nav.engine">引擎</button>
+    <button class="nav-btn" data-open="/viz-live" data-i18n="nav.viz_live" data-i18n-title="hint.viz_live" title="实时显示每个 token 选了哪些专家（需 service.conf VIZ=1）">运行视图</button>
+    <button class="nav-btn" data-open="/viz-model" data-i18n="nav.viz_model" data-i18n-title="hint.viz_model" title="模型结构的 3D 视图">模型结构</button>
+  </nav>
+  <div class="leds">
+    <span class="led"><i class="lamp lamp-pwr" data-i18n-title="led.pwr_tip" title="电源"></i>PWR</span>
+    <span class="led"><i class="lamp lamp-link" data-i18n-title="led.link_tip" title="与 API 的连接"></i>LINK</span>
+    <span class="led"><span class="brand-dot" id="busy-dot"></span>ENG</span>
+    <span class="led"><i class="lamp lamp-warn" data-i18n-title="led.warn_tip" title="告警"></i>WARN</span>
+  </div>
+  <div class="sidebar-foot">
+    <button class="style-knob" id="style-btn" data-pos="cassette" data-i18n-title="hint.style" title="切换界面风格">
+      <span class="sk-scale"><span class="sk-a">CASSETTE</span><span class="sk-b">PUNCH</span><span class="sk-c">CONSTRUCT</span><span class="sk-d">AERO</span><span class="sk-e">FADED</span></span>
+      <span class="sk-dial"><span class="sk-pointer"></span></span>
+    </button>
+    <button class="hw-switch" id="lang-btn">
+      <span class="hw-switch-slot"><span class="hw-switch-knob"></span></span>
+      <span class="hw-switch-label">EN</span>
+    </button>
+    <button class="hw-switch" id="theme-btn" data-i18n-title="hint.theme" title="切换明暗主题">
+      <span class="hw-switch-slot"><span class="hw-switch-knob"></span></span>
+      <span class="hw-switch-label">☀</span>
+    </button>
+  </div>
+</div>
+
+<div class="plate" aria-hidden="true">
+  <span class="plate-tag">GFX-1151</span>
+  <span class="plate-stripes deco-cassette"></span>
+  <svg class="plate-tape deco-punch" id="plate-tape"></svg>
+  <span class="plate-rule deco-constructivist"></span>
+  <span class="plate-aero deco-aero"></span>
+  <!-- 褪色包装的顶面：印厂色控条（C 还在，M 褪成粉，Y 几乎变回纸色，K 发蓝） -->
+  <span class="fade-cbar deco-faded"><i class="c"></i><i class="c5"></i><i class="m"></i><i class="m5"></i><i class="y"></i><i class="y5"></i><i class="k"></i><i class="k5"></i></span>
+  <span class="fade-plate-note deco-faded">此面向上　请勿重压</span>
+</div>
+
+<!-- 褪色包装：压扁的盒角，露出灰纸芯 -->
+<svg class="fade-corner fade-corner-tl deco-faded" width="30" height="26" aria-hidden="true"><path d="M0 0 H27 L22 3 L24 6 L16 8 L18 12 L10 13 L9 18 L5 17 L3 24 L0 25 Z" fill="#B7B09F"/><path d="M0 0 H14 L9 3 L10 6 L4 8 L2 12 L0 12 Z" fill="#9F9888"/></svg>
+<svg class="fade-corner fade-corner-br deco-faded" width="34" height="22" aria-hidden="true"><path d="M34 22 H4 L9 19 L7 16 L15 14 L13 10 L22 9 L23 5 L28 6 L30 1 L34 0 Z" fill="#B7B09F"/></svg>
+<svg class="fade-corner fade-corner-tr deco-faded" width="16" height="14" aria-hidden="true"><path d="M16 0 H4 L8 3 L6 5 L11 7 L12 11 L16 14 Z" fill="#C2BBAA"/></svg>
+
+</div>
+
+
+<script src="/app.js"></script>
+</body>
+</html>

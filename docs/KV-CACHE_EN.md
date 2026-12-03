@@ -1,0 +1,104 @@
+# KV cache precisions
+
+The engine stores the trunk and MTP layer K/V cache in one of three
+precisions, selected at engine start:
+
+- `bf16` (default), `fp16`, or `q8` (experimental).
+- Set `KV_TYPE=<precision>` in `service.conf` or select it in the web
+  launcher, Windows settings panel or terminal settings, then restart the
+  engine. Rebuild the engine and launcher/API together.
+- For direct engine invocation, set `QWENOX_KV_TYPE=bf16|fp16|q8`
+  (`f16`/`fp32`/`q8_0` spellings are also accepted). `QWENOX_KV_TYPE` is the
+  sole KV precision selector.
+
+## Common semantics
+
+- K and V rows are rounded directly from FP32 with round-to-nearest-even at
+  store time. Decode expands them back to FP32 in the split attention
+  kernel.
+- Paging, scrambled physical pages, shared-prefix copy-on-write, dynamic
+  graph bases, MTP views and SSD snapshot payloads preserve the native
+  encoding bytes. Snapshot format tags and schema fingerprints isolate the
+  encodings (BF16 tag 2, FP16 tag 16, Q8 tag 8): equal row sizes never
+  authorize reuse, and snapshots of different encodings cannot be restored
+  into one another.
+- The sparse indexer and GDN states keep their existing storage precision
+  regardless of the KV choice.
+- Only BF16 allocates the full-context transposed V cache (BTV). FP16 and
+  Q8 keep row-major K/V only, so BTV, union and WMMA6 do not apply to them,
+  and multi-segment verification uses per-segment attention launches.
+- Cache-array sizes at 262144 pooled tokens, 12 trunk layers plus MTP
+  (excluding guard pages and the indexer): BF16 + transposed V ≈ 9.50 GiB;
+  FP16 row-major ≈ 6.50 GiB; Q8 row-major ≈ 3.45 GiB. These are cache
+  sizes, not estimates of total engine memory or performance.
+
+## BF16 (default)
+
+Each 512-element K or V row occupies 1024 bytes. The default sparse prefill
+and verify path uses native BF16 WMMA for QK and PV with FP32 accumulation
+and softmax; the transposed V twin (BTV) feeds the WMMA V gathers. The
+WMMA sparse path is always on; the
+scalar `QWENOX_QSA_LOOP` and `QWENOX_QSA_DENSE` fallbacks remain available.
+
+## FP16
+
+K and V are stored as IEEE binary16. FP16 has a finer mantissa and a
+narrower range than BF16 (maximum finite magnitude 65504); it is not a
+lossless encoding of arbitrary FP32 values. Row size is 1024 bytes, the
+same as BF16.
+
+Dense and sparse prefill/verify use native FP16 WMMA for QK and PV, with
+FP32 accumulation and softmax. Q and softmax probabilities are rounded to
+FP16 for WMMA. Without WMMA, attention uses FP32 arithmetic over expanded
+FP16 values. The scalar `QWENOX_QSA_LOOP` fallback also supports FP16.
+
+## Q8 (experimental)
+
+K and V are stored in symmetric INT8 groups of 32 consecutive dimensions,
+with one independent FP16 scale per group. A group occupies 34 bytes; one
+512-element row occupies 544 bytes instead of 1024. No scale is shared
+across tokens, so appends and speculative rollbacks do not requantize
+accepted history.
+
+Prefill and verify expand fragments to BF16 inside row-major WMMA
+attention; decode expands values to FP32 in the split attention kernel.
+
+## Testing
+
+`bash build_win.sh test` (or `bash build.sh test` on Linux) includes
+per-precision regressions covering IEEE encodings and RNE ties-to-even,
+CPU quantization references, scalar/batch identity, untouched rows,
+reversed pages and page seams, captured-store replay, dense/sparse decode
+against explicitly expanded FP32 caches, native WMMA against CPU attention
+references, paged/contiguous identity, and verify future-row masking
+including poisoned NaNs. These check implementation correctness, not model
+quality.
+
+The host snapshot harness supports both 16-bit formats without a model or
+GPU:
+
+```bash
+bash tools/kv/kvsnap_host/run.sh . /tmp/kvsnap-bf16-test bf16
+bash tools/kv/kvsnap_host/run.sh . /tmp/kvsnap-fp16-test fp16
+```
+
+## Validation status
+
+FP16/BF16 on the target gfx1151, 2026-11-18: the full kernel suite passed
+(13 FP16 + 14 Q8 checks), real-model HGN v2 + ngram + MTP snapshot
+save/restart/restore passed at 2051/8192/32768 tokens for both precisions,
+cross-precision snapshot rejection and tag defense behaved correctly
+(drivers: `tools/kv/kv16_e2e.py` and `tools/mtp/kv16_mtp_guard.py`).
+
+Q8 functional validation on the same date passed engine/API builds, the
+kernel suite (all ten Q8 checks), real-model generation across the first
+sparse boundary with contiguous and scrambled paged KV, MTP captured verify
+graphs with rollback, two concurrent requests, and SSD save/restart/restore
+with matching continuation tokens including MTP state and partial-page COW.
+
+These checks establish implementation and snapshot correctness for the
+tested configurations. They do not require the precisions to generate
+identical tokens. KLD/perplexity, contexts beyond 32K, wider concurrency
+and performance tuning remain separate evaluations before changing the
+BF16 default; Q8 in particular is a functional implementation pending
+quality evaluation. Model weights are unaffected.

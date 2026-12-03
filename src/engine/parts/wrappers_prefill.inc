@@ -1,0 +1,163 @@
+// QSA KVT-family dispatch wrappers for 22_kernels_prefill.inc
+// (shared by tu_prefill.hip and single-TU qwenox.cpp).
+
+// bool combos at call sites: (sparse, sharedv, split) in
+// {(T,T,T), (T,F,T), (T,F,F), (T,T,F), (F,F,F)}.
+QWENOX_TU_API void qsa_flash_st(bool sparse, bool sharedv, bool split, int kvt,
+                                const float* q, const void* kc, const void* vc, float* out,
+                                int P, int dh, int hkv, int hq, const int* selected, int first,
+                                const int* pos, float* pacc, float* pml, int base,
+                                const int* ptab, const int* dvb, int grid_x, int grid_y,
+                                hipStream_t st) {
+  const dim3 grid((unsigned)grid_x, (unsigned)grid_y);
+#define QSAF(S, SV, SP, KV)                                                               \
+  k_qsa_flash<S, SV, KV, SP><<<grid, 128, 0, st>>>(                                       \
+      q, (const KV*)kc, (const KV*)vc, out, P, dh, hkv, hq, selected, first, pos, pacc,   \
+      pml, base, ptab, dvb)
+#define QSAF_K(S, SV, SP)          \
+  do {                             \
+    if (kvt == 3)                  \
+      QSAF(S, SV, SP, KvQ8Block);  \
+    else if (kvt == 2)             \
+      QSAF(S, SV, SP, __half);     \
+    else if (kvt == 1)             \
+      QSAF(S, SV, SP, uint16_t);   \
+    else                           \
+      QSAF(S, SV, SP, float);      \
+  } while (0)
+  if (!sparse) {
+    QSAF_K(false, false, false);
+  } else if (split) {
+    if (sharedv)
+      QSAF_K(true, true, true);
+    else
+      QSAF_K(true, false, true);
+  } else {
+    if (sharedv)
+      QSAF_K(true, true, false);
+    else
+      QSAF_K(true, false, false);
+  }
+#undef QSAF_K
+#undef QSAF
+}
+
+QWENOX_TU_API void qsa_flash_bf16_st(int kvt, const float* q, const void* kc, const void* vc,
+                                     float* out, int P, int dh, int hkv, int hq,
+                                     const int* selected, int first, int kbase,
+                                     const int* dvb, int grid_x, int grid_y,
+                                     hipStream_t st) {
+  const dim3 grid((unsigned)grid_x, (unsigned)grid_y);
+#define QSAFB(KV)                                                                        \
+  k_qsa_flash_bf16<KV><<<grid, 128, 0, st>>>(q, (const KV*)kc, (const KV*)vc, out, P,    \
+                                             dh, hkv, hq, selected, first, kbase, dvb)
+  if (kvt == 2)
+    QSAFB(__half);
+  else if (kvt == 1)
+    QSAFB(uint16_t);
+  else
+    QSAFB(float);
+#undef QSAFB
+}
+
+// bool combos at call sites: (tv, paged, dense) in
+// {(F,F,F), (F,F,T), (F,T,F), (F,T,T), (T,F,F), (T,F,T), (T,T,F), (T,T,T)}.
+QWENOX_TU_API void qsa_wmma_st(bool tv, bool paged, bool dense, int kvt, const float* q,
+                               const void* kc, const void* vc, const uint16_t* vct,
+                               float* out, int P, int dh, int hkv, int hq,
+                               const int* selected, int first, int kbase, const int* ptab,
+                               const int* dvb, int dvb_edge, int grid_x, int grid_y,
+                               hipStream_t st) {
+  const dim3 grid((unsigned)grid_x, (unsigned)grid_y);
+#define QSAW(TV, PG, DN, KV)                                                              \
+  k_qsa_wmma<TV, PG, DN, KV><<<grid, 256, 0, st>>>(                                       \
+      q, (const KV*)kc, (const KV*)vc, vct, out, P, dh, hkv, hq, selected, first, kbase,  \
+      ptab, dvb, dvb_edge)
+#define QSAW_K(TV, PG, DN)          \
+  do {                              \
+    if (kvt == 3)                   \
+      QSAW(TV, PG, DN, KvQ8Block);  \
+    else if (kvt == 2)              \
+      QSAW(TV, PG, DN, __half);     \
+    else                            \
+      QSAW(TV, PG, DN, uint16_t);   \
+  } while (0)
+#define QSAW_D(TV, PG)   \
+  do {                   \
+    if (dense)           \
+      QSAW_K(TV, PG, true); \
+    else                 \
+      QSAW_K(TV, PG, false); \
+  } while (0)
+  if (tv) {
+    if (paged)
+      QSAW_D(true, true);
+    else
+      QSAW_D(true, false);
+  } else {
+    if (paged)
+      QSAW_D(false, true);
+    else
+      QSAW_D(false, false);
+  }
+#undef QSAW_D
+#undef QSAW_K
+#undef QSAW
+}
+
+// bool combos at call sites: paged in {true, false}.
+QWENOX_TU_API void qsa_wmma_u_st(bool paged, int kvt, const float* q, const void* kc,
+                                 const uint16_t* vct, float* out, int dh, int hkv, int hq,
+                                 const uint16_t* ublk, const uint16_t* umask,
+                                 const int* ucount, int cap, int g0, int kbase,
+                                 const int* ptab, int dvb_P, const int* dvb,
+                                 int grid_x, int grid_y, hipStream_t st) {
+  const dim3 grid((unsigned)grid_x, (unsigned)grid_y);
+#define QSAWU(PG, KV)                                                                     \
+  k_qsa_wmma_u<PG, KV><<<grid, 256, 0, st>>>(                                             \
+      q, (const KV*)kc, vct, out, dh, hkv, hq, ublk, umask, ucount, cap, g0, kbase,       \
+      ptab, dvb_P, dvb)
+#define QSAWU_K(PG)             \
+  do {                          \
+    if (kvt == 2)               \
+      QSAWU(PG, __half);        \
+    else                        \
+      QSAWU(PG, uint16_t);      \
+  } while (0)
+  if (paged)
+    QSAWU_K(true);
+  else
+    QSAWU_K(false);
+#undef QSAWU_K
+#undef QSAWU
+}
+
+// bool combos at call sites: paged in {true, false}（TV/Dense 恒 false）
+QWENOX_TU_API void qsa_wmma_split_st(bool paged, int kvt, const float* q,
+                                     const void* kc, const void* vc,
+                                     const uint16_t* vct, float* pacc,
+                                     float* pml, int P, int dh, int hkv, int hq,
+                                     const int* selected, int first, int kbase,
+                                     const int* ptab, const int* dvb, int grid_x,
+                                     int grid_y, int grid_z, hipStream_t st) {
+  const dim3 grid((unsigned)grid_x, (unsigned)grid_y, (unsigned)grid_z);
+#define QSAS(PG, KV)                                                          \
+  k_qsa_wmma_split<false, PG, false, KV><<<grid, 256, 0, st>>>(                 \
+      q, (const KV*)kc, (const KV*)vc, vct, pacc, pml, P, dh, hkv, hq, selected, \
+      first, kbase, ptab, dvb)
+#define QSAS_K(PG)         \
+  do {                     \
+    if (kvt == 3)          \
+      QSAS(PG, KvQ8Block); \
+    else if (kvt == 2)     \
+      QSAS(PG, __half);    \
+    else                   \
+      QSAS(PG, uint16_t);  \
+  } while (0)
+  if (paged)
+    QSAS_K(true);
+  else
+    QSAS_K(false);
+#undef QSAS_K
+#undef QSAS
+}

@@ -1,0 +1,310 @@
+# Concurrent Requests (PARALLEL)
+
+Concurrency aimed at light loads: when a few requests arrive at once, they
+do not queue behind the previous one's generation. Two behaviors:
+
+- **Decode (throughput aggregates)**: the MTP speculation rounds of multiple
+  sequences batch together at a "rendezvous" — each sequence finishes its
+  draft, hands over the GPU, and waits; the last one to arrive (or the first
+  one whose wait window expires) executes **one** cross-slot batched
+  draft / verify. Total concurrent decode throughput therefore scales with
+  the number of streams.
+- **Prefill (throughput is shared)**: long prompts run in segments, and the
+  GPU rotates only at segment boundaries and inter-layer yield points —
+  only one prompt is on the GPU at any moment. When k prompts prefill at
+  once, each gets roughly 1/k of the throughput (see the SRPT rules below).
+
+Each sequence's greedy output is bit-identical to running it alone; seeded
+sampling requests (the API passes `seed` explicitly, engine protocol
+`SEEDED`) are equally consistent. Sampling requests without a seed are
+random by nature and not guaranteed.
+
+## Configuration
+
+`service.conf` (same-named environment variables take precedence):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `PARALLEL` | 4 | Number of concurrently running requests (sequence slots), 1–8. 1 = single-stream behavior |
+| `KV_PAGED` | 1 | Required for `PARALLEL>1`; the launcher rejects `KV_PAGED=0` + `PARALLEL>1` (the engine side degrades to 1 slot with a warning) |
+| `KV_POOL_TOKENS` | 1048576 | Size of the KV page pool shared by all slots (tokens). Effective size is `max(KV_POOL_TOKENS, MAX_CONTEXT)`; 0 = exactly one `MAX_CONTEXT` sequence |
+| `MAX_CONTEXT` | 262144 | Input+output limit of a single request; also the default pool size |
+| `KV_TYPE` | q8 | KV data type (bf16 ≈ 37.5 KiB per token, q8 about half; a 1M-token q8 pool is ~19 GiB) |
+| `RCKPT_MAX` | 8 | Upper bound on RAM checkpoints (GDN state), ~118 MB each |
+| `KVSNAP_MAX_GB` | 0 | SSD KV snapshot capacity limit; 0 = off |
+
+Note: when `PARALLEL` / `KV_POOL_TOKENS` are absent (an older service.conf
+without these keys), the start scripts default them to 1 / 0; the
+service.conf shipped with the package explicitly writes 4 / 1048576
+(= 4 × 256K).
+
+The engine reads `QWENOX_PARALLEL` (exported by the launcher; values outside
+1–8 are clamped). At startup the API learns the stream count from the
+engine's `INFO` field `kv_slots`, and opens that many GEN connections plus
+one control connection (`PING/INFO/MEM/VIZ` go over the control connection
+and occupy no slot). Each connection gets a read thread, each `GEN` a
+worker thread; only one `GEN` is allowed at a time per connection (a
+duplicate `GEN` is rejected). Request N+1 queues in the API (slot-guard
+queue) and in the engine (FIFO admission queue) until a slot frees up;
+queued requests can be cancelled (`X`), and a client disconnect cancels
+automatically.
+
+Each extra stream costs about 0.27 GiB of VRAM (measured on Windows: with a
+512K page pool, going from 2 to 8 streams adds 1.6 GiB). Composition per
+slot: one GDN state `d_S` (113 MB) + verify rollback checkpoint `d_ckpt`
+(~118 MB) + conv/ring/indexer raw + MTP stream state (one row of the `d_mR`
+pool) + page tables; additionally the rendezvous verify's shared row window
+is backed up per slot (9 rows ≈ 50 MB, `QWENOX_VR_RESTORE`, see the
+determinism section). The MTP layer's KV / indexer keys live in one layer of
+the shared page pool (pool layer nqsa, B0), drawn page by page like trunk
+KV, not preallocated per stream by `MAX_CONTEXT`.
+
+## Decode: rendezvous batching (aggregation)
+
+Applies only to MTP speculative decoding (the default drafter); n-gram
+rounds and plain serial decode do not participate in batching.
+
+- **Rendezvous verify (VerifyPool, D2-S2a)**: after each sequence drafts a
+  round, it submits its verify segment and hands over the GPU; the last
+  submitter (or the first one whose wait window fills up) becomes the
+  executor and runs **one** multi-segment batched verify
+  (`verify_segments`). Window = `QWENOX_VR_WAIT_MS` (default 50 ms, 1–5000).
+  Batched row budget = `kVSnapRows` = 48 rows (under concurrency; 9 rows
+  single-stream) — a segment that does not fit falls back to that worker's
+  serial verify (counted in `fallbacks`). Scoring/emission/rollback are
+  still completed by each worker itself after reacquiring the GPU; cancel
+  and abort semantics are unchanged. `QWENOX_NO_VR=1` reverts to single-
+  segment serial verify.
+- **Rendezvous draft (DraftPool, D2-S3c)**: same rendezvous shape; the
+  executor runs **one** cross-slot batched MTP draft (`mtp_draft_batch`,
+  bit-identical to per-slot serial bursts). Window = `QWENOX_DR_WAIT_MS`
+  (default 25 ms). `QWENOX_NO_DR=1` disables it.
+- Membership counting: the whole decode loop counts as a member (every exit
+  path decrements, or the rendezvous would wait out the timeout forever);
+  chain ngram rounds withdraw each round (they never submit). With only one
+  stream running, the rendezvous takes the serial path directly
+  (`active <= 1` does not submit; single-stream also uses the per-slot
+  verify hipGraph).
+- **Occupancy γ (OccGamma)**: with batching, a round's cost grows with the
+  stream count B, so γ (draft length) is chosen dynamically from the
+  rendezvous population (maximizing `E(γ)/T(B,γ)`, with per-depth acceptance
+  estimation, hysteresis, and a depth probe every 8 rounds); the row budget
+  is first clamped to `48/B - 1`. γ = 0 still runs the first MTP draft step
+  (writing MTP KV) but verify submits only the cur row — equivalent to one
+  batched AR step. Greedy uses the live population (output does not depend
+  on γ); seeded sampling requests always choose by B = nslots
+  (reproducible, at the cost of picking γ for full concurrency even for a
+  single user — measured ~11% slower). `QWENOX_OCC_SAMPLE=auto|fixed|live|off`;
+  `QWENOX_OCC=0` reverts to row-budget truncation; `QWENOX_OCC_FORCE=G` pins
+  γ at G (for calibration / cross-checking); cost constants
+  `QWENOX_OCC_A/_SEQ/_ROW/_DRAFT/_DRAFT1/_HYST`.
+
+## Prefill: segmented rotation (sharing)
+
+- **Segmentation**: with `PARALLEL>1`, prompt segments are
+  `min(CONC_PREFILL_CHUNK, single-stream segment)` — shrink only (default
+  8192; engine variable `QWENOX_CONC_PREFILL_CHUNK`, fixed once at startup;
+  even a single request is segmented by it; 0 = use the single-stream
+  segment). `PREFILL_CHUNK` governs workspace VRAM and single-request PP
+  (0 = launcher default: Linux 16384 / Windows 8192; bare engine on Linux
+  defaults to 32768). Smaller segments shorten how long other sessions stall
+  during a long prompt's prefill (measured worst stall for a 32K prompt:
+  830 ms at 16384, 624 ms at 8192), at the cost of that prompt's first token
+  arriving about 8% later.
+- **Yield points**: the start of a spec round, prefill segment boundaries,
+  every token of serial decode. The GPU is held by a FIFO ticket lock
+  (Turnstile); when someone is queueing, it is handed over at a yield point.
+- **Inter-layer lending (D1b)**: while a long prompt's segment is enqueued
+  layer by layer, if decode light rounds (light = next GPU work ≤ 48 rows)
+  are waiting, the GPU is lent once per accumulated ≥ 300 ms of GPU-busy
+  time, one round each (borrowers run on their own small workspaces without
+  interfering). Quantum = `QWENOX_CONC_PREFILL_QUANTUM_MS` (default 300),
+  borrow row cap = `QWENOX_CONC_RMAX` (default 48),
+  `QWENOX_CONC_PREFILL=0` disables the whole thing.
+- **Multiple long prompts (SRPT)**: by default the GPU is yielded to another
+  prompt in only two cases:
+  - decode/verify light rounds are waiting (the inter-layer lending above);
+  - another prompt with **less remaining** is waiting (yield at a segment
+    boundary, `QWENOX_PREFILL_SRPT`). With equal remaining, the earlier one
+    finishes first — two equal-length 64K prompts run one to completion and
+    then the other: total time ≈ the sum of two solo runs, and the first
+    one's first token arrives about half the time earlier. A short prompt
+    cutting into a long one waits at most one segment.
+  - Rollback switches: `QWENOX_CONC_LEND_LIGHT_ONLY=0` restores "lend
+    between layers whenever someone queues"; `QWENOX_PREFILL_SRPT=0`
+    restores per-segment round-robin.
+  - This is also the precise meaning of "prefill throughput is shared": not
+    each computing half at the same instant, but each running at full speed
+    in time-sliced rotation — with k prompts running at once, each one's
+    average throughput is about 1/k of solo.
+
+## KV: page pool, saving, and reuse
+
+### Shared page pool
+
+All slots draw pages on demand from one KV page pool (256 tokens per page),
+similar to llama.cpp's unified KV. Pool size =
+`max(KV_POOL_TOKENS, MAX_CONTEXT)` (rounded up to pages); a 1M pool can for
+example be 4 × 256K, or one 512K plus three short ones. Each sequence's
+logical page table is `kv_lpages = ceil(MAX_CONTEXT / 256)`, with unmapped
+logical pages pointing at a guard page. Writing a page still pinned by a
+checkpoint copies it first (kv_cow). The MTP layer's KV is also a pool
+layer (B0).
+
+### Slot assignment and KV reuse
+
+When a request claims a slot (`pick_slot`, among free slots), it picks by
+priority:
+
+1. a slot whose `hist` is a **strict prefix** of this prompt (longest
+   first) → continue directly, no prefill;
+2. an empty slot;
+3. a slot whose connection has dropped (owner = 0), least recently used
+   first;
+4. a slot sharing ≥ 256 tokens of common prefix with the prompt and
+   covering ≥ 75% of its live tokens (an old slot from a tail-fork of the
+   same conversation — e.g. a deleted think block or a re-rendered tool
+   call — reusing your own old slot instead of evicting someone else's
+   conversation);
+5. the least recently used slot.
+
+KV-reuse semantics: `hist` records the tokens the slot has actually
+ingested; continuation happens only when it is a strict prefix of the new
+prompt (with new tokens after it). Other cases fall through to RAM
+checkpoint, then SSD snapshot, then full recompute. M-RoPE: a prefix
+containing image tokens is reused only when the pixels match (patch hash);
+pure-text prefixes are text KV, shared by any request.
+
+### Three cache tiers: live slot → rckpt (RAM) → kvsnap (SSD)
+
+- **Live slot**: the strict-prefix continuation above, zero cost.
+- **rckpt (RAM checkpoint, radix tree)**: saved at message boundaries (the
+  API's `SNAPS`), at prompt end, at turn end, and at `CKPT` pause tokens
+  during decode (`<tool_call>` / `</think>`, used for the next round's token
+  cache splice). Contents: a host-pinned copy of the GDN recurrent state
+  `d_S` + conv + PLE ring + indexer raw (~118 MB each), and it **pins** the
+  KV pages of its prefix (refcount, paged mode). A checkpoint saved during
+  MTP lockstep also contains MTP stream state (`d_R`/`d_miraw`/`mtp_pos`),
+  so speculation stays available after restore. Count limit `RCKPT_MAX`
+  (`QWENOX_RCKPT_MAX`, conf default 8; when unset, defaults to 16 and grows
+  automatically by `min(64, max(16, max(slots, pool capacity)×8))`); minimum
+  saved length 512 (`QWENOX_RCKPT_MIN`). When the GDN state pool is full,
+  eviction goes by priority: first intermediate states in redundant chains,
+  then cold leaves / non-branch nodes, and last the protected tier (branch
+  nodes, system-prompt/fork protection points, nodes hit ≥ 2 times). Under
+  KV page-pool pressure, recoverable nodes are evicted LRU from the most
+  leafward end (protecting shared branch ancestors).
+- **kvsnap (SSD snapshot, off by default)**: content-addressed pages (page
+  key = full-prefix hash chain, so conversations sharing a prefix share
+  pages) + checkpoints (GDN state, tail-page tokens, etc.). Two-level LRU
+  (probation / hot), capacity `KVSNAP_MAX_GB`, minimum 4096 tokens. When an
+  SSD checkpoint is much longer than the RAM one, SSD is chosen
+  automatically by "restore time vs re-prefill time" (`prefer_over_ram`;
+  `QWENOX_KVSNAP_OVER_RAM=0` makes RAM always win).
+- **fork checkpoint** (`QWENOX_FORK_CKPT`, default on): when a prompt shares
+  a prefix with an earlier sequence but no checkpoint exists at that point,
+  this prefill saves an extra checkpoint at the fork (aligned to 64, worth
+  it only ≥ 512 tokens from the start), and sequences forking at the same
+  point later can all continue from there.
+
+### When the pool runs short
+
+At admission, the request first **reserves** pages by rounding up "prompt +
+min(max_tokens, `QWENOX_KV_RESERVE_DECODE` (default 4096))" to pages, and
+this is compared against the reservations of other running requests; if it
+does not fit, the request is rejected outright (`rejected at admission`,
+API 400 — no token has been emitted yet).
+
+When the pool dries up mid-run, in order:
+
+1. evict rckpt checkpoints (most leafward, LRU) to free the pages they pin;
+2. drop the KV of idle slots (least recently used first; log
+   `[kvpage] pool dry: dropped idle slot`);
+3. **abort requests that arrived later than the requester** (fails at their
+   next GPU acquisition; log `aborting the later request`); if the
+   requester itself is the last to arrive, it fails itself (KvOverflow). An
+   earlier request is never sacrificed for a later one.
+
+API behavior: an aborted request that already streamed tokens → 503 ("the
+engine aborted this request: concurrent requests filled the shared
+context..."); no token yet → 400 (under concurrency, hints that the shared
+context may be exactly full and suggests retrying later). Once the pool
+recovers, retrying the same request alone succeeds.
+
+### Admission of vision requests
+
+Before claiming a slot, a request with images computes its peak new
+allocation from the maximum image patch count, accumulated image embeddings,
+the shared ViT, and the candidate slot's existing high-water mark, and keeps
+a 512 MiB safety margin. If the margin is short and other requests are
+active, the request keeps its FIFO position but releases its GPU turn, and
+continues automatically when the margin recovers; it can be cancelled while
+queued. If the margin is still short with no other active request, only the
+current image request is rejected. A ViT or image-embedding allocation
+failing midway also cleans up the partial allocation and returns a
+request-level error instead of terminating the whole engine. Note that the
+ViT workspace and per-slot embeddings stay resident at their high-water
+marks — queueing does not shrink them; persistent shortage still requires
+lowering the KV pool, context, or image size.
+
+## Determinism
+
+- **Bit-identical**: each sequence's greedy output is bit-identical to
+  running it alone (batched draft/verify self-tests bit-identical against
+  the serial per-slot path); seeded sampling is equally consistent.
+- **Rendezvous verify row-window backup** (`QWENOX_VR_RESTORE`, default on):
+  after several sequences' MTP verifies run as one batch, the GPU is handed
+  over first and the sequences come back one by one to commit/roll back — in
+  between, other requests (prefill, ngram verify, single-segment verify) may
+  have overwritten their rows in the shared buffer. The engine backs up
+  these rows per slot before handing over and copies them back on return
+  (9 rows ≈ 50 MB per slot, ~0.3 ms per member per round). With `=0`,
+  concurrent output diverges from solo runs.
+- **Speculative-verify row invariance** (`QWENOX_SPEC_ROW_INVARIANT`,
+  default on): speculative verify and the prefix replay after rejection
+  always use row-wise-equivalent FP32 indexer scoring, and the early BF16
+  gate, MoE LUT, and QSA union are disabled on this path, so dynamic γ or
+  concurrent scheduling cannot change greedy / fixed-seed output. `=0`
+  restores the fast path and higher throughput, but output divergence may
+  reappear at near-ties; ordinary prefill is unaffected by this switch.
+- **De-atomized MoE down projection**: single-token decode's MoE down
+  projection (`moe()` / `mtp_moe()`) previously accumulated 10 experts via
+  float `atomicAdd`, whose order depends on wave scheduling — the last bit
+  changed with timing and could flip near-tie tokens after a few thousand
+  tokens. The single-token path now uses
+  `k_q4cp_gemv_gd_topk_h16<10>` like small-batch verify (the expert part
+  stays in registers and is summed in expert order, no atomics), at the same
+  speed. `QWENOX_MOE_DOWN_ATOMIC=1` switches back for comparison.
+- On GGUF weights, greedy occasionally differs at near-ties (measured on
+  Windows UD-IQ4_XS: 1 of 10 requests diverged at token 27): under
+  concurrency γ is chosen by the live rendezvous population, and the GGUF
+  path's output is not strictly γ-invariant. For strict consistency set
+  `QWENOX_OCC_FORCE=4`, which fixes greedy's γ under any concurrency (at
+  some throughput cost).
+
+Log keywords: `[kvpage] pool dry: dropped idle slot`, `aborting the later
+request`, `serve: req N failed:`, `[radix] hit:` / `[radix] evict_state` /
+`[kvpage] radix evicted leaf`, `[conc] prefill lends GPU`, `fork:`,
+`[vr] batches=` (rendezvous statistics: multi/solo/timeouts/fallbacks and a
+histogram of segments per batch).
+
+## Validation
+
+Throughput behavior is measured with `tools/bench/conc_bench.py` (OpenAI
+interface, 1/2/4/8 concurrency levels, reporting aggregate tok/s,
+server-side decode tok/s, acceptance rate, TTFT; note that 8-way concurrency
+requires the engine started with `PARALLEL=8`):
+
+    python tools/bench/conc_bench.py --levels 1,2,4 --rpw 2
+
+The KV admission and vision VRAM-recovery tests need no main model:
+`python tools/kv/kv_admission_test.py` covers queue-before-allocation,
+recovery, cancellation, and persistent shortage;
+`python tools/vision_oom_test.py --engine build/qwenox-engine-win.exe` uses
+the real vision tower to inject ViT allocation failures one by one, checking
+the normal baseline and request-level errors. The injection variables
+`QWENOX_VISION_OOM_AT=1..16` (the Nth workspace allocation) and
+`QWENOX_VISION_EMBED_OOM=1` (image embedding) are off by default and fire at
+most once per process; `QWENOX_VISION_TEST_LOW_ONCE=1` fails only the first
+admission VRAM check, to verify automatic recovery by the real margin after
+queueing.

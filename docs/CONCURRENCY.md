@@ -1,0 +1,221 @@
+# 并发请求（PARALLEL）
+
+面向轻负载的并发：几条请求同时进来时不必排队等前一条生成完。行为分两种：
+
+- **decode（吞吐聚合）**：多条序列的 MTP 投机轮在"会合"（rendezvous）处合批——
+  各自起完草稿后交出 GPU 等待，最后到的那个人（或等待窗口超时的人）执行**一次**
+  跨槽位的合批 draft / verify。所以并发 decode 的总吞吐随路数上涨。
+- **prefill（吞吐平分）**：长 prompt 按分段做，GPU 只在分段边界和层间让出点
+  轮转，任意时刻只有一条 prompt 在上卡。k 条 prompt 同时 prefill 时每条大约
+  分到 1/k 的吞吐（见下文 SRPT 规则）。
+
+每条序列的 greedy 输出与它单独运行时逐位一致；带 seed 的采样请求（API 显式传
+`seed`，引擎协议 `SEEDED`）同样一致。没给 seed 的采样请求本来就随机，不保证。
+
+## 配置
+
+`service.conf`（同名环境变量优先）：
+
+| 项 | 默认 | 说明 |
+|---|---|---|
+| `PARALLEL` | 4 | 同时运行的请求数（序列槽数），1–8。1 = 旧的单路行为 |
+| `KV_PAGED` | 1 | `PARALLEL>1` 必须；启动器拒绝 `KV_PAGED=0` + `PARALLEL>1`（引擎侧会降级为 1 槽并告警） |
+| `KV_POOL_TOKENS` | 1048576 | 全部槽位共享的 KV 页池大小（token）。取 `max(KV_POOL_TOKENS, MAX_CONTEXT)`；0 = 正好一条 `MAX_CONTEXT` 序列 |
+| `MAX_CONTEXT` | 262144 | 单条请求的输入+输出上限，同时是池的默认大小 |
+| `KV_TYPE` | q8 | KV 数据类型（bf16 每 token 约 37.5 KiB，q8 约减半，1M 池 q8 约 19 GiB） |
+| `RCKPT_MAX` | 8 | RAM 检查点（GDN 状态）个数上限，单个约 118 MB |
+| `KVSNAP_MAX_GB` | 0 | SSD KV 快照容量上限，0 = 关闭 |
+
+注意：`PARALLEL` / `KV_POOL_TOKENS` 缺省缺省值（旧版 service.conf 没有这两项时）
+在启动脚本里是 1 / 0；随包的 service.conf 显式写的是 4 / 1048576（= 4 × 256K）。
+
+引擎读 `QWENOX_PARALLEL`（启动器导出；超出 1–8 会被夹到该范围），API 启动时从
+引擎 `INFO` 的 `kv_slots` 字段得知路数，开同样多的 GEN 连接加一个控制连接
+（`PING/INFO/MEM/VIZ` 走控制连接，不占槽）。每个连接一个读线程，每个 `GEN` 一个
+工作线程；同一连接同时只允许一个 `GEN`（重复 `GEN` 被拒）。第 N+1 个请求在
+API（槽位守卫队列）和引擎（FIFO 准入队列）里排队，直到有槽位空出；排队中可以
+取消（`X`），客户端断连自动取消。
+
+每多一路约多占 0.27 GiB 显存（Windows 实测：512K 页池下 2 路 → 8 路多 1.6 GiB）。
+构成：每槽一份 GDN 状态 `d_S`（113 MB）+ verify 回滚检查点 `d_ckpt`（约 118 MB）
++ conv/ring/indexer raw + MTP 流状态（`d_mR` 池的一行）+ 页表；另外会合 verify
+的共享行窗口按槽备份一份（9 行 ≈ 50 MB，`QWENOX_VR_RESTORE`，见确定性一节）。
+MTP 层的 KV / indexer keys 是共享页池里的一层（pool layer nqsa，B0），和主干 KV
+一样按页取用，不按 `MAX_CONTEXT` 每路预分配。
+
+## decode：会合合批（聚合）
+
+只对 MTP 投机解码（默认 drafter）生效；n-gram 轮和纯串行 decode 不参与合批。
+
+- **会合 verify（VerifyPool，D2-S2a）**：各序列起完一轮草稿后提交自己的 verify
+  段并交出 GPU，最后提交的人（或首个提交后等满窗口的人）成为 executor，跑**一次**
+  多段合批 verify（`verify_segments`）。窗口 = `QWENOX_VR_WAIT_MS`（默认 50 ms，
+  1–5000）。合批行预算 = `kVSnapRows` = 48 行（并发时；单路 9 行）——某段装不下
+  就退回该 worker 的串行 verify（记 `fallbacks`）。判分/发射/回滚仍由各 worker
+  重新拿到 GPU 后自己完成，取消与中断语义不变。`QWENOX_NO_VR=1` 退回旧的
+  单段串行 verify。
+- **会合 draft（DraftPool，D2-S3c）**：同样的会合形状，executor 跑**一次**跨槽
+  合批 MTP draft（`mtp_draft_batch`，与逐槽串行 burst 逐位一致）。窗口 =
+  `QWENOX_DR_WAIT_MS`（默认 25 ms）。`QWENOX_NO_DR=1` 关闭。
+- 成员计数：整个 decode 循环算成员（任何退出路径都减计数，否则会合永远等
+  超时）；chain 的 ngram 轮每轮自行退出（它们从不提交）。只有一路在跑时回合
+  直接走串行路径（`active <= 1` 不提交；单路时还会用每槽 verify hipGraph）。
+- **占用 γ（OccGamma）**：合批时一轮成本随路数 B 增大，γ（草稿长度）按会合
+  人数动态选（`E(γ)/T(B,γ)` 最大，带逐深度接受率估计、滞回和每 8 轮一次
+  的深度探测）；行预算先按 `48/B - 1` 夹住。γ = 0 仍跑第 1 步 MTP draft（写入
+  MTP KV）但 verify 只送 cur 一行，等于一次合批 AR。greedy 用实时人数（输出
+  与 γ 无关）；带 seed 的采样请求固定按 B = nslots 选（可复现，代价是单用户
+  也按满并发选 γ，实测慢约 11%）。`QWENOX_OCC_SAMPLE=auto|fixed|live|off`，
+  `QWENOX_OCC=0` 退回旧的行预算截断，`QWENOX_OCC_FORCE=G` 把 γ 钉在 G（校准 /
+  对拍用），成本常数 `QWENOX_OCC_A/_SEQ/_ROW/_DRAFT/_DRAFT1/_HYST`。
+
+## prefill：分段轮转（平分）
+
+- **分段**：`PARALLEL>1` 时 prompt 分段 = `min(CONC_PREFILL_CHUNK, 单路分段)`，
+  只缩不放（默认 8192；引擎变量 `QWENOX_CONC_PREFILL_CHUNK`，启动时一次定死，
+  只有一个请求也按它分段；0 = 用单路分段）。`PREFILL_CHUNK` 管工作区显存和
+  单条 PP（0 = 启动器默认：Linux 16384 / Windows 8192；引擎裸跑 Linux 默认
+  32768）。分段越小，长 prompt prefill 期间别的会话卡得越短（32K prompt 实测
+  最长卡顿 16384 时 830 ms、8192 时 624 ms），代价是该 prompt 首 token 约晚 8%。
+- **让出点**：spec 轮开头、prefill 分段边界、串行 decode 每个 token。GPU 由
+  FIFO 票据锁（Turnstile）持有，有人在排队就在让出点交出。
+- **层间借出（D1b）**：长 prompt 分段逐层入队期间，若有 decode 小轮次（light，
+  下一轮 GPU 工作 ≤ 48 行）在等，层间每累计 ≥ 300 ms GPU-busy 出让一次，借给
+  它们各一轮（borrower 跑在独立的小工作区上，互不干扰）。量子 =
+  `QWENOX_CONC_PREFILL_QUANTUM_MS`（默认 300），借用行上限 =
+  `QWENOX_CONC_RMAX`（默认 48），`QWENOX_CONC_PREFILL=0` 整体关闭。
+- **多条长 prompt（SRPT）**：默认只在两种情况下把 GPU 让给别的 prompt：
+  - 有 decode/verify 小轮次在等（上面的层间借出）；
+  - 有另一条**剩余更少**的 prompt 在等（分段边界让出，`QWENOX_PREFILL_SRPT`）。
+    剩余一样多时先来的先跑完——两条同长的 64K prompt 是一条跑完再跑另一条：
+    总耗时约等于两条单跑之和，先到的那条首 token 约提前一半。短 prompt 插进
+    长 prompt 时最多等一个分段。
+  - 回退开关：`QWENOX_CONC_LEND_LIGHT_ONLY=0` 恢复"有人排队就层间出让"，
+    `QWENOX_PREFILL_SRPT=0` 恢复逐段轮流。
+  - 这也是"prefill 吞吐平分"的准确含义：不是同一时刻各算一半，而是各自满速、
+    分时轮转，k 条同时在跑时每条的平均吞吐约为单路的 1/k。
+
+## KV：页池、保存与复用
+
+### 共享页池
+
+所有槽位从同一个 KV 页池（256 token 一页）按需取页，类似 llama.cpp 的 unified
+KV。池大小 = `max(KV_POOL_TOKENS, MAX_CONTEXT)`（向上取整到页），例如 1M 池
+可以是 4 条 256K，也可以是 1 条 512K 加 3 条短的。每条序列的逻辑页表
+`kv_lpages = ceil(MAX_CONTEXT / 256)`，未映射的逻辑页指向 guard 页。写一条仍被
+检查点钉住的页时先复制（kv_cow）。MTP 层的 KV 也是池里的一层（B0）。
+
+### 槽位分配与 KV 复用
+
+请求认领槽位时（`pick_slot`，均为空闲槽位中）按优先级选：
+
+1. `hist` 是本 prompt **严格前缀**的槽（最长者优先）→ 直接续跑，免 prefill；
+2. 空槽；
+3. 连接已断开的槽（owner = 0），最久未用优先；
+4. 与 prompt 公共前缀 ≥ 256 token 且覆盖其 live token ≥ 75% 的槽（同一对话
+   尾部分叉的旧槽，比如删掉 think 段或重渲染 tool call——复用自己的旧槽而不是
+   挤掉别人的会话）；
+5. 最久未用的槽。
+
+KV 复用的语义：`hist` 记录该槽实际 ingest 过的 token，只有它是新 prompt 的严格
+前缀（且后面还有新 token）才续跑；其它情况走 RAM 检查点、再 SSD 快照、最后全量
+重算。M-RoPE：含图像 token 的前缀只在像素相同（patch hash）时复用，纯文本前缀
+是文本 KV、任意请求共享。
+
+### 缓存三级：live 槽 → rckpt（RAM）→ kvsnap（SSD）
+
+- **live 槽**：上面的严格前缀续跑，零成本。
+- **rckpt（RAM 检查点，Radix 树）**：在消息边界（API 的 `SNAPS`）、prompt 末尾、
+  回合结束、以及 decode 中的 `CKPT` 暂停 token（`<tool_call>` / `</think>`，用于
+  下一轮 token 缓存 splice）处保存。内容：GDN 循环状态 `d_S` + conv + PLE ring +
+  indexer raw 的主机 pinned 副本（约 118 MB/个），并**钉住**其前缀的 KV 页
+  （refcount，分页模式）。在 MTP lockstep 时保存的 checkpoint 还含 MTP 流状态
+  （`d_R`/`d_miraw`/`mtp_pos`），恢复后投机继续可用。个数上限 `RCKPT_MAX`
+  （`QWENOX_RCKPT_MAX`，conf 默认 8；未设时默认 16，并按
+  `min(64, max(16, max(槽数, 池容纳条数)×8))` 自动放大）；最短保存长度 512
+  （`QWENOX_RCKPT_MIN`）。GDN 状态池满时按优先级淘汰：先冗余链中中间态，再
+  冷叶子/非分支节点，最后保护级（分支节点、system prompt/fork 保护点、命中 ≥ 2
+  次的节点）。KV 页池压力时从最叶子端的可恢复节点按 LRU 淘汰（保护共享分支
+  祖先）。
+- **kvsnap（SSD 快照，默认关）**：内容寻址的页（页 key = 全前缀哈希链，共享
+  前缀的对话共享页）+ checkpoint（存 GDN 状态、尾页 token 等）。两级 LRU
+  （probation / hot），容量 `KVSNAP_MAX_GB`，最短 4096 token。SSD checkpoint 比
+  RAM checkpoint 长很多时按"恢复耗时 vs 补 prefill 耗时"自动选 SSD
+  （`prefer_over_ram`，`QWENOX_KVSNAP_OVER_RAM=0` 则 RAM 恒优先）。
+- **fork checkpoint**（`QWENOX_FORK_CKPT`，默认开）：prompt 与更早序列共享前缀
+  但在该处没有 checkpoint 时，本次 prefill 在分叉点（对齐到 64，距起点 ≥ 512
+  token 才值得）多存一个检查点，之后在同一处 fork 的序列都能从那里续跑。
+
+### 池不够时
+
+准入阶段先按"prompt + min(max_tokens, `QWENOX_KV_RESERVE_DECODE`（默认 4096）)"
+向上取整到页做**预留**，与其它运行中请求的预留比对，放不下就直接拒
+（`rejected at admission`，API 400——此时还没出 token）。
+
+运行中池干涸时按顺序：
+
+1. 淘汰 rckpt 检查点（最叶子端、LRU）释放它钉住的页；
+2. 丢空闲槽位的 KV（最久未用优先，日志 `[kvpage] pool dry: dropped idle slot`）；
+3. **中断比申请者更晚来的请求**（在其下一次拿 GPU 时失败，日志
+   `aborting the later request`）；如果申请者自己就是最后来的，它自己失败
+   （KvOverflow）。先来的请求永远不会为后来的请求牺牲。
+
+API 表现：被中断的请求如果已经流出 token → 503（"the engine aborted this
+request: concurrent requests filled the shared context..."）；还没出 token → 400
+（并发时提示 shared context 可能正好满，可稍后重试）。池恢复后同样的请求单独
+重试即可成功。
+
+### 视觉请求的准入
+
+带图片的请求在认领槽位前，按最大图片 patch 数、累计图像 embedding、共享 ViT
+和候选槽位已有的高水位计算新增分配峰值，并保留 512 MiB 安全余量。余量不足且
+还有其他活动请求时，请求保留 FIFO 位置但释放 GPU turn，等余量恢复后自动继续；
+排队中可取消。已无其他活动请求仍不足时，只拒绝当前图片请求。ViT 或图像
+embedding 分配中途失败也会清理部分分配、返回请求级错误，不再终止整个引擎。
+注意 ViT 工作区和每槽位 embedding 都是高水位常驻，排队不会把它们缩回去；
+持续不足仍需降低 KV 池、上下文或图片规格。
+
+## 确定性
+
+- **逐位一致**：每条序列的 greedy 输出与单独运行逐位一致（合批 draft/verify
+  与串行逐槽路径自测逐位相同）；带 seed 的采样同样一致。
+- **会合 verify 的行窗口备份**（`QWENOX_VR_RESTORE`，默认开）：多条序列的 MTP
+  verify 合成一批跑完后 GPU 会先交出去，各序列再依次回来提交/回滚，期间别的
+  请求（prefill、ngram verify、单段 verify）可能已经改写了共享缓冲里它们那几行。
+  引擎在交出前按槽备份这些行，回来时先拷回（每槽 9 行 ≈ 50 MB，每成员每轮
+  约 0.3 ms）。`=0` 关掉后并发输出会与单跑分叉。
+- **投机验证的行不变性**（`QWENOX_SPEC_ROW_INVARIANT`，默认开）：投机验证与拒绝
+  后的前缀重放固定使用逐行等价的 FP32 indexer 评分，并禁用该路径上的提前 BF16
+  gate、MoE LUT 和 QSA union，避免动态 γ 或并发调度改变 greedy / fixed-seed 输出。
+  `=0` 恢复快速路径和更高吞吐，但近似平局处可能重新出现输出分叉；普通 prefill
+  不受此开关影响。
+- **MoE down 投影去原子化**：单 token decode 的 MoE down 投影（`moe()` /
+  `mtp_moe()`）原先靠 float `atomicAdd` 累加 10 个专家，累加顺序取决于 wave
+  调度，时序一变最后一位就不同，几千 token 后可能翻转近似平局的 token。现在
+  单 token 路径与小批量 verify 一样走 `k_q4cp_gemv_gd_topk_h16<10>`（专家部分和
+  留在寄存器里按专家顺序求和，无原子操作），速度不变。`QWENOX_MOE_DOWN_ATOMIC=1`
+  切回旧路径做对比。
+- GGUF 权重上 greedy 在近似平局处偶尔会不同（Windows UD-IQ4_XS 实测：10 个
+  请求里有 1 个在第 27 个 token 上分叉）：并发时 γ 按实时会合人数选，而 GGUF
+  路径的输出对 γ 不严格不变。需要严格一致时设 `QWENOX_OCC_FORCE=4`，greedy 的
+  γ 在任何并发下都固定（吞吐会低一些）。
+
+日志关键字：`[kvpage] pool dry: dropped idle slot`、`aborting the later
+request`、`serve: req N failed:`、`[radix] hit:` / `[radix] evict_state` /
+`[kvpage] radix evicted leaf`、`[conc] prefill lends GPU`、`fork:`、`[vr] batches=`
+（会合统计：multi/solo/timeouts/fallbacks 与每批段数直方图）。
+
+## 验证
+
+吞吐行为用 `tools/bench/conc_bench.py`（OpenAI 接口，1/2/4/8 并发档，报聚合 tok/s、
+服务端 decode tok/s、接受率、TTFT；注意 8 并发需要引擎以 `PARALLEL=8` 启动）：
+
+    python tools/bench/conc_bench.py --levels 1,2,4 --rpw 2
+
+KV 准入与视觉显存恢复测试不需要主模型：`python tools/kv/kv_admission_test.py`
+覆盖分配前排队、恢复、取消和持续不足；`python tools/vision_oom_test.py --engine
+build/qwenox-engine-win.exe` 用真实视觉塔逐一注入 ViT 分配失败，检查正常基线
+与请求级错误。测试注入变量 `QWENOX_VISION_OOM_AT=1..16`（工作区第 N 次分配）和
+`QWENOX_VISION_EMBED_OOM=1`（图像 embedding）默认关闭，且每进程最多触发一次；
+`QWENOX_VISION_TEST_LOW_ONCE=1` 只让第一次 admission 显存检查失败，用于验证排队
+后按真实余量自动恢复。

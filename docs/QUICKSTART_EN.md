@@ -1,0 +1,108 @@
+# Quick Start
+
+*中文：[QUICKSTART.md](QUICKSTART.md)*
+
+This guide explains how to run Qwenox on an AMD `gfx1151` GPU using a prebuilt Release package. The package includes the required runtime libraries, so you do not need to install ROCm, TheRock, or a development toolchain. Model weights must be obtained separately.
+
+## 1. Download and Extract
+
+Open the project's [GitHub Releases](https://github.com/IIIIIllllIIIIIlllll/gfx1151-tools/releases) and download the file for your system:
+
+| System | Release file |
+|---|---|
+| Windows x64 | `qwenox-<version>-win64.zip` |
+| Linux x64 | `qwenox-<version>-linux-x64.tar.gz` |
+
+You can also download `SHA256SUMS` to verify file integrity.
+
+- **Windows**: Extract the ZIP archive and enter the resulting `qwenox-<version>-win64` directory.
+- **Linux**: Run the following commands in the download directory, then enter the extracted directory:
+
+```bash
+tar -xzf qwenox-*-linux-x64.tar.gz
+cd qwenox-*-linux-x64
+```
+
+## 2. Prepare the Model
+
+The Release package does not include model weights. **hgn v2** is recommended by default. Place these files in `models/` under the package root:
+
+```text
+models/
+  qwen38-flash-next-v2.hgn          # Main model, required
+  qwen38-flash-next-ngram.hgn       # PLE n-gram table, required
+  tokenizer/tokenizer.json          # Tokenizer, required
+  qwen38-flash-next-vision.hgn      # Vision tower, only for vision serving
+```
+
+The v2 main model already contains the MTP draft head, so a separate `qwen38-flash-next-mtp.hgn` is not needed. Select hgn v2 in the web launcher; saving the configuration automatically clears the inapplicable `MTP_FILE`. For text-only serving, clear the vision tower path in the launcher.
+
+### Using GGUF Weights
+
+The engine supports most Q4-quantized GGUF weights, including quantized releases published by Unsloth. Some less common quantization formats may not run; this is expected within the current support scope.
+
+Before choosing GGUF, note the following:
+
+- `UD-Q4_K_XL` has high VRAM requirements. Available VRAM on Windows may be insufficient for a 256K context, so this quantization is not recommended there.
+- GGUF quantization generally offers higher precision, but the GGUF path cannot use the engine's 4-bit WMMA acceleration, so its performance ceiling is lower than HGN. Prefer HGN for maximum performance, or choose GGUF according to your precision, VRAM, and weight-reuse preferences.
+
+The GGUF main model embeds the tokenizer, so `models/tokenizer/` is not needed. All shards of the main model must be in the same directory. In the web launcher, change the weight type to GGUF and set the path to the first shard. Prepare the MTP sidecar and vision tower `mmproj` only if needed; otherwise, clear their paths.
+
+If your filenames or directories differ from the defaults, change them in the web launcher or edit `service.conf`.
+
+## 3. Start the Web Launcher
+
+### Windows
+
+Double-click `start_win.exe` in the package root.
+
+### Linux
+
+Run the following command in the package root:
+
+```bash
+./launcher_settings
+```
+
+Starting the service on Linux requires a systemd user session for a regular user. The default configuration requires at least **110 GiB of available memory** before startup. Adjust `MIN_AVAILABLE_GB` and `MEMORY_CAP_GB` in the web launcher to match your deployment.
+
+With a graphical environment, the launcher attempts to open a browser automatically. Without one, manually open the address shown in the terminal. On both systems, the web launcher is available at:
+
+```text
+http://127.0.0.1:8729
+```
+
+Check the weight type, model paths, and deployment settings, then click **Save & start** and wait until the page reports that the service is ready.
+
+On Windows, allocate **96 GiB of VRAM** to the GPU in the BIOS. If the default KV pool is too large, reduce `KV_POOL_TOKENS` in the launcher.
+
+#### Fallback for Linux Without a Graphical Environment
+
+If accessing the web launcher through a browser is inconvenient, use the TUI configuration tool included in the package:
+
+```bash
+./qwenox-settings
+```
+
+The TUI only edits, checks, and saves `service.conf`; it does not start the service. After saving and exiting, check and start the service with the launch script:
+
+```bash
+bash start_hgn.sh --check
+bash start_hgn.sh
+```
+
+For GGUF weights, replace `start_hgn.sh` with `start_gguf.sh` in both commands.
+
+## 4. Verify and Stop
+
+Service addresses:
+
+- OpenAI-compatible API: `http://127.0.0.1:8731/v1`
+- Web console: `http://127.0.0.1:8731/`
+- Health check: `http://127.0.0.1:8731/health`
+
+Connect an OpenAI-compatible client to the API above and send a chat request to confirm that the service can generate a response. The health check confirms that the API is online, but it does not replace an actual inference test. When connecting from another machine, replace `127.0.0.1` with the server IP.
+
+By default, `API_HOST="0.0.0.0"` listens on all network interfaces. To allow local access only, change it to `API_HOST="127.0.0.1"` in `service.conf`.
+
+For a service started through the web launcher, click **Stop** on the page at port 8729. For a service started through a script, press **Ctrl+C** in its terminal to stop both the API and the engine started by that script. If startup fails, follow the page or terminal instructions to check missing files and settings, then inspect the logs in the package's `logs/` directory.

@@ -1,0 +1,38 @@
+build/
+src/api/static_gen.inc
+src/launcher_static_gen.inc
+logs/
+models/
+dev-docs/
+web/
+hipfire-master/
+*.tmp.*
+start_win.exe
+settings_win.exe
+launcher_settings.exe
+launcher_settings
+qwenox-settings
+qwenox-settings.exe
+dist/
+service.conf.bak
+service.conf.bak-*
+service.conf.*-bak
+*.exe.bak-*
+__pycache__/
+data/kvsnap
+data/ppbench/
+data/launcher-profiles.json
+data/api-overrides.json
+data/api-presets.json
+data/*.json.tmp
+data/kld/
+data/*.bin
+.rocprofv3
+# 兜底词表：tokenizer.json 体量大（~20MB），与 models/ 一样本地放置不入库
+data/tokenizer/*
+!data/tokenizer/README.md
+# npucheck 构建产物（遗弃库；logs/ 已被通用模式覆盖）
+attic/npu-offload/tools/npucheck/out/
+# NPU 设备二进制（来自 gufo-npu/tools/npu，体量大不入库；fabric-clock.sh 例外）
+tools/npu/*.xclbin
+tools/npu/insts_*.txt

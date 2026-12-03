@@ -1,0 +1,82 @@
+# KV 缓存精度
+
+引擎在启动时选定主干与 MTP 层 K/V 缓存的存储精度，三种之一：
+
+- `bf16`（默认）、`fp16` 或 `q8`（实验性）。
+- 在 `service.conf` 里设 `KV_TYPE=<精度>`，或在网页启动器、Windows
+  设置面板、终端设置里选择，然后重启引擎。引擎与启动器/API 一起重新编译。
+- 直接运行引擎时设 `QWENOX_KV_TYPE=bf16|fp16|q8`（也接受
+  `f16`/`fp32`/`q8_0` 写法）。`QWENOX_KV_TYPE` 是唯一的 KV 精度选择项。
+
+## 通用语义
+
+- K、V 行在写入时从 FP32 按 round-to-nearest-even 直接舍入；decode 在
+  split attention 内核里把它们展开回 FP32。
+- 分页、乱序物理页、共享前缀写时复制、动态图基址、MTP 视图和 SSD 快照
+  载荷都保留原始编码字节。快照格式标签与 schema 指纹隔离各编码
+  （BF16 标签 2、FP16 标签 16、Q8 标签 8）：行大小相同不构成复用授权，
+  不同编码的快照不能互相恢复。
+- 稀疏 indexer 与 GDN 状态保持各自的存储精度，与 KV 选择无关。
+- 只有 BF16 分配全上下文的转置 V 缓存（BTV）。FP16 与 Q8 只保留
+  行主序 K/V，因此 BTV、union 和 WMMA6 对它们不适用，多段验证按
+  每段一次 attention 启动。
+- 262144 池化 token、12 个主干层加 MTP（不含 guard 页与 indexer）的
+  缓存数组体积：BF16 + 转置 V ≈ 9.50 GiB；FP16 行主序 ≈ 6.50 GiB；
+  Q8 行主序 ≈ 3.45 GiB。这些是缓存体积，不是引擎总内存或性能的估计。
+
+## BF16（默认）
+
+每个 512 元素的 K 或 V 行占 1024 字节。默认的稀疏 prefill 与 verify
+路径对 QK 和 PV 使用原生 BF16 WMMA，FP32 累加与 softmax；转置 V 孪生
+（BTV）供给 WMMA 的 V gather。WMMA 稀疏路径常开；标量回退
+`QWENOX_QSA_LOOP` 与 `QWENOX_QSA_DENSE` 仍可用。
+
+## FP16
+
+K、V 按 IEEE binary16 存储。FP16 比 BF16 尾数更细、范围更窄（最大有限
+值 65504），不是任意 FP32 值的无损编码。行大小 1024 字节，与 BF16 相同。
+
+稠密与稀疏 prefill/verify 对 QK 和 PV 使用原生 FP16 WMMA，FP32 累加与
+softmax。Q 与 softmax 概率为 WMMA 舍入到 FP16。没有 WMMA 时，attention
+对展开后的 FP16 值按 FP32 运算。标量回退 `QWENOX_QSA_LOOP` 也支持 FP16。
+
+## Q8（实验性）
+
+K、V 按 32 个连续维度一组的对称 INT8 存储，每组一个独立 FP16 scale。
+一组占 34 字节；一个 512 元素行占 544 字节而非 1024。scale 不跨 token
+共享，因此追加和投机回滚不会对已接受的历史重新量化。
+
+prefill 与 verify 在行主序 WMMA attention 内部把片段展开到 BF16；
+decode 在 split attention 内核里把值展开到 FP32。
+
+## 测试
+
+`bash build_win.sh test`（Linux 上 `bash build.sh test`）包含按精度
+的回归：IEEE 编码与 RNE ties-to-even、CPU 量化参照、标量/批量一致性、
+未触碰行、反转页与页缝、captured-store 重放、对显式展开 FP32 缓存的
+稠密/稀疏 decode、原生 WMMA 对 CPU attention 参照、分页/连续一致性、
+verify 未来行掩码（含投毒 NaN）。这些检查实现正确性，不检查模型质量。
+
+主机快照 harness 支持两种 16 位格式，不需要模型或 GPU：
+
+```bash
+bash tools/kv/kvsnap_host/run.sh . /tmp/kvsnap-bf16-test bf16
+bash tools/kv/kvsnap_host/run.sh . /tmp/kvsnap-fp16-test fp16
+```
+
+## 验证状态
+
+FP16/BF16 在目标机 gfx1151，2026-11-18：完整内核套件通过（13 项 FP16 +
+14 项 Q8 检查），真实模型 HGN v2 + ngram + MTP 的快照保存/重启/恢复在
+两种精度下均通过 2051/8192/32768 token，跨精度快照拒绝与标签防御行为
+正确（驱动：`tools/kv/kv16_e2e.py` 与 `tools/mtp/kv16_mtp_guard.py`）。
+
+同日的 Q8 功能验证通过了引擎/API 构建、内核套件（全部十项 Q8 检查）、
+跨第一个稀疏边界的真实模型生成（连续与乱序分页 KV）、带回滚的 MTP
+捕获 verify 图、双并发请求，以及 SSD 保存/重启/恢复且延续 token 一致
+（含 MTP 状态与部分页 COW）。
+
+这些检查确立了所测配置下的实现与快照正确性，不要求各精度生成相同的
+token。KLD/困惑度、32K 以上上下文、更广并发与性能调优是在更改 BF16
+默认值之前需要另行评估的项目；Q8 尤其是功能实现完成、质量评估待做的
+状态。模型权重不受影响。

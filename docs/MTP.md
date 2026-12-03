@@ -1,0 +1,95 @@
+# MTP 投机解码
+
+*English: [MTP_EN.md](MTP_EN.md)*
+
+引擎用 MTP（Multi-Token Prediction）投机解码加速文本生成：每轮先用轻量草稿头提出若干个候选 token，主模型一次前向验证全部候选。贪心模式按 token 精确匹配验收，采样模式按 p/q 精确拒绝采样，因此**输出分布与串行解码完全一致**，MTP 只影响速度、不影响质量。
+
+## 开关与权重
+
+`service.conf` 中的相关条目：
+
+| 条目 | 默认 | 说明 |
+|---|---|---|
+| `MTP` | 1 | 总开关。设为 0 时启动器导出 `QWENOX_NOSPEC=1`，引擎完全不跑 MTP，退回纯串行解码。这是唯一"不做 MTP"的方式（v2 的草稿头内嵌在主模型里，置空 `MTP_FILE` 并不会关闭 MTP） |
+| `MTP_FILE` | `./models/qwen38-flash-next-mtp.hgn` | 独立 8-bit MTP 草稿权重，**只对 v1/w4b 有意义**：默认 sidecar 把草稿头升到 8-bit；设 `MTP_FILE=""` 用基座内置的 4-bit 草稿头。v2 主模型已内嵌同样的 8-bit 草稿头，此文件不适用（网页启动器在 v2 下保存时固定写空） |
+| `GGUF_MTP_FILE` | `./models/mtp-...-Q8_0.gguf` | GGUF 部署（`start_gguf.sh`）对应的 MTP sidecar；不用 MTP 可设空 |
+| `NGRAM` | 0 | n-gram 草稿轮开关。0（默认）时启动器导出 `QWENOX_DRAFTER=mtp`，只跑纯 MTP；1 时 drafter 为 chain（ngram 轮优先、MTP 轮兜底）。n-gram 轮只在高度重复的内容（日志、样板代码）上偶有收益，多数场景下接受率低、反而拖慢，故默认关闭 |
+
+drafter 也可以用 `QWENOX_DRAFTER` 环境变量直接指定（启动器不覆盖已 export 的值）：`mtp`（纯 MTP）、`chain`（ngram 优先 + MTP 兜底，采样时 ngram 轮按 llama.cpp 语义从目标分布重采样、按 token id 比对接受，MTP 轮维持精确拒绝采样，输出分布仍与串行采样一致）、`ngram`（纯 n-gram）、`serial`（串行基线，不投机）。
+
+## 草稿长度 γ
+
+`service.conf` 的 `MTP_GAMMA`（默认 0）控制每轮最多起草多少个 token：
+
+- **0 = auto（推荐）**：greedy（temperature=0）固定规划 4 步，再按草稿头 top-1 置信门（θ = 0.9）提前收链；采样由置信门动态规划（第二个草稿需第一次抽中的概率 ≥ 0.95，第三个起各需前一次 ≥ 0.98），上限 7 步。
+- **1–8**：固定规划上限。置信门、并发调度、剩余生成长度和联合起草都可能让实际长度短于上限。
+
+```bash
+MTP_GAMMA=2 bash start_hgn.sh    # GGUF 权重用 start_gguf.sh
+```
+
+**修改 γ 只需重启引擎，不需要重新编译。** 启动器在 `MTP_GAMMA > 0` 时把它导出为 `QWENOX_SPEC_GAMMA`；手动启动引擎时也可以直接设 `QWENOX_SPEC_GAMMA=2`。置信门阈值（θ = 0.9 / 0.95 / 0.98）是内置常量，没有环境变量开关。
+
+γ 是全局设置，不支持逐请求修改：请求 JSON 里加 `gamma` 字段无效。
+
+## 请求侧注意事项
+
+- 未填写 temperature 时，API 默认 `temperature=1.0, top_k=20, top_p=0.95, min_p=0`，即采样模式；`temperature=0` 为贪心。
+- HTTP API **不接受 `drafter` 字段**（会被静默忽略），drafter 只能由上述环境变量选择。
+- 没有独立的 `draft_temperature`，也没有可调接受阈值。
+- 采样模式下输出分布与串行采样一致，但具体 token 序列不保证相同；不同 γ 之间即使固定 seed 也不保证逐 token 一致。
+
+## 看日志
+
+```bash
+grep -E 'spec(-sample)?:|depth acc:|spec(-sample)? time:' logs/*/engine.log | tail -30
+```
+
+典型输出：
+
+```
+spec: 215 tokens in 2.99 s = 71.8 tok/s | rounds=62 commit/round=3.47 rollbacks=17
+spec depth acc: 1:0.887 2:0.886 3:0.895 4:0.879
+spec time: draft=688ms verify=2250ms rollback+reprefill=1ms ingest=3ms
+```
+
+- `spec:` 是 greedy 轮、`spec-sample:` 是采样轮的汇总行；重点看 tok/s、commit/round（每轮平均提交的 token 数，越大越好）和 draft/verify/rollback 耗时。
+- depth acc 的 `1:x 2:y 3:z` 是"接受前 1/2/3 个草稿"的**累计**比例，不是各层独立命中率。
+- 日志的总体接受率是"接受草稿数 / 提出草稿数"。缩短 γ 常让这个百分比好看，却不一定更快：γ=3 时 30% 接受率 ≈ 平均接受 0.9 个草稿，加上每轮验证产生的 1 个 token，约 1.9 token/轮。
+
+调 γ 的经验：如果第 1 个草稿接受率高、后面几项快速下降，优先试 γ=1/2；如果第 1 项也很低，缩短 γ 主要减少浪费，还应比较 `QWENOX_DRAFTER=serial` 是否更快。最终按稳定的实际生成 tok/s 和输出质量选择，不要只看接受率。
+
+## 对照测试方法
+
+手动比较 γ 时每次只改 `MTP_GAMMA` 并重启，在同一 prompt 上固定其余字段：
+
+```json
+{
+  "temperature": 0,
+  "presence_penalty": 0,
+  "frequency_penalty": 0,
+  "max_tokens": 512
+}
+```
+
+temperature=0 是贪心对照，但不保证提高接受率。之后用你日常的采样参数重复比较；每组跑 3 次并剔除首次预热。注意：修改 temperature/top_k/top_p/min_p 或惩罚项会改变输出分布，接受率差异不能直接当作无损加速收益。采样时固定 seed 可辅助比较。
+
+## 离线复现与自检
+
+离线复现 API 的 decode 路径（`tools/pp_prod.sh <tok> LABEL SPEC=256 ...`，`GAMMA=0` 为 auto）：
+
+- `QWENOX_SPEC_CHAIN=1`：chain drafter；不设为纯 MTP。
+- `QWENOX_SPEC_SAMPLE=temp,top_k,top_p,seed[,presence,frequency]`：拒绝采样模式；不设为 greedy。
+
+γ 上限对照工具：
+
+- `tools/mtp/gamma_force_check.sh`：让 greedy spec 对照参考序列验收，所有 γ 配置生成完全相同的 token，成对比较只剩计时噪声（约 ±1%）。直接比较不同 γ 时 greedy 轨迹会在近并列处分叉，单 prompt 可差 ±15–27%，不适合当对照。
+- `tools/mtp/gamma_sample_check.sh`：采样模式多起点 × 多 seed 汇总（采样轨迹无法固定）。
+
+一键自检（kernel 单测 + greedy 逐 token 冒烟 + 采样冒烟，约 3 分钟，结尾输出 PASS/FAIL）：
+
+```bash
+bash tools/mtp/tg_verify.sh
+```
+
+前置依赖：`build/qwenox-engine` 和 `build/qwenox-api` 已编译（`bash build.sh`）、`data/ppbench/tok8192.txt` 存在（如缺失，可从 `data/qsa-oracle/8192.tokens` 补齐）。可选 `BASE=build/qwenox.base` 指定旧二进制做逐 token 一致性对比。

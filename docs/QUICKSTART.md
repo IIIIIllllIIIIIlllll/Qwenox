@@ -1,0 +1,108 @@
+# 快速开始
+
+*English: [QUICKSTART_EN.md](QUICKSTART_EN.md)*
+
+本文介绍如何使用 Release 中的预编译发行包，在 AMD `gfx1151` GPU 上启动 Qwenox。发行包已包含程序运行库，不需要安装 ROCm、TheRock 或开发工具链；模型权重需要单独准备。
+
+## 1. 下载并解压
+
+打开项目的 [GitHub Releases](https://github.com/IIIIIllllIIIIIlllll/gfx1151-tools/releases)，下载与你的系统对应的文件：
+
+| 系统 | Release 文件 |
+|---|---|
+| Windows x64 | `qwenox-<版本>-win64.zip` |
+| Linux x64 | `qwenox-<版本>-linux-x64.tar.gz` |
+
+也可以下载 `SHA256SUMS` 校验文件完整性。
+
+- **Windows**：解压 ZIP，进入解压后的 `qwenox-<版本>-win64` 目录。
+- **Linux**：在下载目录执行以下命令，然后进入解压目录：
+
+```bash
+tar -xzf qwenox-*-linux-x64.tar.gz
+cd qwenox-*-linux-x64
+```
+
+## 2. 准备模型
+
+发行包不包含模型权重。默认推荐使用 **hgn v2**，将文件放入发行包根目录的 `models/`：
+
+```text
+models/
+  qwen38-flash-next-v2.hgn          # 主模型，必需
+  qwen38-flash-next-ngram.hgn       # PLE n-gram 表，必需
+  tokenizer/tokenizer.json          # 词表，必需
+  qwen38-flash-next-vision.hgn      # 视觉塔，仅视觉服务需要
+```
+
+v2 主模型已包含 MTP 草稿头，不需要独立的 `qwen38-flash-next-mtp.hgn`。在网页启动器中选择 hgn v2，保存配置时会自动清空不适用的 `MTP_FILE`。仅运行纯文本服务时，在启动器中清空视觉塔路径。
+
+### 使用 GGUF 权重
+
+引擎支持大部分 Q4 量化的 GGUF 权重，例如 Unsloth 发布的量化权重。少数特殊量化格式可能无法运行，这是符合当前支持范围的预期行为。
+
+选择 GGUF 前需要注意：
+
+- `UD-Q4_K_XL` 对显存要求较高。Windows 的可用显存可能无法满足 256K 上下文，因此不推荐使用这一量化版本。
+- GGUF 量化通常有较高精度，但 GGUF 路径无法使用本引擎的 4-bit WMMA 加速，性能上限不如 HGN。追求性能时优先选择 HGN；也可以根据自己对精度、显存和权重复用的偏好选择 GGUF。
+
+GGUF 主模型已包含词表，不需要 `models/tokenizer/`。主模型的所有分片必须放在同一目录。在网页启动器中将权重类型切换为 GGUF，并填写第一个分片的路径。MTP sidecar 和视觉塔 `mmproj` 按需准备；不使用时，清空对应路径。
+
+文件名或目录与默认配置不同时，可以直接在网页启动器中修改，也可以编辑 `service.conf`。
+
+## 3. 启动网页启动器
+
+### Windows
+
+双击发行包根目录的 `start_win.exe`。
+
+### Linux
+
+在发行包根目录运行：
+
+```bash
+./launcher_settings
+```
+
+Linux 启动服务需要普通用户的 systemd 用户会话。默认配置要求启动前至少有 **110 GiB 可用内存**，可根据实际部署在网页启动器中调整 `MIN_AVAILABLE_GB` 和 `MEMORY_CAP_GB`。
+
+有图形环境时，启动器会尝试自动打开浏览器；没有图形环境时，手动打开终端显示的地址。两种系统的网页启动器地址均为：
+
+```text
+http://127.0.0.1:8729
+```
+
+在页面中确认权重类型、模型路径和部署参数，点击“保存并启动”，等待页面显示服务就绪。
+
+Windows 需要在 BIOS 中为 GPU 划分 **96 GiB 显存**。如果默认 KV 页池过大，可在启动器中减小 `KV_POOL_TOKENS`。
+
+#### Linux 无图形界面的备用方式
+
+如果不方便通过浏览器访问网页启动器，可以使用发行包中的 TUI 配置工具：
+
+```bash
+./qwenox-settings
+```
+
+TUI 只用于编辑、检查和保存 `service.conf`，不会启动服务。保存并退出后，使用启动脚本检查并启动：
+
+```bash
+bash start_hgn.sh --check
+bash start_hgn.sh
+```
+
+GGUF 权重将两条命令中的 `start_hgn.sh` 换成 `start_gguf.sh`。
+
+## 4. 验证与停止
+
+服务地址：
+
+- OpenAI 兼容 API：`http://127.0.0.1:8731/v1`
+- 网页控制台：`http://127.0.0.1:8731/`
+- 健康检查：`http://127.0.0.1:8731/health`
+
+使用支持 OpenAI 接口的客户端连接上述 API，发送一条对话请求，确认服务可以正常生成回复。健康检查可用于确认 API 是否在线，但不能代替实际推理验证。从其他机器访问时，将 `127.0.0.1` 替换为服务器 IP。
+
+默认 `API_HOST="0.0.0.0"` 会监听所有网卡；只允许本机访问时，在 `service.conf` 中改为 `API_HOST="127.0.0.1"`。
+
+通过网页启动器启动的服务，在 8729 端口页面点击“停止服务”；通过脚本启动时，在启动终端按 **Ctrl+C**，同时停止本次启动的 API 和引擎。启动失败时，根据页面或终端提示检查缺失文件和配置，并查看发行包 `logs/` 目录中的日志。

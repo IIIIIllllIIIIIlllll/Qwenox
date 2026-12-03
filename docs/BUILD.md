@@ -1,0 +1,202 @@
+# 编译与验证
+
+*English: [BUILD_EN.md](BUILD_EN.md)*
+
+## 环境
+
+Linux 版的 GPU 目标为 `gfx1151`（AMD Strix Halo）。当前 CI 和 Release 构建固定使用 **TheRock 10.1.0（gfx1151）**中的 `hipcc` / AMD clang；部分加速路径依赖 10.1，不要与旧版 ROCm 或 TheRock 混用。`build.yml` 是发布构建工具链的基准。
+
+引擎需要 TheRock 中的 HIP、rocBLAS、hipBLASLt、rocPRIM 开发文件和 Linux C++ 标准库。API 还需要 g++、libpng、libjpeg、libwebp 开发包；nlohmann/json 已随仓库放在 `third_party/nlohmann/json.hpp`，不需要系统安装。构建脚本使用 `flock`，回归测试还需要 Python 3。
+
+Ubuntu 可安装主机侧依赖：
+
+```bash
+sudo apt install build-essential libpng-dev libjpeg-dev libwebp-dev python3 util-linux curl
+```
+
+Linux TheRock 可按 CI 的方式准备：
+
+```bash
+TR="$HOME/therock"
+mkdir -p "$TR"
+curl -fL -o /tmp/therock.tar.gz \
+  https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-gfx1151-10.1.0.tar.gz
+tar -xzf /tmp/therock.tar.gz -C "$TR"
+rm /tmp/therock.tar.gz
+export HIPCC="$TR/bin/hipcc"
+export LD_LIBRARY_PATH="$TR/lib:$TR/lib/rocm_sysdeps/lib:$TR/lib/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
+
+不要把 GPU 架构参数直接套用到其他显卡。
+
+## `build.sh`（Linux 统一入口）
+
+```bash
+bash build.sh                 # 默认 all：引擎、API、TUI 设置工具、网页启动器并行编译
+bash build.sh --bundle        # all + 收集分发所需运行库
+bash build.sh engine [名字]   # 只编引擎 → build/<名字>（默认 qwenox-engine）
+bash build.sh bench           # engine 的别名；benchmark 已内置在引擎中
+bash build.sh api             # 只编 API 服务器和 CLI 工具
+bash build.sh api-tests       # 只编译 API / 协议组件测试，不运行它们
+bash build.sh settings        # 终端设置工具 → ./qwenox-settings
+bash build.sh launcher        # 网页启动器 → ./launcher_settings
+bash build.sh test            # 编译并运行回归测试与 kernel 单测
+```
+
+主要产物：
+
+| 文件 | 内容 |
+|---|---|
+| `build/qwenox-engine` | GPU 引擎；内置 `--bench` 性能测试，见 [BENCHMARK.md](BENCHMARK.md) |
+| `build/qwenox-api` | OpenAI 兼容 API 服务器 |
+| `build/tok_cli`、`build/tpl_cli`、`build/eng_cli` | tokenizer、模板、引擎协议 CLI |
+| `qwenox-settings` | 编辑和静态检查 `service.conf` 的 TUI，不启动服务 |
+| `launcher_settings` | 8729 端口的网页配置与启动器 |
+| `build/http_selftest` | 手动 HTTP 测试服务器，不是自动退出的测试程序 |
+| `build/toolparse_test`、`build/snap_cuts_test`、`build/inject_test` | API 模板、工具解析与注入防护测试 |
+| `build/vision_test`、`build/engine_host_test` | 图片处理、引擎监听地址测试 |
+| `build/ktest` | 引擎 kernel 单测 |
+| `build/lib/` | `--bundle` 收集的运行库和对应 GPU 架构的 kernel db |
+
+行为要点：
+
+- 编译默认在 8 GiB 内存限额和超时保护下进行：引擎/ktest 600 秒，API 各目标 120 秒。`QWENOX_TIMEOUT_SCALE` 可按正整数倍放宽超时，例如慢速构建机可使用 `QWENOX_TIMEOUT_SCALE=6`。
+- 二进制先写入临时文件，成功后原子替换；编译失败保留上次成功的对应二进制，并返回非零状态。
+- 引擎或 API 正在运行，或者另一个编译/启动任务持有锁时，脚本会拒绝编译。先停止服务再编译。
+- 常用环境变量：`HIPCC`（默认取 PATH 中的 `hipcc`，其次 `/opt/rocm/bin/hipcc`）、`GPU_ARCH`（默认 `gfx1151`）、`CXX`（默认 `g++`）、`ROCM_PATH`（无法从 `HIPCC` 推断 TheRock/ROCm 根目录时使用）。按上方环境准备示例设置后，可直接运行 `bash build.sh`。
+
+```bash
+HIPCC="$HOME/therock/bin/hipcc" GPU_ARCH=gfx1151 bash build.sh
+QWENOX_TIMEOUT_SCALE=6 bash build.sh engine
+```
+
+默认构建使用当前工具链和系统图像运行库，不保留 `build/lib/`。分发时加 `--bundle`，脚本会根据 ELF 的实际依赖收集 TheRock/ROCm 用户态运行库、libpng/libjpeg/libwebp 依赖闭包，以及 `GPU_ARCH` 对应的 rocBLAS/hipBLASLt kernel db。二进制使用 `$ORIGIN/lib` RPATH，启动脚本也会显式使用这套私有库。部署时复制整个 `build/`；glibc、libstdc++ 等基础系统库仍由目标系统提供。
+
+## 编译选项（供参考）
+
+引擎使用 `-O3 -Werror --offload-arch=gfx1151`，链接 rocBLAS 和 hipBLASLt。默认拆分多个 GPU translation unit 并行编译，并单独编译、链接 `src/api/tokenizer.cpp`；`QWENOX_SPLIT_TU=0` 可退回单 TU。不要自行添加 `-ffast-math`，它会改变数值行为。
+
+API 使用 C++17、`-O2 -Wall -Wextra -Wpedantic -Werror`，链接 `-lpng -ljpeg -lwebp -lpthread`。`tools/pipeline/build_api.sh` 只是 `build.sh api` 的兼容包装。
+
+只有 `--bundle` 构建会添加 `$ORIGIN/lib` RPATH 并收集运行库。
+
+## 回归测试与小组件测试
+
+### 一键回归：`build.sh test`
+
+```bash
+bash build.sh test
+```
+
+该目标不只运行 kernel 单测，它会：
+
+1. 编译 `build/ktest` 和 `api-tests` 目标中的组件测试程序。
+2. 运行服务进程识别、CVEC 启动配置、KV 准入和 KV 页记账回归。
+3. 编译并运行 `tools/pipeline/ktest.cu` 中的 GPU kernel 单测，预期末尾为 `== ALL PASS ==`。
+
+这些测试不加载模型权重；CVEC、KV 等主机侧测试不需要 GPU，但 `ktest` 需要可用的 `gfx1151` GPU。kernel 单测不能代替完整模型的数值和性能回归，完整回归见 [NGRAM.md](NGRAM.md) 的“复现”一节。
+
+### 单独编译和运行组件测试
+
+```bash
+bash build.sh api-tests
+```
+
+`api-tests` **只编译，不运行**。以下命令可按需执行：
+
+```bash
+build/toolparse_test                         # 工具调用解析，无需词表或模型
+build/engine_host_test                       # 监听地址解析与实际 bind/connect
+build/vision_test --decode-only              # PNG/JPEG/WebP 解码，无需模型或词表
+build/inject_test ./models/tokenizer 100     # 注入防护；需要真实 tokenizer.json
+build/snap_cuts_test ./models/tokenizer 100  # SNAPS 切点；需要真实 tokenizer.json
+```
+
+`inject_test` 和 `snap_cuts_test` 的最后一个参数是随机用例轮数，可按需要增大。它们只使用词表，不加载模型权重。
+
+`build/http_selftest` 默认在 `127.0.0.1:8799` 提供 `/v1/models`、`/echo`、`/sse` 等手动测试路由，会持续运行直到按 **Ctrl+C**，不要把它当作自动返回测试结果的程序。
+
+### API 断连回归
+
+测试在临时目录创建合成词表，启动本地假引擎和 API，覆盖 chat、completions、responses 三个生成端点的流式/非流式断连、排队、协议收尾及后续请求，不需要 GPU 或模型权重。
+
+Linux 先运行 `bash build.sh api`，然后执行：
+
+```bash
+python3 tools/api/api_disconnect_test.py --api build/qwenox-api
+python3 tools/api/api_disconnect_test.py --api build/qwenox-api --slots 2
+```
+
+Windows 先运行 `bash build_win.sh api`，将 `--api` 改为 `build/qwenox-win.exe`；测试脚本会自动添加 `--console`：
+
+```bash
+python tools/api/api_disconnect_test.py --api build/qwenox-win.exe --slots 2
+```
+
+成功时末尾输出 `RESULT PASS`。
+
+## 启动服务
+
+构建完成后的模型准备、网页启动器、无图形环境备用方式和停止方法统一见 [QUICKSTART.md](QUICKSTART.md)，本文不再重复启动步骤。
+
+## Windows（TheRock）
+
+Windows 使用独立的 `build_win.sh`，在 Git Bash 中运行：
+
+```bash
+bash build_win.sh              # 引擎、API、网页启动器、GUI/TUI 设置工具
+bash build_win.sh engine       # 只编引擎
+bash build_win.sh bench        # engine 的别名；使用 qwenox-engine-win.exe --bench
+bash build_win.sh api          # API 前端 → build/qwenox-win.exe
+bash build_win.sh launcher     # ./start_win.exe + ./launcher_settings.exe
+bash build_win.sh settings     # GUI 设置工具 → ./settings_win.exe
+bash build_win.sh settings-tui # TUI 设置工具 → ./qwenox-settings.exe
+bash build_win.sh test         # 配置/KV 主机侧回归 + 编译并运行 ktest-win
+bash build_win.sh vision-test  # 编译 vision-test-win 并运行 --decode-only
+```
+
+`build_win.sh test` 先运行 CVEC 配置和 KV 主机侧回归，再编译、运行 `build/ktest-win.exe`；后者需要 GPU，但不需要模型权重。`vision-test` 生成 `build/vision-test-win.exe` 并只执行图片解码用例，不加载模型或词表。
+
+构建候选 API 到单独路径：
+
+```bash
+QWENOX_API_OUT=build/qwenox-webp-candidate.exe bash build_win.sh api
+```
+
+### Windows 编译依赖与产物
+
+编译入口必须在 Git for Windows 的 Git Bash 中运行，也可以双击 `build_win.bat`。不要用 WSL 的 `System32\bash.exe`。Git 只是编译期依赖，运行期不需要。
+
+编译依赖：
+
+- TheRock，默认路径为 `C:\therock-dist-windows-gfx1151-10.1.0`，可用 `THEROCK=` 覆盖。
+- Git Bash、CMake、Ninja 和 Windows SDK；`CMAKE` / `NINJA` 可覆盖工具路径。
+- GPU 架构默认为 `gfx1151`，可用 `GPU_ARCH=` 覆盖。
+
+`build_win.sh` 会下载官方 [libwebp-1.6.0.tar.gz](https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz)，并校验固定 SHA-256：
+
+```text
+e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564
+```
+
+WebP 以 Release x64、`/MT` 静态链接 decoder-only `webpdecoder`，源码与缓存位于 `build/deps/`，许可证位于 `build/third-party-licenses/libwebp/`。
+
+首次引擎构建会把 TheRock DLL、MSVC 运行库和 `gfx1151` 对应的 rocBLAS/hipBLASLt kernel db 复制到 `build/`。这些运行产物自包含，复制到同架构 Windows 机器后不需要安装 ROCm/TheRock，也不需要设置 `HIP_PATH` 或 `ROCM_PATH`。
+
+Windows 需要在 BIOS 中为 GPU 划分 96 GiB 显存。模型路径、KV 页池、并发、上下文和端口等都在根目录 `service.conf` 中配置，也可通过网页启动器或设置工具修改。
+
+## 可选工具与常见编译问题
+
+CPU 参考实现和权重检查器不参与 `build.sh`，可按需手动编译：
+
+```bash
+g++ -O3 -Werror -std=c++17 -o build/ref src/ref.cpp
+g++ -O3 -Werror -std=c++17 -o build/hgn_dump src/hgn_dump.cpp
+```
+
+- 找不到 `hipcc`：检查 TheRock 10.1.0 是否按上方步骤解压，或通过 `HIPCC` 指定实际路径。
+- 找不到 `rocprim/...`、`hipblaslt/...` 或 `-lhipblaslt`：检查同一套 TheRock 的开发头文件和库是否完整，避免与其他 ROCm/TheRock 版本混用。
+- 找不到 `nlohmann/json.hpp`：确认仓库中的 `third_party/nlohmann/json.hpp` 存在。
+- 找不到 `png.h`、`jpeglib.h`、`webp/decode.h`：安装上方图像开发包。
+- 出现 `no kernel image` 或架构错误：核对显卡与 `--offload-arch`，不要只删除参数掩盖问题。
+- `-Werror` 失败：保留诊断并修正对应兼容性问题，不建议直接关闭。
