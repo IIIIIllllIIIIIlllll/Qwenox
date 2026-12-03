@@ -1674,7 +1674,7 @@ struct GpuModel {
     DALLOC(&d_hid, 16 * 640 * 4);
     DALLOC(&d_ey, g_cfg.d * 4);
     DALLOC(&d_moeacc, g_cfg.d * 4);
-    if (gg_on()) {
+    if (gg_on() || gg_mtp_on()) {
       const int k = g_cfg.topk;
       if (k != 10 || !moe_deterministic || moe_host_route || moe_ordered || moe_untiled)
         throw std::runtime_error(
@@ -3068,7 +3068,7 @@ struct GpuModel {
     if (!pp) v2_rot(d_moeacc, 0, d_moeacc, 0, nullptr, dn.svh, d, 1);  // pp: in k_moe_post
   }
   // GGUF routed experts g (trunk layer g_ggx[l] or the MTP layer g_ggx_mtp;
-  // needs gg_on() for the scratch buffers): x f32 [P][d] with top-k
+  // needs gg_on() || gg_mtp_on() for the scratch buffers): x f32 [P][d] with top-k
   // rows (16 wide) -> acc f32 [P][d], every element overwritten (no memset).
   // P == 1 (decode graph): sort-free per-pair tiles on private scratch.
   // P > 1: stable GPU bucketing + 64-slot tiles on the prefill workspaces
@@ -3157,9 +3157,9 @@ struct GpuModel {
       if (t == moegg::kIq4xs) return d_gg_qt + 1 * 8192;
       return d_gg_qt + 2 * 8192;
     };
-    bool a4_up_ok = !mt_up && (a4m & 1) && d_a4x &&
+    bool a4_up_ok = !mt_up && (a4m & 1) && d_a4x && d_gg_qt &&
                     (g.tgu == moegg::kIq3s || g.tgu == moegg::kIq4xs || g.tgu == moegg::kIq4nl);
-    bool a4_dn_ok = !mt_dn && (a4m & 2) && d_a4h &&
+    bool a4_dn_ok = !mt_dn && (a4m & 2) && d_a4h && d_gg_qt &&
                     (g.tdn == moegg::kIq4nl || g.tdn == moegg::kIq4xs);
     if (a4_up_ok) {
       launch_quant_a4(x16, P, d, d_a4x, d_a4xs, g_str);

@@ -74,8 +74,10 @@ sidecar 使用 F16 tensor。加载器把这些数据映射为现有 HGN dtype 23
 普通 llama.cpp 不能把它当作标准量化模型运行。
 
 运行时把 `GGUF_FILE` 指向新文件，`GGUF_I4R_PATCH=""`，不再传第二个位置参数。
-内嵌专家与外挂补丁同时存在会明确报错。当前版本不支持再给这种文件添加原生
-GGUF MTP 专家，需保持 `GGUF_MTP_FILE=""`；`MOE_A4` 的含义不变。
+内嵌专家与外挂补丁同时存在会明确报错。可以按标准 GGUF 方式搭配独立的 MTP
+sidecar（`GGUF_MTP_FILE` / `QWENOX_GGUF_MTP`，如 `mtp-*.gguf`），主干专家走内嵌
+i4r、MTP 草稿头专家走 GGUF sidecar；不用 MTP 时将 `GGUF_MTP_FILE=""` 或
+`QWENOX_GGUF_MTP=none`。`MOE_A4` 的含义不变。
 
 ### 真实 IQ4 模型验证
 
@@ -91,8 +93,15 @@ PPL 均为 38.256525。内嵌加载日志确认 96 个 i4r 专家和 192 个 sid
 
 同一内嵌文件在 A4=3 + project 控制向量（4..44 层）下成功生成。第 20 层
 两个 prefill 的 CVEC probe 均为 PASS；关闭 probe 后 decode graph 正常捕获，
-生成也正常。真实模型验证目前只覆盖上述 Linux / gfx1151 环境，Windows 尚未
-实机验证。
+生成也正常。
+
+同一内嵌文件搭配 `mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf`（Q4_K gate/up、Q8_0
+down，1.71 GiB）在 A4=3、BF16 KV、128-token prompt 下完成 MTP 投机验证：
+`--mtp-test 32` top-1 接受率 25/32（78.12%）；256-token greedy `--spec-gen`
+（`--gamma 0`）达 40.6 tok/s（87 轮、commit/round=2.94，depth acc
+`1:0.874 2:0.808 3:0.824 4:0.885`），对照同配置串行 `--gen` 为 32.1 tok/s；
+采样投机（`QWENOX_SPEC_SAMPLE=1.0,20,0.95,42`，自动发现同目录 `mtp-*.gguf`）
+正常运行。真实模型验证目前只覆盖上述 Linux / gfx1151 环境，Windows 尚未实机验证。
 
 ### 格式与加载回归
 
@@ -140,8 +149,9 @@ MEMORY_CAP_GB=100        # 补丁专家 58 GiB pinned；默认 86 可能不够
 MIN_AVAILABLE_GB=110     # 按机器实际内存调整
 ```
 
-启用补丁时建议同时设 `GGUF_MTP_FILE=""`：补丁不含 `mtp.*`；要用 MTP
-投机，需要把 v2 hgn 的 31 个 `mtp.*` 张量一起加进补丁。
+启用补丁时可以继续配合 `GGUF_MTP_FILE` 指向独立的 GGUF MTP sidecar（不启用
+MTP 时设 `GGUF_MTP_FILE=""`）；引擎主干专家从补丁读，MTP 草稿头从 GGUF
+sidecar 读。
 
 `start_gguf.sh` 会自动：
 
@@ -207,7 +217,8 @@ BF16 来源与量化来源的 rel-L2 几乎相同，但 KLD 差异很大；rel-L
 
 ## 限制
 
-- 补丁不含 `mtp.*`；需要 MTP 时从 v2 hgn 补 31 个 `mtp.*` 张量。
+- 补丁本身不含 `mtp.*`；需要 MTP 时可通过 `GGUF_MTP_FILE` / `QWENOX_GGUF_MTP`
+  挂载独立 GGUF MTP sidecar（或从 v2 hgn 补 31 个 `mtp.*` 张量进补丁）。
 - `gg_on()` 是全局开关，不能只补一部分层；per-layer 混合需要改引擎。
 - Linux 下补丁专家 `hipHostRegister` 直读；Windows 会拷进 device arena。
 - 磁盘：GGUF 77.98 GiB + 补丁 58.01 GiB。

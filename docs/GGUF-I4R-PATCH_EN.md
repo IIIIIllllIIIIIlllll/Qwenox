@@ -86,8 +86,11 @@ paths. This is a Qwenox extension, not a standard quantized model for llama.cpp.
 
 Set `GGUF_FILE` to the new file and keep `GGUF_I4R_PATCH=""`; no second positional
 model argument is used. Combining embedded experts with an external patch is
-rejected. This version does not accept native GGUF MTP experts alongside embedded
-i4r, so keep `GGUF_MTP_FILE=""`. `MOE_A4` semantics are unchanged.
+rejected. A standalone GGUF MTP sidecar (`GGUF_MTP_FILE` / `QWENOX_GGUF_MTP`,
+e.g. `mtp-*.gguf`) can be paired with it in the standard way: trunk experts run
+on embedded i4r while MTP draft experts run from the GGUF sidecar. Set
+`GGUF_MTP_FILE=""` or `QWENOX_GGUF_MTP=none` to disable MTP. `MOE_A4` semantics
+are unchanged.
 
 ### Real IQ4-model validation
 
@@ -104,9 +107,16 @@ and PPL 38.256525. The embedded loader reports 96 i4r experts and 192 sidecars.
 
 The same embedded file generated successfully with A4=3 and a project control
 vector on layers 4..44. CVEC probes at layer 20 passed for both prefills. With the
-probe disabled, decode-graph capture and generation also succeeded. Real-model
-validation currently covers only this Linux / gfx1151 environment; Windows has
-not been tested.
+probe disabled, decode-graph capture and generation also succeeded.
+
+Paired with `mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf` (Q4_K gate/up, Q8_0 down,
+1.71 GiB) under A4=3, BF16 KV and a 128-token prompt, MTP speculation passed:
+`--mtp-test 32` achieved 25/32 (78.12%) top-1 acceptance; 256-token greedy
+`--spec-gen` (`--gamma 0`) reached 40.6 tok/s (87 rounds, commit/round=2.94,
+depth acc `1:0.874 2:0.808 3:0.824 4:0.885`) versus 32.1 tok/s for serial
+`--gen`; sampling speculation (`QWENOX_SPEC_SAMPLE=1.0,20,0.95,42`, with
+auto-detected `mtp-*.gguf`) also succeeded. Real-model validation currently
+covers only this Linux / gfx1151 environment; Windows has not been tested.
 
 ### Format and loader regression
 
@@ -159,9 +169,9 @@ MEMORY_CAP_GB=100        # patch experts pin 58 GiB; the default 86 may not be e
 MIN_AVAILABLE_GB=110     # adjust to the machine's actual memory
 ```
 
-When the patch is enabled, also set `GGUF_MTP_FILE=""`: the patch contains
-no `mtp.*` tensors; to use MTP speculation, add the 31 `mtp.*` tensors from
-the v2 hgn into the patch.
+When the patch is enabled, `GGUF_MTP_FILE` can still point to a standalone GGUF
+MTP sidecar (or be set to `""` to disable MTP): trunk experts come from the
+patch while the MTP draft head comes from the GGUF sidecar.
 
 `start_gguf.sh` automatically:
 
@@ -237,8 +247,9 @@ trade-off. Both the source and A4 comparisons above use 8 chunks. Run the full
 
 ## Limitations
 
-- The patch contains no `mtp.*`; when MTP is needed, add the 31 `mtp.*`
-  tensors from the v2 hgn.
+- The patch itself contains no `mtp.*`; when MTP is needed, attach a standalone
+  GGUF MTP sidecar via `GGUF_MTP_FILE` / `QWENOX_GGUF_MTP` (or include the 31
+  `mtp.*` tensors from a v2 hgn).
 - `gg_on()` is a global switch — you cannot patch only some layers;
   per-layer mixing would require engine changes.
 - On Linux the patch experts are read directly via `hipHostRegister`; on

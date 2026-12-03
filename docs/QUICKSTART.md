@@ -49,8 +49,9 @@ v2 主模型已包含 MTP 草稿头，不需要独立的 `qwen38-flash-next-mtp.
 GGUF 主模型已包含词表，不需要 `models/tokenizer/`。主模型的所有分片必须放在同一目录。在网页启动器中将权重类型切换为 GGUF，并填写第一个分片的路径。MTP sidecar 和视觉塔 `mmproj` 按需准备；不使用时，清空对应路径。
 
 使用内嵌 i4r 的专用 GGUF 时，直接把它作为 `GGUF_FILE`，同时保持
-`GGUF_I4R_PATCH=""` 和 `GGUF_MTP_FILE=""`。这种文件只能由 Qwenox 的当前
-扩展加载器使用，不能替代通用 GGUF 分发。
+`GGUF_I4R_PATCH=""`；`GGUF_MTP_FILE` 按需指向独立的 MTP sidecar（如
+`mtp-*.gguf`），不用 MTP 时留空。这种文件只能由 Qwenox 的扩展加载器使用，
+不能替代通用 GGUF 分发。
 
 文件名或目录与默认配置不同时，可以直接在网页启动器中修改，也可以编辑 `service.conf`。
 

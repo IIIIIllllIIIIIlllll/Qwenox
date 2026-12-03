@@ -49,8 +49,10 @@ Before choosing GGUF, note the following:
 The GGUF main model embeds the tokenizer, so `models/tokenizer/` is not needed. All shards of the main model must be in the same directory. In the web launcher, change the weight type to GGUF and set the path to the first shard. Prepare the MTP sidecar and vision tower `mmproj` only if needed; otherwise, clear their paths.
 
 For a Qwenox-specific GGUF with embedded i4r, select it directly as `GGUF_FILE`
-and keep both `GGUF_I4R_PATCH=""` and `GGUF_MTP_FILE=""`. It requires Qwenox's
-extended loader and is not a general-purpose GGUF distribution format.
+and keep `GGUF_I4R_PATCH=""`; point `GGUF_MTP_FILE` to a standalone MTP sidecar
+(such as `mtp-*.gguf`) if you want MTP speculation, or leave it empty otherwise.
+It requires Qwenox's extended loader and is not a general-purpose GGUF
+distribution format.
 
 If your filenames or directories differ from the defaults, change them in the web launcher or edit `service.conf`.
 

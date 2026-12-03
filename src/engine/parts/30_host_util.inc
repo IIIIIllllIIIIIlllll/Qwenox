@@ -551,26 +551,14 @@ static bool is_gguf_experts(const std::string& n) {
          (gg_mtp_on() && n.compare(0, 25, "mtp.layers.0.mlp.experts.") == 0);
 }
 
+static bool g_ggx_opened = false;
 static void gguf_experts_open() {
   const char* path = getenv("QWENOX_GGUF");
-  if (!path || !*path || gg_on()) return;
+  if (!path || !*path || g_ggx_opened) return;
   if (!g_gguf) g_gguf = new gguf::File(path);  // may be open already (gguf_dense_apply)
-  if (gguf_map::has_i4r(*g_gguf)) {
-    // The embedded views are registered by gguf_dense_apply. An external patch
-    // would conflict with them; native GGUF MTP experts are not mixed into this
-    // version because gg_on() and the i4r runtime share different workspaces.
-    if (const char* mp = getenv("QWENOX_GGUF_MTP"); mp && *mp)
-      throw std::runtime_error("Qwenox i4r GGUF: set QWENOX_GGUF_MTP empty; "
-                               "external patches and native MTP experts are unsupported");
-    fprintf(stderr, "gguf experts: embedded i4r (Qwenox extension)\n");
-    return;
-  }
-  // QWENOX_GGUF_EXPERTS=0: keep the hgn routed experts (trunk + MTP) and take
-  // only the dense tensors from the GGUF (QWENOX_GGUF_DENSE=1). Quality probe.
-  if (const char* e = getenv("QWENOX_GGUF_EXPERTS"); e && !strcmp(e, "0")) {
-    fprintf(stderr, "gguf experts: off (QWENOX_GGUF_EXPERTS=0), hgn experts\n");
-    return;
-  }
+  const bool i4r_embedded = gguf_map::has_i4r(*g_gguf);
+  const bool trunk_off = i4r_embedded ||
+      (getenv("QWENOX_GGUF_EXPERTS") && !strcmp(getenv("QWENOX_GGUF_EXPERTS"), "0"));
   auto t0 = std::chrono::steady_clock::now();
   gguf_expert_count_apply(*g_gguf);
   struct Range { uintptr_t a, b; };
@@ -593,7 +581,7 @@ static void gguf_experts_open() {
       throw std::runtime_error("QWENOX_GGUF: unexpected expert shapes/types at layer " +
                                std::to_string(l));
     // UD-Q4_K_XL: Q4_K/Q5_K gate+up, Q5_1/Q8_0 down; UD-IQ4_XS: mixed IQ
-    // gate+up, Q5_0/IQ4_NL/Q8_0/Q2_0 down (per-layer mix); MTP sidecar: Q8_0.
+    // gate+up, Q5_0/IQ4_NL/Q8_0/Q2_0 down (per-layer mix); MTP sidecar: Q8_0 / Q4_K.
     (void)mtp;
     const uint32_t tg = t[0]->type, td = t[2]->type;
     if (tg != gguf::Q4_K && tg != gguf::Q5_K && tg != gguf::Q8_0 && tg != gguf::IQ4_XS &&
@@ -615,10 +603,12 @@ static void gguf_experts_open() {
     return g;
   };
   std::vector<GgExperts> trunk;
-  for (int l = 0; l < g_cfg.layers; l++) {
-    trunk.push_back(take(*g_gguf, l, false));
-    n_q5k += trunk.back().tgu == gguf::Q5_K;
-    n_q80 += trunk.back().tdn == gguf::Q8_0;
+  if (!trunk_off) {
+    for (int l = 0; l < g_cfg.layers; l++) {
+      trunk.push_back(take(*g_gguf, l, false));
+      n_q5k += trunk.back().tgu == gguf::Q5_K;
+      n_q80 += trunk.back().tdn == gguf::Q8_0;
+    }
   }
   GgExperts mtpx;
   const char* mp = getenv("QWENOX_GGUF_MTP");
@@ -651,7 +641,27 @@ static void gguf_experts_open() {
 #endif
   g_ggx = std::move(trunk);
   g_ggx_mtp = mtpx;
+  g_ggx_opened = true;
   double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  (void)n_q5k;
+  (void)n_q80;
+#ifdef _WIN32
+  const char* how = "copied into the device arena";
+#else
+  const char* how = "registered";
+#endif
+  if (trunk_off) {
+    const char* tag = i4r_embedded ? "embedded i4r (Qwenox extension)"
+                                   : "off (QWENOX_GGUF_EXPERTS=0), hgn experts";
+    if (gg_mtp_on()) {
+      fprintf(stderr, "gguf experts: %s + MTP sidecar (%.2f GiB, %zu ranges %s, %.1f s; gate+up/down: %s/%s)\n",
+              tag, bytes / 1073741824.0, merged.size(), how, s,
+              gguf::type_name(g_ggx_mtp.tgu), gguf::type_name(g_ggx_mtp.tdn));
+    } else {
+      fprintf(stderr, "gguf experts: %s\n", tag);
+    }
+    return;
+  }
   std::string mix;  // per-layer type mix, e.g. "IQ3_S/IQ4_NL x42, IQ4_XS/Q8_0 x1, ..."
   {
     std::vector<std::pair<std::string, int>> kinds;
@@ -663,13 +673,6 @@ static void gguf_experts_open() {
     }
     for (auto& k : kinds) mix += (mix.empty() ? "" : ", ") + k.first + " x" + std::to_string(k.second);
   }
-  (void)n_q5k;
-  (void)n_q80;
-#ifdef _WIN32
-  const char* how = "copied into the device arena";
-#else
-  const char* how = "registered";
-#endif
   fprintf(stderr, "gguf experts: %zu layers from %s%s (%.1f GiB, %zu ranges %s, %.1f s; gate+up/down: %s)\n",
           g_ggx.size(), path, gg_mtp_on() ? " + MTP sidecar" : "", bytes / 1073741824.0,
           merged.size(), how, s, mix.c_str());
@@ -680,7 +683,7 @@ static void gguf_experts_open() {
 #ifdef _WIN32
   gguf_experts_open();  // Windows: tensor lookup only (no registration), idempotent
 #endif
-  if (!gg_on()) return 0;
+  if (!gg_on() && !gg_mtp_on()) return 0;
   size_t b = 0;
   for (const auto& g : g_ggx)
     for (const gguf::Tensor* t : g.src) b += (t->nbytes + 255) & ~(size_t)255;
