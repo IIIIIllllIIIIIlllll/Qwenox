@@ -2905,6 +2905,7 @@ json reqstat_record_json(const reqstat::QEntry& e) {
     o["vision"] = (e.flags & 0x100) != 0;
     o["prompt_tokens"] = e.n_prompt;
     o["cached_tokens"] = e.n_cached;
+    o["uncached_tokens"] = e.n_prompt > e.n_cached ? e.n_prompt - e.n_cached : 0;
     o["output_tokens"] = e.n_gen;
     o["ttft_ms"] = e.ttft_us / 1000.0;
     o["prefill_ms"] = e.prefill_us / 1000.0;

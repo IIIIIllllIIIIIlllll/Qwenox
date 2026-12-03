@@ -576,7 +576,7 @@ html[lang="en"][data-style="faded"] .page-head h1::before { content: "SLIP: "; }
 [data-style="faded"] #req-table td:nth-child(10) { grid-column: 5 / 6; }
 [data-style="faded"] #req-table td:nth-child(12) { grid-column: 6 / 7; text-align: right; }
 [data-style="faded"] #req-table td:nth-child(2)::before { content: "prompt "; }
-[data-style="faded"] #req-table td:nth-child(3)::before { content: "缓存 "; }
+[data-style="faded"] #req-table td:nth-child(3)::before { content: "pf/cache "; }
 [data-style="faded"] #req-table td:nth-child(4)::before { content: "output "; }
 [data-style="faded"] #req-table td:nth-child(5)::before { content: "TTFT "; }
 [data-style="faded"] #req-table td:nth-child(6)::before { content: "prefill "; }
@@ -584,7 +584,6 @@ html[lang="en"][data-style="faded"] .page-head h1::before { content: "SLIP: "; }
 [data-style="faded"] #req-table td:nth-child(8)::before { content: "pf/s "; }
 [data-style="faded"] #req-table td:nth-child(9)::before { content: "dec/s "; }
 [data-style="faded"] #req-table td:nth-child(12)::before { content: "接受 "; }
-html[lang="en"][data-style="faded"] #req-table td:nth-child(3)::before { content: "cached "; }
 html[lang="en"][data-style="faded"] #req-table td:nth-child(12)::before { content: "accept "; }
 [data-style="faded"] .pager { padding-top: 8px; font-size: 13px; }
 [data-style="faded"] .pager-ctl { display: flex; align-items: baseline; gap: 10px; margin-left: auto; white-space: nowrap; }

@@ -64,7 +64,8 @@ const I18N = {
     "usage.empty": "范围内没有请求记录",
     "usage.note": "数据来自 /reqstat/usage 的全历史小时聚合（后端进程内缓存，已结束的小时只扫描一次），按本地日期汇总显示。",
     "req.from": "起", "req.to": "止", "req.size": "每页", "req.clear": "清除筛选",
-    "req.time": "时间", "req.cache": "缓存", "req.accept": "接受率 MTP / ngram",
+    "req.time": "时间", "req.input": "输入", "req.prefill_cache": "prefill / 缓存",
+    "req.cache": "缓存", "req.uncached": "新增", "req.accept": "接受率 MTP / ngram",
     "req.avg": "均值",
     "req.accept_all": "合计", "req.accept_rounds": "轮",
     "req.prev_page": "上一页", "req.next_page": "下一页",
@@ -195,7 +196,8 @@ const I18N = {
     "usage.empty": "no requests in range",
     "usage.note": "Full-history hourly aggregates via /reqstat/usage (in-process cache; ended hours are scanned once), grouped into local days.",
     "req.from": "From", "req.to": "To", "req.size": "Per page", "req.clear": "Clear filters",
-    "req.time": "Time", "req.cache": "Cache", "req.accept": "Acceptance MTP / ngram",
+    "req.time": "Time", "req.input": "Input", "req.prefill_cache": "prefill / cache",
+    "req.cache": "Cache", "req.uncached": "Uncached", "req.accept": "Acceptance MTP / ngram",
     "req.avg": "avg",
     "req.accept_all": "all", "req.accept_rounds": "rounds",
     "req.prev_page": "Prev", "req.next_page": "Next",
@@ -1540,18 +1542,22 @@ function fillRequestRows(rows) {
   tbody.textContent = "";
   for (const r of rows) {
     const tr = document.createElement("tr");
+    const prefillCache = fmtInt(r.uncached_tokens) + " / " + fmtInt(r.cached_tokens);
     const cells = [
-      fmtTime(r.ts_ms), fmtInt(r.prompt_tokens), fmtInt(r.cached_tokens),
-      fmtInt(r.output_tokens), fmtMs(r.ttft_ms), fmtMs(r.prefill_ms), fmtMs(r.decode_ms),
-      tokPerS(r.prompt_tokens - r.cached_tokens, r.prefill_ms),
+      fmtTime(r.ts_ms), fmtInt(r.prompt_tokens), prefillCache,
+      fmtInt(r.output_tokens), fmtMs(r.ttft_ms),
+      fmtMs(r.prefill_ms), fmtMs(r.decode_ms),
+      tokPerS(r.uncached_tokens, r.prefill_ms),
       tokPerS(r.output_tokens, r.decode_ms),
       r.drafter, r.finish,
       acceptCell(r),
     ];
     cells.forEach((v, i) => {
       const td = document.createElement("td");
-      if (i > 0 && i !== 9 && i !== 10) td.className = "r";
+      if (i > 0 && i !== 10 && i !== 11) td.className = "r";
       td.textContent = String(v);
+      if (i === 2) td.title = t("req.uncached") + " " + fmtInt(r.uncached_tokens) +
+                              "\n" + t("req.cache") + " " + fmtInt(r.cached_tokens);
       if (i === cells.length - 1) td.title = acceptTitle(r);
       tr.appendChild(td);
     });
