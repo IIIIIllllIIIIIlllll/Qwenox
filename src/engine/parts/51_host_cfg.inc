@@ -116,9 +116,9 @@ static Geo geo(const GpuModel& m) {
   G.kvb = m.qsa_kv_q8 ? 8 : (m.qsa_kv_fp16 ? 16 : (m.qsa_kv_fp32 ? 4 : 2));
   G.has_ik = m.d_ik ? 1 : 0;
   G.row_b = kv_format_row_bytes(G.kvb);
-  G.s_b = (size_t)G.ngdn * 48 * 128 * 128 * 4;
-  G.conv_b = (size_t)G.ngdn * 3 * 10240 * 4;
-  G.ring_b = 9 * 10240 * 4;
+  G.s_b = (size_t)G.ngdn * g_cfg.gdn_hv * 128 * 128 * 4;
+  G.conv_b = (size_t)G.ngdn * 3 * g_cfg.gdn_nqkv() * 4;
+  G.ring_b = (size_t)9 * g_cfg.rb() * 4;
   G.iraw_b = m.d_iraw ? (size_t)G.nqsa * 512 * 4 : 0;
   return G;
 }

@@ -1788,10 +1788,11 @@ std::vector<int> GpuModel::df2_spec_loop(
     } else {
       rollbacks++;
       const int ngdn = g_cfg.layers - g_cfg.layers / 4;
+      const int nqkv = g_cfg.gdn_nqkv(), rb = g_cfg.rb();
       gdn_commit(d + 1);
       CK(hipMemcpyAsync(d_convst,
-                        d_csnap + (size_t)(vsnap_row0_ + d) * ngdn * 3 * 10240,
-                        (size_t)ngdn * 3 * 10240 * 4, hipMemcpyDeviceToDevice,
+                        d_csnap + (size_t)(vsnap_row0_ + d) * ngdn * 3 * nqkv,
+                        (size_t)ngdn * 3 * nqkv * 4, hipMemcpyDeviceToDevice,
                         g_str));
       if (ckpt_iraw)
         launch_k_iraw_restore(g_cfg.layers / 4, 1, 1, 128, 0,
@@ -1800,8 +1801,8 @@ std::vector<int> GpuModel::df2_spec_loop(
             q + d + 1, kVSnapRows, g_str);
       const float* ckring = d_ckpt + (ckpt_S + ckpt_convst) / 4;
       for (int p = q + d + 2; p <= q + g + 1; p++)
-        CK(hipMemcpyAsync(d_ring + (size_t)(p % 9) * 10240,
-                          ckring + (size_t)(p % 9) * 10240, 10240 * 4,
+        CK(hipMemcpyAsync(d_ring + (size_t)(p % 9) * rb,
+                          ckring + (size_t)(p % 9) * rb, (size_t)rb * 4,
                           hipMemcpyDeviceToDevice, g_str));
       chist.resize(chist_sz + d + 1);
       pos = q + d + 2;
@@ -2098,9 +2099,10 @@ std::vector<int> GpuModel::df2_spec_loop_sample(
     } else {
       rollbacks++;
       const int ngdn = g_cfg.layers - g_cfg.layers / 4;
+      const int nqkv = g_cfg.gdn_nqkv(), rb = g_cfg.rb();
       gdn_commit(d + 1);
-      CK(hipMemcpyAsync(d_convst, d_csnap + (size_t)(vsnap_row0_ + d) * ngdn * 3 * 10240,
-                        (size_t)ngdn * 3 * 10240 * 4, hipMemcpyDeviceToDevice, g_str));
+      CK(hipMemcpyAsync(d_convst, d_csnap + (size_t)(vsnap_row0_ + d) * ngdn * 3 * nqkv,
+                        (size_t)ngdn * 3 * nqkv * 4, hipMemcpyDeviceToDevice, g_str));
       if (ckpt_iraw)
         launch_k_iraw_restore(g_cfg.layers / 4, 1, 1, 128, 0,
             d_iproj_snap + (size_t)vsnap_row0_ * 128,
@@ -2108,8 +2110,8 @@ std::vector<int> GpuModel::df2_spec_loop_sample(
             kVSnapRows, g_str);
       const float* ckring = d_ckpt + (ckpt_S + ckpt_convst) / 4;
       for (int p = q + d + 2; p <= q + g + 1; p++)
-        CK(hipMemcpyAsync(d_ring + (size_t)(p % 9) * 10240, ckring + (size_t)(p % 9) * 10240,
-                          10240 * 4, hipMemcpyDeviceToDevice, g_str));
+        CK(hipMemcpyAsync(d_ring + (size_t)(p % 9) * rb, ckring + (size_t)(p % 9) * rb,
+                          (size_t)rb * 4, hipMemcpyDeviceToDevice, g_str));
       chist.resize(chist_sz + d + 1);
       pos = q + d + 2;
       ple_ringpos = pos % 9;

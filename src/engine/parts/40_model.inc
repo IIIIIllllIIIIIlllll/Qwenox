@@ -6744,8 +6744,9 @@ struct GpuModel {
     cut_r_ = 0;
     if (cut_plan_.empty()) return;
     const int nqsa = g_cfg.layers / 4, ngdn = g_cfg.layers - nqsa;
-    const size_t conv_f = (size_t)ngdn * 3 * 10240;
-    const size_t ring_f = (size_t)9 * 10240;
+    const int hv = g_cfg.gdn_hv, nqkv = g_cfg.gdn_nqkv(), rb = g_cfg.rb();
+    const size_t conv_f = (size_t)ngdn * 3 * nqkv;
+    const size_t ring_f = (size_t)9 * rb;
     const size_t iraw_f = d_iraw ? (size_t)nqsa * 4 * 128 : 0;
     const size_t cR_f = (size_t)g_cfg.branches * g_cfg.d;
     const size_t mir_f = d_miraw ? (size_t)4 * 128 : 0;
@@ -6771,7 +6772,7 @@ struct GpuModel {
       p += cR_f;
       cs.d_cmiraw = mir_f ? p : nullptr;
       if (cut_alloc_s_fn) {
-        cs.h_S = cut_alloc_s_fn((int)i, (size_t)ngdn * 48 * 128 * 128);
+        cs.h_S = cut_alloc_s_fn((int)i, (size_t)ngdn * hv * 128 * 128);
         if (cs.h_S) {
           void* dp = nullptr;
           if (hipHostGetDevicePointer(&dp, cs.h_S, 0) == hipSuccess)
@@ -14328,13 +14329,13 @@ struct GpuModel {
   }
   void gdn_s_to_bf16(hipStream_t st) {
     if (!d_S_bf16 || s_bf16_valid) return;
-    const size_t n = (size_t)(g_cfg.layers - g_cfg.layers / 4) * 48 * 128 * 128;
+    const size_t n = (size_t)(g_cfg.layers - g_cfg.layers / 4) * g_cfg.gdn_hv * 128 * 128;
     launch_k_f32_to_bf16_vec(256, 1, 1, 256, 0, d_S, d_S_bf16, n, st);
     s_bf16_valid = true;
   }
   void gdn_s_to_f32(hipStream_t st = nullptr) {
     if (!d_S_bf16 || !s_bf16_valid) return;
-    const size_t n = (size_t)(g_cfg.layers - g_cfg.layers / 4) * 48 * 128 * 128;
+    const size_t n = (size_t)(g_cfg.layers - g_cfg.layers / 4) * g_cfg.gdn_hv * 128 * 128;
     launch_k_bf16_to_f32_vec(256, 1, 1, 256, 0, d_S_bf16, d_S, n, st ? st : g_str);
     s_bf16_valid = false;
   }
