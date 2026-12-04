@@ -29,6 +29,7 @@
 //   * MTP eh_proj [2560][5120] = [embedding cols | hidden cols].
 #pragma once
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -277,32 +278,77 @@ inline void add_q4(hgn::Checkpoint& ck, const std::string& name, const gguf::Ten
   std::vector<uint8_t> buf(Ro * out_rb);
   static constexpr float kv[16] = {-127.f, -104.f, -83.f, -65.f, -49.f, -35.f, -22.f, -10.f,
                                    1.f,    13.f,   25.f,  38.f,  53.f,  69.f,  89.f,  113.f};
-  static constexpr float mid[15] = {-115.5f, -93.5f, -74.0f, -57.0f, -42.0f, -28.5f, -16.0f, -4.5f,
-                                    7.0f,    19.0f,  31.5f,  45.5f,  61.0f,  79.0f,  101.0f};
-  auto nearest = [](float x) -> uint8_t {
-    int lo = 0, hi = 15;
-    while (lo < hi) {
-      int m = (lo + hi) >> 1;
-      if (x > mid[m]) lo = m + 1;
-      else hi = m;
+  // 0.5-step LUT over [-128, 128) -> exact nearest IQ4_NL index in O(1).
+  static const std::array<uint8_t, 512> q4_lut = [] {
+    static constexpr float mid[15] = {-115.5f, -93.5f, -74.0f, -57.0f, -42.0f, -28.5f, -16.0f, -4.5f,
+                                      7.0f,    19.0f,  31.5f,  45.5f,  61.0f,  79.0f,  101.0f};
+    std::array<uint8_t, 512> lut{};
+    for (int i = 0; i < 512; i++) {
+      float x = -128.f + (i + 0.25f) * 0.5f;
+      uint8_t q = 0;
+      while (q < 15 && x > mid[q]) q++;
+      lut[i] = q;
     }
-    return (uint8_t)lo;
+    return lut;
+  }();
+  auto nearest = [&](float x) -> uint8_t {
+    int idx = (int)((x + 128.f) * 2.f);
+    if (idx < 0) return 0;
+    if (idx > 511) return 15;
+    return q4_lut[idx];
   };
   par_for(Ro, [&](uint64_t r0, uint64_t r1) {
-    std::vector<float> f(Co);
+    std::vector<float> f(t.type == gguf::Q8_0 && blks.empty() ? 0 : Co);
     std::vector<float> tmp;
     if (!blks.empty()) tmp.resize(C);
     for (uint64_t r = r0; r < r1; r++) {
+      uint8_t* out = buf.data() + r * out_rb;
+      const uint8_t* src_row = t.data + (uint64_t)(rows.empty() ? r : rows[r]) * rb;
+      if (t.type == gguf::Q8_0 && blks.empty()) {
+        // Fast path: Q8_0 is already 32-element blocks (f16 d + int8 qs[32]).
+        for (uint64_t b = 0; b < nbo; b++) {
+          const uint8_t* sb = src_row + b * 34;
+          uint16_t d0h;
+          memcpy(&d0h, sb, 2);
+          const float d0 = gguf::h2f(d0h);
+          const int8_t* qs = (const int8_t*)(sb + 2);
+          uint8_t* blk = out + b * 18;
+          int amax = 0, vmax = 0;
+          for (int j = 0; j < 32; j++) {
+            int av = qs[j] < 0 ? -qs[j] : qs[j];
+            if (av > amax) { amax = av; vmax = qs[j]; }
+          }
+          if (amax == 0 || d0 == 0.f) {
+            memset(blk, 0, 18);
+            continue;
+          }
+          float sc = (float)vmax / -127.f;
+          float inv = 1.f / sc;
+          uint8_t q[32];
+          float sum_vk = 0.f, sum_kk = 0.f;
+          for (int j = 0; j < 32; j++) {
+            q[j] = nearest((float)qs[j] * inv);
+            float k = kv[q[j]];
+            sum_vk += (float)qs[j] * k;
+            sum_kk += k * k;
+          }
+          const float sc_rel = sum_kk > 0.f ? sum_vk / sum_kk : sc;
+          const uint16_t dh = f2h(d0 * sc_rel);
+          const float df = gguf::h2f(dh);
+          const float inv2 = df != 0.f ? d0 / df : 0.f;
+          for (int j = 0; j < 32; j++) q[j] = nearest((float)qs[j] * inv2);
+          memcpy(blk, &dh, 2);
+          for (int j = 0; j < 16; j++) blk[2 + j] = (uint8_t)(q[j] | (q[j + 16] << 4));
+        }
+        continue;
+      }
       if (blks.empty()) {
-        gguf::dequant_row(t.type, t.data + (uint64_t)(rows.empty() ? r : rows[r]) * rb,
-                          f.data(), C);
+        gguf::dequant_row(t.type, src_row, f.data(), C);
       } else {
-        gguf::dequant_row(t.type, t.data + (uint64_t)(rows.empty() ? r : rows[r]) * rb,
-                          tmp.data(), C);
+        gguf::dequant_row(t.type, src_row, tmp.data(), C);
         for (uint64_t b = 0; b < nbo; b++)
           memcpy(f.data() + b * 32, tmp.data() + (uint64_t)blks[b] * 32, 32 * 4);
       }
-      uint8_t* out = buf.data() + r * out_rb;
       for (uint64_t b = 0; b < nbo; b++) {
         const float* v = f.data() + b * 32;
         float amax = 0.f, vmax = 0.f;
@@ -315,7 +361,6 @@ inline void add_q4(hgn::Checkpoint& ck, const std::string& name, const gguf::Ten
           memset(blk, 0, 18);
           continue;
         }
-        // Initial scale puts vmax on -127 (sign-matched); 1-step LS refinement.
         float sc = vmax / -127.f;
         float inv = 1.f / sc;
         uint8_t q[32];
@@ -334,7 +379,7 @@ inline void add_q4(hgn::Checkpoint& ck, const std::string& name, const gguf::Ten
         for (int j = 0; j < 16; j++) blk[2 + j] = (uint8_t)(q[j] | (q[j + 16] << 4));
       }
     }
-  }, 256);
+  }, 32);
   put(ck, d, std::move(buf));
 }
 

@@ -2488,7 +2488,11 @@ static bool gemv_multi_q4cp(const WView& w, const void* x, float* y, int P,
   // reachable only when the WMMA config refuses the shape outright (a
   // shape-static decision, so the per-shape family choice stays consistent).
   if (ggd_dtype(w.dtype)) {
-    if (P >= 2 && dense_wmma_gg_on() && ggd_wmma(w, x, xbf16, xstride, y, w.rows, P, 0, w.rows))
+    // IQ4_NL P <= 8: single-launch v_perm k_ggd_gemv avoids WMMA's 16-row tile
+    // waste and split-K reduce launch overhead (~10% faster MTP verify).
+    const int wmma_min_p = (w.dtype == ggd::kDtypeBase + ggd::kIQ4NL) ? 9 : 2;
+    if (P >= wmma_min_p && dense_wmma_gg_on() &&
+        ggd_wmma(w, x, xbf16, xstride, y, w.rows, P, 0, w.rows))
       return true;
     return ggd_gemv(w, x, xbf16, xstride, y, w.rows, P, 0, w.rows);
   }

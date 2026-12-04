@@ -225,6 +225,30 @@ __device__ __forceinline__ void unit_deq_lds(const uint8_t* b, int ib, float* w)
         w[4 * k + j] = __fmul_rn(dl, (float)c_iq4nl_kv[q & 0xF]);
         w[4 * k + j + 16] = __fmul_rn(dl, (float)c_iq4nl_kv[q >> 4]);
       }
+  } else if constexpr (T == kIQ4NL) {
+    // Register v_perm LUT (4 elements/op, zero constant-cache traffic); b is 2-byte aligned in LDS.
+    const uint16_t* bp = (const uint16_t*)b;
+    const float dl = h2f(bp[0]);
+    constexpr uint32_t T0 = 0xBFAD9881U, T1 = 0xF6EADDCFU;
+    constexpr uint32_t T2 = 0x26190D01U, T3 = 0x71594535U;
+    auto lut4 = [](uint32_t idx) -> uint32_t {
+      const uint32_t sel = idx & 0x07070707U;
+      const uint32_t lo = __builtin_amdgcn_perm(T1, T0, sel);
+      const uint32_t hi = __builtin_amdgcn_perm(T3, T2, sel);
+      const uint32_t m = ((idx >> 3) & 0x01010101U) * 0xFFU;
+      return (hi & m) | (lo & ~m);
+    };
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+      const uint32_t qw = (uint32_t)bp[1 + 2 * k] | ((uint32_t)bp[2 + 2 * k] << 16);
+      const uint32_t v0 = lut4(qw & 0x0F0F0F0FU);
+      const uint32_t v1 = lut4((qw >> 4) & 0x0F0F0F0FU);
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        w[4 * k + j] = __fmul_rn(dl, (float)(int8_t)((v0 >> (8 * j)) & 0xFF));
+        w[4 * k + j + 16] = __fmul_rn(dl, (float)(int8_t)((v1 >> (8 * j)) & 0xFF));
+      }
+    }
   } else {
     unit_deq<T>(b, ib, w);
   }

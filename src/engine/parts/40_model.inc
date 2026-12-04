@@ -2485,9 +2485,11 @@ struct GpuModel {
     CK(hipMalloc(&d_dv_ids, (size_t)n * 4));
     CK(hipMemcpy(d_dv_ids, h_dv_ids.data(), (size_t)n * 4, hipMemcpyHostToDevice));
     const char* tname = "gguf-native";
-    if (ggd_dtype(lm.dtype) || lm.dtype == 0) {
+    if (ggd_dtype(lm.dtype) || lm.dtype == 0 || lm.dtype == 24) {
       const uint64_t rb =
-          ggd_dtype(lm.dtype) ? ggd::row_bytes(lm.dtype - ggd::kDtypeBase, K) : K * 2;
+          ggd_dtype(lm.dtype) ? ggd::row_bytes(lm.dtype - ggd::kDtypeBase, K)
+          : lm.dtype == 24    ? ((13 * K / 16 + 15) & ~15ull)
+                              : K * 2;
       if (rb % 4) {
         fprintf(stderr, "draft vocab: lm_head row bytes %llu not dword-aligned; off\n",
                 (unsigned long long)rb);
@@ -2496,7 +2498,7 @@ struct GpuModel {
       tbl = (size_t)n * rb;
       DALLOC(&p, tbl);
       launch_rows_gather32(wlm.data, rb, d_dv_ids, p, n, rb / 4, g_str);
-      tname = ggd_dtype(lm.dtype) ? "gguf-native" : "bf16";
+      tname = ggd_dtype(lm.dtype) ? "gguf-native" : (lm.dtype == 24 ? "q6g64" : "bf16");
     } else if (lm.dtype == 8) {  // q8g32：codes 平面 + scales 平面各收一次
       const uint64_t sb = K / 32 * 2;
       tbl = (size_t)n * (K + sb);
@@ -2515,7 +2517,7 @@ struct GpuModel {
     w_dv.data = p;
     w_dv.rows = n;
     w_dv.cols = K;
-    w_dv.scale_stride = 0;
+    w_dv.scale_stride = wlm.scale_stride;
     n_dv = n;
     fprintf(stderr, "draft vocab: %d ids (%.1f%% of vocab), gathered %s table %.0f MiB\n",
             n_dv, 100.0 * n / g_cfg.vocab, tname, tbl / 1048576.0);
