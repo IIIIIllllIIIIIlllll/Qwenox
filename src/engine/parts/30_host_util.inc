@@ -149,7 +149,7 @@ static int gg_a4_env() {
 // dtype 0 when the table ships as raw bf16 under the same name (320 B rows).
 // dtype 4 = the tiny u64 hash config tensors, also host-side only.
 static inline bool is_ple_offarena(const Tensor& t) {
-  return t.dtype == 10 || t.dtype == 11 || t.dtype == 12 || t.dtype == 4 ||
+  return t.dtype == 10 || t.dtype == 11 || t.dtype == 12 || t.dtype == 13 || t.dtype == 4 ||
          t.name == "layers.1.ple.ngram_embedding.weight";
 }
 
@@ -201,8 +201,13 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
   }();
   const size_t mc = (size_t)maxctx,
                BP = (size_t)(eff_maxbatch(maxctx) + eff_tail_slack());
-  const size_t ngdn = g_cfg.layers - g_cfg.layers / 4, nqsa = g_cfg.layers / 4;
-  const size_t ib = (mc + 3) / 4, rb = (size_t)g_cfg.branches * g_cfg.d;
+  const size_t ngdn = g_cfg.layers - g_cfg.layers / g_cfg.full_attn_interval;
+  const size_t nqsa = g_cfg.layers / g_cfg.full_attn_interval;
+  const size_t ib = (mc + 3) / 4, rb = (size_t)g_cfg.rb();
+  const size_t nqkv = (size_t)g_cfg.gdn_nqkv(), gv = (size_t)g_cfg.gdn_v();
+  const size_t qq = (size_t)g_cfg.qsa_q(), qqg = (size_t)g_cfg.qsa_qg();
+  const size_t hv = (size_t)g_cfg.gdn_hv, gd = (size_t)g_cfg.d;
+  const size_t grf = (size_t)g_cfg.gdn_row_f();
   // QWENOX_KV_PAGED：KV/ik（BF16 时含 d_vcbt）按整页（256 token）取整，另加页表与
   // ik gather 缓冲。BF16 KV 的可分页条件与构造函数一致（A1c）
   const char* kvpe = getenv("QWENOX_KV_PAGED");
@@ -225,20 +230,20 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
   const size_t nkv = nqsa + (mtp_on ? 1 : 0);
   if (kv_paged) add(kvpg * 4);  // d_ptab
   add((size_t)64 << 20);  // decode 单行小缓冲合计（d_R..d_logits 等）
-  add(ngdn * 48 * 128 * 128 * 4);           // d_S
-  add(ngdn * 3 * 10240 * 4);                // d_convst
-  add(ngdn * 10240 * 4 * 4);                // d_convw
+  add(ngdn * hv * 128 * 128 * 4);           // d_S
+  add(ngdn * 3 * nqkv * 4);                 // d_convst
+  add(ngdn * nqkv * 4 * 4);                 // d_convw
   add((size_t)g_cfg.vocab * 4 * 65);        // d_logits_b
-  add(ngdn * 48 * 128 * 128 * 4 + ngdn * 3 * 10240 * 4 + 9 * 10240 * 4 +
+  add(ngdn * hv * 128 * 128 * 4 + ngdn * 3 * nqkv * 4 + 9 * rb * 4 +
       (qsa_dense ? 0 : nqsa * 4 * 128 * 4));  // d_ckpt
   if (cut_inpass) {
     add(rb * 4);                              // d_cR（大页复用 d_ckpt）
     if (!qsa_dense) add(4 * 128 * 4);         // d_cmiraw
   }
-  add((size_t)48 * 2 * 64 * 128 * 4);       // d_gdn_ws
+  add(hv * 2 * 64 * 128 * 4);               // d_gdn_ws
   if (gdn_split)
     add((gdn_str ? std::min<size_t>(gdn_window_chunks, (BP + 63) / 64)
-                 : (BP + 63) / 64) * 48 *
+                 : (BP + 63) / 64) * hv *
         (size_t)GDN_SPLIT_WS_FLOATS * 4 * (gdn_pipe ? 2 : 1));
   add((size_t)64 << 20);                    // d_wbf16
   add((size_t)64 << 20);                    // d_ltws
@@ -263,7 +268,7 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
     }
     add(nqsa * 4 * 128 * 4);                // d_iraw
     add(nqsa * 256 * 4);                    // d_inorm
-    if (index_f32) add(nqsa * 640 * 2560 * 4);  // d_iw
+    if (index_f32) add(nqsa * 640 * gd * 4);  // d_iw
     add((size_t)std::min(mc, (size_t)INDEX_BATCH) * 4 * ib * 4);  // d_iscores
     add(bc * INDEX_BUDGET * 4);             // d_iselected
   }
@@ -294,27 +299,27 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
   }
   add(2 * mc * 4);                          // d_posarr + d_ringarr
   // prefill 批缓冲（BP 维）
-  add(10 * BP * 10240 * 4);   // Rb Rhatb Gb qkvb convb keysb qnb Ub Unb convoutb
-  add(6 * BP * 2560 * 4);     // xb yb moeaccb eyb eb plevb
-  add(BP * 320 * 4);          // t320b
-  add(BP * 6144 * 4 * 2);     // zb attnb
-  add(BP * 48 * 4 * 2);       // g48b beta48b
-  add(BP * 12288 * 4);        // qgb
-  add(BP * 6144 * 4 * 2);     // qsb gsb
+  add(10 * BP * std::max(rb, nqkv) * 4);   // Rb Rhatb Gb qkvb convb keysb qnb Ub Unb convoutb
+  add(6 * BP * gd * 4);       // xb yb moeaccb eyb eb plevb
+  add(BP * g_cfg.gr_rank * 4);          // t320b
+  add(BP * std::max(gv, qq) * 4 * 2);     // zb attnb
+  add(BP * hv * 4 * 2);       // g48b beta48b
+  add(BP * qqg * 4);          // qgb
+  add(BP * qq * 4 * 2);       // qsb gsb
   add(BP * 512 * 4 * 3);      // kbb vbb routerb
   add(BP * 32 * sizeof(float2));  // ropecs
   add(BP * 4 * 4 + BP * 16 * 4 * 2 + BP * 4);  // w4b topidsb topwb sgb
   add(BP * 16 * 4 * 2);       // injp[2] (HC inject fusion partials)
-  add(BP * g_cfg.topk * (moe_det ? 2560 : 1280) * (guvb_f16_env() ? 2 : 4));  // guvb
-  add(BP * g_cfg.topk * 640 * 4);                    // hidb
-  add(BP * 10240 * 2 + BP * 6144 * 2);               // xbf16 xbf16b
+  add(BP * g_cfg.topk * (moe_det ? gd : (size_t)g_cfg.moe_mid * 2) * (guvb_f16_env() ? 2 : 4));  // guvb
+  add(BP * g_cfg.topk * g_cfg.moe_mid * 4);          // hidb
+  add(BP * std::max(rb, nqkv) * 2 + BP * std::max(gv, qq) * 2);  // xbf16 xbf16b
   // d_skx（B3 split-K，与 GpuModel::gemm_splitk_on 同步）
   if (!getenv("QWENOX_GEMM_NO_K64") &&
       !getenv("QWENOX_GEMM_RB") &&
       !(getenv("QWENOX_GEMM_SPLITK") && getenv("QWENOX_GEMM_SPLITK")[0] == '0' &&
         getenv("QWENOX_GEMM_SPLITK")[1] == 0))
-    add(BP * 6144 * 2);
-  if (fused) add(BP * 10240 * 2);                    // Rhatbf16
+    add(BP * std::max(gv, qq) * 2);
+  if (fused) add(BP * rb * 2);                       // Rhatbf16
   add(BP * g_cfg.topk * 4 * 2);                      // tokidx pweight
   add((g_cfg.experts + 1) * 4);                      // eoff
   if (moe_det) add(BP * g_cfg.topk * 4);             // pairids
@@ -366,12 +371,12 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
   if (kv_paged)
     for (int i = 1; i < eff_parallel(); i++) {
       add(rb * 4);                                     // d_R
-      add(ngdn * 48 * 128 * 128 * 4);                  // d_S
-      add(ngdn * 3 * 10240 * 4);                       // d_convst
-      add(9 * 10240 * 4);                              // d_ring
+      add(ngdn * hv * 128 * 128 * 4);                  // d_S
+      add(ngdn * 3 * nqkv * 4);                        // d_convst
+      add(9 * rb * 4);                                 // d_ring
       add(4); add(4); add(4);                          // d_pos d_ringpos d_rdelta
       if (!qsa_dense) add(nqsa * 4 * 128 * 4);         // d_iraw
-      add(ngdn * 48 * 128 * 128 * 4 + ngdn * 3 * 10240 * 4 + 9 * 10240 * 4 +
+      add(ngdn * hv * 128 * 128 * 4 + ngdn * 3 * nqkv * 4 + 9 * rb * 4 +
           (qsa_dense ? 0 : nqsa * 4 * 128 * 4));       // d_ckpt（D2 起 per-slot）
       add(kvpg * 4);                                   // d_ptab
       if (mtp_on) {
@@ -381,22 +386,22 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
       }
     }
   if (mtp_on) {
-    add(rb * 4 * 3 + (size_t)g_cfg.d * 4 * 5 + 8);  // mR mRhat mh me meo mt mnorm_*
-    add(3 * BP * 10240 * 4);                        // mRb mRhatb mtap
+    add(rb * 4 * 3 + gd * 4 * 5 + 8);               // mR mRhat mh me meo mt mnorm_*
+    add(3 * BP * rb * 4);                           // mRb mRhatb mtap
     add(512 * 4);                                   // mring_ckpt
     // kVSnapRows = vsnap_rows_cfg()：多槽 48（D2 会合），单槽 9（γ+1 ≤ 9）
     const size_t vr = (size_t)vsnap_rows_cfg();
-    add(vr * ngdn * 8288 * 4);                      // grow (kGdnRowF)
-    add(vr * ngdn * 3 * 10240 * 4);                 // csnap
+    add(vr * ngdn * grf * 4);                       // grow (kGdnRowF)
+    add(vr * ngdn * 3 * nqkv * 4);                  // csnap
     add(nqsa * vr * 128 * 4);                       // iproj_snap
     // 10-13 会合 verify 行窗口每槽备份（GpuModel::vr_save_，9 行，d_Rb 按 fp32 上界）
     const char* vre = getenv("QWENOX_VR_RESTORE");
     if (kv_paged && eff_parallel() > 1 && !(vre && vre[0] == '0' && vre[1] == 0))
       add((size_t)eff_parallel() * 9 *
-          (10240 * 4 + ngdn * 8288 * 4 + ngdn * 3 * 10240 * 4 + nqsa * 128 * 4));
+          (rb * 4 + ngdn * grf * 4 + ngdn * 3 * nqkv * 4 + nqsa * 128 * 4));
     if (!qsa_dense) {
       add(4 * 128 * 4 + 256 * 4);                   // miraw minorm
-      if (index_f32) add((size_t)640 * 2560 * 4);   // miw
+      if (index_f32) add((size_t)640 * gd * 4);     // miw
     }
   }
   // DFlash2 draft head (GpuModel::df2_init): fused draft matrices (q8g32 by
@@ -503,34 +508,113 @@ static bool gg_mtp_on() { return g_ggx_mtp.gate != nullptr; }
 // moe_mid and the layer count have hard-coded assumptions all over the
 // engine, so reject variants that change them with a clear error instead of
 // failing obscurely downstream.
-static void gguf_expert_count_apply(const gguf::File& f) {
+// Populate g_cfg dynamically from GGUF metadata (qwen4exp architecture).
+// Validates every dimension against the current kernel capability set so
+// unsupported shapes fail immediately with a clear diagnostic.
+static bool g_gguf_cfg_applied = false;
+static void gguf_cfg_apply(const gguf::File& f) {
+  if (g_gguf_cfg_applied) return;
   const std::string arch = f.arch();
+  if (arch != "qwen4exp")
+    throw std::runtime_error("QWENOX_GGUF: unsupported architecture '" + arch +
+                             "' (supported: qwen4exp)");
+  const int d = (int)f.kv_i(arch + ".embedding_length", g_cfg.d);
+  int nl = (int)f.kv_i(arch + ".block_count", g_cfg.layers);
+  // Strip embedded MTP/nextn trailing blocks from trunk layer count.
+  while (nl > 0 && f.find("blk." + std::to_string(nl - 1) + ".nextn.eh_proj.weight") != nullptr)
+    nl--;
+  const int br = (int)f.kv_i(arch + ".hyper_connection.count", g_cfg.branches);
+  const int gr = (int)f.kv_i(arch + ".hyper_connection.low_rank", g_cfg.gr_rank);
+  const int hk = (int)f.kv_i(arch + ".ssm.group_count", g_cfg.gdn_hk);
+  const int hv = (int)f.kv_i(arch + ".ssm.time_step_rank", g_cfg.gdn_hv);
+  const int dk = (int)f.kv_i(arch + ".ssm.state_size", g_cfg.gdn_dk);
+  const int cv = (int)f.kv_i(arch + ".ssm.conv_kernel", g_cfg.gdn_conv);
+  const int hq = (int)f.kv_i(arch + ".attention.head_count", g_cfg.qsa_hq);
+  const int hkv = (int)f.kv_i(arch + ".attention.head_count_kv", g_cfg.qsa_hkv);
+  const int dh = (int)f.kv_i(arch + ".attention.key_length", g_cfg.qsa_dh);
+  const int rdim = (int)f.kv_i(arch + ".rope.dimension_count", g_cfg.rotary_dim);
   const int e = (int)f.kv_i(arch + ".expert_count", g_cfg.experts);
   const int tk = (int)f.kv_i(arch + ".expert_used_count", g_cfg.topk);
   const int mid = (int)f.kv_i(arch + ".expert_feed_forward_length", g_cfg.moe_mid);
-  const int nl = (int)f.kv_i(arch + ".block_count", g_cfg.layers);
-  if (tk != g_cfg.topk)
-    throw std::runtime_error("QWENOX_GGUF: unsupported expert_used_count " + std::to_string(tk) +
-                             " (kernels assume topk " + std::to_string(g_cfg.topk) + ")");
-  if (mid != g_cfg.moe_mid)
-    throw std::runtime_error("QWENOX_GGUF: unsupported expert_feed_forward_length " +
-                             std::to_string(mid) + " (kernels assume " +
-                             std::to_string(g_cfg.moe_mid) + ")");
-  if (nl != g_cfg.layers)
-    throw std::runtime_error("QWENOX_GGUF: unsupported block_count " + std::to_string(nl) +
-                             " (engine assumes " + std::to_string(g_cfg.layers) + ")");
-  if (e == g_cfg.experts) return;
-  if (e < 32 || e > 512)
-    throw std::runtime_error("QWENOX_GGUF: unsupported expert_count " + std::to_string(e));
-  fprintf(stderr, "gguf: expert_count %d (was %d)\n", e, g_cfg.experts);
+  const int smid = (int)f.kv_i(arch + ".expert_shared_feed_forward_length", mid);
+  const int fai = (int)f.kv_i(arch + ".full_attention_interval", g_cfg.full_attn_interval);
+  const int ple_row = (int)f.kv_i(arch + ".embedding_length_per_layer_input", d / 16);
+  int ple_layer = g_cfg.ple_layer;
+  if (const gguf::Value* pl = f.kv(arch + ".ple.layers"); pl && pl->is_array && !pl->ai.empty())
+    ple_layer = (int)pl->ai[0];
+  const int ctx = (int)f.kv_i(arch + ".context_length", g_cfg.context_length);
+  const double rtheta = f.kv_f(arch + ".rope.freq_base", g_cfg.rope_theta);
+  const float neps = (float)f.kv_f(arch + ".attention.layer_norm_rms_epsilon", g_cfg.norm_eps);
+  int vocab = g_cfg.vocab;
+  if (const gguf::Tensor* emb = f.find("token_embd.weight")) vocab = (int)emb->rows();
+
+  // Capability-set validation
+  auto chk = [](bool ok, const std::string& msg) {
+    if (!ok) throw std::runtime_error("QWENOX_GGUF: " + msg);
+  };
+  chk(d > 0 && d % 128 == 0 && d <= 2560,
+      "unsupported embedding_length " + std::to_string(d) + " (supported: multiples of 128 <= 2560)");
+  chk(fai == 4, "unsupported full_attention_interval " + std::to_string(fai) + " (supported: 4)");
+  chk(nl > 0 && nl % fai == 0,
+      "unsupported trunk block_count " + std::to_string(nl) + " (must be a positive multiple of 4)");
+  chk(br == 4, "unsupported hyper_connection.count " + std::to_string(br) + " (supported: 4)");
+  chk(gr > 0 && gr % 64 == 0,
+      "unsupported hyper_connection.low_rank " + std::to_string(gr) + " (supported: multiples of 64)");
+  chk(hk == 16 && dk == 128 && cv == 4,
+      "unsupported GDN params hk=" + std::to_string(hk) + " dk=" + std::to_string(dk) +
+          " conv=" + std::to_string(cv) + " (supported: 16/128/4)");
+  chk(hv > 0 && hv % hk == 0 && hv <= 48,
+      "unsupported ssm.time_step_rank " + std::to_string(hv) + " (supported: multiples of 16 <= 48)");
+  chk(hkv == 2 && dh == 256 && rdim == 64,
+      "unsupported QSA params hkv=" + std::to_string(hkv) + " dh=" + std::to_string(dh) +
+          " rotary=" + std::to_string(rdim) + " (supported: 2/256/64)");
+  chk(hq > 0 && hq % hkv == 0 && hq <= 24,
+      "unsupported attention.head_count " + std::to_string(hq) + " (supported: even <= 24)");
+  chk(e >= 32 && e <= 512,
+      "unsupported expert_count " + std::to_string(e) + " (supported: 32..512)");
+  chk(tk > 0 && tk <= 16,
+      "unsupported expert_used_count " + std::to_string(tk) + " (supported: 1..16)");
+  chk(mid > 0 && mid % 64 == 0,
+      "unsupported expert_feed_forward_length " + std::to_string(mid) + " (supported: multiples of 64)");
+  chk(smid > 0 && smid % 64 == 0,
+      "unsupported expert_shared_feed_forward_length " + std::to_string(smid) + " (supported: multiples of 64)");
+  chk(ple_layer == 1 && ple_row * 16 == d && ple_row % 32 == 0,
+      "unsupported PLE config layer=" + std::to_string(ple_layer) + " row=" + std::to_string(ple_row));
+
+  g_cfg.d = d;
+  g_cfg.layers = nl;
+  g_cfg.branches = br;
+  g_cfg.gr_rank = gr;
+  g_cfg.gdn_hk = hk;
+  g_cfg.gdn_hv = hv;
+  g_cfg.gdn_dk = dk;
+  g_cfg.gdn_dv = dk;
+  g_cfg.gdn_conv = cv;
+  g_cfg.qsa_hq = hq;
+  g_cfg.qsa_hkv = hkv;
+  g_cfg.qsa_dh = dh;
+  g_cfg.rotary_dim = rdim;
   g_cfg.experts = e;
+  g_cfg.topk = tk;
+  g_cfg.moe_mid = mid;
+  g_cfg.shexp_mid = smid;
+  g_cfg.full_attn_interval = fai;
+  g_cfg.ple_row = ple_row;
+  g_cfg.ple_layer = ple_layer;
+  g_cfg.context_length = ctx;
+  g_cfg.rope_theta = rtheta;
+  g_cfg.norm_eps = neps;
+  g_cfg.vocab = vocab;
+  g_gguf_cfg_applied = true;
+  fprintf(stderr,
+          "gguf cfg: arch=%s d=%d layers=%d gdn=%d/%d qsa=%d/%d gr=%d moe=%d/top%d/mid%d "
+          "shexp=%d ple=%dx16 vocab=%d ctx=%d\n",
+          arch.c_str(), d, nl, hv, hk, hq, hkv, gr, e, tk, mid, smid, ple_row, vocab, ctx);
 }
-// An MTP sidecar is usable only with the trunk's routed-expert count (its
-// router and experts are sized for it). A mismatching sidecar (e.g. the stock
-// 512-expert one sitting next to a pruned 256-expert model) is ignored with a
-// warning instead of failing the expert shape checks.
 static bool gguf_mtp_sidecar_ok(const gguf::File& m) {
-  return m.kv_i(m.arch() + ".expert_count", 512) == g_cfg.experts;
+  const std::string a = m.arch();
+  return m.kv_i(a + ".expert_count", 512) == g_cfg.experts &&
+         m.kv_i(a + ".embedding_length", 2560) == g_cfg.d;
 }
 static void gguf_mtp_sidecar_drop() {
   fprintf(stderr, "gguf: MTP sidecar expert_count != trunk %d; MTP disabled\n",
@@ -560,7 +644,7 @@ static void gguf_experts_open() {
   const bool trunk_off = i4r_embedded ||
       (getenv("QWENOX_GGUF_EXPERTS") && !strcmp(getenv("QWENOX_GGUF_EXPERTS"), "0"));
   auto t0 = std::chrono::steady_clock::now();
-  gguf_expert_count_apply(*g_gguf);
+  gguf_cfg_apply(*g_gguf);
   struct Range { uintptr_t a, b; };
   std::vector<Range> rs;
   size_t bytes = 0;
@@ -723,7 +807,7 @@ static void gguf_dense_apply(Checkpoint& ck) {
   if (!path || !*path) throw std::runtime_error("QWENOX_GGUF_DENSE needs QWENOX_GGUF=<first shard>");
   auto t0 = std::chrono::steady_clock::now();
   if (!g_gguf) g_gguf = new gguf::File(path);
-  gguf_expert_count_apply(*g_gguf);
+  gguf_cfg_apply(*g_gguf);
   const char* mp = getenv("QWENOX_GGUF_MTP");
   if (mp && *mp && !g_gguf_mtp) g_gguf_mtp = new gguf::File(mp);
   if (g_gguf_mtp && !gguf_mtp_sidecar_ok(*g_gguf_mtp)) gguf_mtp_sidecar_drop();
@@ -757,7 +841,23 @@ static void gguf_dense_apply(Checkpoint& ck) {
     const char* q6 = getenv("QWENOX_GGUF_DENSE_Q6");
     gguf_map::g_dense_q6 = q6 && q6[0] == '1' && q6[1] == 0;
   }
-  size_t n = gguf_map::build(ck, *g_gguf, g_gguf_mtp);
+  gguf_map::Opts map_opts;
+  map_opts.dims.d = g_cfg.d;
+  map_opts.dims.layers = g_cfg.layers;
+  map_opts.dims.branches = g_cfg.branches;
+  map_opts.dims.gdn_hk = g_cfg.gdn_hk;
+  map_opts.dims.gdn_dk = g_cfg.gdn_dk;
+  map_opts.dims.gdn_hv = g_cfg.gdn_hv;
+  map_opts.dims.gdn_dv = g_cfg.gdn_dv;
+  map_opts.dims.gdn_conv = g_cfg.gdn_conv;
+  map_opts.dims.qsa_hq = g_cfg.qsa_hq;
+  map_opts.dims.qsa_hkv = g_cfg.qsa_hkv;
+  map_opts.dims.qsa_dh = g_cfg.qsa_dh;
+  map_opts.dims.gr_rank = g_cfg.gr_rank;
+  map_opts.dims.shexp_mid = g_cfg.shexp_mid;
+  map_opts.dims.ple_row = g_cfg.ple_row;
+  map_opts.dims.ple_layer = g_cfg.ple_layer;
+  size_t n = gguf_map::build(ck, *g_gguf, g_gguf_mtp, map_opts);
   if (size_t ni = gguf_map::build_i4r(ck, *g_gguf))
     fprintf(stderr, "gguf i4r: embedded experts and rotation sidecars (%zu views)\n", ni);
   // PLE n-gram table: a hgn base keeps its fp8 table by default (KLD 0.0453
@@ -769,10 +869,10 @@ static void gguf_dense_apply(Checkpoint& ck) {
   const char* pe = getenv("QWENOX_GGUF_PLE");
   if (pe && *pe && strcmp(pe, "0") && strcmp(pe, "1")) {
     if (!g_gguf_ple) g_gguf_ple = new gguf::File(pe);
-    gguf_map::add_ple_table_file(ck, *g_gguf_ple);
+    gguf_map::add_ple_table_file(ck, *g_gguf_ple, g_cfg.ple_row);
   }
   const bool ple = (pe && !strcmp(pe, "1")) || !ck.find("layers.1.ple.ngram_embedding.weight");
-  if (ple) gguf_map::add_ple_table(ck, *g_gguf);
+  if (ple) gguf_map::add_ple_table(ck, *g_gguf, g_cfg.ple_row);
   size_t bytes = 0, nbytes = 0;
   int n8 = 0, nn = 0, n24 = 0;
   for (auto& kv : ck.tensors()) {
@@ -793,6 +893,7 @@ static void gguf_dense_apply(Checkpoint& ck) {
   if (ple) {
     const Tensor* pt = ck.find("layers.1.ple.ngram_embedding.weight");
     if (pt && pt->dtype == 12) ple_tag = "; PLE table Q5_0";
+    else if (pt && pt->dtype == 13) ple_tag = "; PLE table Q8_0";
   }
   double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   fprintf(stderr,

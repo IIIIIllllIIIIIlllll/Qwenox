@@ -11,9 +11,9 @@ __global__ void k_qsa_qsplit(const TQ* __restrict__ qg, const float* __restrict_
                              float eps, int rope_base, const float2* __restrict__ ropecs) {
   int h = blockIdx.x;
   int t = threadIdx.x;
-  qg += (size_t)blockIdx.y * 48 * dh;
-  qs += (size_t)blockIdx.y * 24 * dh;
-  gs += (size_t)blockIdx.y * 24 * dh;
+  qg += (size_t)blockIdx.y * 2 * gridDim.x * dh;
+  qs += (size_t)blockIdx.y * gridDim.x * dh;
+  gs += (size_t)blockIdx.y * gridDim.x * dh;
   auto rdq = [](TQ x) -> float {
     if constexpr (sizeof(TQ) == 2) return __uint_as_float((uint32_t)x << 16);
     else return x;
@@ -124,6 +124,22 @@ QWENOX_TU_API void launch_k_moe_reduce_pw_sg_10(dim3 g_, dim3 b_, size_t lds_, h
 
 QWENOX_TU_API void launch_k_moe_reduce_pw_10(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* pairs, const int* pairids, const float* pw, float* out, int P, int Dd) {
   k_moe_reduce_pw<10><<<g_, b_, lds_, st_>>>(pairs, pairids, pw, out, P, Dd);
+}
+
+QWENOX_TU_API void launch_k_moe_reduce_pw_sg_8___half(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const __half* pairs, const int* pairids, const float* pw, const float* ey, const float* sg, float* out, int P, int Dd) {
+  k_moe_reduce_pw_sg<8, __half><<<g_, b_, lds_, st_>>>(pairs, pairids, pw, ey, sg, out, P, Dd);
+}
+
+QWENOX_TU_API void launch_k_moe_reduce_pw_8___half(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const __half* pairs, const int* pairids, const float* pw, float* out, int P, int Dd) {
+  k_moe_reduce_pw<8, __half><<<g_, b_, lds_, st_>>>(pairs, pairids, pw, out, P, Dd);
+}
+
+QWENOX_TU_API void launch_k_moe_reduce_pw_sg_8(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* pairs, const int* pairids, const float* pw, const float* ey, const float* sg, float* out, int P, int Dd) {
+  k_moe_reduce_pw_sg<8><<<g_, b_, lds_, st_>>>(pairs, pairids, pw, ey, sg, out, P, Dd);
+}
+
+QWENOX_TU_API void launch_k_moe_reduce_pw_8(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* pairs, const int* pairids, const float* pw, float* out, int P, int Dd) {
+  k_moe_reduce_pw<8><<<g_, b_, lds_, st_>>>(pairs, pairids, pw, out, P, Dd);
 }
 
 QWENOX_TU_API void launch_k_moe_reduce_pw_sg_hc_10___half(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const __half* pairs, const int* pairids, const float* pw, const float* ey, const float* sg, const float* w4, uint16_t* R, int P, int Dd) {

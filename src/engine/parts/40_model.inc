@@ -554,9 +554,9 @@ struct GpuModel {
   // D2-S1b: spec verify chunks (spec_snap) never take the union path — group
   // membership depends on (base+P)&~3, i.e. on gamma, breaking row invariance
   // (γ=2 vs γ=3 near-tie flip at pos 8193; d2s1b_vgd_* probes pcL3).
-  bool qsa_union = g_index_budget == 512 && qsa_wmma_btv;
+  bool qsa_union = g_index_budget == 512 && qsa_wmma_btv && g_cfg.qsa_hq == 24;
   bool q8_prefill_expand = q8_prefill_expand_env();
-  bool q8_prefill_union = q8_prefill_expand && g_index_budget == 512;
+  bool q8_prefill_union = q8_prefill_expand && g_index_budget == 512 && g_cfg.qsa_hq == 24;
   int q8_prefill_min = q8_prefill_min_env();
   uint16_t* d_ublk = nullptr;  // [ngroups][QSA_UCAP] 并集块号
   uint16_t* d_umask = nullptr; // [ngroups][QSA_UCAP] 4 query x 4 slot 掩码
@@ -744,9 +744,10 @@ struct GpuModel {
   int64_t ple_mult[3], ple_vsz[16], ple_voff[16];
   const Tensor* ple_table = nullptr;
   float ple_tscale = 1.f;
-  bool ple_iq4 = false;  // table is the GGUF IQ4_NL view (dtype 11, g_ple_rb 90)
-  bool ple_q50 = false;  // table is the GGUF Q5_0 view (dtype 12, g_ple_rb 110)
-  bool ple_bf16 = false;  // table is raw bf16 (dtype 0, g_ple_rb 320, no scale)
+  bool ple_iq4 = false;  // table is the GGUF IQ4_NL view (dtype 11)
+  bool ple_q50 = false;  // table is the GGUF Q5_0 view (dtype 12)
+  bool ple_q80 = false;  // table is the GGUF Q8_0 view (dtype 13)
+  bool ple_bf16 = false;  // table is raw bf16 (dtype 0, no scale)
   int ple_ringpos = 0;           // host mirror for direct mode
   int* d_token = nullptr;        // device scalars for graph-replayable kernels
   int* d_pos = nullptr;
@@ -1351,32 +1352,34 @@ struct GpuModel {
     // 8192) instead of ~541 KB/token of context.
     maxbatch = eff_maxbatch(maxctx);
     maxbatch_cap = std::min(maxctx, maxbatch + eff_tail_slack());
-    int rb = g_cfg.branches * g_cfg.d;
+    const int rb = g_cfg.rb(), gd = g_cfg.d;
+    const int nqkv = g_cfg.gdn_nqkv(), gv = g_cfg.gdn_v(), hv = g_cfg.gdn_hv;
+    const int qq = g_cfg.qsa_q(), qqg = g_cfg.qsa_qg();
     DALLOC(&d_R, rb * 4);
     DALLOC(&d_Rhat, rb * 4);
     DALLOC(&d_x, rb * 4);
     DALLOC(&d_y, rb * 4);
-    DALLOC(&d_emb, g_cfg.d * 4);
+    DALLOC(&d_emb, gd * 4);
     DALLOC(&d_t320, g_cfg.gr_rank * 4);
     DALLOC(&d_G, rb * 4);
     DALLOC(&d_w4, 16);
-    DALLOC(&d_qkv, 10240 * 4);
-    DALLOC(&d_g48, 48 * 4);
-    DALLOC(&d_beta48, 48 * 4);
-    DALLOC(&d_z, 6144 * 4);
-    int ngdn = g_cfg.layers - g_cfg.layers / 4;  // 36
-    DALLOC(&d_S, (size_t)ngdn * 48 * 128 * 128 * 4);
-    CK(hipMemset(d_S, 0, (size_t)ngdn * 48 * 128 * 128 * 4));
+    DALLOC(&d_qkv, nqkv * 4);
+    DALLOC(&d_g48, hv * 4);
+    DALLOC(&d_beta48, hv * 4);
+    DALLOC(&d_z, std::max(gv, qq) * 4);
+    int ngdn = g_cfg.layers - g_cfg.layers / 4;
+    DALLOC(&d_S, (size_t)ngdn * hv * 128 * 128 * 4);
+    CK(hipMemset(d_S, 0, (size_t)ngdn * hv * 128 * 128 * 4));
     if (gdn_state_bf16_on()) {
-      DALLOC(&d_S_bf16, (size_t)ngdn * 48 * 128 * 128 * 2);
-      CK(hipMemset(d_S_bf16, 0, (size_t)ngdn * 48 * 128 * 128 * 2));
+      DALLOC(&d_S_bf16, (size_t)ngdn * hv * 128 * 128 * 2);
+      CK(hipMemset(d_S_bf16, 0, (size_t)ngdn * hv * 128 * 128 * 2));
       fprintf(stderr, "gdn state: BF16 decode mirror enabled (QWENOX_GDN_STATE_BF16=1)\n");
     }
-    DALLOC(&d_convst, (size_t)ngdn * 3 * 10240 * 4);
-    CK(hipMemset(d_convst, 0, (size_t)ngdn * 3 * 10240 * 4));
-    DALLOC(&d_convw, (size_t)ngdn * 10240 * 4 * 4);
-    DALLOC(&d_Alog, (size_t)ngdn * 48 * 4);
-    DALLOC(&d_dtbias, (size_t)ngdn * 48 * 4);
+    DALLOC(&d_convst, (size_t)ngdn * 3 * nqkv * 4);
+    CK(hipMemset(d_convst, 0, (size_t)ngdn * 3 * nqkv * 4));
+    DALLOC(&d_convw, (size_t)ngdn * nqkv * 4 * 4);
+    DALLOC(&d_Alog, (size_t)ngdn * hv * 4);
+    DALLOC(&d_dtbias, (size_t)ngdn * hv * 4);
     DALLOC(&d_gdnnorm, (size_t)ngdn * 128 * 4);
     // ---- prefill batch buffers (Phase 3a), allocated once at maxctx ----
     // 提到最前（紧随权重 arena）：批缓冲的 gemm 速度随 arena 内绝对地址升高
@@ -1395,26 +1398,26 @@ struct GpuModel {
     }
     {
       size_t BP = (size_t)maxbatch_cap;
-      DALLOC(&d_Rb, BP * 10240 * 4);
-      DALLOC(&d_Rhatb, BP * 10240 * 4);
-      DALLOC(&d_xb, BP * 2560 * 4);
-      DALLOC(&d_yb, BP * 2560 * 4);
-      DALLOC(&d_Gb, BP * 10240 * 4);
-      DALLOC(&d_t320b, BP * 320 * 4);
+      DALLOC(&d_Rb, BP * rb * 4);
+      DALLOC(&d_Rhatb, BP * rb * 4);
+      DALLOC(&d_xb, BP * gd * 4);
+      DALLOC(&d_yb, BP * gd * 4);
+      DALLOC(&d_Gb, BP * rb * 4);
+      DALLOC(&d_t320b, BP * g_cfg.gr_rank * 4);
       DALLOC(&d_w4b, BP * 4 * 4);
       DALLOC(&d_injp[0], BP * 16 * 4);
       DALLOC(&d_injp[1], BP * 16 * 4);
-      DALLOC(&d_qkvb, BP * 10240 * 4);
-      DALLOC(&d_zb, BP * 6144 * 4);
-      DALLOC(&d_g48b, BP * 48 * 4);
-      DALLOC(&d_beta48b, BP * 48 * 4);
-      DALLOC(&d_qgb, BP * 12288 * 4);
-      DALLOC(&d_qsb, BP * 6144 * 4);
-      DALLOC(&d_gsb, BP * 6144 * 4);
+      DALLOC(&d_qkvb, BP * nqkv * 4);
+      DALLOC(&d_zb, BP * std::max(gv, qq) * 4);
+      DALLOC(&d_g48b, BP * hv * 4);
+      DALLOC(&d_beta48b, BP * hv * 4);
+      DALLOC(&d_qgb, BP * qqg * 4);
+      DALLOC(&d_qsb, BP * qq * 4);
+      DALLOC(&d_gsb, BP * qq * 4);
       DALLOC(&d_kbb, BP * 512 * 4);
       DALLOC(&d_vbb, BP * 512 * 4);
       DALLOC(&d_ropecs, BP * 32 * sizeof(float2));
-      DALLOC(&d_attnb, BP * 6144 * 4);
+      DALLOC(&d_attnb, BP * std::max(gv, qq) * 4);
       DALLOC(&d_routerb, BP * 512 * 4);
       DALLOC(&d_topidsb, BP * 16 * 4);
       DALLOC(&d_topwb, BP * 16 * 4);
@@ -1426,29 +1429,29 @@ struct GpuModel {
       // B1：v2+w4b pairs 全 f16（guvb_f16_env，与 30_host_util 估算同步）后按
       // f16 尺寸分配，省一半；任一回退 env 在位则保持 f32 全尺寸。
       const size_t guvb_bytes = std::max<size_t>(
-          (size_t)BP * g_cfg.topk * (moe_deterministic ? 2560 : 1280) *
+          (size_t)BP * g_cfg.topk * (moe_deterministic ? (size_t)gd : (size_t)g_cfg.moe_mid * 2) *
               (guvb_f16_env() ? 2 : 4),
-          std::min<size_t>(BP, 16) * g_cfg.topk * 2560 * 4);
+          std::min<size_t>(BP, 16) * g_cfg.topk * (size_t)gd * 4);
       DALLOC(&d_guvb, guvb_bytes);
-      DALLOC(&d_hidb, BP * g_cfg.topk * 640 * 4);
-      DALLOC(&d_moeaccb, BP * 2560 * 4);
-      DALLOC(&d_eyb, BP * 2560 * 4);
+      DALLOC(&d_hidb, BP * g_cfg.topk * g_cfg.moe_mid * 4);
+      DALLOC(&d_moeaccb, BP * gd * 4);
+      DALLOC(&d_eyb, BP * gd * 4);
       DALLOC(&d_sgb, BP * 4);
-      DALLOC(&d_eb, BP * 2560 * 4);
-      CK(hipHostMalloc((void**)&ple_eb, BP * 2560 * 4, hipHostMallocDefault));
+      DALLOC(&d_eb, BP * gd * 4);
+      CK(hipHostMalloc((void**)&ple_eb, BP * gd * 4, hipHostMallocDefault));
       CK(hipHostGetDevicePointer((void**)&ple_eb_dev, ple_eb, 0));
-      CK(hipHostMalloc((void**)&ple_eb2, BP * 2560 * 4, hipHostMallocDefault));
+      CK(hipHostMalloc((void**)&ple_eb2, BP * gd * 4, hipHostMallocDefault));
       CK(hipHostGetDevicePointer((void**)&ple_eb_dev2, ple_eb2, 0));
-      CK(hipHostMalloc((void**)&ple_eb3, BP * 2560 * 4, hipHostMallocDefault));
+      CK(hipHostMalloc((void**)&ple_eb3, BP * gd * 4, hipHostMallocDefault));
       CK(hipHostGetDevicePointer((void**)&ple_eb_dev3, ple_eb3, 0));
       CK(hipEventCreateWithFlags(&ple_stg_ev[0], hipEventDisableTiming));
       CK(hipEventCreateWithFlags(&ple_stg_ev[1], hipEventDisableTiming));
       CK(hipEventCreateWithFlags(&ple_stg_ev[2], hipEventDisableTiming));
       DALLOC(&d_wbf16, (size_t)64 << 20);  // fits q_proj 12288x2560 bf16
-      DALLOC(&d_xbf16, BP * 10240 * 2);
-      DALLOC(&d_xbf16b, BP * 6144 * 2);  // largest non-cacheable K = 6144
-      if (gemm_splitk_on()) DALLOC(&d_skx, BP * 6144 * 2);
-      if (prefill_fused) DALLOC(&d_Rhatbf16, BP * 10240 * 2);
+      DALLOC(&d_xbf16, BP * std::max(rb, nqkv) * 2);
+      DALLOC(&d_xbf16b, BP * std::max(gv, qq) * 2);
+      if (gemm_splitk_on()) DALLOC(&d_skx, BP * std::max(gv, qq) * 2);
+      if (prefill_fused) DALLOC(&d_Rhatbf16, BP * rb * 2);
       if (prefill_fused) DALLOC(&d_hcsc, BP * 4 * 4);
       DALLOC(&d_tokidx, BP * g_cfg.topk * 4);
       DALLOC(&d_pweight, BP * g_cfg.topk * 4);
@@ -1472,19 +1475,19 @@ struct GpuModel {
           DALLOC(&d_cmpi, 8);
         }
       }
-      DALLOC(&d_convb, BP * 10240 * 4);
-      DALLOC(&d_gdn_ws, (size_t)48 * 2 * 64 * 128 * 4);
+      DALLOC(&d_convb, BP * nqkv * 4);
+      DALLOC(&d_gdn_ws, (size_t)hv * 2 * 64 * 128 * 4);
       if (!gdn_nosplit && !gdn_loop && !gdn_fused)  // fused needs no ws; streaming caps it at window chunks (15.05 MiB @4); pipeline double-buffers the slots
         DALLOC(&d_gdn_split_ws,
                      (size_t)(gdn_stream ? std::min<size_t>(gdn_window_chunks, (BP + 63) / 64)
-                                         : (BP + 63) / 64) * 48 * GDN_SPLIT_WS_FLOATS * 4 *
+                                         : (BP + 63) / 64) * hv * GDN_SPLIT_WS_FLOATS * 4 *
                          (gdn_pipe ? 2 : 1));
-      DALLOC(&d_keysb, BP * 10240 * 4);
-      DALLOC(&d_plevb, BP * 2560 * 4);
-      DALLOC(&d_qnb, BP * 10240 * 4);
-      DALLOC(&d_Ub, BP * 10240 * 4);
-      DALLOC(&d_Unb, BP * 10240 * 4);
-      DALLOC(&d_convoutb, BP * 10240 * 4);
+      DALLOC(&d_keysb, BP * rb * 4);
+      DALLOC(&d_plevb, BP * gd * 4);
+      DALLOC(&d_qnb, BP * rb * 4);
+      DALLOC(&d_Ub, BP * rb * 4);
+      DALLOC(&d_Unb, BP * rb * 4);
+      DALLOC(&d_convoutb, BP * rb * 4);
       // d_posarr/d_ringarr are indexed by ABSOLUTE position (qsa_loop debug,
       // ple_gpu_t): they stay maxctx-sized. d_tokarr only ever holds one
       // prefill chunk.
@@ -1615,7 +1618,7 @@ struct GpuModel {
       DALLOC(&d_iraw, (size_t)nqsa * 4 * 128 * 4);
       CK(hipMemset(d_iraw, 0, (size_t)nqsa * 4 * 128 * 4));
       DALLOC(&d_inorm, (size_t)nqsa * 256 * 4);
-      if (index_f32) DALLOC(&d_iw, (size_t)nqsa * 640 * 2560 * 4);
+      if (index_f32) DALLOC(&d_iw, (size_t)nqsa * 640 * gd * 4);
       DALLOC(&d_iscores, (size_t)std::min(maxctx, INDEX_BATCH) * 4 * index_blocks * 4);
       DALLOC(&d_iselected, (size_t)maxbatch_cap * INDEX_BUDGET * 4);
     }
@@ -1657,12 +1660,12 @@ struct GpuModel {
     }
     if (kv_paged)  // A2: the guard page must read as finite data (zeros)
       kv_guard_regions([&](void* p, size_t n) { CK(hipMemset(p, 0, n)); });
-    DALLOC(&d_qg, 12288 * 4);
-    DALLOC(&d_qs, 24 * 256 * 4);
-    DALLOC(&d_gs, 24 * 256 * 4);
+    DALLOC(&d_qg, qqg * 4);
+    DALLOC(&d_qs, qq * 4);
+    DALLOC(&d_gs, qq * 4);
     DALLOC(&d_kb, 512 * 4);
     DALLOC(&d_vb, 512 * 4);
-    DALLOC(&d_attn, 24 * 256 * 4);
+    DALLOC(&d_attn, qq * 4);
     const size_t pacc_slots =
         (size_t)std::max(QSA_DEC_NSPLIT, QSA_VFY_MAXN * QSA_VFY_NSPLIT);
     DALLOC(&d_pacc, (size_t)2 * pacc_slots * 12 * 256 * 4);
@@ -1670,15 +1673,15 @@ struct GpuModel {
     DALLOC(&d_router, 512 * 4);
     DALLOC(&d_topids, 16 * 4);
     DALLOC(&d_topw, 16 * 4);
-    DALLOC(&d_guv, 16 * 1280 * 4);
-    DALLOC(&d_hid, 16 * 640 * 4);
+    DALLOC(&d_guv, 16 * (size_t)g_cfg.moe_mid * 2 * 4);
+    DALLOC(&d_hid, 16 * (size_t)g_cfg.moe_mid * 4);
     DALLOC(&d_ey, g_cfg.d * 4);
     DALLOC(&d_moeacc, g_cfg.d * 4);
     if (gg_on() || gg_mtp_on()) {
       const int k = g_cfg.topk;
-      if (k != 10 || !moe_deterministic || moe_host_route || moe_ordered || moe_untiled)
+      if ((k != 10 && k != 8) || !moe_deterministic || moe_host_route || moe_ordered || moe_untiled)
         throw std::runtime_error(
-            "QWENOX_GGUF needs top-10 and the default MoE routing (no QWENOX_MOE_ATOMIC / "
+            "QWENOX_GGUF needs top-8/10 and the default MoE routing (no QWENOX_MOE_ATOMIC / "
             "HOST_ROUTE / ORDERED / UNTILED)");
       DALLOC(&d_gg_x16, (size_t)g_cfg.d * 2);
       DALLOC(&d_gg_hid, (size_t)k * g_cfg.moe_mid * 2);
@@ -1691,8 +1694,8 @@ struct GpuModel {
       DALLOC(&d_gg_uq, moegg::kUqInts * 4);
     }
     DALLOC(&d_sg, 4);
-    DALLOC(&d_e, 2560 * 4);
-    CK(hipHostMalloc((void**)&ple_e, 2560 * 4, hipHostMallocDefault));
+    DALLOC(&d_e, gd * 4);
+    CK(hipHostMalloc((void**)&ple_e, gd * 4, hipHostMallocDefault));
     DALLOC(&d_token, 4);
     DALLOC(&d_pos, 4);
     DALLOC(&d_ringpos, 4);
@@ -1755,16 +1758,16 @@ struct GpuModel {
       *p_pipe_out_flag_ = 0;
       CK(hipHostGetDevicePointer((void**)&d_pipe_out_flag_, p_pipe_out_flag_, 0));
     }
-    DALLOC(&d_keys, 10240 * 4);
-    DALLOC(&d_v, 2560 * 4);
-    DALLOC(&d_kn, 10240 * 4);
-    DALLOC(&d_qn, 10240 * 4);
-    DALLOC(&d_U, 10240 * 4);
-    DALLOC(&d_ring, (size_t)9 * 10240 * 4);
-    CK(hipMemset(d_ring, 0, (size_t)9 * 10240 * 4));
-    DALLOC(&d_convout, 10240 * 4);
-    DALLOC(&d_ple_convw, 10240 * 4 * 4);
-    DALLOC(&d_ple_nk, 10240 * 3 * 4);
+    DALLOC(&d_keys, rb * 4);
+    DALLOC(&d_v, gd * 4);
+    DALLOC(&d_kn, rb * 4);
+    DALLOC(&d_qn, rb * 4);
+    DALLOC(&d_U, rb * 4);
+    DALLOC(&d_ring, (size_t)9 * rb * 4);
+    CK(hipMemset(d_ring, 0, (size_t)9 * rb * 4));
+    DALLOC(&d_convout, rb * 4);
+    DALLOC(&d_ple_convw, rb * 4 * 4);
+    DALLOC(&d_ple_nk, rb * 3 * 4);
     DALLOC(&d_logits, (size_t)g_cfg.vocab * 4);
     // Ngram verifies up to 64 drafts plus the current token; MTP needs nine
     // rows at most. Keep logits independent of the much larger prefill chunk.
@@ -1789,9 +1792,9 @@ struct GpuModel {
     // Trunk checkpoint belongs to the verifier, independently of MTP weights.
     {
       int ngdn = g_cfg.layers - g_cfg.layers / 4;
-      ckpt_S = (size_t)ngdn * 48 * 128 * 128 * 4;
-      ckpt_convst = (size_t)ngdn * 3 * 10240 * 4;
-      ckpt_ring = (size_t)9 * 10240 * 4;
+      ckpt_S = (size_t)ngdn * hv * 128 * 128 * 4;
+      ckpt_convst = (size_t)ngdn * 3 * nqkv * 4;
+      ckpt_ring = (size_t)9 * rb * 4;
       ckpt_iraw = qsa_dense ? 0 : (size_t)(g_cfg.layers / 4) * 4 * 128 * 4;
       DALLOC(&d_ckpt, ckpt_S + ckpt_convst + ckpt_ring + ckpt_iraw);
       if (cut_snap_supported()) {
@@ -1800,7 +1803,7 @@ struct GpuModel {
       }
     }
     DALLOC(&d_argmax, 4);
-    DALLOC(&d_hnorm_mixer, 10240 * 4);
+    DALLOC(&d_hnorm_mixer, rb * 4);
 
     // ---- upload small fp32 weights (norms, conv, A_log, dt_bias) ----
     char buf[128];
@@ -1830,26 +1833,26 @@ struct GpuModel {
           upload(buf, d_inorm + (l / 4) * 256 + 128, 128);
           if (index_f32) {
             snprintf(buf, sizeof buf, "layers.%d.self_attn.indexer.index_qk_proj.weight", l);
-            upload(buf, d_iw + (size_t)(l / 4) * 640 * 2560, 640 * 2560);
+            upload(buf, d_iw + (size_t)(l / 4) * 640 * gd, 640 * (size_t)gd);
           }
         }
         continue;
       }
       snprintf(buf, sizeof buf, "layers.%d.linear_attn.conv1d.weight", l);
-      upload(buf, d_convw + (size_t)gi * 10240 * 4, 10240 * 4);
+      upload(buf, d_convw + (size_t)gi * nqkv * 4, (size_t)nqkv * 4);
       snprintf(buf, sizeof buf, "layers.%d.linear_attn.A_log", l);
-      upload(buf, d_Alog + (size_t)gi * 48, 48);
+      upload(buf, d_Alog + (size_t)gi * hv, hv);
       snprintf(buf, sizeof buf, "layers.%d.linear_attn.dt_bias", l);
-      upload(buf, d_dtbias + (size_t)gi * 48, 48);
+      upload(buf, d_dtbias + (size_t)gi * hv, hv);
       snprintf(buf, sizeof buf, "layers.%d.linear_attn.norm.weight", l);
       upload(buf, d_gdnnorm + (size_t)gi * 128, 128);
       gi++;
     }
-    upload("hyper_connection_mixer.hc_norm.weight", d_hnorm_mixer, 10240);
-    upload("layers.1.ple.conv1d.weight", d_ple_convw, 10240 * 4);
-    upload("layers.1.ple.norm_key.weight", d_ple_nk, 10240);
-    upload("layers.1.ple.norm_query.weight", d_ple_nk + 10240, 10240);
-    upload("layers.1.ple.norm_conv.weight", d_ple_nk + 20480, 10240);
+    upload("hyper_connection_mixer.hc_norm.weight", d_hnorm_mixer, rb);
+    upload("layers.1.ple.conv1d.weight", d_ple_convw, (size_t)rb * 4);
+    upload("layers.1.ple.norm_key.weight", d_ple_nk, rb);
+    upload("layers.1.ple.norm_query.weight", d_ple_nk + rb, rb);
+    upload("layers.1.ple.norm_conv.weight", d_ple_nk + 2 * rb, rb);
 
     // PLE config tensors
     {
@@ -1866,10 +1869,11 @@ struct GpuModel {
             "in a separate file — set NGRAM_FILE (qwenox: pass that .hgn as an overlay)");
       ple_iq4 = ple_table->dtype == 11;
       ple_q50 = ple_table->dtype == 12;
+      ple_q80 = ple_table->dtype == 13;
       ple_bf16 = ple_table->dtype == 0;
-      if (ple_iq4 || ple_q50) {
-        // GGUF IQ4_NL / Q5_0 table: 90 / 110 B rows, no global scale.
-        g_ple_rb = ple_iq4 ? 90 : 110;
+      if (ple_iq4 || ple_q50 || ple_q80) {
+        // GGUF IQ4_NL / Q5_0 / Q8_0 table: no global scale.
+        g_ple_rb = (unsigned)(g_cfg.ple_row / 32 * (ple_iq4 ? 18 : (ple_q50 ? 22 : 34)));
         // The batch reader is re-pointed at the file holding the table: a
         // g_gguf shard for the built-in one, g_gguf_ple for an external
         // QWENOX_GGUF_PLE=<path> file.
@@ -1885,20 +1889,21 @@ struct GpuModel {
                 g_ple_off_ok = g_ple_fd >= 0;
 #endif
                 fprintf(stderr, "ple: %s n-gram table from %s%s\n",
-                        ple_iq4 ? "IQ4_NL" : "Q5_0", mp.path.c_str(),
+                        ple_iq4 ? "IQ4_NL" : (ple_q50 ? "Q5_0" : "Q8_0"), mp.path.c_str(),
                         g_ple_off_ok ? "" : " (batch reader unavailable: mapped reads)");
               }
       } else {
       if (ple_bf16) {
-        // Raw bf16 table (dtype 0): 320 B rows, values used as-is (no trailing
+        // Raw bf16 table (dtype 0): 2*ple_row B rows, values used as-is (no trailing
         // global scale — the fp8 layout's extra 4 B do not exist here).
-        if (ple_table->ndims != 3 || ple_table->dims[2] != 160 ||
+        if (ple_table->ndims != 3 || (int)ple_table->dims[2] != g_cfg.ple_row ||
             ple_table->data_size != ple_table->numel() * 2)
           throw std::runtime_error("PLE bf16 table: bad shape/size");
-        g_ple_rb = 320;
+        g_ple_rb = (unsigned)(g_cfg.ple_row * 2);
         ple_tscale = 1.f;
       } else if (ple_table->dtype == 10) {
-      memcpy(&ple_tscale, ple_table->data + ple_table->numel(), 4);
+        g_ple_rb = (unsigned)g_cfg.ple_row;
+        memcpy(&ple_tscale, ple_table->data + ple_table->numel(), 4);
       } else {
         throw std::runtime_error("PLE n-gram table: unsupported dtype " +
                                  std::to_string(ple_table->dtype));
@@ -2173,7 +2178,7 @@ struct GpuModel {
     // hc_norm: BF16 10240 — needs fp32; we did NOT upload per-layer norms!
     // per-layer hc_norm weights are uploaded lazily on first use (see ensure_hcnorm)
     float* hw = ensure_hcnorm(prefix);
-    launch_k_rmsnorm_zc_grouped_v1(4, 1, 1, 1024, 0, d_R, hw, d_Rhat, 2560, g_cfg.norm_eps, 4, nullptr, g_str);
+    launch_k_rmsnorm_zc_grouped_v1(g_cfg.branches, 1, 1, 1024, 0, d_R, hw, d_Rhat, g_cfg.d, g_cfg.norm_eps, g_cfg.branches, nullptr, g_str);
     snprintf(buf, sizeof buf, "%s.input_mix_weight_down.weight", prefix.c_str());
     gemv_silu(wview(ckpt.at(buf)), d_Rhat, d_t320);  // D3: silu*0.25 epilogue
     snprintf(buf, sizeof buf, "%s.input_mix_weight_up.weight", prefix.c_str());
@@ -2182,10 +2187,11 @@ struct GpuModel {
     // not read after this point. QWENOX_GR_COMBINE_SIG=0 restores the launch.
     static const bool gr_sig = !env_zero("QWENOX_GR_COMBINE_SIG");
     if (gr_sig) {
-      launch_k_gr_combine_v1((2560 + 255) / 256, 1, 1, 256, 0, d_G, d_Rhat, x_out, g_cfg.d, g_cfg.branches, g_str);
+      launch_k_gr_combine_v1((g_cfg.d + 255) / 256, 1, 1, 256, 0, d_G, d_Rhat, x_out, g_cfg.d, g_cfg.branches, g_str);
     } else {
-      launch_k_sigmoid_inplace((10240 + 255) / 256, 1, 1, 256, 0, d_G, 10240, g_str);
-      launch_k_gr_combine_v2((2560 + 255) / 256, 1, 1, 256, 0, d_G, d_Rhat, x_out, g_cfg.d, g_cfg.branches, g_str);
+      const int rb = g_cfg.rb();
+      launch_k_sigmoid_inplace((rb + 255) / 256, 1, 1, 256, 0, d_G, rb, g_str);
+      launch_k_gr_combine_v2((g_cfg.d + 255) / 256, 1, 1, 256, 0, d_G, d_Rhat, x_out, g_cfg.d, g_cfg.branches, g_str);
     }
   }
 
@@ -2193,7 +2199,7 @@ struct GpuModel {
     char buf[128];
     snprintf(buf, sizeof buf, "%s.block_inject_weight.weight", prefix.c_str());
     gemv(wview(ckpt.at(buf)), d_Rhat, d_w4);
-    launch_k_gr_write((2560 + 255) / 256, 1, 1, 256, 0, d_w4, d_R, y, g_cfg.d, g_cfg.branches, g_str);
+    launch_k_gr_write((g_cfg.d + 255) / 256, 1, 1, 256, 0, d_w4, d_R, y, g_cfg.d, g_cfg.branches, g_str);
   }
 
   // lazy cache of per-layer hc_norm + q/k_norm fp32 uploads
@@ -2203,11 +2209,12 @@ struct GpuModel {
     if (it != hcnorm_cache_.end()) return it->second;
     char buf[128];
     snprintf(buf, sizeof buf, "%s.hc_norm.weight", prefix.c_str());
+    const size_t rb = (size_t)g_cfg.rb();
     float* p;
-    CK(hipMalloc(&p, 10240 * 4));
-    std::vector<float> tmp(10240);
+    CK(hipMalloc(&p, rb * 4));
+    std::vector<float> tmp(rb);
     ckpt.dequant(ckpt.at(buf), tmp.data());
-    CK(hipMemcpy(p, tmp.data(), 10240 * 4, hipMemcpyHostToDevice));
+    CK(hipMemcpy(p, tmp.data(), rb * 4, hipMemcpyHostToDevice));
     hcnorm_cache_[prefix] = p;
     return p;
   }
@@ -2801,9 +2808,10 @@ struct GpuModel {
     const bool gdn_pair = gemv2(qkvw, zw, x, d_qkv, d_z);
     if (!gdn_pair) gemv(qkvw, x, d_qkv);
     // conv + silu (state per layer)
-    float* convst = d_convst + (size_t)gi * 3 * 10240;
-    const float* cw = d_convw + (size_t)gi * 10240 * 4;
-    // split: q [0,2048) k [2048,4096) v [4096,10240)
+    const int nqkv = g_cfg.gdn_nqkv(), hv = g_cfg.gdn_hv, gv = g_cfg.gdn_v();
+    float* convst = d_convst + (size_t)gi * 3 * nqkv;
+    const float* cw = d_convw + (size_t)gi * nqkv * 4;
+    // split: q [0,2048) k [2048,4096) v [4096,nqkv)
     float* qp = d_qkv;
     float* kp = d_qkv + 2048;
     float* vp = d_qkv + 4096;
@@ -2813,14 +2821,14 @@ struct GpuModel {
     const WView bw = wview(ckpt.at(buf));
     if (gdnf_ok(aw, bw)) {
       // conv + l2norm + a/b + gates in one launch (bit-identical, see k_gdnf_pre)
-      launch_k_gdnf_pre(32, 1, 1, 512, 0, d_qkv, cw, convst, 1.f / sqrtf(128.f), aw.data + 64, aw.data + 64 + aw.rows * aw.cols / 2, (const float*)aw.data, aw.scale_stride, bw.data + 64, bw.data + 64 + bw.rows * bw.cols / 2, (const float*)bw.data, bw.scale_stride, x, (int)aw.cols, d_g48, d_beta48, d_Alog + (size_t)gi * 48, d_dtbias + (size_t)gi * 48, gdnf_cnt_, g_str);
+      launch_k_gdnf_pre(32, 1, 1, 512, 0, d_qkv, cw, convst, 1.f / sqrtf(128.f), aw.data + 64, aw.data + 64 + aw.rows * aw.cols / 2, (const float*)aw.data, aw.scale_stride, bw.data + 64, bw.data + 64 + bw.rows * bw.cols / 2, (const float*)bw.data, bw.scale_stride, x, (int)aw.cols, d_g48, d_beta48, d_Alog + (size_t)gi * hv, d_dtbias + (size_t)gi * hv, gdnf_cnt_, g_str);
     } else {
-    launch_k_gdn_conv((10240 + 255) / 256, 1, 1, 256, 0, d_qkv, cw, convst, d_qkv, 10240, g_str);
+    launch_k_gdn_conv((nqkv + 255) / 256, 1, 1, 256, 0, d_qkv, cw, convst, d_qkv, nqkv, g_str);
     // note: in-place (cur==out) is safe: read cur[ch] before write out[ch]
     launch_k_l2norm_qk(16, 1, 1, 128, 0, qp, kp, 128, 1.f / sqrtf(128.f), g_str);
     gemv(aw, x, d_g48 /*tmp*/);
     gemv(bw, x, d_beta48 /*tmp: raw b*/);
-    launch_k_gdn_gates(1, 1, 1, 64, 0, d_g48, d_beta48, d_Alog + (size_t)gi * 48, d_dtbias + (size_t)gi * 48, d_g48, d_beta48, 48, 48, g_str);
+    launch_k_gdn_gates(1, 1, 1, 64, 0, d_g48, d_beta48, d_Alog + (size_t)gi * hv, d_dtbias + (size_t)gi * hv, d_g48, d_beta48, hv, hv, g_str);
     }
     pf_fork(l);  // decode prefetch: overlaps step/norm/out_proj
     static const bool gdn_step_gn = !env_zero("QWENOX_GDN_STEP_GN");
@@ -2832,22 +2840,22 @@ struct GpuModel {
     if (gdn_step_gn) {
       if (!gdn_pair) gemv(zw, x, d_z);
       if (gdn_step_fast && d_S_bf16 && d_gdn_ytmp_ && gdn_step_cnt_) {
-        launch_k_gdn_step_gn_128_bf16(192, 1, 1, 128, 0, qp, kp, vp, d_g48, d_beta48, d_S_bf16 + (size_t)gi * 48 * 128 * 128, d_z, d_gdnnorm + (size_t)gi * 128, d_gdn_ytmp_, vp, gdn_step_cnt_, g_cfg.norm_eps, g_str);
+        launch_k_gdn_step_gn_128_bf16(4 * hv, 1, 1, 128, 0, qp, kp, vp, d_g48, d_beta48, d_S_bf16 + (size_t)gi * hv * 128 * 128, d_z, d_gdnnorm + (size_t)gi * 128, d_gdn_ytmp_, vp, gdn_step_cnt_, g_cfg.norm_eps, g_str);
       } else if (gdn_step_fast && gdn_step_f3 && d_gdn_ytmp_) {
-        launch_k_gdn_step_gn_yt(192, 1, 1, 128, 0, qp, kp, vp, d_g48, d_beta48, d_S + (size_t)gi * 48 * 128 * 128, d_z, d_gdn_ytmp_, g_str);
-        launch_k_gdn_norm_128(48, 1, 1, 128, 0, d_gdn_ytmp_, d_z, d_gdnnorm + (size_t)gi * 128, vp, g_cfg.norm_eps, g_str);
+        launch_k_gdn_step_gn_yt(4 * hv, 1, 1, 128, 0, qp, kp, vp, d_g48, d_beta48, d_S + (size_t)gi * hv * 128 * 128, d_z, d_gdn_ytmp_, g_str);
+        launch_k_gdn_norm_128(hv, 1, 1, 128, 0, d_gdn_ytmp_, d_z, d_gdnnorm + (size_t)gi * 128, vp, g_cfg.norm_eps, g_str);
       } else if (gdn_step_fast && gdn_step_f2) {
-        launch_k_gdn_step_gn_f2(48, 1, 1, 256, 0, qp, kp, vp, d_g48, d_beta48, d_S + (size_t)gi * 48 * 128 * 128, d_z, d_gdnnorm + (size_t)gi * 128, vp, g_cfg.norm_eps, g_str);
+        launch_k_gdn_step_gn_f2(hv, 1, 1, 256, 0, qp, kp, vp, d_g48, d_beta48, d_S + (size_t)gi * hv * 128 * 128, d_z, d_gdnnorm + (size_t)gi * 128, vp, g_cfg.norm_eps, g_str);
       } else if (gdn_step_fast && d_gdn_ytmp_ && gdn_step_cnt_) {
-        launch_k_gdn_step_gn_128(192, 1, 1, 128, 0, qp, kp, vp, d_g48, d_beta48, d_S + (size_t)gi * 48 * 128 * 128, d_z, d_gdnnorm + (size_t)gi * 128, d_gdn_ytmp_, vp, gdn_step_cnt_, g_cfg.norm_eps, g_str);
+        launch_k_gdn_step_gn_128(4 * hv, 1, 1, 128, 0, qp, kp, vp, d_g48, d_beta48, d_S + (size_t)gi * hv * 128 * 128, d_z, d_gdnnorm + (size_t)gi * 128, d_gdn_ytmp_, vp, gdn_step_cnt_, g_cfg.norm_eps, g_str);
       } else {
-        launch_k_gdn_step_gn(48, 1, 1, 512, 0, qp, kp, vp, d_g48, d_beta48, d_S + (size_t)gi * 48 * 128 * 128, d_z, d_gdnnorm + (size_t)gi * 128, vp, g_cfg.norm_eps, g_str);
+        launch_k_gdn_step_gn(hv, 1, 1, 512, 0, qp, kp, vp, d_g48, d_beta48, d_S + (size_t)gi * hv * 128 * 128, d_z, d_gdnnorm + (size_t)gi * 128, vp, g_cfg.norm_eps, g_str);
       }
     } else {
-      launch_k_gdn_step(48, 1, 1, 512, 0, qp, kp, vp, d_g48, d_beta48, d_S + (size_t)gi * 48 * 128 * 128, vp /*out in place*/, 128, 128, 48, 16, g_str);
+      launch_k_gdn_step(hv, 1, 1, 512, 0, qp, kp, vp, d_g48, d_beta48, d_S + (size_t)gi * hv * 128 * 128, vp /*out in place*/, 128, 128, hv, g_cfg.gdn_hk, g_str);
       // out written over vp is safe: k_gdn_step reads vh before writing out
       if (!gdn_pair) gemv(zw, x, d_z);
-      launch_k_gdn_gatednorm(48, 1, 1, 128, 0, vp, d_z, d_gdnnorm + (size_t)gi * 128, vp, 128, g_cfg.norm_eps, 10240, 6144, nullptr, g_str);
+      launch_k_gdn_gatednorm(hv, 1, 1, 128, 0, vp, d_z, d_gdnnorm + (size_t)gi * 128, vp, 128, g_cfg.norm_eps, nqkv, gv, nullptr, g_str);
     }
     snprintf(buf, sizeof buf, "layers.%d.linear_attn.out_proj.weight", l);
     gemv(wview(ckpt.at(buf)), vp, y);
@@ -2860,12 +2868,13 @@ struct GpuModel {
     // （43.5K 自检 diff=70/6144，bisect 唯一分歧项；10K 下偶然一致）。
     static const bool dec_shv =
         getenv("QWENOX_QSA_DEC_SHV") && !env_zero("QWENOX_QSA_DEC_SHV");
+    const int hq = g_cfg.qsa_hq, hkv = g_cfg.qsa_hkv, hqk = hq / hkv;
     if (dec_shv) {
-      qsa_flash_st(true, true, true, qsa_kvt_id<KVT>(), d_qs, kc, vc, d_attn, 1, 256, 2, 24, qsa_dense ? nullptr : d_iselected, 0, d_pos, d_pacc, d_pml, 0, ptab, nullptr, QSA_DEC_NSPLIT, 2, g_str);
+      qsa_flash_st(true, true, true, qsa_kvt_id<KVT>(), d_qs, kc, vc, d_attn, 1, 256, hkv, hq, qsa_dense ? nullptr : d_iselected, 0, d_pos, d_pacc, d_pml, 0, ptab, nullptr, QSA_DEC_NSPLIT, hkv, g_str);
     } else {
-      qsa_flash_st(true, false, true, qsa_kvt_id<KVT>(), d_qs, kc, vc, d_attn, 1, 256, 2, 24, qsa_dense ? nullptr : d_iselected, 0, d_pos, d_pacc, d_pml, 0, ptab, nullptr, QSA_DEC_NSPLIT, 2, g_str);
+      qsa_flash_st(true, false, true, qsa_kvt_id<KVT>(), d_qs, kc, vc, d_attn, 1, 256, hkv, hq, qsa_dense ? nullptr : d_iselected, 0, d_pos, d_pacc, d_pml, 0, ptab, nullptr, QSA_DEC_NSPLIT, hkv, g_str);
     }
-    launch_k_qsa_flash_combine_v1(12, 2, 1, 64, 0, d_pml, d_pacc, d_attn, 12, 256, d_pos, gs, 0, 0, nullptr, g_str);
+    launch_k_qsa_flash_combine_v1(hqk, hkv, 1, 64, 0, d_pml, d_pacc, d_attn, hqk, 256, d_pos, gs, 0, 0, nullptr, g_str);
   }
 
   void qsa(int l, int qi, const float* x, float* y) {
@@ -2914,7 +2923,7 @@ struct GpuModel {
     float* qnw = ensure_norm256(buf);
     snprintf(buf, sizeof buf, "layers.%d.self_attn.k_norm.weight", l);
     float* knw = ensure_norm256(buf);
-    static const bool qsa_fuse = !env_zero("QWENOX_QSA_FUSE") && g_cfg.rotary_dim == 64;
+    static const bool qsa_fuse = !env_zero("QWENOX_QSA_FUSE") && g_cfg.rotary_dim == 64 && g_cfg.qsa_hq == 24;
     if (qsa_fuse) {
       pf_fork(l);  // decode prefetch (QSA)
       if (qsa_kv_q8) {
@@ -2942,10 +2951,11 @@ struct GpuModel {
       gemv(wview(ckpt.at(buf)), d_attn, y);
       return;
     }
+    const int hq = g_cfg.qsa_hq;
     // per-head: q[h] = zcnorm(qg[h*512 .. +256]); gate[h] = qg[h*512+256 ..]
-    launch_k_qsa_qsplit_v1(24, 1, 1, 256, 0, d_qg, qnw, d_qs, d_gs, 256, g_cfg.norm_eps, 0, nullptr, g_str);
+    launch_k_qsa_qsplit_v1(hq, 1, 1, 256, 0, d_qg, qnw, d_qs, d_gs, 256, g_cfg.norm_eps, 0, nullptr, g_str);
     launch_k_rmsnorm_zc_grouped_v1(2, 1, 1, 256, 0, d_kb, knw, d_kb, 256, g_cfg.norm_eps, 1, nullptr, g_str);
-    launch_k_rope((24 * 32 + 127) / 128, 1, 1, 128, 0, d_qs, 24, 256, 64, d_pos, g_cfg.rope_theta, d_rdelta, g_str);
+    launch_k_rope((hq * 32 + 127) / 128, 1, 1, 128, 0, d_qs, hq, 256, 64, d_pos, g_cfg.rope_theta, d_rdelta, g_str);
     launch_k_rope((2 * 32 + 127) / 128, 1, 1, 128, 0, d_kb, 2, 256, 64, d_pos, g_cfg.rope_theta, d_rdelta, g_str);
     pf_fork(l);  // decode prefetch (QSA)
     // append to cache at *d_pos
@@ -2972,7 +2982,7 @@ struct GpuModel {
       launch_k_store_kv_bf16(2, 1, 1, 256, 0, d_kb, d_vb, kc, vc, d_pos, vct_layer(qi), kvpt(), g_str);
       qsa_attn(kc, vc, kvpt());
     }
-    launch_k_sigmoid_gate((24 * 256 + 255) / 256, 1, 1, 256, 0, d_attn, d_gs, d_attn, 24 * 256, g_str);
+    launch_k_sigmoid_gate((hq * 256 + 255) / 256, 1, 1, 256, 0, d_attn, d_gs, d_attn, hq * 256, g_str);
     snprintf(buf, sizeof buf, "layers.%d.self_attn.o_proj.weight", l);
     gemv(wview(ckpt.at(buf)), d_attn, y);
   }
@@ -3103,7 +3113,7 @@ struct GpuModel {
     if (P <= gemv_max && P <= maxbatch_cap &&
         moe_gg_gemv(g.tgu, g.tdn, g.gate, g.up, g.down, x, topids, topw,
                     P == 1 ? d_hid : d_hidb, acc, P, d, mid, 16, g_str,
-                    uq ? d_gg_uq : nullptr, uq ? d_guvb : nullptr))
+                    uq ? d_gg_uq : nullptr, uq ? d_guvb : nullptr, k))
       return false;  // GEMV path: ey/sg not consumed
     int *tokidx, *pairids, *ntiles;
     float *pw, *pairs;
@@ -3195,16 +3205,30 @@ struct GpuModel {
                 (int)a4_up_ok, (int)a4_dn_ok);
       }
     }
-    if (a4_dn_ok || pairs_f16)
-      if (ey)
-        launch_k_moe_reduce_pw_sg_10___half(dim3((d + 255) / 256, P), 256, 0, g_str, (const __half*)pairs, pairids, pw, ey, sg, acc, P, d);
+    const dim3 rgrid((d + 255) / 256, P);
+    if (k == 10) {
+      if (a4_dn_ok || pairs_f16)
+        if (ey)
+          launch_k_moe_reduce_pw_sg_10___half(rgrid, 256, 0, g_str, (const __half*)pairs, pairids, pw, ey, sg, acc, P, d);
+        else
+          launch_k_moe_reduce_pw_10___half(rgrid, 256, 0, g_str, (const __half*)pairs, pairids, pw, acc, P, d);
+      else if (ey)
+        launch_k_moe_reduce_pw_sg_10(rgrid, 256, 0, g_str, pairs, pairids, pw, ey, sg, acc, P, d);
       else
-        launch_k_moe_reduce_pw_10___half(dim3((d + 255) / 256, P), 256, 0, g_str, (const __half*)pairs, pairids, pw, acc, P, d);
-    else if (ey)
-      launch_k_moe_reduce_pw_sg_10(dim3((d + 255) / 256, P), 256, 0, g_str, pairs, pairids, pw, ey, sg, acc, P, d);
-    else
-      launch_k_moe_reduce_pw_10(dim3((d + 255) / 256, P), 256, 0, g_str, pairs, pairids, pw, acc,
-                                                                       P, d);
+        launch_k_moe_reduce_pw_10(rgrid, 256, 0, g_str, pairs, pairids, pw, acc, P, d);
+    } else if (k == 8) {
+      if (a4_dn_ok || pairs_f16)
+        if (ey)
+          launch_k_moe_reduce_pw_sg_8___half(rgrid, 256, 0, g_str, (const __half*)pairs, pairids, pw, ey, sg, acc, P, d);
+        else
+          launch_k_moe_reduce_pw_8___half(rgrid, 256, 0, g_str, (const __half*)pairs, pairids, pw, acc, P, d);
+      else if (ey)
+        launch_k_moe_reduce_pw_sg_8(rgrid, 256, 0, g_str, pairs, pairids, pw, ey, sg, acc, P, d);
+      else
+        launch_k_moe_reduce_pw_8(rgrid, 256, 0, g_str, pairs, pairids, pw, acc, P, d);
+    } else {
+      throw std::runtime_error("moe_gguf: unsupported topk=" + std::to_string(k));
+    }
     return ey != nullptr;
   }
 
@@ -3361,10 +3385,11 @@ struct GpuModel {
   }
   void se_chain(int l, const float* x, float* guv, float* hid, float* ey, float* sg) {
     char buf[128], ub[128];
+    const int sm = g_cfg.shexp_mid;
     snprintf(buf, sizeof buf, "layers.%d.mlp.shared_expert.gate_proj.weight", l);
     snprintf(ub, sizeof ub, "layers.%d.mlp.shared_expert.up_proj.weight", l);
-    se_gate_up(buf, ub, x, guv, guv + 640, 1, true);
-    launch_k_silu_mul((640 + 255) / 256, 1, 1, 256, 0, guv, guv + 640, hid, 640, g_str);
+    se_gate_up(buf, ub, x, guv, guv + sm, 1, true);
+    launch_k_silu_mul((sm + 255) / 256, 1, 1, 256, 0, guv, guv + sm, hid, sm, g_str);
     snprintf(buf, sizeof buf, "layers.%d.mlp.shared_expert.down_proj.weight", l);
     gemv(wview(ckpt.at(buf)), hid, ey);
     snprintf(buf, sizeof buf, "layers.%d.mlp.shared_expert_gate.weight", l);
@@ -3525,9 +3550,9 @@ struct GpuModel {
       snprintf(buf, sizeof buf, "layers.%d.mlp.experts.down_proj.weight", l);
       launch_k_moe_post((g_cfg.d / 128 + 7) / 8, 1, 1, 256, 0, d_moeacc, wview(ckpt.at(buf)).svh, sey, ssg, y, g_cfg.d, g_str);
     } else if (axpy_out) {
-      launch_k_axpy_sg_out((2560 + 255) / 256, 1, 1, 256, 0, d_moeacc, sey, ssg, y, g_cfg.d, g_cfg.d, g_str);
+      launch_k_axpy_sg_out((g_cfg.d + 255) / 256, 1, 1, 256, 0, d_moeacc, sey, ssg, y, g_cfg.d, g_cfg.d, g_str);
     } else {
-      launch_k_axpy_sg((2560 + 255) / 256, 1, 1, 256, 0, d_moeacc, sey, ssg, g_cfg.d, g_cfg.d, g_str);
+      launch_k_axpy_sg((g_cfg.d + 255) / 256, 1, 1, 256, 0, d_moeacc, sey, ssg, g_cfg.d, g_cfg.d, g_str);
       CK(hipMemcpyAsync(y, d_moeacc, g_cfg.d * 4, hipMemcpyDeviceToDevice, g_str));
     }
   }
@@ -3536,24 +3561,30 @@ struct GpuModel {
   float* ple_e = nullptr;  // pinned
   // one raw table row (g_ple_rb bytes) -> 160 f32
   void ple_deq(const uint8_t* p, float* dst) const {
+    const int pr = g_cfg.ple_row;
     if (ple_iq4) {
-      gguf::dequant_row(gguf::IQ4_NL, p, dst, 160);
+      gguf::dequant_row(gguf::IQ4_NL, p, dst, pr);
       return;
     }
     if (ple_q50) {
-      gguf::dequant_row(gguf::Q5_0, p, dst, 160);
+      gguf::dequant_row(gguf::Q5_0, p, dst, pr);
+      return;
+    }
+    if (ple_q80) {
+      gguf::dequant_row(gguf::Q8_0, p, dst, pr);
       return;
     }
     if (ple_bf16) {
       const uint16_t* p16 = (const uint16_t*)p;
-      for (int i = 0; i < 160; i++) dst[i] = hgn::bf16_to_f32(p16[i]);
+      for (int i = 0; i < pr; i++) dst[i] = hgn::bf16_to_f32(p16[i]);
       return;
     }
-    for (int i = 0; i < 160; i++) dst[i] = hgn::fp8e4m3_to_f32(p[i]) * ple_tscale;
+    for (int i = 0; i < pr; i++) dst[i] = hgn::fp8e4m3_to_f32(p[i]) * ple_tscale;
   }
   // reads the 16 PLE rows for chist position t into dst (pure read of chist;
   // safe to call concurrently for distinct t/dst).
   void ple_rows(int t, float* dst) {
+    const int pr = g_cfg.ple_row;
     auto cat = [&](int back) -> int64_t {
       int j = t - back;
       return j < 0 ? pad_id : chist[j];
@@ -3575,18 +3606,16 @@ struct GpuModel {
       uint8_t stg[16 * 320];  // largest PLE row: bf16, 160 values * 2 bytes
       for (int h = 0; h < 16; h++) a64[h] = (uint64_t)(uintptr_t)addrs[h];
       g_ple_win.run(a64, stg, (uint64_t)(uintptr_t)ple_table->data, 16);
-      for (int h = 0; h < 16; h++) ple_deq(stg + h * g_ple_rb, dst + h * 160);
+      for (int h = 0; h < 16; h++) ple_deq(stg + h * g_ple_rb, dst + h * pr);
       return;
     }
     os_prefetch_ple(addrs, 16, g_ple_rb);
 #endif
     // pass 2: read (pages already in flight)
-    for (int h = 0; h < 16; h++) ple_deq(addrs[h], dst + h * 160);
+    for (int h = 0; h < 16; h++) ple_deq(addrs[h], dst + h * pr);
   }
   // raw variant: staging keeps the g_ple_rb row bytes per head (fp8 codes,
-  // IQ4_NL / Q5_0 blocks or bf16 values); dequant happens on GPU
-  // (k_ple_fp8_dequant / k_ple_iq4nl_dequant / k_ple_q50_dequant /
-  // k_ple_bf16_dequant). ~4x less host work per token.
+  // IQ4_NL / Q5_0 / Q8_0 blocks or bf16 values); dequant happens on GPU.
   void ple_rows_fp8(int t, uint8_t* dst) {
     auto cat = [&](int back) -> int64_t {
       int j = t - back;
@@ -3643,30 +3672,34 @@ struct GpuModel {
       launch_k_ple_tail(4, 1, 1, 1024, 0, d_keys, d_v, d_R, d_ple_nk, d_ring, d_ringpos, d_ple_convw, g_cfg.norm_eps, g_str);
       return;
     }
-    launch_k_rmsnorm_zc_grouped_v1(4, 1, 1, 1024, 0, d_keys, d_ple_nk, d_kn, 2560, g_cfg.norm_eps, 4, nullptr, g_str);
-    launch_k_rmsnorm_zc_grouped_v1(4, 1, 1, 1024, 0, d_R, d_ple_nk + 10240, d_qn, 2560, g_cfg.norm_eps, 4, nullptr, g_str);
-    launch_k_ple_gate(4, 1, 1, 1024, 0, d_kn, d_qn, d_v, d_U, 2560, 4, g_str);
+    const int d = g_cfg.d, rb = g_cfg.rb(), br = g_cfg.branches;
+    launch_k_rmsnorm_zc_grouped_v1(br, 1, 1, 1024, 0, d_keys, d_ple_nk, d_kn, d, g_cfg.norm_eps, br, nullptr, g_str);
+    launch_k_rmsnorm_zc_grouped_v1(br, 1, 1, 1024, 0, d_R, d_ple_nk + rb, d_qn, d, g_cfg.norm_eps, br, nullptr, g_str);
+    launch_k_ple_gate(br, 1, 1, 1024, 0, d_kn, d_qn, d_v, d_U, d, br, g_str);
     // ring[ringpos] = norm_conv(U)
-    launch_k_rmsnorm_zc_ring(4, 1, 1, 1024, 0, d_U, d_ple_nk + 20480, d_ring, d_ringpos, 2560, g_cfg.norm_eps, g_str);
-    launch_k_ple_conv((10240 + 255) / 256, 1, 1, 256, 0, d_ring, d_ringpos, d_ple_convw, d_convout, 10240, g_str);
-    launch_k_add2((10240 + 255) / 256, 1, 1, 256, 0, d_R, d_U, d_convout, 10240, g_str);
+    launch_k_rmsnorm_zc_ring(br, 1, 1, 1024, 0, d_U, d_ple_nk + 2 * rb, d_ring, d_ringpos, d, g_cfg.norm_eps, g_str);
+    launch_k_ple_conv((rb + 255) / 256, 1, 1, 256, 0, d_ring, d_ringpos, d_ple_convw, d_convout, rb, g_str);
+    launch_k_add2((rb + 255) / 256, 1, 1, 256, 0, d_R, d_U, d_convout, rb, g_str);
     // device ringpos advanced by k_step_incr (graph) or host upload (direct)
   }
   // PLE device phase: upload + gate/conv kernels (must be enqueued after L0).
   void ple_gpu() {
-    CK(hipMemcpyAsync(d_e, ple_e, 2560 * 4, hipMemcpyHostToDevice, g_str));
+    CK(hipMemcpyAsync(d_e, ple_e, (size_t)g_cfg.d * 4, hipMemcpyHostToDevice, g_str));
     ple_gpu_proj_tail();
   }
   // Zero-copy PLE device phase for unified decode graph (reads mapped d_zc_ple).
   void enq_ple_zc() {
+    const int d = g_cfg.d;
     if (ple_iq4) {
-      launch_k_ple_iq4nl_dequant(1, 256, 0, g_str, d_zc_ple, d_e, 2560 / 32, d_zc_ple_seq);
+      launch_k_ple_iq4nl_dequant(1, 256, 0, g_str, d_zc_ple, d_e, d / 32, d_zc_ple_seq);
     } else if (ple_q50) {
-      launch_k_ple_q50_dequant(1, 256, 0, g_str, d_zc_ple, d_e, 2560 / 32, d_zc_ple_seq);
+      launch_k_ple_q50_dequant(1, 256, 0, g_str, d_zc_ple, d_e, d / 32, d_zc_ple_seq);
+    } else if (ple_q80) {
+      launch_k_ple_q80_dequant(1, 256, 0, g_str, d_zc_ple, d_e, d / 32, d_zc_ple_seq);
     } else if (ple_bf16) {
-      launch_k_ple_bf16_dequant(1, 256, 0, g_str, d_zc_ple, d_e, 2560 / 16, d_zc_ple_seq);
+      launch_k_ple_bf16_dequant(1, 256, 0, g_str, d_zc_ple, d_e, d / 16, d_zc_ple_seq);
     } else {
-      launch_k_ple_fp8_dequant(1, 256, 0, g_str, d_zc_ple, d_e, ple_tscale, 2560 / 16, d_zc_ple_seq);
+      launch_k_ple_fp8_dequant(1, 256, 0, g_str, d_zc_ple, d_e, ple_tscale, d / 16, d_zc_ple_seq);
     }
     ple_gpu_proj_tail();
   }
@@ -3674,7 +3707,7 @@ struct GpuModel {
   // from d_pos - req_base, gather counter is monotonic, rows double buffered.
   void enq_ple_zc_pipe() {
     launch_k_ple_fp8_dequant_pipe(1, 256, 0, g_str, d_zc_ple2, d_e, ple_tscale,
-                                                 2560 / 16, 16 * 320, d_zc_ple_cnt,
+                                                 g_cfg.d / 16, 16 * 320, d_zc_ple_cnt,
                                                  d_pos, d_pipe_req_base_);
     ple_gpu_proj_tail();
   }
@@ -3765,7 +3798,7 @@ struct GpuModel {
   }
   void enq_embed_src(const int* tok_src) {
     embed_rows(wview(ckpt.at("embed_tokens.weight")), tok_src, 1, d_emb, 0);
-    launch_k_repeat4((2560 + 255) / 256, 256, 0, g_str, d_emb, d_R, g_cfg.d);
+    launch_k_repeat4((g_cfg.d + 255) / 256, 256, 0, g_str, d_emb, d_R, g_cfg.d);
     h_rms("gpu", -1, "emb", d_emb, g_cfg.d);
   }
   void enq_embed() { enq_embed_src(d_token); }
@@ -4063,16 +4096,16 @@ struct GpuModel {
       qsa(l, l / 4, d_x, d_y);
     else
       gdn(l, l - (l + 1) / 4, d_x, d_y);
-    h_rms("gpu", l, "attn-x", d_x, 2560);
-    h_rms("gpu", l, "attn-y", d_y, 2560);
+    h_rms("gpu", l, "attn-x", d_x, g_cfg.d);
+    h_rms("gpu", l, "attn-y", d_y, g_cfg.d);
     gr_write(prefix, d_y);
     tock(2, t2);
     snprintf(prefix, sizeof prefix, "layers.%d.mlp_hyper_connection", l);
     auto t3 = tick();
     gr_read(prefix, d_x);
     moe(l, d_x, d_y);
-    h_rms("gpu", l, "mlp-x", d_x, 2560);
-    h_rms("gpu", l, "mlp-y", d_y, 2560);
+    h_rms("gpu", l, "mlp-x", d_x, g_cfg.d);
+    h_rms("gpu", l, "mlp-y", d_y, g_cfg.d);
     gr_write(prefix, d_y);
     // 控制向量 hook：decode 残差 d_R（f32，单行；进 decode graph 捕获）。
     cvec_.apply(l, d_R, 1, false, g_str);
@@ -4435,7 +4468,7 @@ struct GpuModel {
     const uint16_t* wp = gemm_wbf16(w);
     uint64_t tot = (uint64_t)P * K;
     bool residual_ready =
-        !xbf && prefill_fused && x == d_Rhatb && K == 10240 && xstride == K;
+        !xbf && prefill_fused && x == d_Rhatb && K == (uint64_t)g_cfg.rb() && xstride == K;
     bool cacheable = (x == d_xb || x == d_Rhatb);
     // Non-cacheable inputs convert into d_xbf16b, leaving the d_xb/d_Rhatb
     // cache entries (xf16_*) untouched; xbf bypasses conversion entirely.
@@ -4837,7 +4870,8 @@ struct GpuModel {
       gemm(wview(ckpt.at(buf)), d_Rhatb, d_t320b, P, 0,
            gr_bf16 ? d_Rhatbf16 : nullptr);
     }
-    launch_k_silu_scale((P * 320 + 255) / 256, 1, 1, 256, 0, d_t320b, 0.25f, P * 320, g_str);
+    const int gr = g_cfg.gr_rank, gd = g_cfg.d, rb = g_cfg.rb(), br = g_cfg.branches;
+    launch_k_silu_scale((P * gr + 255) / 256, 1, 1, 256, 0, d_t320b, 0.25f, P * gr, g_str);
     snprintf(buf, sizeof buf, "%s.input_mix_weight_up.weight", prefix.c_str());
     const WView wup = wview(ckpt.at(buf));
     if (norhat) {
@@ -4865,29 +4899,30 @@ struct GpuModel {
         // single-thread, unchanged). QWENOX_COMBINE_CS=0 keeps P blocks.
         static const bool comb_cs = !env_zero("QWENOX_COMBINE_CS");
         if (comb_cs && P <= 8)
-          launch_k_gr_combine_b_hc_bf16(P, 4, 1, 256, 0, d_Gb, d_Rhatbf16, d_xb, g_cfg.d, g_cfg.branches, P, d_xbf16, g_cfg.d / 4, g_str);
+          launch_k_gr_combine_b_hc_bf16(P, 4, 1, 256, 0, d_Gb, d_Rhatbf16, d_xb, gd, br, P, d_xbf16, gd / 4, g_str);
         else
-          launch_k_gr_combine_b_hc_bf16(P, 1, 1, 256, 0, d_Gb, d_Rhatbf16, d_xb, g_cfg.d, g_cfg.branches, P, d_xbf16, g_cfg.d, g_str);
+          launch_k_gr_combine_b_hc_bf16(P, 1, 1, 256, 0, d_Gb, d_Rhatbf16, d_xb, gd, br, P, d_xbf16, gd, g_str);
       } else
-        launch_k_gr_combine_b_v1((P * 2560 + 255) / 256, 1, 1, 256, 0, d_Gb, d_Rhatb, d_xb, g_cfg.d, g_cfg.branches, P, d_xbf16, g_str);
+        launch_k_gr_combine_b_v1((P * gd + 255) / 256, 1, 1, 256, 0, d_Gb, d_Rhatb, d_xb, gd, br, P, d_xbf16, g_str);
       xf16_src = d_xb;
       xf16_xs = xf16_K = g_cfg.d;
       xf16_P = P;
     } else {
-      launch_k_sigmoid_inplace((P * 10240 + 255) / 256, 1, 1, 256, 0, d_Gb, P * 10240, g_str);
-      launch_k_gr_combine_b_v2((P * 2560 + 255) / 256, 1, 1, 256, 0, d_Gb, d_Rhatb, d_xb, g_cfg.d, g_cfg.branches, P, nullptr, g_str);
+      launch_k_sigmoid_inplace((P * rb + 255) / 256, 1, 1, 256, 0, d_Gb, P * rb, g_str);
+      launch_k_gr_combine_b_v2((P * gd + 255) / 256, 1, 1, 256, 0, d_Gb, d_Rhatb, d_xb, gd, br, P, nullptr, g_str);
       if (xf16_src == d_xb) xf16_src = nullptr;
     }
   }
 
   void gr_read_b(const std::string& prefix, int P) {
     float* hw = ensure_hcnorm(prefix);
+    const int gd = g_cfg.d, br = g_cfg.branches;
     if (gr_bf16)
-      launch_k_rmsnorm_zc_grouped_bf16(4 * P, 1, 1, 1024, 0, (const uint16_t*)d_Rb, hw, d_Rhatbf16, 2560, g_cfg.norm_eps, 4, nullptr, g_str);
+      launch_k_rmsnorm_zc_grouped_bf16(br * P, 1, 1, 1024, 0, (const uint16_t*)d_Rb, hw, d_Rhatbf16, gd, g_cfg.norm_eps, br, nullptr, g_str);
     else if (prefill_fused)
-      launch_k_rmsnorm_zc_grouped_v2(4 * P, 1, 1, 1024, 0, d_Rb, hw, d_Rhatb, 2560, g_cfg.norm_eps, 4, d_Rhatbf16, g_str);
+      launch_k_rmsnorm_zc_grouped_v2(br * P, 1, 1, 1024, 0, d_Rb, hw, d_Rhatb, gd, g_cfg.norm_eps, br, d_Rhatbf16, g_str);
     else
-      launch_k_rmsnorm_zc_grouped_v1(4 * P, 1, 1, 1024, 0, d_Rb, hw, d_Rhatb, 2560, g_cfg.norm_eps, 4, nullptr, g_str);
+      launch_k_rmsnorm_zc_grouped_v1(br * P, 1, 1, 1024, 0, d_Rb, hw, d_Rhatb, gd, g_cfg.norm_eps, br, nullptr, g_str);
     if (xf16_src == d_Rhatb) xf16_src = nullptr;  // d_Rhatb overwritten
     injp_cur = -1;  // new Rhat without inject partials
     gr_mix_b(prefix, P);
@@ -4951,11 +4986,11 @@ struct GpuModel {
     if (had_p) injp_cur = -1;
     if (gr_bf16) {
       if (y16)
-        launch_k_gr_write_b_hc_bf16_v1((P * 2560 + 255) / 256, 1, 1, 256, 0, d_w4b, (uint16_t*)d_Rb, (const uint16_t*)d_yb, g_cfg.d, g_cfg.branches, P, g_str);
+        launch_k_gr_write_b_hc_bf16_v1((P * g_cfg.d + 255) / 256, 1, 1, 256, 0, d_w4b, (uint16_t*)d_Rb, (const uint16_t*)d_yb, g_cfg.d, g_cfg.branches, P, g_str);
       else
-        launch_k_gr_write_b_hc_bf16_v2((P * 2560 + 255) / 256, 1, 1, 256, 0, d_w4b, (uint16_t*)d_Rb, d_yb, g_cfg.d, g_cfg.branches, P, g_str);
+        launch_k_gr_write_b_hc_bf16_v2((P * g_cfg.d + 255) / 256, 1, 1, 256, 0, d_w4b, (uint16_t*)d_Rb, d_yb, g_cfg.d, g_cfg.branches, P, g_str);
     } else
-      launch_k_gr_write_b((P * 2560 + 255) / 256, 1, 1, 256, 0, d_w4b, d_Rb, d_yb, g_cfg.d, g_cfg.branches, P, g_str);
+      launch_k_gr_write_b((P * g_cfg.d + 255) / 256, 1, 1, 256, 0, d_w4b, d_Rb, d_yb, g_cfg.d, g_cfg.branches, P, g_str);
     // 控制向量 hook：mlp 侧写入之后。DF2 tap 在投影之后抓取，与融合写路径
     // （gr_write_read_b 的 kernel 内投影、末尾 capture）保持一致：草稿头的
     // 上下文与目标模型实际续算的残差同源。
@@ -5122,7 +5157,7 @@ struct GpuModel {
     snprintf(buf, sizeof buf, "layers.%d.linear_attn.out_proj.weight", l);
     const bool direct_yb16 = P >= 1024 && lt_bf16_on(1) && gr_bf16 && inj_fuse_on() &&
                              yb == d_yb && !getenv("QWENOX_GEMM_RB");
-    gemm(wview(ckpt.at(buf)), convb + 4096, yb, P, 10240 /*row stride*/,
+    gemm(wview(ckpt.at(buf)), convb + 4096, yb, P, g_cfg.gdn_nqkv() /*row stride*/,
          xbf16b, direct_yb16 ? (uint16_t*)yb : nullptr);
     if (direct_yb16) yb_bf16_ = true;
     KP_SUB_END();
@@ -5212,14 +5247,16 @@ struct GpuModel {
     // resolve bound_ back to the members); r0 shifts the batch-row bases of
     // the [BP] workspaces. slot == -1 && r0 == 0 is the old call, unchanged.
     const int bs = slot < 0 ? bound_ : slot;
-    float* const xb = d_xb + (size_t)r0 * 2560;
-    float* const qkvb = d_qkvb + (size_t)r0 * 10240;
-    float* const g48b = d_g48b + (size_t)r0 * 48;
-    float* const beta48b = d_beta48b + (size_t)r0 * 48;
-    float* const zb = d_zb + (size_t)r0 * 6144;
-    float* const convb = d_convb + (size_t)r0 * 10240;
-    float* const yb = d_yb + (size_t)r0 * 2560;
-    uint16_t* const xbf16b = d_xbf16b + (size_t)r0 * 6144;
+    const int gd = g_cfg.d, nqkv = g_cfg.gdn_nqkv(), hv = g_cfg.gdn_hv, gv = g_cfg.gdn_v();
+    const int nqkv_blk = (nqkv + 1023) / 1024;
+    float* const xb = d_xb + (size_t)r0 * gd;
+    float* const qkvb = d_qkvb + (size_t)r0 * nqkv;
+    float* const g48b = d_g48b + (size_t)r0 * hv;
+    float* const beta48b = d_beta48b + (size_t)r0 * hv;
+    float* const zb = d_zb + (size_t)r0 * gv;
+    float* const convb = d_convb + (size_t)r0 * nqkv;
+    float* const yb = d_yb + (size_t)r0 * gd;
+    uint16_t* const xbf16b = d_xbf16b + (size_t)r0 * gv;
     const bool usnap = slot_spec_snap(bs);
     const bool ung = slot_ngram_verify_active(bs);
     const int vrow0 = slot_vsnap_row0_(bs);
@@ -5231,11 +5268,11 @@ struct GpuModel {
                              P >= 1024 && P <= 65535 && lt_bf16_on();
     const bool gdn_conv_f16 = conv_f16_env && gdn_bf16_io && gdn_fused && !gdn_nosplit && !ung;
     if (!state_only) gdn_proj_in_b(l, P, xb, qkvb, g48b, beta48b, zb, vpre, gdn_bf16_io);
-    float* convst = slot_d_convst(bs) + (size_t)gi * 3 * 10240;
-    const float* cw = d_convw + (size_t)gi * 10240 * 4;
-    const float* Alog = d_Alog + (size_t)gi * 48;
-    const float* dtb = d_dtbias + (size_t)gi * 48;
-    float* S = slot_d_S(bs) + (size_t)gi * 48 * 128 * 128;
+    float* convst = slot_d_convst(bs) + (size_t)gi * 3 * nqkv;
+    const float* cw = d_convw + (size_t)gi * nqkv * 4;
+    const float* Alog = d_Alog + (size_t)gi * hv;
+    const float* dtb = d_dtbias + (size_t)gi * hv;
+    float* S = slot_d_S(bs) + (size_t)gi * hv * 128 * 128;
     const float* gnw = d_gdnnorm + (size_t)gi * 128;
     float qscale = 1.f / sqrtf(128.f);
     if (!gdn_loop) {
@@ -5246,76 +5283,63 @@ struct GpuModel {
         snprintf(ba, sizeof ba, "layers.%d.linear_attn.in_proj_a.weight", l);
         snprintf(bb, sizeof bb, "layers.%d.linear_attn.in_proj_b.weight", l);
         const WView aw = wview(ckpt.at(ba)), bw = wview(ckpt.at(bb));
-        launch_k_gdnf_verify_pre_b((unsigned)(40 + P * 3), 1, 1, 256, 0, qkvb, cw, convst, convb, d_csnap + ((size_t)vrow0 * ngdn + gi) * 3 * 10240, (size_t)ngdn * 3 * 10240, d_grow + ((size_t)vrow0 * ngdn + gi) * kGdnRowF, (size_t)ngdn * kGdnRowF, qscale, aw.data + 64, aw.data + 64 + aw.rows * aw.cols / 2, (const float*)aw.data, aw.scale_stride, bw.data + 64, bw.data + 64 + bw.rows * bw.cols / 2, (const float*)bw.data, bw.scale_stride, xb, (int)aw.cols, g48b, beta48b, Alog, dtb, P, g_str);
+        launch_k_gdnf_verify_pre_b((unsigned)(40 + P * 3), 1, 1, 256, 0, qkvb, cw, convst, convb, d_csnap + ((size_t)vrow0 * ngdn + gi) * 3 * nqkv, (size_t)ngdn * 3 * nqkv, d_grow + ((size_t)vrow0 * ngdn + gi) * kGdnRowF, (size_t)ngdn * kGdnRowF, qscale, aw.data + 64, aw.data + 64 + aw.rows * aw.cols / 2, (const float*)aw.data, aw.scale_stride, bw.data + 64, bw.data + 64 + bw.rows * bw.cols / 2, (const float*)bw.data, bw.scale_stride, xb, (int)aw.cols, g48b, beta48b, Alog, dtb, P, g_str);
         KP_SUB_END();
       } else {
       // conv+silu and the q/k l2norm in one pass (k_gdn_conv_l2n_b, bit-exact
       // vs the pair); opt-out QWENOX_GDN_CONVL2=0.
       static const bool convl2 = !env_zero("QWENOX_GDN_CONVL2");
       const bool cl2 = convl2 && P <= 65535;
-      int64_t tot = (int64_t)P * 10240 / 4;  // 4 channels per thread (float4)
+      int64_t tot = (int64_t)P * nqkv / 4;  // 4 channels per thread (float4)
       if (gdn_bf16_io) {
         const uint16_t* qkv16 = reinterpret_cast<const uint16_t*>(qkvb);
         if (gdn_conv_f16)
-          launch_k_gdn_conv_l2n_b_v1(10, (unsigned)P, 1, 256, 0, qkv16, cw, convst, reinterpret_cast<uint16_t*>(convb), P, 10240, 16, qscale, g_str);
+          launch_k_gdn_conv_l2n_b_v1(nqkv_blk, (unsigned)P, 1, 256, 0, qkv16, cw, convst, reinterpret_cast<uint16_t*>(convb), P, nqkv, 16, qscale, g_str);
         else
-          launch_k_gdn_conv_l2n_b_v2(10, (unsigned)P, 1, 256, 0, qkv16, cw, convst, convb, P, 10240, 16, qscale, g_str);
+          launch_k_gdn_conv_l2n_b_v2(nqkv_blk, (unsigned)P, 1, 256, 0, qkv16, cw, convst, convb, P, nqkv, 16, qscale, g_str);
         if (cutr && bs == bound_) {
           for (const auto& cs : chunk_cuts_)
-            launch_k_convst_update_v1((10240 + 255) / 256, 1, 1, 256, 0, cs.d_cconvst + (size_t)gi * 3 * 10240, qkv16, cs.r, 10240, g_str);
+            launch_k_convst_update_v1((nqkv + 255) / 256, 1, 1, 256, 0, cs.d_cconvst + (size_t)gi * 3 * nqkv, qkv16, cs.r, nqkv, g_str);
         }
-        launch_k_convst_update_v1((10240 + 255) / 256, 1, 1, 256, 0, convst, qkv16, P, 10240, g_str);
-        launch_k_gdn_gates(P, 1, 1, 64, 0, g48b, beta48b, Alog, dtb, g48b, beta48b, 48, 48, g_str);
+        launch_k_convst_update_v1((nqkv + 255) / 256, 1, 1, 256, 0, convst, qkv16, P, nqkv, g_str);
+        launch_k_gdn_gates(P, 1, 1, 64, 0, g48b, beta48b, Alog, dtb, g48b, beta48b, hv, hv, g_str);
         KP_SUB_END();
       } else {
       if (cl2)
-        launch_k_gdn_conv_l2n_b_v3(10, (unsigned)P, 1, 256, 0, qkvb, cw, convst, convb, P, 10240, 16, qscale, g_str);
+        launch_k_gdn_conv_l2n_b_v3(nqkv_blk, (unsigned)P, 1, 256, 0, qkvb, cw, convst, convb, P, nqkv, 16, qscale, g_str);
       else
-        launch_k_gdn_conv_b((unsigned)((tot + 255) / 256), 1, 1, 256, 0, qkvb, cw, convst, convb, P, 10240, g_str);
+        launch_k_gdn_conv_b((unsigned)((tot + 255) / 256), 1, 1, 256, 0, qkvb, cw, convst, convb, P, nqkv, g_str);
       if (usnap) {
-        launch_k_convst_snap(P, 1, 1, 512, 0, qkvb, convst, d_csnap + ((size_t)vrow0 * ngdn + gi) * 3 * 10240, P, 10240, (size_t)ngdn * 3 * 10240, g_str);
+        launch_k_convst_snap(P, 1, 1, 512, 0, qkvb, convst, d_csnap + ((size_t)vrow0 * ngdn + gi) * 3 * nqkv, P, nqkv, (size_t)ngdn * 3 * nqkv, g_str);
       }
       if (cutr && bs == bound_) {  // in-pass cuts: conv state after first r rows
         for (const auto& cs : chunk_cuts_)
-          launch_k_convst_update_v2((10240 + 255) / 256, 1, 1, 256, 0, cs.d_cconvst + (size_t)gi * 3 * 10240, qkvb, cs.r, 10240, g_str);
+          launch_k_convst_update_v2((nqkv + 255) / 256, 1, 1, 256, 0, cs.d_cconvst + (size_t)gi * 3 * nqkv, qkvb, cs.r, nqkv, g_str);
       }
-      launch_k_convst_update_v2((10240 + 255) / 256, 1, 1, 256, 0, convst, qkvb, P, 10240, g_str);
+      launch_k_convst_update_v2((nqkv + 255) / 256, 1, 1, 256, 0, convst, qkvb, P, nqkv, g_str);
       if (!cl2)
-        launch_k_l2norm_qk_b(16, P, 1, 128, 0, convb, 128, qscale, 10240, 16, g_str);
-      launch_k_gdn_gates(P, 1, 1, 64, 0, g48b, beta48b, Alog, dtb, g48b, beta48b, 48, 48, g_str);
+        launch_k_l2norm_qk_b(16, P, 1, 128, 0, convb, 128, qscale, nqkv, 16, g_str);
+      launch_k_gdn_gates(P, 1, 1, 64, 0, g48b, beta48b, Alog, dtb, g48b, beta48b, hv, hv, g_str);
       KP_SUB_END();
       }
       }
       KP_SUB("gdn:scan");
-      // D2-S1b: spec verify rounds (spec_snap) always take k_gdn_verify.
-      // Its per-row state recurrence is bit-identical to k_gdn_snap's (same
-      // 512-thread layout, same reduction order), so the committed S has a
-      // single provenance whether the round full-accepts (scan write-back)
-      // or rolls back (snap restore). The fused/stream kernels are fp16-WMMA
-      // / chunked-reassociated: their write-back differs from snap in LSBs,
-      // and acceptance-pattern differences across gamma then leak into the
-      // committed state (gs fork at abs 8196, γ2 P=3 vs γ3 P=4).
-      // 10-12: spec verify no longer snapshots S per row (P x 3.1 MB per
-      // layer). It saves the rows' replay inputs (k|v|g|beta, 33 KB/row) and
-      // leaves S at the round start; gdn_commit(d+1) replays the committed
-      // rows through the same recurrence body (gdn_rec_body) once the
-      // acceptance is known -- rollback and full accept alike.
       if (usnap && P <= 65) {
         const int ngdn = g_cfg.layers - g_cfg.layers / 4;
         if (!vpre)
           launch_k_gdn_rowsave(P, 1, 1, 256, 0, convb, g48b, beta48b, d_grow + ((size_t)vrow0 * ngdn + gi) * kGdnRowF, (size_t)ngdn * kGdnRowF, P, g_str);
         if (d_S_bf16 && gdn_state_bf16_on() && bs == bound_) {
           if (!vg_capturing_ && !s_bf16_valid) gdn_s_to_bf16(g_str);
-          launch_k_gdn_verify_ro_bf16(48, 1, 1, 512, 0, convb, g48b, beta48b, d_S_bf16 + (size_t)gi * 48 * 128 * 128, convb, P, 10240, g_str);
+          launch_k_gdn_verify_ro_bf16(hv, 1, 1, 512, 0, convb, g48b, beta48b, d_S_bf16 + (size_t)gi * hv * 128 * 128, convb, P, nqkv, g_str);
         } else {
-          launch_k_gdn_verify_ro(48, 1, 1, 512, 0, convb, g48b, beta48b, S, convb, P, 10240, g_str);
+          launch_k_gdn_verify_ro(hv, 1, 1, 512, 0, convb, g48b, beta48b, S, convb, P, nqkv, g_str);
         }
       } else {
         if (bs == bound_ && s_bf16_valid) gdn_s_to_f32(g_str);
       if (ung && !ngram_legacy_gdn && P <= 65) {
-        launch_k_gdn_verify(48, 1, 1, 512, 0, convb, g48b, beta48b, S, convb, P, 10240, g_str);
+        launch_k_gdn_verify(hv, 1, 1, 512, 0, convb, g48b, beta48b, S, convb, P, nqkv, g_str);
       } else if (gdn_nosplit) {
-        launch_k_gdn_chunk(48, 1, 1, GDN_NT, 0, convb, g48b, beta48b, S, convb, d_gdn_ws, P, 10240, g_str);
+        launch_k_gdn_chunk(hv, 1, 1, GDN_NT, 0, convb, g48b, beta48b, S, convb, d_gdn_ws, P, nqkv, g_str);
       } else if (gdn_fused) {
         // one launch for all of P unless in-pass cuts split the recurrent scan
         if (cutr && bs == bound_ && !chunk_cuts_.empty()) {
@@ -5324,46 +5348,39 @@ struct GpuModel {
             const int seg = cs.r - prev;
             if (seg > 0) {
               if (gdn_conv_f16) {
-                uint16_t* c16 = reinterpret_cast<uint16_t*>(convb) + (size_t)prev * 10240;
-                launch_k_gdn_fused_v1(48, 1, 1, 1024, 0, c16, g48b + (size_t)prev * 48, beta48b + (size_t)prev * 48, S, c16, seg, 10240, g_str);
+                uint16_t* c16 = reinterpret_cast<uint16_t*>(convb) + (size_t)prev * nqkv;
+                launch_k_gdn_fused_v1(hv, 1, 1, 1024, 0, c16, g48b + (size_t)prev * hv, beta48b + (size_t)prev * hv, S, c16, seg, nqkv, g_str);
               } else {
-                launch_k_gdn_fused_v2(48, 1, 1, 1024, 0, convb + (size_t)prev * 10240, g48b + (size_t)prev * 48, beta48b + (size_t)prev * 48, S, convb + (size_t)prev * 10240, seg, 10240, g_str);
+                launch_k_gdn_fused_v2(hv, 1, 1, 1024, 0, convb + (size_t)prev * nqkv, g48b + (size_t)prev * hv, beta48b + (size_t)prev * hv, S, convb + (size_t)prev * nqkv, seg, nqkv, g_str);
               }
             }
             if (cs.d_hS) {
-              constexpr size_t n4 = (size_t)48 * 128 * 128 / 4;
-              launch_k_cut_copy_f32x4((unsigned)((n4 + 255) / 256), 256, 0, g_str, (float4*)(cs.d_hS + (size_t)gi * 48 * 128 * 128),
+              const size_t n4 = (size_t)hv * 128 * 128 / 4;
+              launch_k_cut_copy_f32x4((unsigned)((n4 + 255) / 256), 256, 0, g_str, (float4*)(cs.d_hS + (size_t)gi * hv * 128 * 128),
                   (const float4*)S, n4);
             } else if (cs.h_S) {
-              CK(hipMemcpyAsync(cs.h_S + (size_t)gi * 48 * 128 * 128, S,
-                                (size_t)48 * 128 * 128 * 4,
+              CK(hipMemcpyAsync(cs.h_S + (size_t)gi * hv * 128 * 128, S,
+                                (size_t)hv * 128 * 128 * 4,
                                 hipMemcpyDeviceToHost, g_str));
             }
             prev = cs.r;
           }
           if (prev < P) {
             if (gdn_conv_f16) {
-              uint16_t* c16 = reinterpret_cast<uint16_t*>(convb) + (size_t)prev * 10240;
-              launch_k_gdn_fused_v1(48, 1, 1, 1024, 0, c16, g48b + (size_t)prev * 48, beta48b + (size_t)prev * 48, S, c16, P - prev, 10240, g_str);
+              uint16_t* c16 = reinterpret_cast<uint16_t*>(convb) + (size_t)prev * nqkv;
+              launch_k_gdn_fused_v1(hv, 1, 1, 1024, 0, c16, g48b + (size_t)prev * hv, beta48b + (size_t)prev * hv, S, c16, P - prev, nqkv, g_str);
             } else {
-              launch_k_gdn_fused_v2(48, 1, 1, 1024, 0, convb + (size_t)prev * 10240, g48b + (size_t)prev * 48, beta48b + (size_t)prev * 48, S, convb + (size_t)prev * 10240, P - prev, 10240, g_str);
+              launch_k_gdn_fused_v2(hv, 1, 1, 1024, 0, convb + (size_t)prev * nqkv, g48b + (size_t)prev * hv, beta48b + (size_t)prev * hv, S, convb + (size_t)prev * nqkv, P - prev, nqkv, g_str);
             }
           }
         } else if (gdn_conv_f16) {
           uint16_t* c16 = reinterpret_cast<uint16_t*>(convb);
-          launch_k_gdn_fused_v1(48, 1, 1, 1024, 0, c16, g48b, beta48b, S, c16, P, 10240, g_str);
+          launch_k_gdn_fused_v1(hv, 1, 1, 1024, 0, c16, g48b, beta48b, S, c16, P, nqkv, g_str);
         } else {
-          launch_k_gdn_fused_v2(48, 1, 1, 1024, 0, convb, g48b, beta48b, S, convb, P, 10240, g_str);
+          launch_k_gdn_fused_v2(hv, 1, 1, 1024, 0, convb, g48b, beta48b, S, convb, P, nqkv, g_str);
         }
       } else {
-        // Keep producer and consumer close; S carries the exact recurrence
-        // across windows and the last window alone can contain a padded chunk.
         int window = gdn_stream ? 64 * gdn_window_chunks : P;
-        // QWENOX_GDN_PIPE (strip path): intra stays on g_str, strips run on a
-        // side stream. ws is double-buffered by window parity: intra(w) waits
-        // for strip(w-2) (its ws slot's previous reader), strip(w) waits for
-        // intra(w) and stays stream-serial (the S recurrence). Event objects
-        // are reused by parity; host enqueue order matches dependency order.
         const bool pipe = gdn_pipe && gdn_stream && !gdn_nostrip;
         static hipStream_t pipe_str = nullptr;
         static hipEvent_t ev_i[2] = {nullptr, nullptr}, ev_s[2] = {nullptr, nullptr};
@@ -5376,31 +5393,31 @@ struct GpuModel {
         }
         const size_t ws_slot =
             (size_t)std::min<size_t>(gdn_window_chunks, (maxbatch_cap + 63) / 64) *
-            48 * GDN_SPLIT_WS_FLOATS;
+            hv * GDN_SPLIT_WS_FLOATS;
         int w = 0, lastw = -1;
         for (int first = 0; first < P; first += window, w++) {
           int count = std::min(window, P - first), nchunks = (count + 63) / 64;
-          float* conv = convb + (size_t)first * 10240;
+          float* conv = convb + (size_t)first * nqkv;
           float* ws = d_gdn_split_ws + (pipe ? (w & 1) * ws_slot : 0);
           if (pipe && w >= 2) CK(hipStreamWaitEvent(g_str, ev_s[w & 1], 0));
           if (gdn_pipe2)
-            launch_k_gdn_intra_p2((nchunks + GDN_PIPE2_NCPB - 1) / GDN_PIPE2_NCPB, 48, 1, 1024, 0, conv, g48b + first * 48, beta48b + first * 48, ws, count, 10240, g_str);
+            launch_k_gdn_intra_p2((nchunks + GDN_PIPE2_NCPB - 1) / GDN_PIPE2_NCPB, hv, 1, 1024, 0, conv, g48b + first * hv, beta48b + first * hv, ws, count, nqkv, g_str);
           else if (gdn_wave)
             if (gdn_ut5)
-              launch_k_gdn_intra_v1(nchunks, 48, 1, 1024, 0, conv, g48b + first * 48, beta48b + first * 48, ws, count, 10240, g_str);
+              launch_k_gdn_intra_v1(nchunks, hv, 1, 1024, 0, conv, g48b + first * hv, beta48b + first * hv, ws, count, nqkv, g_str);
             else
-              launch_k_gdn_intra_v2(nchunks, 48, 1, 1024, 0, conv, g48b + first * 48, beta48b + first * 48, ws, count, 10240, g_str);
+              launch_k_gdn_intra_v2(nchunks, hv, 1, 1024, 0, conv, g48b + first * hv, beta48b + first * hv, ws, count, nqkv, g_str);
           else
-            launch_k_gdn_intra_v3(nchunks, 48, 1, GDN_NT_INTRA, 0, conv, g48b + first * 48, beta48b + first * 48, ws, count, 10240, g_str);
+            launch_k_gdn_intra_v3(nchunks, hv, 1, GDN_NT_INTRA, 0, conv, g48b + first * hv, beta48b + first * hv, ws, count, nqkv, g_str);
           if (!pipe) {
             if (gdn_nostrip)
-              launch_k_gdn_inter(48, 1, 1, GDN_NT_INTER, 0, conv, S, conv, ws, count, 10240, g_str);
+              launch_k_gdn_inter(hv, 1, 1, GDN_NT_INTER, 0, conv, S, conv, ws, count, nqkv, g_str);
             else
-              launch_k_gdn_inter_strip(4, 48, 1, GDN_NT_STRIP, 0, conv, S, conv, ws, count, 10240, g_str);
+              launch_k_gdn_inter_strip(4, hv, 1, GDN_NT_STRIP, 0, conv, S, conv, ws, count, nqkv, g_str);
           } else {
             CK(hipEventRecord(ev_i[w & 1], g_str));
             CK(hipStreamWaitEvent(pipe_str, ev_i[w & 1], 0));
-            launch_k_gdn_inter_strip(4, 48, 1, GDN_NT_STRIP, 0, conv, S, conv, ws, count, 10240, pipe_str);
+            launch_k_gdn_inter_strip(4, hv, 1, GDN_NT_STRIP, 0, conv, S, conv, ws, count, nqkv, pipe_str);
             CK(hipEventRecord(ev_s[w & 1], pipe_str));
             lastw = w;
           }
@@ -5417,16 +5434,16 @@ struct GpuModel {
       static const bool sk_gemm_ok = getenv("QWENOX_GEMM_RB") == nullptr &&
                                      getenv("QWENOX_GEMM_NO_K64") == nullptr;
       const bool gdn_sk2 = !state_only && !lt_bf16_on(1) && sk_fuse && sk_gemm_ok &&
-                           gemm_splitk_on() && P >= 8192 && d_skx;
+                           gemm_splitk_on() && g_cfg.d == 2560 && gv == 6144 && P >= 8192 && d_skx;
       uint16_t* const gdn_op_in = gdn_sk2 ? d_skx : xbf16b;
       if (gdn_conv_f16)
-        launch_k_gdn_gatednorm_b_v2(48, (P + 31) / 32, 1, 128, 0, reinterpret_cast<const uint16_t*>(convb) + 4096, reinterpret_cast<const uint16_t*>(zb), gnw, nullptr, g_cfg.norm_eps, 10240, 6144, gdn_op_in, P, g_str);
+        launch_k_gdn_gatednorm_b_v2(hv, (P + 31) / 32, 1, 128, 0, reinterpret_cast<const uint16_t*>(convb) + 4096, reinterpret_cast<const uint16_t*>(zb), gnw, nullptr, g_cfg.norm_eps, nqkv, gv, gdn_op_in, P, g_str);
       else if (gdn_bf16_io)
-        launch_k_gdn_gatednorm_b_v3(48, (P + 31) / 32, 1, 128, 0, convb + 4096, reinterpret_cast<const uint16_t*>(zb), gnw, nullptr, g_cfg.norm_eps, 10240, 6144, gdn_op_in, P, g_str);
+        launch_k_gdn_gatednorm_b_v3(hv, (P + 31) / 32, 1, 128, 0, convb + 4096, reinterpret_cast<const uint16_t*>(zb), gnw, nullptr, g_cfg.norm_eps, nqkv, gv, gdn_op_in, P, g_str);
       else if (gdn_sk2)
-        launch_k_gdn_gatednorm_b_v4(48, (P + 31) / 32, 1, 128, 0, convb + 4096, zb, gnw, nullptr, g_cfg.norm_eps, 10240, 6144, gdn_op_in, P, g_str);
+        launch_k_gdn_gatednorm_b_v4(hv, (P + 31) / 32, 1, 128, 0, convb + 4096, zb, gnw, nullptr, g_cfg.norm_eps, nqkv, gv, gdn_op_in, P, g_str);
       else
-        launch_k_gdn_gatednorm_b_v1(48, (P + 31) / 32, 1, 128, 0, convb + 4096, zb, gnw, nullptr, g_cfg.norm_eps, 10240, 6144, gdn_op_in, P, g_str);
+        launch_k_gdn_gatednorm_b_v1(hv, (P + 31) / 32, 1, 128, 0, convb + 4096, zb, gnw, nullptr, g_cfg.norm_eps, nqkv, gv, gdn_op_in, P, g_str);
       KP_SUB_END();
       if (!state_only) gdn_proj_out_b(l, P, convb, yb, gdn_op_in);
       return;
@@ -5437,15 +5454,15 @@ struct GpuModel {
     npu_z_pend_finish(l, P, xb, zb);  // M3：loop 路径消费 zb 前收尾
 #endif
     for (int t = 0; t < P; t++) {
-      float* qkv = qkvb + (size_t)t * 10240;
-      launch_k_gdn_conv((10240 + 255) / 256, 1, 1, 256, 0, qkv, cw, convst, qkv, 10240, g_str);
+      float* qkv = qkvb + (size_t)t * nqkv;
+      launch_k_gdn_conv((nqkv + 255) / 256, 1, 1, 256, 0, qkv, cw, convst, qkv, nqkv, g_str);
       launch_k_l2norm_qk(16, 1, 1, 128, 0, qkv, qkv + 2048, 128, qscale, g_str);
-      launch_k_gdn_gates(1, 1, 1, 64, 0, g48b + t * 48, beta48b + t * 48, Alog, dtb, g48b + t * 48, beta48b + t * 48, 48, 48, g_str);
-      launch_k_gdn_step(48, 1, 1, 512, 0, qkv, qkv + 2048, qkv + 4096, g48b + t * 48, beta48b + t * 48, S, qkv + 4096, 128, 128, 48, 16, g_str);
-      launch_k_gdn_gatednorm(48, 1, 1, 128, 0, qkv + 4096, zb + (size_t)t * 6144, gnw, qkv + 4096, 128, g_cfg.norm_eps, 10240, 6144, nullptr, g_str);
+      launch_k_gdn_gates(1, 1, 1, 64, 0, g48b + t * hv, beta48b + t * hv, Alog, dtb, g48b + t * hv, beta48b + t * hv, hv, hv, g_str);
+      launch_k_gdn_step(hv, 1, 1, 512, 0, qkv, qkv + 2048, qkv + 4096, g48b + t * hv, beta48b + t * hv, S, qkv + 4096, 128, 128, hv, g_cfg.gdn_hk, g_str);
+      launch_k_gdn_gatednorm(hv, 1, 1, 128, 0, qkv + 4096, zb + (size_t)t * gv, gnw, qkv + 4096, 128, g_cfg.norm_eps, nqkv, gv, nullptr, g_str);
     }
     snprintf(buf, sizeof buf, "layers.%d.linear_attn.out_proj.weight", l);
-    gemm(wview(ckpt.at(buf)), qkvb + 4096, yb, P, 10240 /*row stride*/);
+    gemm(wview(ckpt.at(buf)), qkvb + 4096, yb, P, nqkv /*row stride*/);
   }
 
 
@@ -5455,16 +5472,17 @@ struct GpuModel {
                    int dense_P, int base = 0, const uint16_t* = nullptr,
                    const int* ptab = nullptr, const int* dvb = nullptr,
                    int row0 = 0, int = -1) {
-    const float* q = d_qsb + (size_t)row0 * 6144;
-    float* out = d_attnb + (size_t)row0 * 6144;
+    const int hq = g_cfg.qsa_hq, hkv = g_cfg.qsa_hkv, hqk = hq / hkv, qq = g_cfg.qsa_q();
+    const float* q = d_qsb + (size_t)row0 * qq;
+    float* out = d_attnb + (size_t)row0 * qq;
     const int* sel = d_iselected + (size_t)row0 * g_index_budget;
     if (dense_P > 0) {
       if (qsa_dense || (qsa_kv_fp16 && !qsa_wmma)) {
-        qsa_flash_st(false, false, false, qsa_kvt_id<KVT>(), q, kc, vc, out, dense_P, 256, 2, 24, nullptr, 0, nullptr, nullptr, nullptr, base, ptab, dvb, (dense_P + 15) / 16, 24, g_str);
+        qsa_flash_st(false, false, false, qsa_kvt_id<KVT>(), q, kc, vc, out, dense_P, 256, hkv, hq, nullptr, 0, nullptr, nullptr, nullptr, base, ptab, dvb, (dense_P + 15) / 16, hq, g_str);
       } else if (ptab) {
-        qsa_wmma_st(false, true, true, qsa_kvt_id<KVT>(), q, kc, vc, nullptr, out, dense_P, 256, 2, 24, nullptr, base, base, ptab, dvb, 0, dense_P, 2, g_str);
+        qsa_wmma_st(false, true, true, qsa_kvt_id<KVT>(), q, kc, vc, nullptr, out, dense_P, 256, hkv, hq, nullptr, base, base, ptab, dvb, 0, dense_P, hkv, g_str);
       } else {
-        qsa_wmma_st(false, false, true, qsa_kvt_id<KVT>(), q, kc, vc, nullptr, out, dense_P, 256, 2, 24, nullptr, base, base, nullptr, dvb, 0, dense_P, 2, g_str);
+        qsa_wmma_st(false, false, true, qsa_kvt_id<KVT>(), q, kc, vc, nullptr, out, dense_P, 256, hkv, hq, nullptr, base, base, nullptr, dvb, 0, dense_P, hkv, g_str);
       }
     }
     const int first = std::max(base, g_index_first);
@@ -5473,17 +5491,13 @@ struct GpuModel {
       if (!dvb) sel += (size_t)(first - base) * g_index_budget;
       static const bool vfy_split = !env_zero("QWENOX_QSA_VFY_SPLIT");
       if (vfy_split && n <= QSA_VFY_MAXN && !(qsa_kv_fp16 && (qsa_global_v || !qsa_wmma))) {
-        // Small-P sparse verify (MTP/spec): split the 2048 selected KV keys
-        // across QSA_WMMA_NSPLIT WMMA blocks per (row, kv head) so all CUs stay
-        // busy instead of launching only 2*n = 4..16 blocks. Fixed NSplit keeps
-        // per-row arithmetic bit-identical across gamma.
         if (ptab)
-          qsa_wmma_split_st(true, qsa_kvt_id<KVT>(), q, kc, vc, nullptr, d_pacc, d_pml, P, 256, 2, 24, sel, first, base, ptab, dvb, QSA_WMMA_NSPLIT, 2, (unsigned)n, g_str);
+          qsa_wmma_split_st(true, qsa_kvt_id<KVT>(), q, kc, vc, nullptr, d_pacc, d_pml, P, 256, hkv, hq, sel, first, base, ptab, dvb, QSA_WMMA_NSPLIT, hkv, (unsigned)n, g_str);
         else
-          qsa_wmma_split_st(false, qsa_kvt_id<KVT>(), q, kc, vc, nullptr, d_pacc, d_pml, P, 256, 2, 24, sel, first, base, nullptr, dvb, QSA_WMMA_NSPLIT, 2, (unsigned)n, g_str);
-        launch_k_qsa_flash_combine_v2(12, 2, (unsigned)n, 64, 0, d_pml, d_pacc, out, 12, 256, nullptr, nullptr, first, base, dvb, g_str);
+          qsa_wmma_split_st(false, qsa_kvt_id<KVT>(), q, kc, vc, nullptr, d_pacc, d_pml, P, 256, hkv, hq, sel, first, base, nullptr, dvb, QSA_WMMA_NSPLIT, hkv, (unsigned)n, g_str);
+        launch_k_qsa_flash_combine_v2(hqk, hkv, (unsigned)n, 64, 0, d_pml, d_pacc, out, hqk, 256, nullptr, nullptr, first, base, dvb, g_str);
       } else if (qsa_kv_fp16 && qsa_global_v)
-        qsa_flash_st(true, false, false, qsa_kvt_id<KVT>(), q, kc, vc, out, P, 256, 2, 24, sel, first, nullptr, nullptr, nullptr, base, ptab, dvb, n, 2, g_str);
+        qsa_flash_st(true, false, false, qsa_kvt_id<KVT>(), q, kc, vc, out, P, 256, hkv, hq, sel, first, nullptr, nullptr, nullptr, base, ptab, dvb, n, hkv, g_str);
       else if (qsa_kv_fp16 && !qsa_wmma)
         qsa_flash_st(true, true, false, qsa_kvt_id<KVT>(), q, kc, vc, out, P, 256, 2, 24, sel, first, nullptr, nullptr, nullptr, base, ptab, dvb, n, 2, g_str);
       else if (ptab)
@@ -5525,66 +5539,46 @@ struct GpuModel {
     // batch reads/writes only its own rows; spec_ovr >= 0 overrides the
     // spec_snap gate (per-slot flag). row0 == 0 && spec_ovr == -1 reproduces
     // the old single-segment behaviour exactly.
-    float* const qsb = d_qsb + (size_t)row0 * 6144;
-    float* const attnb = d_attnb + (size_t)row0 * 6144;
+    const int hq = g_cfg.qsa_hq, hkv = g_cfg.qsa_hkv, qq = g_cfg.qsa_q();
+    float* const qsb = d_qsb + (size_t)row0 * qq;
+    float* const attnb = d_attnb + (size_t)row0 * qq;
     const int* const iselb = d_iselected + (size_t)row0 * g_index_budget;
     const bool usnap = spec_ovr >= 0 ? spec_ovr != 0 : spec_snap;
-    // dvb (P3-B graph capture): the kernels read base from *dvb and recompute
-    // first_abs / ga / ge on device. Requires base >= g_index_first (the verify graph
-    // gate), so first_abs == base, nsparse == P and sel is the batch-local
-    // row-0 pointer; grids are baked worst-case (edges: 3 tokens, union
-    // groups: max over base mod 4) and masked in-kernel.
-    // ptab (paged KV) is honoured by k_qsa_flash (all KV types) and, for the
-    // BF16 cache, by k_qsa_wmma<*, true> (A1c). The union / wmma6 /
-    // k_qsa_flash_bf16 paths are not paged: the constructor refuses paging
-    // for those configurations.
     if (dense_P > 0) {
-      // F1 (§11.1)：bf16 KV + qsa_wmma 时稠密前缀也走 k_qsa_wmma 的 Dense 变体
-      // （grid=(dense_P,2)，first=kbase=base，selected 不用）。fp32 KV、
-      // QWENOX_QSA_DENSE（dense_P=P 全稠密）保持原 fp32 标量路径。
       bool dense_launched = false;
       if constexpr (sizeof(KVT) == 2) {
         if (qsa_wmma && !qsa_dense) {
           dense_launched = true;
           if (vc_transposed) {
             if (ptab)
-              qsa_wmma_st(true, true, true, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, dense_P, 256, 2, 24, nullptr, base, base, ptab, dvb, 0, dense_P, 2, g_str);
+              qsa_wmma_st(true, true, true, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, dense_P, 256, hkv, hq, nullptr, base, base, ptab, dvb, 0, dense_P, hkv, g_str);
             else
-              qsa_wmma_st(true, false, true, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, dense_P, 256, 2, 24, nullptr, base, base, nullptr, dvb, 0, dense_P, 2, g_str);
+              qsa_wmma_st(true, false, true, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, dense_P, 256, hkv, hq, nullptr, base, base, nullptr, dvb, 0, dense_P, hkv, g_str);
           } else {
             if (ptab)
-              qsa_wmma_st(false, true, true, qsa_kvt_id<KVT>(), qsb, kc, vc, nullptr, attnb, dense_P, 256, 2, 24, nullptr, base, base, ptab, dvb, 0, dense_P, 2, g_str);
+              qsa_wmma_st(false, true, true, qsa_kvt_id<KVT>(), qsb, kc, vc, nullptr, attnb, dense_P, 256, hkv, hq, nullptr, base, base, ptab, dvb, 0, dense_P, hkv, g_str);
             else
-              qsa_wmma_st(false, false, true, qsa_kvt_id<KVT>(), qsb, kc, vc, nullptr, attnb, dense_P, 256, 2, 24, nullptr, base, base, nullptr, dvb, 0, dense_P, 2, g_str);
+              qsa_wmma_st(false, false, true, qsa_kvt_id<KVT>(), qsb, kc, vc, nullptr, attnb, dense_P, 256, hkv, hq, nullptr, base, base, nullptr, dvb, 0, dense_P, hkv, g_str);
           }
         }
       }
       if (!dense_launched)
-        qsa_flash_st(false, false, false, qsa_kvt_id<KVT>(), qsb, kc, vc, attnb, dense_P, 256, 2, 24, nullptr, 0, nullptr, nullptr, nullptr, base, ptab, dvb, (dense_P + 15) / 16, 24, g_str);
+        qsa_flash_st(false, false, false, qsa_kvt_id<KVT>(), qsb, kc, vc, attnb, dense_P, 256, hkv, hq, nullptr, 0, nullptr, nullptr, nullptr, base, ptab, dvb, (dense_P + 15) / 16, hq, g_str);
     }
     int first_abs = std::max(base, g_index_first), nsparse = base + P - first_abs;
     if (dvb && dense_P == 0) nsparse = P;  // gate: base >= g_index_first -> first_abs == base
     if (!qsa_dense && nsparse > 0) {
-      // d_iselected rows are batch-local (row = abs - base; A1b)
       const int* sel = dvb ? iselb
                            : iselb + (size_t)(first_abs - base) * g_index_budget;
       if (qsa_global_v)
-        qsa_flash_st(true, false, false, qsa_kvt_id<KVT>(), qsb, kc, vc, attnb, P, 256, 2, 24, sel, first_abs, nullptr, nullptr, nullptr, base, ptab, dvb, nsparse, 2, g_str);
+        qsa_flash_st(true, false, false, qsa_kvt_id<KVT>(), qsb, kc, vc, attnb, P, 256, hkv, hq, sel, first_abs, nullptr, nullptr, nullptr, base, ptab, dvb, nsparse, hkv, g_str);
       else if constexpr (sizeof(KVT) == 2) {
-        // spec verify (spec_snap): force the per-token kernel. Union group
-        // membership depends on the batch end (ge = (base+P) & ~3), so the
-        // same row lands in a group at P=4 but on a ragged edge at P=3 —
-        // and the union kernel is NOT bit-identical to the per-token one
-        // (key order). Row invariance across gamma requires one kernel.
-        // ngram 验证和拒绝后的前缀重放也必须保持逐 token 算术。
         if ((qsa_union || (expanded_q8 && q8_prefill_union)) && vc_transposed && !usnap &&
             !(spec_row_invariant && ngram_verify_active)) {
-          // 并集路径：[ga, ge) 内的 4 对齐完整组走 merge + k_qsa_wmma_u，
-          // 两侧 ragged 边缘回退逐 token 的 k_qsa_wmma<true>
           const int ga = (first_abs + 3) & ~3;
           const int ge = (base + P) & ~3;
           int ngroups = (ge - ga) >> 2;
-          if (dvb) {  // baked worst case over base mod 4; in-kernel ge guard
+          if (dvb) {
             ngroups = 0;
             for (int r = 0; r < 4; r++)
               ngroups = std::max(ngroups, (((r + P) & ~3) - ((r + 3) & ~3)) >> 2);
@@ -5592,27 +5586,23 @@ struct GpuModel {
           if (ngroups > 0) {
             launch_k_qsa_union_merge(ngroups, 1, 1, 128, 0, iselb, ga, d_ublk, d_umask, d_ucount, QSA_UCAP, base, P, dvb, g_str);
             if (ptab)
-              qsa_wmma_u_st(true, qsa_kvt_id<KVT>(), qsb, kc, vc_transposed, attnb, 256, 2, 24, d_ublk, d_umask, d_ucount, QSA_UCAP, ga, base, ptab, P, dvb, ngroups, 2, g_str);
+              qsa_wmma_u_st(true, qsa_kvt_id<KVT>(), qsb, kc, vc_transposed, attnb, 256, hkv, hq, d_ublk, d_umask, d_ucount, QSA_UCAP, ga, base, ptab, P, dvb, ngroups, hkv, g_str);
             else
-              qsa_wmma_u_st(false, qsa_kvt_id<KVT>(), qsb, kc, vc_transposed, attnb, 256, 2, 24, d_ublk, d_umask, d_ucount, QSA_UCAP, ga, base, nullptr, P, dvb, ngroups, 2, g_str);
+              qsa_wmma_u_st(false, qsa_kvt_id<KVT>(), qsb, kc, vc_transposed, attnb, 256, hkv, hq, d_ublk, d_umask, d_ucount, QSA_UCAP, ga, base, nullptr, P, dvb, ngroups, hkv, g_str);
           }
-          // ragged edges: per-token kernel (selected rows relative to its
-          // own first token -> offset sel)
           auto edge = [&](int f, int n) {
             const int* es = sel + (size_t)(f - first_abs) * g_index_budget;
             if (ptab)
-              qsa_wmma_st(true, true, false, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, P, 256, 2, 24, es, f, base, ptab, nullptr, 0, n, 2, g_str);
+              qsa_wmma_st(true, true, false, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, P, 256, hkv, hq, es, f, base, ptab, nullptr, 0, n, hkv, g_str);
             else
-              qsa_wmma_st(true, false, false, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, P, 256, 2, 24, es, f, base, nullptr, nullptr, 0, n, 2, g_str);
+              qsa_wmma_st(true, false, false, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, P, 256, hkv, hq, es, f, base, nullptr, nullptr, 0, n, hkv, g_str);
           };
           if (dvb) {
-            // baked 3-token grids for both edges; kernels mask by *dvb
-            // (dvb_edge 2 = left [first_abs, ga), 1 = right [ge, base+P))
             for (int ek = 2; ek >= 1; ek--) {
               if (ptab)
-                qsa_wmma_st(true, true, false, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, P, 256, 2, 24, iselb, 0, 0, ptab, dvb, ek, 3, 2, g_str);
+                qsa_wmma_st(true, true, false, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, P, 256, hkv, hq, iselb, 0, 0, ptab, dvb, ek, 3, hkv, g_str);
               else
-                qsa_wmma_st(true, false, false, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, P, 256, 2, 24, iselb, 0, 0, nullptr, dvb, ek, 3, 2, g_str);
+                qsa_wmma_st(true, false, false, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, P, 256, hkv, hq, iselb, 0, 0, nullptr, dvb, ek, 3, hkv, g_str);
             }
           } else {
             if (ga > first_abs) edge(first_abs, std::min(ga, base + P) - first_abs);
@@ -5620,29 +5610,24 @@ struct GpuModel {
           }
         }
         else if (qsa_wmma6 && vc_transposed) {
-          // k_qsa_wmma6 is bf16-typed; the FP16 cache never sets qsa_wmma6,
-          // so this branch is unreachable for KVT=__half (constexpr-guarded
-          // to keep the bf16-only kernel out of the __half instantiation).
           if constexpr (!std::is_same<KVT, __half>::value)
-            launch_k_qsa_wmma6(nsparse, 2, 1, 128, 0, qsb, kc, vc, vc_transposed, attnb, P, 256, 2, 24, sel, first_abs, base, g_str);
+            launch_k_qsa_wmma6(nsparse, hkv, 1, 128, 0, qsb, kc, vc, vc_transposed, attnb, P, 256, hkv, hq, sel, first_abs, base, g_str);
         }
         else if ((qsa_wmma_btv || expanded_q8) && vc_transposed) {
-          if (ptab)  // A1c paged instantiation (never taken unpaged)
-            qsa_wmma_st(true, true, false, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, P, 256, 2, 24, sel, first_abs, base, ptab, dvb, 0, nsparse, 2, g_str);
-          else
-            qsa_wmma_st(true, false, false, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, P, 256, 2, 24, sel, first_abs, base, nullptr, dvb, 0, nsparse, 2, g_str);
-        } else if (qsa_wmma) {
-          // WMMA bf16 sparse flash (256 thr), see k_qsa_wmma.
           if (ptab)
-            qsa_wmma_st(false, true, false, qsa_kvt_id<KVT>(), qsb, kc, vc, nullptr, attnb, P, 256, 2, 24, sel, first_abs, base, ptab, dvb, 0, nsparse, 2, g_str);
+            qsa_wmma_st(true, true, false, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, P, 256, hkv, hq, sel, first_abs, base, ptab, dvb, 0, nsparse, hkv, g_str);
           else
-            qsa_wmma_st(false, false, false, qsa_kvt_id<KVT>(), qsb, kc, vc, nullptr, attnb, P, 256, 2, 24, sel, first_abs, base, nullptr, dvb, 0, nsparse, 2, g_str);
+            qsa_wmma_st(true, false, false, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, P, 256, hkv, hq, sel, first_abs, base, nullptr, dvb, 0, nsparse, hkv, g_str);
+        } else if (qsa_wmma) {
+          if (ptab)
+            qsa_wmma_st(false, true, false, qsa_kvt_id<KVT>(), qsb, kc, vc, nullptr, attnb, P, 256, hkv, hq, sel, first_abs, base, ptab, dvb, 0, nsparse, hkv, g_str);
+          else
+            qsa_wmma_st(false, false, false, qsa_kvt_id<KVT>(), qsb, kc, vc, nullptr, attnb, P, 256, hkv, hq, sel, first_abs, base, nullptr, dvb, 0, nsparse, hkv, g_str);
         } else
-          // BF16 KV mode (!qsa_kv_fp32): bf16 LDS tiles + fdot2 (-61% at 32K).
-          qsa_flash_bf16_st(qsa_kvt_id<KVT>(), qsb, kc, vc, attnb, P, 256, 2, 24, sel, first_abs, base, dvb, nsparse, 2, g_str);
+          qsa_flash_bf16_st(qsa_kvt_id<KVT>(), qsb, kc, vc, attnb, P, 256, hkv, hq, sel, first_abs, base, dvb, nsparse, hkv, g_str);
       }
       else
-        qsa_flash_st(true, true, false, qsa_kvt_id<KVT>(), qsb, kc, vc, attnb, P, 256, 2, 24, sel, first_abs, nullptr, nullptr, nullptr, base, ptab, dvb, nsparse, 2, g_str);
+        qsa_flash_st(true, true, false, qsa_kvt_id<KVT>(), qsb, kc, vc, attnb, P, 256, hkv, hq, sel, first_abs, nullptr, nullptr, nullptr, base, ptab, dvb, nsparse, hkv, g_str);
     }
   }
 
@@ -5908,23 +5893,24 @@ struct GpuModel {
     // maxrel 1e-5 vs fp64 (same order as sgemm's own fp32 error) and
     // 8K/32K MTP+chain ids matched base exactly. QWENOX_IPROJ_GEMV=0 opt-out.
     static const bool use_gemv = !env_zero("QWENOX_IPROJ_GEMV");
+    const int gd = g_cfg.d;
     if (use_gemv && !plain && P >= 1 && P <= 8) {
       const unsigned blocks = (640 + 15) / 16;  // 16 warps (512 thr) per block
-      f32_gemv_mr_st(P, blocks, w, x, y, 640, 2560, g_str);
+      f32_gemv_mr_st(P, blocks, w, x, y, 640, gd, g_str);
       return;
     }
     auto sol_run = [&](int idx) {
       return rocblas_gemm_ex(
           rbh, rocblas_operation_transpose, rocblas_operation_none, 640, P,
-          2560, &one, w, rocblas_datatype_f32_r, 2560, x,
-          rocblas_datatype_f32_r, 2560, &zero, y, rocblas_datatype_f32_r, 640,
+          gd, &one, w, rocblas_datatype_f32_r, gd, x,
+          rocblas_datatype_f32_r, gd, &zero, y, rocblas_datatype_f32_r, 640,
           y, rocblas_datatype_f32_r, 640, rocblas_datatype_f32_r,
           rocblas_gemm_algo_solution_index, idx, 0);
     };
     auto sgemm_run = [&]() {
       return rocblas_sgemm(rbh, rocblas_operation_transpose,
-                           rocblas_operation_none, 640, P, 2560, &one, w, 2560,
-                           x, 2560, &zero, y, 640);
+                           rocblas_operation_none, 640, P, gd, &one, w, gd,
+                           x, gd, &zero, y, 640);
     };
     if (!plain && P >= 1024) {
       if (iproj_sol == INT_MIN) {
@@ -5932,16 +5918,16 @@ struct GpuModel {
         rocblas_int n = 0;
         rocblas_gemm_ex_get_solutions(
             rbh, rocblas_operation_transpose, rocblas_operation_none, 640, P,
-            2560, &one, w, rocblas_datatype_f32_r, 2560, x,
-            rocblas_datatype_f32_r, 2560, &zero, y, rocblas_datatype_f32_r,
+            gd, &one, w, rocblas_datatype_f32_r, gd, x,
+            rocblas_datatype_f32_r, gd, &zero, y, rocblas_datatype_f32_r,
             640, y, rocblas_datatype_f32_r, 640, rocblas_datatype_f32_r,
             rocblas_gemm_algo_solution_index, 0, nullptr, &n);
         std::vector<rocblas_int> sols(std::max<rocblas_int>(n, 1));
         if (n > 0)
           rocblas_gemm_ex_get_solutions(
               rbh, rocblas_operation_transpose, rocblas_operation_none, 640, P,
-              2560, &one, w, rocblas_datatype_f32_r, 2560, x,
-              rocblas_datatype_f32_r, 2560, &zero, y, rocblas_datatype_f32_r,
+              gd, &one, w, rocblas_datatype_f32_r, gd, x,
+              rocblas_datatype_f32_r, gd, &zero, y, rocblas_datatype_f32_r,
               640, y, rocblas_datatype_f32_r, 640, rocblas_datatype_f32_r,
               rocblas_gemm_algo_solution_index, 0, sols.data(), &n);
         hipEvent_t e0, e1;
@@ -6006,7 +5992,7 @@ struct GpuModel {
     // r0 == 0 is the old call, unchanged.
     const int bs = slot < 0 ? bound_ : slot;
     const bool vseg = slot >= 0;
-    float* const xb = d_xb + (size_t)r0 * 2560;
+    float* const xb = d_xb + (size_t)r0 * g_cfg.d;
     float* const iproj = d_iproj + (size_t)r0 * 640;
     float* const iq = d_iq + (size_t)r0 * 512;
     uint16_t* const iqh = d_iqh ? d_iqh + (size_t)r0 * 512 : nullptr;
@@ -6037,7 +6023,7 @@ struct GpuModel {
       if (state_only && !index_f32) {
         // projection hoisted (qsa_proj_in_b over all R rows)
       } else if (index_f32) {
-        iproj_sgemm(d_iw + (size_t)qi * 640 * 2560, xb, iproj, P);
+        iproj_sgemm(d_iw + (size_t)qi * 640 * g_cfg.d, xb, iproj, P);
       } else {
         gemm(wview(ckpt.at(buf)), xb, iproj, P);
       }
@@ -6213,13 +6199,14 @@ struct GpuModel {
       }
     }
     KP_SUB("qsa:flash");
+    const int hq = g_cfg.qsa_hq, hkv = g_cfg.qsa_hkv, qq = g_cfg.qsa_q();
     if (nd)
-      launch_k_qsa_wmma_vseg_v1((unsigned)nd, 2, 1, 256, 0, d_qsb, kc, vc, vct, d_attnb, 256, 2, 24, dn, g_str);
+      launch_k_qsa_wmma_vseg_v1((unsigned)nd, hkv, 1, 256, 0, d_qsb, kc, vc, vct, d_attnb, 256, hkv, hq, dn, g_str);
     if (ns)
-      launch_k_qsa_wmma_vseg_v2((unsigned)ns, 2, 1, 256, 0, d_qsb, kc, vc, vct, d_attnb, 256, 2, 24, sp, g_str);
+      launch_k_qsa_wmma_vseg_v2((unsigned)ns, hkv, 1, 256, 0, d_qsb, kc, vc, vct, d_attnb, 256, hkv, hq, sp, g_str);
     KP_SUB_END();
     KP_SUB("qsa:gate");
-    launch_k_sigmoid_gate((R * 6144 + 255) / 256, 1, 1, 256, 0, d_attnb, d_gsb, d_attnb, R * 6144, g_str);
+    launch_k_sigmoid_gate((R * qq + 255) / 256, 1, 1, 256, 0, d_attnb, d_gsb, d_attnb, R * qq, g_str);
     KP_SUB_END();
   }
   // QSA q/k/v + indexer projections / o_proj over P batch rows (row-invariant
@@ -6266,15 +6253,16 @@ struct GpuModel {
     const int bs = slot < 0 ? bound_ : slot;
     const bool vseg = slot >= 0;
     if (vseg) dvb = nullptr;  // graph capture is bound-slot only
-    float* const xb = d_xb + (size_t)r0 * 2560;
-    float* const qgb = d_qgb + (size_t)r0 * 12288;
+    const int gd = g_cfg.d, hq = g_cfg.qsa_hq, qq = g_cfg.qsa_q(), qqg = g_cfg.qsa_qg();
+    float* const xb = d_xb + (size_t)r0 * gd;
+    float* const qgb = d_qgb + (size_t)r0 * qqg;
     float* const kbb = d_kbb + (size_t)r0 * 512;
     float* const vbb = d_vbb + (size_t)r0 * 512;
-    float* const qsb = d_qsb + (size_t)r0 * 6144;
-    float* const gsb = d_gsb + (size_t)r0 * 6144;
-    float* const attnb = d_attnb + (size_t)r0 * 6144;
-    float* const yb = d_yb + (size_t)r0 * 2560;
-    uint16_t* const xbf16b = d_xbf16b + (size_t)r0 * 6144;
+    float* const qsb = d_qsb + (size_t)r0 * qq;
+    float* const gsb = d_gsb + (size_t)r0 * qq;
+    float* const attnb = d_attnb + (size_t)r0 * qq;
+    float* const yb = d_yb + (size_t)r0 * gd;
+    uint16_t* const xbf16b = d_xbf16b + (size_t)r0 * qq;
     int* const iselb = d_iselected + (size_t)r0 * g_index_budget;
     float2* const ropecs = d_ropecs + (size_t)r0 * 32;
     KvSeqTable& seq = slot_kv_seq(bs);
@@ -6328,9 +6316,9 @@ struct GpuModel {
 #endif
       KP_SUB("qsa:prep");
       if (qsa_q_bf16)
-        launch_k_qsa_qsplit_v2(24, P, 1, 256, 0, reinterpret_cast<const uint16_t*>(qgb), qnw, qsb, nullptr, 256, g_cfg.norm_eps, base, ropecs, g_str);
+        launch_k_qsa_qsplit_v2(hq, P, 1, 256, 0, reinterpret_cast<const uint16_t*>(qgb), qnw, qsb, nullptr, 256, g_cfg.norm_eps, base, ropecs, g_str);
       else
-        launch_k_qsa_qsplit_v3(24, P, 1, 256, 0, qgb, qnw, qsb, gate_bf16 ? nullptr : gsb, 256, g_cfg.norm_eps, base, ropecs, g_str);
+        launch_k_qsa_qsplit_v3(hq, P, 1, 256, 0, qgb, qnw, qsb, gate_bf16 ? nullptr : gsb, 256, g_cfg.norm_eps, base, ropecs, g_str);
 #ifdef QWENOX_NPU
       npu_qg_submit_g(l, xb);  // M4：gate 半趁 qsa:flash（~200ms）跑
 #endif
@@ -6462,27 +6450,27 @@ struct GpuModel {
 #ifdef QWENOX_NPU
         npu_qg_finish_g(l);  // M4：qsa:flash 已跑完，收尾 gate 半
 #endif
-        const uint64_t n4 = (uint64_t)P * 6144 / 4;
+        const uint64_t n4 = (uint64_t)P * qq / 4;
         static const bool sk_fuse_q = !env_zero("QWENOX_SPLITK_FUSE");
         static const bool sk_gemm_ok_q = getenv("QWENOX_GEMM_RB") == nullptr &&
                                          getenv("QWENOX_GEMM_NO_K64") == nullptr;
         const bool qsa_sk2 = !state_only && !lt_bf16_on(1) && sk_fuse_q && sk_gemm_ok_q &&
-                             gemm_splitk_on() && P >= 8192 && d_skx;
+                             gemm_splitk_on() && g_cfg.d == 2560 && qq == 6144 && P >= 8192 && d_skx;
         if (qsa_sk2) {
           if (qsa_q_bf16)
-            launch_k_sigmoid_gate_bf16_v4_v1((unsigned)((n4 + 255) / 256), 1, 1, 256, 0, attnb, reinterpret_cast<const uint16_t*>(qgb), d_skx, n4, P, g_str);
+            launch_k_sigmoid_gate_bf16_v4_v1((unsigned)((n4 + 255) / 256), 1, 1, 256, 0, attnb, reinterpret_cast<const uint16_t*>(qgb), d_skx, n4, P, g_str, qq);
           else
-            launch_k_sigmoid_gate_bf16_v4_v2((unsigned)((n4 + 255) / 256), 1, 1, 256, 0, attnb, qgb, d_skx, n4, P, g_str);
+            launch_k_sigmoid_gate_bf16_v4_v2((unsigned)((n4 + 255) / 256), 1, 1, 256, 0, attnb, qgb, d_skx, n4, P, g_str, qq);
           attn_bf = d_skx;
         } else {
           if (qsa_q_bf16)
-            launch_k_sigmoid_gate_bf16_v4_v3((unsigned)((n4 + 255) / 256), 1, 1, 256, 0, attnb, reinterpret_cast<const uint16_t*>(qgb), xbf16b, n4, 0, g_str);
+            launch_k_sigmoid_gate_bf16_v4_v3((unsigned)((n4 + 255) / 256), 1, 1, 256, 0, attnb, reinterpret_cast<const uint16_t*>(qgb), xbf16b, n4, 0, g_str, qq);
           else
-            launch_k_sigmoid_gate_bf16_v4_v4((unsigned)((n4 + 255) / 256), 1, 1, 256, 0, attnb, qgb, xbf16b, n4, 0, g_str);
+            launch_k_sigmoid_gate_bf16_v4_v4((unsigned)((n4 + 255) / 256), 1, 1, 256, 0, attnb, qgb, xbf16b, n4, 0, g_str, qq);
           attn_bf = xbf16b;
         }
       } else {
-        launch_k_sigmoid_gate((P * 6144 + 255) / 256, 1, 1, 256, 0, attnb, gsb, attnb, P * 6144, g_str);
+        launch_k_sigmoid_gate((P * qq + 255) / 256, 1, 1, 256, 0, attnb, gsb, attnb, P * qq, g_str);
       }
       KP_SUB_END();
     } else {
@@ -6491,34 +6479,34 @@ struct GpuModel {
 #endif
       for (int t = 0; t < P; t++) {
         const int* pabs = d_posarr + base + t;  // absolute position
-        const float* qg = qgb + (size_t)t * 12288;
-        float* qs = qsb + (size_t)t * 6144;
-        float* gs = gsb + (size_t)t * 6144;
+        const float* qg = qgb + (size_t)t * qqg;
+        float* qs = qsb + (size_t)t * qq;
+        float* gs = gsb + (size_t)t * qq;
         float* kb = kbb + (size_t)t * 512;
         float* vb = vbb + (size_t)t * 512;
-        float* att = attnb + (size_t)t * 6144;
-        launch_k_qsa_qsplit_v1(24, 1, 1, 256, 0, qg, qnw, qs, gs, 256, g_cfg.norm_eps, 0, nullptr, g_str);
+        float* att = attnb + (size_t)t * qq;
+        launch_k_qsa_qsplit_v1(hq, 1, 1, 256, 0, qg, qnw, qs, gs, 256, g_cfg.norm_eps, 0, nullptr, g_str);
         launch_k_rmsnorm_zc_grouped_v1(2, 1, 1, 256, 0, kb, knw, kb, 256, g_cfg.norm_eps, 1, nullptr, g_str);
-        launch_k_rope((24 * 32 + 127) / 128, 1, 1, 128, 0, qs, 24, 256, 64, pabs, g_cfg.rope_theta, nullptr, g_str);
+        launch_k_rope((hq * 32 + 127) / 128, 1, 1, 128, 0, qs, hq, 256, 64, pabs, g_cfg.rope_theta, nullptr, g_str);
         launch_k_rope((2 * 32 + 127) / 128, 1, 1, 128, 0, kb, 2, 256, 64, pabs, g_cfg.rope_theta, nullptr, g_str);
         if (qsa_kv_q8) {
           auto* kc = d_kcq + qsa_off / 32;
           auto* vc = d_vcq + qsa_off / 32;
           launch_k_store_kv_q8(4, 1, 1, 128, 0, kb, vb, kc, vc, 1, 0, ptabc, pabs, g_str);
-          launch_k_qsa_step_v1(24, 1, 1, 256, 0, qs, kc, vc, att, pabs, 256, 2, 24, qsa_dense ? nullptr : iselb + (size_t)t * g_index_budget, false, ptabc, g_str);
+          launch_k_qsa_step_v1(hq, 1, 1, 256, 0, qs, kc, vc, att, pabs, 256, 2, hq, qsa_dense ? nullptr : iselb + (size_t)t * g_index_budget, false, ptabc, g_str);
         } else if (qsa_kv_fp16) {
           auto* kc = fp16_kc(qsa_off);
           auto* vc = fp16_vc(qsa_off);
           launch_k_store_kv_fp16(2, 1, 1, 256, 0, kb, vb, kc, vc, 1, 0, ptabc, pabs, vct_layer(qi), g_str);
-          launch_k_qsa_step_v2(24, 1, 1, 256, 0, qs, kc, vc, att, pabs, 256, 2, 24, qsa_dense ? nullptr : iselb + (size_t)t * g_index_budget, false, ptabc, g_str);
+          launch_k_qsa_step_v2(hq, 1, 1, 256, 0, qs, kc, vc, att, pabs, 256, 2, hq, qsa_dense ? nullptr : iselb + (size_t)t * g_index_budget, false, ptabc, g_str);
         } else if (qsa_kv_fp32) {
           launch_k_store_kv(2, 1, 1, 256, 0, kb, vb, d_kc + qsa_off, d_vc + qsa_off, pabs, ptabc, g_str);
-          launch_k_qsa_step_v3(24, 1, 1, 256, 0, qs, d_kc + qsa_off, d_vc + qsa_off, att, pabs, 256, 2, 24, qsa_dense ? nullptr : iselb + (size_t)t * g_index_budget, false, ptabc, g_str);
+          launch_k_qsa_step_v3(hq, 1, 1, 256, 0, qs, d_kc + qsa_off, d_vc + qsa_off, att, pabs, 256, 2, hq, qsa_dense ? nullptr : iselb + (size_t)t * g_index_budget, false, ptabc, g_str);
         } else {
           launch_k_store_kv_bf16(2, 1, 1, 256, 0, kb, vb, d_kcb + qsa_off, d_vcb + qsa_off, pabs, vct_layer(qi), ptabc, g_str);
-          launch_k_qsa_step_v4(24, 1, 1, 256, 0, qs, d_kcb + qsa_off, d_vcb + qsa_off, att, pabs, 256, 2, 24, qsa_dense ? nullptr : iselb + (size_t)t * g_index_budget, false, ptabc, g_str);
+          launch_k_qsa_step_v4(hq, 1, 1, 256, 0, qs, d_kcb + qsa_off, d_vcb + qsa_off, att, pabs, 256, 2, hq, qsa_dense ? nullptr : iselb + (size_t)t * g_index_budget, false, ptabc, g_str);
         }
-        launch_k_sigmoid_gate((6144 + 255) / 256, 1, 1, 256, 0, att, gs, att, 6144, g_str);
+        launch_k_sigmoid_gate((qq + 255) / 256, 1, 1, 256, 0, att, gs, att, qq, g_str);
       }
     }
     if (state_only) {
@@ -6701,7 +6689,7 @@ struct GpuModel {
         moe_b_shared_ey(l, P);
         if (!moe_gguf(g_ggx.at(l), d_xb, d_topidsb, d_topwb, acc, P, d_eyb, d_sgb)) {
           // Small-P GEMV path: shared add still has to run separately.
-          launch_k_axpy_sg((P * 2560 + 255) / 256, 1, 1, 256, 0, acc, d_eyb, d_sgb, g_cfg.d, P * g_cfg.d, g_str);
+          launch_k_axpy_sg((P * g_cfg.d + 255) / 256, 1, 1, 256, 0, acc, d_eyb, d_sgb, g_cfg.d, P * g_cfg.d, g_str);
         }
         if (!direct_output)
           CK(hipMemcpyAsync(d_yb, acc, (size_t)P * g_cfg.d * 4, hipMemcpyDeviceToDevice,
@@ -7488,7 +7476,7 @@ struct GpuModel {
     v2_rot(acc, d, acc, d, nullptr, dn.svh, d, P);
     if (se_pv) {
       CK(hipStreamWaitEvent(g_str, se_join_ev_, 0));
-      launch_k_axpy_sg((P * 2560 + 255) / 256, 1, 1, 256, 0, acc, d_se_eyb, d_se_sgb, g_cfg.d, P * g_cfg.d, g_str);
+      launch_k_axpy_sg((P * g_cfg.d + 255) / 256, 1, 1, 256, 0, acc, d_se_eyb, d_se_sgb, g_cfg.d, P * g_cfg.d, g_str);
       if (!direct_output)
         CK(hipMemcpyAsync(d_yb, acc, (size_t)P * g_cfg.d * 4, hipMemcpyDeviceToDevice, g_str));
     } else {
@@ -7500,7 +7488,7 @@ struct GpuModel {
   // Shared expert of trunk layer l added into acc (routed sum), then acc -> d_yb.
   void moe_b_shared(int l, int P, float* acc, bool direct_output) {
     moe_b_shared_ey(l, P);
-    launch_k_axpy_sg((P * 2560 + 255) / 256, 1, 1, 256, 0, acc, d_eyb, d_sgb, g_cfg.d, P * g_cfg.d, g_str);
+    launch_k_axpy_sg((P * g_cfg.d + 255) / 256, 1, 1, 256, 0, acc, d_eyb, d_sgb, g_cfg.d, P * g_cfg.d, g_str);
     if (!direct_output)
       CK(hipMemcpyAsync(d_yb, acc, (size_t)P * g_cfg.d * 4, hipMemcpyDeviceToDevice,
                         g_str));
@@ -7957,10 +7945,11 @@ struct GpuModel {
   float *d_se_guvb = nullptr, *d_se_hidb = nullptr, *d_se_eyb = nullptr, *d_se_sgb = nullptr;
   void se_chain_b(int l, int P, float* guv, float* hid, float* ey, float* sg) {
     char buf[128], ub[128];
+    const int sm = g_cfg.shexp_mid;
     snprintf(buf, sizeof buf, "layers.%d.mlp.shared_expert.gate_proj.weight", l);
     snprintf(ub, sizeof ub, "layers.%d.mlp.shared_expert.up_proj.weight", l);
-    se_gate_up(buf, ub, d_xb, guv, guv + (size_t)P * 640, P, false);
-    launch_k_silu_mul((P * 640 + 255) / 256, 1, 1, 256, 0, guv, guv + (size_t)P * 640, hid, P * 640, g_str);
+    se_gate_up(buf, ub, d_xb, guv, guv + (size_t)P * sm, P, false);
+    launch_k_silu_mul((P * sm + 255) / 256, 1, 1, 256, 0, guv, guv + (size_t)P * sm, hid, P * sm, g_str);
     snprintf(buf, sizeof buf, "layers.%d.mlp.shared_expert.down_proj.weight", l);
     gemm(wview(ckpt.at(buf)), hid, ey, P);
     snprintf(buf, sizeof buf, "layers.%d.mlp.shared_expert_gate.weight", l);
@@ -7970,6 +7959,7 @@ struct GpuModel {
     ey_bf16_ = false;
     char buf[128];
     bool se_bf16 = false;
+    const int sm = g_cfg.shexp_mid;
     // shared expert (gate/up scratch in d_guvb head, silu out in d_hidb head)
     {
       char ub[128];
@@ -7997,14 +7987,14 @@ struct GpuModel {
       const bool try_bf16 = allow_bf16 && lt_bf16_on(3) && P >= 1024 && !getenv("QWENOX_GEMM_RB");
       if (se_gate_up_merged(wview(ckpt.at(buf)), wview(ckpt.at(ub)), P, try_bf16)) {
         if (try_bf16) {
-          launch_k_silu_mul_g_v2((P * 640 + 255) / 256, 1, 1, 256, 0, (const uint16_t*)d_guvb, d_xbf16b, 640, P, g_str);
+          launch_k_silu_mul_g_v2((P * sm + 255) / 256, 1, 1, 256, 0, (const uint16_t*)d_guvb, d_xbf16b, sm, P, g_str);
           se_bf16 = true;
         } else {
-          launch_k_silu_mul_g_v1((P * 640 + 255) / 256, 1, 1, 256, 0, d_guvb, d_hidb, 640, P, g_str);
+          launch_k_silu_mul_g_v1((P * sm + 255) / 256, 1, 1, 256, 0, d_guvb, d_hidb, sm, P, g_str);
         }
       } else {
-        se_gate_up(buf, ub, d_xb, d_guvb, d_guvb + (size_t)P * 640, P, false);
-        launch_k_silu_mul((P * 640 + 255) / 256, 1, 1, 256, 0, d_guvb, d_guvb + (size_t)P * 640, d_hidb, P * 640, g_str);
+        se_gate_up(buf, ub, d_xb, d_guvb, d_guvb + (size_t)P * sm, P, false);
+        launch_k_silu_mul((P * sm + 255) / 256, 1, 1, 256, 0, d_guvb, d_guvb + (size_t)P * sm, d_hidb, P * sm, g_str);
       }
 #ifdef QWENOX_NPU
       }
@@ -8023,64 +8013,59 @@ struct GpuModel {
 
   // PLE device phase for one prefill token (embeddings already in d_eb).
   void ple_gpu_t(int t, int base = 0) {
-    const float* e = d_eb + (size_t)t * 2560;
+    const int gd = g_cfg.d, rb = g_cfg.rb(), br = g_cfg.branches;
+    const float* e = d_eb + (size_t)t * gd;
     gemv(wview(ckpt.at("layers.1.ple.key_proj.weight")), e, d_keys);
     gemv(wview(ckpt.at("layers.1.ple.value_proj.weight")), e, d_v);
-    launch_k_rmsnorm_zc_grouped_v1(4, 1, 1, 1024, 0, d_keys, d_ple_nk, d_kn, 2560, g_cfg.norm_eps, 4, nullptr, g_str);
-    launch_k_rmsnorm_zc_grouped_v1(4, 1, 1, 1024, 0, d_Rb + (size_t)t * 10240, d_ple_nk + 10240, d_qn, 2560, g_cfg.norm_eps, 4, nullptr, g_str);
-    launch_k_ple_gate(4, 1, 1, 1024, 0, d_kn, d_qn, d_v, d_U, 2560, 4, g_str);
-    launch_k_rmsnorm_zc_ring(4, 1, 1, 1024, 0, d_U, d_ple_nk + 20480, d_ring, d_ringarr + base + t, 2560, g_cfg.norm_eps, g_str);
-    launch_k_ple_conv((10240 + 255) / 256, 1, 1, 256, 0, d_ring, d_ringarr + base + t, d_ple_convw, d_convout, 10240, g_str);
-    launch_k_add2((10240 + 255) / 256, 1, 1, 256, 0, d_Rb + (size_t)t * 10240, d_U, d_convout, 10240, g_str);
+    launch_k_rmsnorm_zc_grouped_v1(br, 1, 1, 1024, 0, d_keys, d_ple_nk, d_kn, gd, g_cfg.norm_eps, br, nullptr, g_str);
+    launch_k_rmsnorm_zc_grouped_v1(br, 1, 1, 1024, 0, d_Rb + (size_t)t * rb, d_ple_nk + rb, d_qn, gd, g_cfg.norm_eps, br, nullptr, g_str);
+    launch_k_ple_gate(br, 1, 1, 1024, 0, d_kn, d_qn, d_v, d_U, gd, br, g_str);
+    launch_k_rmsnorm_zc_ring(br, 1, 1, 1024, 0, d_U, d_ple_nk + 2 * rb, d_ring, d_ringarr + base + t, gd, g_cfg.norm_eps, g_str);
+    launch_k_ple_conv((rb + 255) / 256, 1, 1, 256, 0, d_ring, d_ringarr + base + t, d_ple_convw, d_convout, rb, g_str);
+    launch_k_add2((rb + 255) / 256, 1, 1, 256, 0, d_Rb + (size_t)t * rb, d_U, d_convout, rb, g_str);
   }
 
   // Batched PLE over all P positions (embeddings already in d_eb). Bitwise
   // matches the ple_gpu_t loop: same per-block reductions, ring semantics of
   // k_ple_conv (tap back-9 aliases the current slot) folded into k_ple_conv_b.
   void ple_gpu_b(int P, int base = 0) {
+    const int gd = g_cfg.d, rb = g_cfg.rb(), br = g_cfg.branches;
     gemm(wview(ckpt.at("layers.1.ple.key_proj.weight")), d_eb, d_keysb, P);
     gemm(wview(ckpt.at("layers.1.ple.value_proj.weight")), d_eb, d_plevb, P);
-    launch_k_rmsnorm_zc_grouped_v1(4 * P, 1, 1, 1024, 0, d_keysb, d_ple_nk, d_keysb, 2560, g_cfg.norm_eps, 4, nullptr, g_str);
-    launch_k_rmsnorm_zc_grouped_v1(4 * P, 1, 1, 1024, 0, d_Rb, d_ple_nk + 10240, d_qnb, 2560, g_cfg.norm_eps, 4, nullptr, g_str);
-    launch_k_ple_gate_b(dim3(4, P), 1024, 0, g_str, d_keysb, d_qnb, d_plevb, d_Ub, 2560,
-                                                 4);
-    launch_k_rmsnorm_zc_grouped_v1(4 * P, 1, 1, 1024, 0, d_Ub, d_ple_nk + 20480, d_Unb, 2560, g_cfg.norm_eps, 4, nullptr, g_str);
-    int64_t tot = (int64_t)P * 10240;
-    launch_k_ple_conv_b((unsigned)((tot + 255) / 256), 256, 0, g_str, d_Unb, d_ple_convw, d_convoutb, P, 10240, base, d_ring, vbptr());
+    launch_k_rmsnorm_zc_grouped_v1(br * P, 1, 1, 1024, 0, d_keysb, d_ple_nk, d_keysb, gd, g_cfg.norm_eps, br, nullptr, g_str);
+    launch_k_rmsnorm_zc_grouped_v1(br * P, 1, 1, 1024, 0, d_Rb, d_ple_nk + rb, d_qnb, gd, g_cfg.norm_eps, br, nullptr, g_str);
+    launch_k_ple_gate_b(dim3(br, P), 1024, 0, g_str, d_keysb, d_qnb, d_plevb, d_Ub, gd, br);
+    launch_k_rmsnorm_zc_grouped_v1(br * P, 1, 1, 1024, 0, d_Ub, d_ple_nk + 2 * rb, d_Unb, gd, g_cfg.norm_eps, br, nullptr, g_str);
+    int64_t tot = (int64_t)P * rb;
+    launch_k_ple_conv_b((unsigned)((tot + 255) / 256), 256, 0, g_str, d_Unb, d_ple_convw, d_convoutb, P, rb, base, d_ring, vbptr());
     launch_k_add2((unsigned)((tot + 255) / 256), 1, 1, 256, 0, d_Rb, d_Ub, d_convoutb, (int)tot, g_str);
-    launch_k_ple_ring_wr(9, 256, 0, g_str, d_Unb, d_ring, P, 10240, base, vbptr());
+    launch_k_ple_ring_wr(9, 256, 0, g_str, d_Unb, d_ring, P, rb, base, vbptr());
     if (cut_r_) {  // in-pass cuts: PLE ring after first r rows
       for (const auto& cs : chunk_cuts_)
-        launch_k_ple_ring_wr(9, 256, 0, g_str, d_Unb, cs.d_cring, cs.r, 10240, base, vbptr());
+        launch_k_ple_ring_wr(9, 256, 0, g_str, d_Unb, cs.d_cring, cs.r, rb, base, vbptr());
     }
   }
 
-  // D2-S1c: one segment of a multi-segment verify batch's PLE device phase.
-  // The segment's rows live at [r0, r0+P) of the batch buffers; ring is the
-  // segment slot's own; the base goes by scalar (vb=nullptr). Bit-identical
-  // to ple_gpu_b(P, base) on those rows: every kernel is row-parallel and the
-  // conv/ring kernels take the same base by scalar instead of *d_vbase.
-  // d_Rb is read through the member at call time (the bf16 path swaps it to
-  // the f32 d_Rhatb for the PLE phase, as in enq_ple_device_b).
   void ple_gpu_b_vseg(int P, int base, int r0, float* ring) {
-    float* const eb = d_eb + (size_t)r0 * 2560;
-    float* const Rb = d_Rb + (size_t)r0 * 10240;
-    float* const keysb = d_keysb + (size_t)r0 * 10240;
-    float* const plevb = d_plevb + (size_t)r0 * 10240;
-    float* const qnb = d_qnb + (size_t)r0 * 10240;
-    float* const Ub = d_Ub + (size_t)r0 * 10240;
-    float* const Unb = d_Unb + (size_t)r0 * 10240;
-    float* const convoutb = d_convoutb + (size_t)r0 * 10240;
+    const int gd = g_cfg.d, rb = g_cfg.rb(), br = g_cfg.branches;
+    float* const eb = d_eb + (size_t)r0 * gd;
+    float* const Rb = d_Rb + (size_t)r0 * rb;
+    float* const keysb = d_keysb + (size_t)r0 * rb;
+    float* const plevb = d_plevb + (size_t)r0 * gd;
+    float* const qnb = d_qnb + (size_t)r0 * rb;
+    float* const Ub = d_Ub + (size_t)r0 * rb;
+    float* const Unb = d_Unb + (size_t)r0 * rb;
+    float* const convoutb = d_convoutb + (size_t)r0 * rb;
     gemm(wview(ckpt.at("layers.1.ple.key_proj.weight")), eb, keysb, P);
     gemm(wview(ckpt.at("layers.1.ple.value_proj.weight")), eb, plevb, P);
-    launch_k_rmsnorm_zc_grouped_v1(4 * P, 1, 1, 1024, 0, keysb, d_ple_nk, keysb, 2560, g_cfg.norm_eps, 4, nullptr, g_str);
-    launch_k_rmsnorm_zc_grouped_v1(4 * P, 1, 1, 1024, 0, Rb, d_ple_nk + 10240, qnb, 2560, g_cfg.norm_eps, 4, nullptr, g_str);
-    launch_k_ple_gate_b(dim3(4, P), 1024, 0, g_str, keysb, qnb, plevb, Ub, 2560, 4);
-    launch_k_rmsnorm_zc_grouped_v1(4 * P, 1, 1, 1024, 0, Ub, d_ple_nk + 20480, Unb, 2560, g_cfg.norm_eps, 4, nullptr, g_str);
-    int64_t tot = (int64_t)P * 10240;
-    launch_k_ple_conv_b((unsigned)((tot + 255) / 256), 256, 0, g_str, Unb, d_ple_convw, convoutb, P, 10240, base, ring, nullptr);
+    launch_k_rmsnorm_zc_grouped_v1(br * P, 1, 1, 1024, 0, keysb, d_ple_nk, keysb, gd, g_cfg.norm_eps, br, nullptr, g_str);
+    launch_k_rmsnorm_zc_grouped_v1(br * P, 1, 1, 1024, 0, Rb, d_ple_nk + rb, qnb, gd, g_cfg.norm_eps, br, nullptr, g_str);
+    launch_k_ple_gate_b(dim3(br, P), 1024, 0, g_str, keysb, qnb, plevb, Ub, gd, br);
+    launch_k_rmsnorm_zc_grouped_v1(br * P, 1, 1, 1024, 0, Ub, d_ple_nk + 2 * rb, Unb, gd, g_cfg.norm_eps, br, nullptr, g_str);
+    int64_t tot = (int64_t)P * rb;
+    launch_k_ple_conv_b((unsigned)((tot + 255) / 256), 256, 0, g_str, Unb, d_ple_convw, convoutb, P, rb, base, ring, nullptr);
     launch_k_add2((unsigned)((tot + 255) / 256), 1, 1, 256, 0, Rb, Ub, convoutb, (int)tot, g_str);
-    launch_k_ple_ring_wr(9, 256, 0, g_str, Unb, ring, P, 10240, base, nullptr);
+    launch_k_ple_ring_wr(9, 256, 0, g_str, Unb, ring, P, rb, base, nullptr);
   }
 
   // P3-B: the layer's HC read + attention norm as a standalone step. A
@@ -8567,8 +8552,8 @@ struct GpuModel {
     if (gr_bf16)
       embed_rows(et, d_tokarr, P, d_Rb, 0, true);
     else {
-      embed_rows(et, d_tokarr, P, d_Rb, 10240);
-      launch_k_repeat4_b((P * 2560 + 255) / 256, 256, 0, g_str, d_Rb, d_Rb, g_cfg.d);
+      embed_rows(et, d_tokarr, P, d_Rb, g_cfg.rb());
+      launch_k_repeat4_b((P * g_cfg.d + 255) / 256, 256, 0, g_str, d_Rb, d_Rb, g_cfg.d);
     }
   }
 
@@ -8577,18 +8562,22 @@ struct GpuModel {
   // the round's closing blocking D2H fences the staging reuse instead.
   void enq_ple_device_b(int P, int base, int buf) {
     uint8_t* stg_dev = ple_stgdev(buf);
+    const int gd = g_cfg.d, rb = g_cfg.rb();
     // dequant staging -> f32 d_eb on GPU (zero-copy read of pinned staging)
     if (ple_iq4) {
-      size_t nb = (size_t)P * 2560 / 32;
+      size_t nb = (size_t)P * gd / 32;
       launch_k_ple_iq4nl_dequant((unsigned)((nb + 255) / 256), 256, 0, g_str, stg_dev, d_eb, nb);
     } else if (ple_q50) {
-      size_t nb = (size_t)P * 2560 / 32;
+      size_t nb = (size_t)P * gd / 32;
       launch_k_ple_q50_dequant((unsigned)((nb + 255) / 256), 256, 0, g_str, stg_dev, d_eb, nb);
+    } else if (ple_q80) {
+      size_t nb = (size_t)P * gd / 32;
+      launch_k_ple_q80_dequant((unsigned)((nb + 255) / 256), 256, 0, g_str, stg_dev, d_eb, nb);
     } else if (ple_bf16) {
-      size_t n16 = (size_t)P * 2560 / 16;
+      size_t n16 = (size_t)P * gd / 16;
       launch_k_ple_bf16_dequant((unsigned)((n16 + 255) / 256), 256, 0, g_str, stg_dev, d_eb, n16);
     } else {
-      size_t n16 = (size_t)P * 2560 / 16;
+      size_t n16 = (size_t)P * gd / 16;
       launch_k_ple_fp8_dequant((unsigned)((n16 + 255) / 256), 256, 0, g_str, stg_dev, d_eb, ple_tscale, n16);
     }
     // staging is free once the dequant ran; gates the next gather into buf.
@@ -8598,7 +8587,7 @@ struct GpuModel {
     }
     float* hc_storage = d_Rb;
     if (gr_bf16) {
-      uint64_t n = (uint64_t)P * 10240;
+      uint64_t n = (uint64_t)P * rb;
       launch_k_bf16_to_f32((unsigned)((n + 255) / 256), 1, 1, 256, 0, (const uint16_t*)hc_storage, d_Rhatb, n, g_str);
       d_Rb = d_Rhatb;
     }
@@ -8607,8 +8596,8 @@ struct GpuModel {
     else
       ple_gpu_b(P, base);
     if (gr_bf16) {
-      uint64_t n = (uint64_t)P * 10240;
-      launch_k_f32_to_bf16_v4((unsigned)((n / 4 + 255) / 256), 1, 1, 256, 0, d_Rb, (uint16_t*)hc_storage, 10240, P, 10240, nullptr, g_str);
+      uint64_t n = (uint64_t)P * rb;
+      launch_k_f32_to_bf16_v4((unsigned)((n / 4 + 255) / 256), 1, 1, 256, 0, d_Rb, (uint16_t*)hc_storage, rb, P, rb, nullptr, g_str);
       d_Rb = hc_storage;
     }
   }
@@ -8880,21 +8869,22 @@ struct GpuModel {
                           hipMemcpyDeviceToDevice, g_str));
       }
     }
+    const int rb = g_cfg.rb();
     if (cut_r_) {  // in-pass cuts: d_R(cut) = final stream row cut-1
       for (auto& cs : chunk_cuts_) {
         if (gr_bf16)
-          launch_k_bf16_to_f32((10240 + 255) / 256, 1, 1, 256, 0, (const uint16_t*)d_Rb + (size_t)(cs.r - 1) * 10240, cs.d_cR, 10240, g_str);
+          launch_k_bf16_to_f32((rb + 255) / 256, 1, 1, 256, 0, (const uint16_t*)d_Rb + (size_t)(cs.r - 1) * rb, cs.d_cR, rb, g_str);
         else
-          CK(hipMemcpyAsync(cs.d_cR, d_Rb + (size_t)(cs.r - 1) * 10240, 10240 * 4,
+          CK(hipMemcpyAsync(cs.d_cR, d_Rb + (size_t)(cs.r - 1) * rb, (size_t)rb * 4,
                             hipMemcpyDeviceToDevice, g_str));
         cs.hit = (cs.h_S != nullptr);
       }
     }
     // hand off last row to the single-token decode state
     if (gr_bf16)
-      launch_k_bf16_to_f32((10240 + 255) / 256, 1, 1, 256, 0, (const uint16_t*)d_Rb + (size_t)(P - 1) * 10240, d_R, 10240, g_str);
+      launch_k_bf16_to_f32((rb + 255) / 256, 1, 1, 256, 0, (const uint16_t*)d_Rb + (size_t)(P - 1) * rb, d_R, rb, g_str);
     else
-      CK(hipMemcpyAsync(d_R, d_Rb + (size_t)(P - 1) * 10240, 10240 * 4,
+      CK(hipMemcpyAsync(d_R, d_Rb + (size_t)(P - 1) * rb, (size_t)rb * 4,
                         hipMemcpyDeviceToDevice, g_str));
     pos = base + P;
     ple_ringpos = (base + P) % 9;
@@ -9068,17 +9058,21 @@ struct GpuModel {
       ple_cur().valid = false;
       ple_cur().nseg = 0;  // later single-window flights must not see segments
       uint8_t* stg_dev = ple_stgdev(ple_buf);
+      const int gd = g_cfg.d;
       if (ple_iq4) {
-        size_t nb = (size_t)R * 2560 / 32;
+        size_t nb = (size_t)R * gd / 32;
         launch_k_ple_iq4nl_dequant((unsigned)((nb + 255) / 256), 256, 0, g_str, stg_dev, d_eb, nb);
       } else if (ple_q50) {
-        size_t nb = (size_t)R * 2560 / 32;
+        size_t nb = (size_t)R * gd / 32;
         launch_k_ple_q50_dequant((unsigned)((nb + 255) / 256), 256, 0, g_str, stg_dev, d_eb, nb);
+      } else if (ple_q80) {
+        size_t nb = (size_t)R * gd / 32;
+        launch_k_ple_q80_dequant((unsigned)((nb + 255) / 256), 256, 0, g_str, stg_dev, d_eb, nb);
       } else if (ple_bf16) {
-        size_t n16 = (size_t)R * 2560 / 16;
+        size_t n16 = (size_t)R * gd / 16;
         launch_k_ple_bf16_dequant((unsigned)((n16 + 255) / 256), 256, 0, g_str, stg_dev, d_eb, n16);
       } else {
-        size_t n16 = (size_t)R * 2560 / 16;
+        size_t n16 = (size_t)R * gd / 16;
         launch_k_ple_fp8_dequant((unsigned)((n16 + 255) / 256), 256, 0, g_str, stg_dev, d_eb, ple_tscale, n16);
       }
       // staging is free once the dequant ran; gates the next gather into buf
@@ -9354,7 +9348,7 @@ struct GpuModel {
       }
       return;
     }
-    launch_k_qsa_qsplit_v1(24, 1, 1, 256, 0, qg, qnw, qs, gs, 256, g_cfg.norm_eps, 0, nullptr, g_str);
+    launch_k_qsa_qsplit_v1(g_cfg.qsa_hq, 1, 1, 256, 0, qg, qnw, qs, gs, 256, g_cfg.norm_eps, 0, nullptr, g_str);
     launch_k_rmsnorm_zc_grouped_v1(2, 1, 1, 256, 0, kb, knw, kb, 256, g_cfg.norm_eps, 1, nullptr, g_str);
     launch_k_rope((24 * 32 + 127) / 128, 1, 1, 128, 0, qs, 24, 256, 64, mp, g_cfg.rope_theta, rd, g_str);
     launch_k_rope((2 * 32 + 127) / 128, 1, 1, 128, 0, kb, 2, 256, 64, mp, g_cfg.rope_theta, rd, g_str);
@@ -10165,7 +10159,7 @@ struct GpuModel {
     snprintf(buf, sizeof buf, "%s.k_norm.weight", pfx);
     float* knw = ensure_norm256(buf);
     if (!kv_only)
-      launch_k_qsa_qsplit_v3(24, P, 1, 256, 0, d_qgb, qnw, d_qsb, d_gsb, 256, g_cfg.norm_eps, base, d_ropecs, g_str);
+      launch_k_qsa_qsplit_v3(g_cfg.qsa_hq, P, 1, 256, 0, d_qgb, qnw, d_qsb, d_gsb, 256, g_cfg.norm_eps, base, d_ropecs, g_str);
     launch_k_qsa_kprep_v1(2, P, 1, 256, 0, d_kbb, knw, d_kbb, nullptr, g_cfg.norm_eps, base, d_ropecs, nullptr, g_str);
     int dense_P = qsa_dense ? P : min(P, std::max(0, g_index_first - base));
     // rows [base, base+P) of pool layer nqsa: one copy / convert per
@@ -13269,7 +13263,7 @@ struct GpuModel {
     static const bool pipe_env =
         win_default_on("QWENOX_SAMP_GPU");
     if (use_gall && gall_hi_st_ && pipe_env && p_sm_ci && p_sm_cv && d_sm_ci_zc &&
-        d_sm_cv_zc && (!ple_on || (!ple_iq4 && !ple_q50 && !ple_bf16))) {
+        d_sm_cv_zc && (!ple_on || (!ple_iq4 && !ple_q50 && !ple_q80 && !ple_bf16))) {
       if (!d_sm_scratch) DALLOC(&d_sm_scratch, (size_t)SMS_ROWS * g_cfg.vocab * 4);
       hcf_ready_ = false;
       hcf_rh_ = d_Rhat;
@@ -13749,10 +13743,11 @@ struct GpuModel {
                       "running 1 slot\n", n);
       return;
     }
-    const size_t rb = (size_t)g_cfg.branches * g_cfg.d;
+    const size_t rb = (size_t)g_cfg.rb();
     const size_t ngdn = g_cfg.layers - g_cfg.layers / 4, nqsa = g_cfg.layers / 4;
-    const size_t sS = ngdn * 48 * 128 * 128 * 4, sC = ngdn * 3 * 10240 * 4,
-                 sRing = (size_t)9 * 10240 * 4, sIraw = nqsa * 4 * 128 * 4;
+    const size_t sS = ngdn * (size_t)g_cfg.gdn_hv * 128 * 128 * 4;
+    const size_t sC = ngdn * 3 * (size_t)g_cfg.gdn_nqkv() * 4;
+    const size_t sRing = (size_t)9 * rb * 4, sIraw = nqsa * 4 * 128 * 4;
     slots_.resize((size_t)n);
     for (auto& s : slots_) s.jx_ngram.set_n(jx_ngram.n);  // 联合表窗口对齐主成员
     if (mtp_avail) {
@@ -13866,11 +13861,11 @@ struct GpuModel {
     int ngdn = g_cfg.layers - g_cfg.layers / 4;
     CK(hipMemsetAsync(d_pos, 0, 4, 0));
     CK(hipMemsetAsync(d_ringpos, 0, 4, 0));
-    CK(hipMemsetAsync(d_S, 0, (size_t)ngdn * 48 * 128 * 128 * 4, 0));
-    if (d_S_bf16) CK(hipMemsetAsync(d_S_bf16, 0, (size_t)ngdn * 48 * 128 * 128 * 2, 0));
+    CK(hipMemsetAsync(d_S, 0, (size_t)ngdn * g_cfg.gdn_hv * 128 * 128 * 4, 0));
+    if (d_S_bf16) CK(hipMemsetAsync(d_S_bf16, 0, (size_t)ngdn * g_cfg.gdn_hv * 128 * 128 * 2, 0));
     s_bf16_valid = false;
-    CK(hipMemsetAsync(d_convst, 0, (size_t)ngdn * 3 * 10240 * 4, 0));
-    CK(hipMemsetAsync(d_ring, 0, (size_t)9 * 10240 * 4, 0));
+    CK(hipMemsetAsync(d_convst, 0, (size_t)ngdn * 3 * g_cfg.gdn_nqkv() * 4, 0));
+    CK(hipMemsetAsync(d_ring, 0, (size_t)9 * g_cfg.rb() * 4, 0));
     CK(hipDeviceSynchronize());
     kv_trim(0);  // A2: the next sequence maps its pages from scratch
     // DFlash2: no target taps / draft context survive a reset.

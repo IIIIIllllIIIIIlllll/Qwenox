@@ -18,10 +18,24 @@ struct Cfg {
   int rotary_dim = 64;
   int gr_rank = 320;
   int experts = 512, topk = 10, moe_mid = 640;
+  int shexp_mid = 640;
+  int ple_row = 160;
+  int ple_layer = 1;
+  int ple_heads = 16;
+  int full_attn_interval = 4;
+  int context_length = 262144;
   float norm_eps = 1e-6f;
   double rope_theta = 1e7;
   RopeConfig rope;
   int vocab = 248320;
+  int rb() const { return branches * d; }
+  int gdn_qk() const { return gdn_hk * gdn_dk; }
+  int gdn_v() const { return gdn_hv * gdn_dv; }
+  int gdn_nqkv() const { return 2 * gdn_qk() + gdn_v(); }
+  int qsa_q() const { return qsa_hq * qsa_dh; }
+  int qsa_qg() const { return 2 * qsa_q(); }
+  int qsa_kv() const { return qsa_hkv * qsa_dh; }
+  int gdn_row_f() const { return gdn_qk() + gdn_v() + 2 * gdn_hv; }
 };
 static Cfg g_cfg;
 
@@ -72,7 +86,9 @@ static hipStream_t g_str = nullptr;  // capture stream during graph build, else 
 // light rounds (chunks of at most QWENOX_CONC_RMAX rows) may start on it.
 static std::atomic<int> g_borrow_light{0};
 
-static bool is_qsa(int layer) { return layer % 4 == 3; }
+static bool is_qsa(int layer) {
+  return layer % g_cfg.full_attn_interval == g_cfg.full_attn_interval - 1;
+}
 // QWENOX_TURN_PROF diagnostics fed by the batched verify (40_model.inc
 // prefill_chunk_vseg), printed with the [turnprof] line (51_host_cfg.inc).
 static double g_vseg_ple_ms = 0;  // host time in the per-segment PLE gathers

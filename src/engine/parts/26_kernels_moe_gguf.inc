@@ -1351,38 +1351,44 @@ QWENOX_TU_API bool moe_gg_gemv(int tgu, int tdn, const uint8_t* gate, const uint
                         const uint8_t* down, const float* x, const int* ids, const float* ws,
                         float* hid, float* out, int P, int d, int mid, int id_stride,
                         hipStream_t st, int* uq_meta QWENOX_DEF_ARG(nullptr),
-                        float* uq_pairs QWENOX_DEF_ARG(nullptr)) {
-  constexpr int KPT = 10;
+                        float* uq_pairs QWENOX_DEF_ARG(nullptr),
+                        int topk QWENOX_DEF_ARG(10)) {
   if (d % 256 || mid % 32) return false;
   if (!moegg::gemv_gu_ok(tgu) || !moegg::gemv_dn_ok(tdn)) return false;
   constexpr int LPR = MOE_GG_DN_LPR, RPW = 32 / LPR;
-  if (uq_meta && uq_pairs && P >= 2 && P <= moegg::kUqMaxP) {
-    // expert dedup (meta/pairs scratch: kUqInts ints, P*KPT*d floats)
-    k_moe_gg_uniq<<<1, 512, 0, st>>>(ids, uq_meta, P, KPT, id_stride);  // P*KPT <= 480
-    const unsigned gb = (unsigned)(((size_t)P * KPT * mid + 7) / 8);
+  auto run_kpt = [&](auto kpt_c) {
+    constexpr int KPT = decltype(kpt_c)::value;
+    if (uq_meta && uq_pairs && P >= 2 && P <= moegg::kUqMaxP) {
+      // expert dedup (meta/pairs scratch: kUqInts ints, P*KPT*d floats)
+      k_moe_gg_uniq<<<1, 512, 0, st>>>(ids, uq_meta, P, KPT, id_stride);  // P*KPT <= 480
+      const unsigned gb = (unsigned)(((size_t)P * KPT * mid + 7) / 8);
+      moegg::with_gu_type(tgu, [&](auto tc_) {
+        constexpr int T = decltype(tc_)::value;
+        k_moe_gg_gemv_gu_uq<T><<<gb, 256, 0, st>>>(gate, up, x, uq_meta, hid, mid, d, KPT);
+      });
+      const unsigned db = (unsigned)(((size_t)P * KPT * ((d + RPW - 1) / RPW) + 7) / 8);
+      moegg::with_dn_type(tdn, [&](auto tc_) {
+        constexpr int T = decltype(tc_)::value;
+        k_moe_gg_gemv_dn_uq<T, LPR><<<db, 256, 0, st>>>(down, hid, uq_meta, uq_pairs, d, mid);
+      });
+      k_moe_gg_pairs_sum<KPT><<<dim3((d + 255) / 256, P), 256, 0, st>>>(uq_pairs, ws, out, d, id_stride);
+      return true;
+    }
+    const unsigned gu_blocks = (unsigned)(((size_t)P * KPT * mid + 7) / 8);
     moegg::with_gu_type(tgu, [&](auto tc_) {
       constexpr int T = decltype(tc_)::value;
-      k_moe_gg_gemv_gu_uq<T><<<gb, 256, 0, st>>>(gate, up, x, uq_meta, hid, mid, d, KPT);
+      k_moe_gg_gemv_gu<T><<<gu_blocks, 256, 0, st>>>(gate, up, x, ids, hid, mid, d, KPT, id_stride, P);
     });
-    const unsigned db = (unsigned)(((size_t)P * KPT * ((d + RPW - 1) / RPW) + 7) / 8);
+    const unsigned dn_blocks = (unsigned)(((size_t)P * ((d + RPW - 1) / RPW) + 7) / 8);
     moegg::with_dn_type(tdn, [&](auto tc_) {
       constexpr int T = decltype(tc_)::value;
-      k_moe_gg_gemv_dn_uq<T, LPR><<<db, 256, 0, st>>>(down, hid, uq_meta, uq_pairs, d, mid);
+      k_moe_gg_gemv_dn<T, LPR, KPT><<<dn_blocks, 256, 0, st>>>(down, hid, ids, ws, out, d, mid, id_stride, P);
     });
-    k_moe_gg_pairs_sum<KPT><<<dim3((d + 255) / 256, P), 256, 0, st>>>(uq_pairs, ws, out, d, id_stride);
     return true;
-  }
-  const unsigned gu_blocks = (unsigned)(((size_t)P * KPT * mid + 7) / 8);
-  moegg::with_gu_type(tgu, [&](auto tc_) {
-      constexpr int T = decltype(tc_)::value;
-    k_moe_gg_gemv_gu<T><<<gu_blocks, 256, 0, st>>>(gate, up, x, ids, hid, mid, d, KPT, id_stride, P);
-  });
-  const unsigned dn_blocks = (unsigned)(((size_t)P * ((d + RPW - 1) / RPW) + 7) / 8);
-  moegg::with_dn_type(tdn, [&](auto tc_) {
-      constexpr int T = decltype(tc_)::value;
-    k_moe_gg_gemv_dn<T, LPR, KPT><<<dn_blocks, 256, 0, st>>>(down, hid, ids, ws, out, d, mid, id_stride, P);
-  });
-  return true;
+  };
+  if (topk == 10) return run_kpt(std::integral_constant<int, 10>{});
+  if (topk == 8) return run_kpt(std::integral_constant<int, 8>{});
+  return false;
 }
 
 QWENOX_TU_API void launch_moe_gg_route1(const int* topids, const float* topw, int P, int k,

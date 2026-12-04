@@ -191,12 +191,12 @@ template <bool Split2 = false, class TQ = float>
 __global__ void k_sigmoid_gate_bf16_v4(const float* __restrict__ a,
                                        const TQ* __restrict__ qg,
                                        uint16_t* __restrict__ out, uint64_t n4,
-                                       int P = 0) {
+                                       int P = 0, int qdim = 6144) {
   uint64_t i4 = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x;
   if (i4 >= n4) return;
-  const uint64_t i = i4 * 4, t = i / 6144, r = i - t * 6144;
+  const uint64_t i = i4 * 4, t = i / (uint64_t)qdim, r = i - t * (uint64_t)qdim;
   float4 v = *(const float4*)(a + i);
-  const TQ* qp = qg + t * 12288 + (r >> 8) * 512 + 256 + (r & 255);
+  const TQ* qp = qg + t * (uint64_t)(2 * qdim) + (r >> 8) * 512 + 256 + (r & 255);
   float4 w;
   if constexpr (sizeof(TQ) == 2) {
     uint2 u = *reinterpret_cast<const uint2*>(qp);
@@ -3364,20 +3364,20 @@ QWENOX_TU_API void launch_k_scale_cols_bf16(int gx, int gy, int gz, int nb, int 
   k_scale_cols_bf16<<<dim3(gx, gy, gz), nb, lds, st_>>>(W, hw, N, K);
 }
 QWENOX_TU_API void launch_k_sigmoid_gate_bf16_v4_v4(int gx, int gy, int gz, int nb, int lds, const float* a, const float* qg, uint16_t* out, uint64_t n4, int P,
-                               hipStream_t st_) {
-  k_sigmoid_gate_bf16_v4<false, float><<<dim3(gx, gy, gz), nb, lds, st_>>>(a, qg, out, n4, P);
+                               hipStream_t st_, int qdim QWENOX_DEF_ARG(6144)) {
+  k_sigmoid_gate_bf16_v4<false, float><<<dim3(gx, gy, gz), nb, lds, st_>>>(a, qg, out, n4, P, qdim);
 }
 QWENOX_TU_API void launch_k_sigmoid_gate_bf16_v4_v3(int gx, int gy, int gz, int nb, int lds, const float* a, const uint16_t* qg, uint16_t* out, uint64_t n4, int P,
-                               hipStream_t st_) {
-  k_sigmoid_gate_bf16_v4<false, uint16_t><<<dim3(gx, gy, gz), nb, lds, st_>>>(a, qg, out, n4, P);
+                               hipStream_t st_, int qdim QWENOX_DEF_ARG(6144)) {
+  k_sigmoid_gate_bf16_v4<false, uint16_t><<<dim3(gx, gy, gz), nb, lds, st_>>>(a, qg, out, n4, P, qdim);
 }
 QWENOX_TU_API void launch_k_sigmoid_gate_bf16_v4_v2(int gx, int gy, int gz, int nb, int lds, const float* a, const float* qg, uint16_t* out, uint64_t n4, int P,
-                               hipStream_t st_) {
-  k_sigmoid_gate_bf16_v4<true, float><<<dim3(gx, gy, gz), nb, lds, st_>>>(a, qg, out, n4, P);
+                               hipStream_t st_, int qdim QWENOX_DEF_ARG(6144)) {
+  k_sigmoid_gate_bf16_v4<true, float><<<dim3(gx, gy, gz), nb, lds, st_>>>(a, qg, out, n4, P, qdim);
 }
 QWENOX_TU_API void launch_k_sigmoid_gate_bf16_v4_v1(int gx, int gy, int gz, int nb, int lds, const float* a, const uint16_t* qg, uint16_t* out, uint64_t n4, int P,
-                               hipStream_t st_) {
-  k_sigmoid_gate_bf16_v4<true, uint16_t><<<dim3(gx, gy, gz), nb, lds, st_>>>(a, qg, out, n4, P);
+                               hipStream_t st_, int qdim QWENOX_DEF_ARG(6144)) {
+  k_sigmoid_gate_bf16_v4<true, uint16_t><<<dim3(gx, gy, gz), nb, lds, st_>>>(a, qg, out, n4, P, qdim);
 }
 QWENOX_TU_API void launch_k_splitk_repack2(int gx, int gy, int gz, int nb, int lds, const uint16_t* X, uint16_t* Xs, int P, int K,
                                hipStream_t st_) {

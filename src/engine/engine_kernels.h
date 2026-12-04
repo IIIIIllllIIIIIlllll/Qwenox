@@ -442,8 +442,9 @@ __device__ __forceinline__ void gdn_rec_body(const int h, const float* qb, const
     if constexpr (sizeof(ST) == 2) state[j] = bf2f(Sh[(j0 + j) * 128 + i]);
     else state[j] = Sh[(j0 + j) * 128 + i];
   }
+  const int gdn_r = gridDim.x >> 4;
   for (int row = 0; row < P; ++row) {
-    const float* k = kb + (size_t)row * rs + (h / 3) * 128;
+    const float* k = kb + (size_t)row * rs + (h / gdn_r) * 128;
     const float value = vb[(size_t)row * rs + h * 128 + i];
     const float alpha = expf(gb[(size_t)row * gs + h]);
     const float beta = bb[(size_t)row * gs + h];
@@ -459,7 +460,7 @@ __device__ __forceinline__ void gdn_rec_body(const int h, const float* qb, const
     const float kv3 = __shfl_sync(~0ull, kv, jb + 3);
     const float delta = (value - (kv0 + kv1 + kv2 + kv3)) * beta;
     if constexpr (kOut) {
-      const float* q = qb + (size_t)row * rs + (h / 3) * 128;
+      const float* q = qb + (size_t)row * rs + (h / gdn_r) * 128;
       float result = 0.f;
 #pragma unroll
       for (int j = 0; j < 32; ++j) {
@@ -490,7 +491,7 @@ template <bool kOut, bool kWs, typename ST = float>
 __device__ __forceinline__ void gdn_verify_body(const int h, const float* qkv,
                                                 const float* g48, const float* b48, ST* S,
                                                 float* out, int P, int stride) {
-  gdn_rec_body<kOut, kWs, ST>(h, qkv, qkv + 2048, qkv + 4096, (size_t)stride, g48, b48, 48, S,
+  gdn_rec_body<kOut, kWs, ST>(h, qkv, qkv + 2048, qkv + 4096, (size_t)stride, g48, b48, gridDim.x, S,
                               out + 4096, P);
 }
 
@@ -753,7 +754,8 @@ bool moe_gg_down(int type, const uint8_t* dn, const __half* hid, const MoeTile* 
 bool moe_gg_gemv(int tgu, int tdn, const uint8_t* gate, const uint8_t* up,
                  const uint8_t* down, const float* x, const int* ids, const float* ws,
                  float* hid, float* out, int P, int d, int mid, int id_stride,
-                 hipStream_t st, int* uq_meta = nullptr, float* uq_pairs = nullptr);
+                 hipStream_t st, int* uq_meta = nullptr, float* uq_pairs = nullptr,
+                 int topk = 10);
 void launch_moe_gg_route1(const int* topids, const float* topw, int P, int k, int id_stride,
                           int* tokidx, float* pw, int* pairids, MoeTile* tiles, int* ntiles,
                           hipStream_t st_);
@@ -1113,10 +1115,10 @@ void launch_k_rmsnorm_zc_grouped_bf16(int gx, int gy, int gz, int nb, int lds, c
 void launch_k_rope_cs(int gx, int gy, int gz, int nb, int lds, float2* tab, int base, int P, const int* d_vb, hipStream_t st_);
 void launch_k_rope_dump(int gx, int gy, int gz, int nb, int lds, float2* out, int* rpos, const int* d_pos, const int* d_rdelta, double theta, hipStream_t st_);
 void launch_k_scale_cols_bf16(int gx, int gy, int gz, int nb, int lds, uint16_t* W, const float* hw, int N, int K, hipStream_t st_);
-void launch_k_sigmoid_gate_bf16_v4_v4(int gx, int gy, int gz, int nb, int lds, const float* a, const float* qg, uint16_t* out, uint64_t n4, int P, hipStream_t st_);
-void launch_k_sigmoid_gate_bf16_v4_v3(int gx, int gy, int gz, int nb, int lds, const float* a, const uint16_t* qg, uint16_t* out, uint64_t n4, int P, hipStream_t st_);
-void launch_k_sigmoid_gate_bf16_v4_v2(int gx, int gy, int gz, int nb, int lds, const float* a, const float* qg, uint16_t* out, uint64_t n4, int P, hipStream_t st_);
-void launch_k_sigmoid_gate_bf16_v4_v1(int gx, int gy, int gz, int nb, int lds, const float* a, const uint16_t* qg, uint16_t* out, uint64_t n4, int P, hipStream_t st_);
+void launch_k_sigmoid_gate_bf16_v4_v4(int gx, int gy, int gz, int nb, int lds, const float* a, const float* qg, uint16_t* out, uint64_t n4, int P, hipStream_t st_, int qdim = 6144);
+void launch_k_sigmoid_gate_bf16_v4_v3(int gx, int gy, int gz, int nb, int lds, const float* a, const uint16_t* qg, uint16_t* out, uint64_t n4, int P, hipStream_t st_, int qdim = 6144);
+void launch_k_sigmoid_gate_bf16_v4_v2(int gx, int gy, int gz, int nb, int lds, const float* a, const float* qg, uint16_t* out, uint64_t n4, int P, hipStream_t st_, int qdim = 6144);
+void launch_k_sigmoid_gate_bf16_v4_v1(int gx, int gy, int gz, int nb, int lds, const float* a, const uint16_t* qg, uint16_t* out, uint64_t n4, int P, hipStream_t st_, int qdim = 6144);
 void launch_k_splitk_repack2(int gx, int gy, int gz, int nb, int lds, const uint16_t* X, uint16_t* Xs, int P, int K, hipStream_t st_);
 void launch_k_acc_broadcast4(int gx, int gy, int gz, int nb, int lds, const float* x, float* R, int d, hipStream_t st_);
 void launch_k_add2(int gx, int gy, int gz, int nb, int lds, float* R, const float* a, const float* b, int n, hipStream_t st_);
@@ -1303,10 +1305,15 @@ void launch_k_moe_reduce_pw_sg_10___half(dim3 g_, dim3 b_, size_t lds_, hipStrea
 void launch_k_moe_reduce_pw_10___half(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const __half* pairs, const int* pairids, const float* pw, float* out, int P, int Dd);
 void launch_k_moe_reduce_pw_sg_10(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* pairs, const int* pairids, const float* pw, const float* ey, const float* sg, float* out, int P, int Dd);
 void launch_k_moe_reduce_pw_10(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* pairs, const int* pairids, const float* pw, float* out, int P, int Dd);
+void launch_k_moe_reduce_pw_sg_8___half(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const __half* pairs, const int* pairids, const float* pw, const float* ey, const float* sg, float* out, int P, int Dd);
+void launch_k_moe_reduce_pw_8___half(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const __half* pairs, const int* pairids, const float* pw, float* out, int P, int Dd);
+void launch_k_moe_reduce_pw_sg_8(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* pairs, const int* pairids, const float* pw, const float* ey, const float* sg, float* out, int P, int Dd);
+void launch_k_moe_reduce_pw_8(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* pairs, const int* pairids, const float* pw, float* out, int P, int Dd);
 void launch_k_moe_reduce_pw_sg_hc_10___half(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const __half* pairs, const int* pairids, const float* pw, const float* ey, const float* sg, const float* w4, uint16_t* R, int P, int Dd);
 void launch_k_moe_reduce_pw_sg_hc_10(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* pairs, const int* pairids, const float* pw, const float* ey, const float* sg, const float* w4, uint16_t* R, int P, int Dd);
 void launch_k_ple_iq4nl_dequant(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const uint8_t* src, float* dst, size_t nblk, const uint32_t* ple_ready = nullptr);
 void launch_k_ple_q50_dequant(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const uint8_t* src, float* dst, size_t nblk, const uint32_t* ple_ready = nullptr);
+void launch_k_ple_q80_dequant(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const uint8_t* src, float* dst, size_t nblk, const uint32_t* ple_ready = nullptr);
 void launch_k_ple_bf16_dequant(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const uint8_t* src, float* dst, size_t n16, const uint32_t* ple_ready = nullptr);
 void launch_k_ple_fp8_dequant(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const uint8_t* src, float* dst, float scale, size_t n16, const uint32_t* ple_ready = nullptr);
 void launch_k_ple_fp8_dequant_pipe(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const uint8_t* src2, float* dst, float scale, size_t n16, size_t rows_bytes, const uint32_t* cnt, const int* d_pos, const int* req_base);

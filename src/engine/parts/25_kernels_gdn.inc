@@ -259,8 +259,9 @@ __global__ void k_gdn_verify_vseg(float* qkv, const float* g48, const float* b48
                                   GdnVSegs sg, int stride) {
   const GdnVSeg& g = sg.s[blockIdx.y];
   float* q = qkv + (size_t)g.r0 * stride;
-  gdn_verify_body<true, false>(blockIdx.x, q, g48 + (size_t)g.r0 * 48,
-                               b48 + (size_t)g.r0 * 48, g.S, q, g.P, stride);
+  const int hv = gridDim.x;
+  gdn_verify_body<true, false>(blockIdx.x, q, g48 + (size_t)g.r0 * hv,
+                               b48 + (size_t)g.r0 * hv, g.S, q, g.P, stride);
 }
 
 // --- GDN chunked prefill (torch_chunk_gated_delta_rule equivalent), fp32.
@@ -292,7 +293,8 @@ __global__ void k_gdn_chunk(const float* __restrict__ qkv, const float* __restri
   const int CH = 64, DK = 128;
   const int NT = GDN_NT;  // launch bound: blockDim.x must match
   int h = blockIdx.x;
-  int kh = h / 3;
+  int hv = gridDim.x;
+  int kh = h / (hv >> 4);
   int tid = threadIdx.x;
   __shared__ float s_k[CH][DK + 4];  // row pad: 32-way bank conflicts -> 4-way
   __shared__ float s_attn[CH][CH];
@@ -312,8 +314,8 @@ __global__ void k_gdn_chunk(const float* __restrict__ qkv, const float* __restri
           (t0 + t < P) ? qkv[(size_t)(t0 + t) * qkvstride + 2048 + kh * DK + d] : 0.f;
     }
     if (tid < CH) {
-      s_gcum[tid] = (t0 + tid < P) ? gb[(size_t)(t0 + tid) * 48 + h] : 0.f;
-      s_beta[tid] = (t0 + tid < P) ? bb[(size_t)(t0 + tid) * 48 + h] : 0.f;
+      s_gcum[tid] = (t0 + tid < P) ? gb[(size_t)(t0 + tid) * hv + h] : 0.f;
+      s_beta[tid] = (t0 + tid < P) ? bb[(size_t)(t0 + tid) * hv + h] : 0.f;
     }
     __syncthreads();
     if (tid == 0) {
@@ -599,13 +601,14 @@ __global__ void k_gdn_intra(const float* __restrict__ qkv, const float* __restri
                             int qkvstride) {
   const int CH = 64, DK = 128;
   int c = blockIdx.x, h = blockIdx.y;
-  int kh = h / 3;
+  int hv = gridDim.y;
+  int kh = h / (hv >> 4);
   int tid = threadIdx.x;
   __shared__ float s_k[CH][DK + 4];  // row pad: 32-way bank conflicts -> 4-way
   __shared__ float s_attn[CH][CH];
   __shared__ float s_extra[3072];  // q quarter tile [16][128]
   __shared__ float s_gcum[CH], s_beta[CH], s_eg[CH], s_glast;
-  float* wsb = ws + ((size_t)c * 48 + h) * GDN_SPLIT_WS_FLOATS;
+  float* wsb = ws + ((size_t)c * hv + h) * GDN_SPLIT_WS_FLOATS;
   float* wvp = wsb + GDN_WS_VP;    // value'
   float* wkcd = wsb + GDN_WS_KCD;  // k_cumdecay
   int t0 = c * CH;
@@ -617,8 +620,8 @@ __global__ void k_gdn_intra(const float* __restrict__ qkv, const float* __restri
         (t0 + t < P) ? qkv[(size_t)(t0 + t) * qkvstride + 2048 + kh * DK + d] : 0.f;
   }
   if (tid < CH) {
-    s_gcum[tid] = (t0 + tid < P) ? gb[(size_t)(t0 + tid) * 48 + h] : 0.f;
-    s_beta[tid] = (t0 + tid < P) ? bb[(size_t)(t0 + tid) * 48 + h] : 0.f;
+    s_gcum[tid] = (t0 + tid < P) ? gb[(size_t)(t0 + tid) * hv + h] : 0.f;
+    s_beta[tid] = (t0 + tid < P) ? bb[(size_t)(t0 + tid) * hv + h] : 0.f;
   }
   __syncthreads();
   if (tid == 0) {
@@ -962,7 +965,8 @@ k_gdn_intra_p2(const float* __restrict__ qkv, const float* __restrict__ gb,
                int qkvstride) {
   const int CH = 64, DK = 128, NT = 1024;
   const int h = blockIdx.y;
-  const int kh = h / 3;
+  const int hv = gridDim.y;
+  const int kh = h / (hv >> 4);
   const int tid = threadIdx.x;
   const int nchunks_t = (P + CH - 1) / CH;
   for (int ic = 0; ic < GDN_PIPE2_NCPB; ic++) {
@@ -973,7 +977,7 @@ k_gdn_intra_p2(const float* __restrict__ qkv, const float* __restrict__ gb,
     __shared__ float s_gcum[CH], s_beta[CH], s_eg[CH];
     __shared__ uint16_t s_k16[CH][136];  // 272B rows: conflict-free WMMA tiles
     __shared__ uint16_t s_bT[DK][72];    // v*beta -> k*beta*eg (transposed)
-    float* wsb = ws + ((size_t)c * 48 + h) * GDN_SPLIT_WS_FLOATS;
+    float* wsb = ws + ((size_t)c * hv + h) * GDN_SPLIT_WS_FLOATS;
     float* wvp = wsb + GDN_WS_VP;    // value'
     float* wkcd = wsb + GDN_WS_KCD;  // k_cumdecay
     const int t0 = c * CH;
@@ -994,19 +998,19 @@ k_gdn_intra_p2(const float* __restrict__ qkv, const float* __restrict__ gb,
         float v0 = 0.f, v1 = 0.f, b0 = 0.f, b1 = 0.f;
         if (t0 + j < P) {
           v0 = qkv[(size_t)(t0 + j) * qkvstride + 4096 + h * DK + d];
-          b0 = bb[(size_t)(t0 + j) * 48 + h];
+          b0 = bb[(size_t)(t0 + j) * hv + h];
         }
         if (t0 + j + 1 < P) {
           v1 = qkv[(size_t)(t0 + j + 1) * qkvstride + 4096 + h * DK + d];
-          b1 = bb[(size_t)(t0 + j + 1) * 48 + h];
+          b1 = bb[(size_t)(t0 + j + 1) * hv + h];
         }
         *(uint32_t*)&s_bT[d][j] =
             (uint32_t)gdn2_f2h(v0 * b0) | ((uint32_t)gdn2_f2h(v1 * b1) << 16);
       }
     }
     if (tid < CH) {
-      s_gcum[tid] = (t0 + tid < P) ? gb[(size_t)(t0 + tid) * 48 + h] : 0.f;
-      s_beta[tid] = (t0 + tid < P) ? bb[(size_t)(t0 + tid) * 48 + h] : 0.f;
+      s_gcum[tid] = (t0 + tid < P) ? gb[(size_t)(t0 + tid) * hv + h] : 0.f;
+      s_beta[tid] = (t0 + tid < P) ? bb[(size_t)(t0 + tid) * hv + h] : 0.f;
     }
     __syncthreads();
     if (tid == 0) {
@@ -1283,7 +1287,8 @@ __global__ void k_gdn_inter(const float* __restrict__ qkv, float* __restrict__ S
                             int P, int qkvstride) {
   const int CH = 64, DK = 128;
   int h = blockIdx.x;
-  int kh = h / 3;
+  int hv = gridDim.x;
+  int kh = h / (hv >> 4);
   int tid = threadIdx.x;
   __shared__ float s_k[CH][DK + 4];  // row pad: 32-way bank conflicts -> 4-way
   __shared__ float s_attn[CH][CH];   // attn2 staged from ws
@@ -1294,7 +1299,7 @@ __global__ void k_gdn_inter(const float* __restrict__ qkv, float* __restrict__ S
   int nchunks = (P + CH - 1) / CH;
   for (int c = 0; c < nchunks; c++) {
     int t0 = c * CH;
-    const float* wsb = ws + ((size_t)c * 48 + h) * GDN_SPLIT_WS_FLOATS;
+    const float* wsb = ws + ((size_t)c * hv + h) * GDN_SPLIT_WS_FLOATS;
     const float* wvp = wsb + GDN_WS_VP;    // value'
     const float* wkcd = wsb + GDN_WS_KCD;  // k_cumdecay
     // stage k rows (S update; pad rows: k=0), gcum, attn2 and the first S tile
@@ -1445,7 +1450,8 @@ k_gdn_fused(const TIO* __restrict__ qkv, const float* __restrict__ gb,
         TIO* __restrict__ out, int P, int qkvstride) {
   const int CH = 64, DK = 128, NT = 1024;
   const int h = blockIdx.x;
-  const int kh = h / 3;
+  const int hv = gridDim.x;
+  const int kh = h / (hv >> 4);
   const int tid = threadIdx.x;
   __shared__ uint16_t s_v16[CH][144];  // v16, then aliased as vnT [128][72]
   __shared__ uint16_t s_k16[CH][136];
@@ -1498,8 +1504,8 @@ k_gdn_fused(const TIO* __restrict__ qkv, const float* __restrict__ gb,
       }
     }
     if (tid < CH) {
-      s_gcum[tid] = (t0 + tid < P) ? gb[(size_t)(t0 + tid) * 48 + h] : 0.f;
-      s_bb[tid] = (t0 + tid < P) ? bb[(size_t)(t0 + tid) * 48 + h] : 0.f;
+      s_gcum[tid] = (t0 + tid < P) ? gb[(size_t)(t0 + tid) * hv + h] : 0.f;
+      s_bb[tid] = (t0 + tid < P) ? bb[(size_t)(t0 + tid) * hv + h] : 0.f;
     }
     gwmma_sync();
     if (tid == 0) {
@@ -1889,7 +1895,8 @@ __global__ void __launch_bounds__(GDN_NT_STRIP)
                       int qkvstride) {
   const int CH = 64, DK = 128, NT = GDN_NT_STRIP;
   const int h = blockIdx.y;
-  const int kh = h / 3;
+  const int hv = gridDim.y;
+  const int kh = h / (hv >> 4);
   const int tid = threadIdx.x;
   const int d0 = blockIdx.x * 32;  // strip base column (32-wide: 4 blocks/head)
   __shared__ float s_St[DK][32];   // resident S strip (16 KiB)
@@ -1908,7 +1915,7 @@ __global__ void __launch_bounds__(GDN_NT_STRIP)
   const int RPT = CH * 32 / NT;  // rows per thread in the v_new/out phases (8)
   for (int c = 0; c < nchunks; c++) {
     const int t0 = c * CH;
-    const float* wsb = ws + ((size_t)c * 48 + h) * GDN_SPLIT_WS_FLOATS;
+    const float* wsb = ws + ((size_t)c * hv + h) * GDN_SPLIT_WS_FLOATS;
     const float* wvp = wsb + GDN_WS_VP;    // value'
     const float* wkcd = wsb + GDN_WS_KCD;  // k_cumdecay
     const float* wattn2 = wsb + GDN_WS_ATTN2;

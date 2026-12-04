@@ -1050,8 +1050,9 @@ __global__ __launch_bounds__(512, 2) void k_gdn_step_gn(
     const float* __restrict__ z, const float* __restrict__ w_gn,
     float* __restrict__ out, float eps) {
   const int h = blockIdx.x;
-  const float* kh = k + (h / 3) * 128;
-  const float* qh = q + (h / 3) * 128;
+  const int gdn_r = gridDim.x >> 4;
+  const float* kh = k + (h / gdn_r) * 128;
+  const float* qh = q + (h / gdn_r) * 128;
   const float* vh = v + h * 128;
   float* Sh = S + (size_t)h * 128 * 128;
   const float alpha = expf(g[h]);
@@ -1122,8 +1123,9 @@ __global__ __launch_bounds__(128, 8) void k_gdn_step_gn_128(
   __shared__ float sqh[128];
   __shared__ float part[4][32];
   __shared__ int s_last;
-  skh[t] = k[(h / 3) * 128 + t];
-  sqh[t] = q[(h / 3) * 128 + t];
+  const int gdn_r = gridDim.x >> 6;
+  skh[t] = k[(h / gdn_r) * 128 + t];
+  sqh[t] = q[(h / gdn_r) * 128 + t];
   __syncthreads();
 
   float* Sh = S + (size_t)h * 128 * 128;
@@ -1200,8 +1202,9 @@ __global__ __launch_bounds__(128, 8) void k_gdn_step_gn_128_bf16(
   __shared__ float sqh[128];
   __shared__ float part[4][32];
   __shared__ int s_last;
-  skh[t] = k[(h / 3) * 128 + t];
-  sqh[t] = q[(h / 3) * 128 + t];
+  const int gdn_r = gridDim.x >> 6;
+  skh[t] = k[(h / gdn_r) * 128 + t];
+  sqh[t] = q[(h / gdn_r) * 128 + t];
   __syncthreads();
 
   uint16_t* Sh = S + (size_t)h * 128 * 128;
@@ -1317,8 +1320,9 @@ __global__ __launch_bounds__(128, 8) void k_gdn_step_gn_yt(
   __shared__ float skh[128];
   __shared__ float sqh[128];
   __shared__ float part[4][32];
-  skh[t] = k[(h / 3) * 128 + t];
-  sqh[t] = q[(h / 3) * 128 + t];
+  const int gdn_r = gridDim.x >> 6;
+  skh[t] = k[(h / gdn_r) * 128 + t];
+  sqh[t] = q[(h / gdn_r) * 128 + t];
   __syncthreads();
 
   float* Sh = S + (size_t)h * 128 * 128;
@@ -1399,9 +1403,10 @@ __global__ __launch_bounds__(256) void k_gdn_step_gn_f2(
   __shared__ float sqh[128];
   __shared__ float part[4][128];
   __shared__ float sdelta[128];
+  const int gdn_r = gridDim.x >> 4;
   if (t < 128) {
-    skh[t] = k[(h / 3) * 128 + t];
-    sqh[t] = q[(h / 3) * 128 + t];
+    skh[t] = k[(h / gdn_r) * 128 + t];
+    sqh[t] = q[(h / gdn_r) * 128 + t];
   }
   __syncthreads();
 
@@ -1503,8 +1508,9 @@ __device__ __forceinline__ void gdn_rec_body(const int h, const float* qb, const
     if constexpr (sizeof(ST) == 2) state[j] = bf2f(Sh[(j0 + j) * 128 + i]);
     else state[j] = Sh[(j0 + j) * 128 + i];
   }
+  const int gdn_r = gridDim.x >> 4;
   for (int row = 0; row < P; ++row) {
-    const float* k = kb + (size_t)row * rs + (h / 3) * 128;
+    const float* k = kb + (size_t)row * rs + (h / gdn_r) * 128;
     const float value = vb[(size_t)row * rs + h * 128 + i];
     const float alpha = expf(gb[(size_t)row * gs + h]);
     const float beta = bb[(size_t)row * gs + h];
@@ -1520,7 +1526,7 @@ __device__ __forceinline__ void gdn_rec_body(const int h, const float* qb, const
     const float kv3 = __shfl_sync(~0ull, kv, jb + 3);
     const float delta = (value - (kv0 + kv1 + kv2 + kv3)) * beta;
     if constexpr (kOut) {
-      const float* q = qb + (size_t)row * rs + (h / 3) * 128;
+      const float* q = qb + (size_t)row * rs + (h / gdn_r) * 128;
       float result = 0.f;
 #pragma unroll
       for (int j = 0; j < 32; ++j) {
@@ -1550,7 +1556,7 @@ template <bool kOut, bool kWs, typename ST = float>
 __device__ __forceinline__ void gdn_verify_body(const int h, const float* qkv,
                                                 const float* g48, const float* b48, ST* S,
                                                 float* out, int P, int stride) {
-  gdn_rec_body<kOut, kWs, ST>(h, qkv, qkv + 2048, qkv + 4096, (size_t)stride, g48, b48, 48, S,
+  gdn_rec_body<kOut, kWs, ST>(h, qkv, qkv + 2048, qkv + 4096, (size_t)stride, g48, b48, gridDim.x, S,
                               out + 4096, P);
 }
 #endif  // QWENOX_ENGINE_KERNELS_H
@@ -1633,12 +1639,13 @@ __device__ __forceinline__ void gdn_snap_body(
   for (int j = 0; j < dk / 4; j++) sreg[j] = Sh[(j0 + j) * dv + i];
   __shared__ float part[4][128];
   __shared__ float sdelta[128];
+  const int hv = gridDim.x, gdn_r = hv >> 4;
   for (int tt = 0; tt < P; tt++) {
     const float* row = qkv + (size_t)tt * qkvstride;
-    const float* kh = row + 2048 + (h / 3) * dk;
+    const float* kh = row + 2048 + (h / gdn_r) * dk;
     const float* vh = row + 4096 + h * dv;
-    float alpha = expf(g48[tt * 48 + h]);
-    float be = b48[tt * 48 + h];
+    float alpha = expf(g48[tt * hv + h]);
+    float be = b48[tt * hv + h];
     float kv = 0.f;
 #pragma unroll
     for (int j = 0; j < dk / 4; j++) {
@@ -3235,7 +3242,7 @@ __global__ void k_rmsnorm_zc_ring(const float* __restrict__ x, const float* __re
                                   float* __restrict__ ring,
                                   const int* __restrict__ d_ringpos, int gsize,
                                   float eps) {
-  float* out = ring + (size_t)(*d_ringpos) * 10240;
+  float* out = ring + (size_t)(*d_ringpos) * gridDim.x * gsize;
   const float* xg = x + (size_t)blockIdx.x * gsize;
   const float* wg = w + (size_t)blockIdx.x * gsize;
   float* og = out + (size_t)blockIdx.x * gsize;

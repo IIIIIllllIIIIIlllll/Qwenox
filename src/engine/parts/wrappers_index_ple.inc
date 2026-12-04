@@ -43,6 +43,9 @@ QWENOX_TU_API void launch_k_ple_iq4nl_dequant(dim3 g_, dim3 b_, size_t lds_, hip
 QWENOX_TU_API void launch_k_ple_q50_dequant(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const uint8_t* src, float* dst, size_t nblk, const uint32_t* ple_ready QWENOX_DEF_ARG(nullptr)) {
   k_ple_q50_dequant<<<g_, b_, lds_, st_>>>(src, dst, nblk, ple_ready);
 }
+QWENOX_TU_API void launch_k_ple_q80_dequant(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const uint8_t* src, float* dst, size_t nblk, const uint32_t* ple_ready QWENOX_DEF_ARG(nullptr)) {
+  k_ple_q80_dequant<<<g_, b_, lds_, st_>>>(src, dst, nblk, ple_ready);
+}
 
 QWENOX_TU_API void launch_k_ple_bf16_dequant(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const uint8_t* src, float* dst, size_t n16, const uint32_t* ple_ready QWENOX_DEF_ARG(nullptr)) {
   k_ple_bf16_dequant<<<g_, b_, lds_, st_>>>(src, dst, n16, ple_ready);

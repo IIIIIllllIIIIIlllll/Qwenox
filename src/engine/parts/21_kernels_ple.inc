@@ -184,6 +184,23 @@ __global__ void k_ple_q50_dequant(const uint8_t* __restrict__ src,
   }
 }
 
+// --- PLE Q8_0 staging dequant (GGUF table, dtype 13): raw 34 B blocks
+// [fp16 d][32 int8 qs], ple_row/32 blocks per row, packed 16 rows per token ->
+// f32 embeddings (block b -> dst[32b..32b+31]).
+__global__ void k_ple_q80_dequant(const uint8_t* __restrict__ src,
+                                  float* __restrict__ dst, size_t nblk,
+                                  const uint32_t* ple_ready = nullptr) {
+  ple_wait_ready(ple_ready);
+  size_t b = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (b >= nblk) return;
+  const uint8_t* p = src + b * 34;
+  const float d = __half2float(__ushort_as_half((uint16_t)(p[0] | (p[1] << 8))));
+  const int8_t* qs = (const int8_t*)(p + 2);
+  float* o = dst + b * 32;
+#pragma unroll
+  for (int j = 0; j < 32; j++) o[j] = d * (float)qs[j];
+}
+
 // --- PLE bf16 staging dequant (dtype 0 table): raw bf16 rows (16 rows x 160
 // per token, packed 5120 B/token) -> f32 embeddings. Bit-exact with
 // hgn::bf16_to_f32 (zero-extend << 16); no scale.

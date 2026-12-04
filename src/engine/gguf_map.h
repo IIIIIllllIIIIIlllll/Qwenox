@@ -44,7 +44,29 @@
 
 namespace gguf_map {
 
+struct Dims {
+  uint64_t d = 2560;
+  int layers = 48;
+  uint64_t branches = 4;
+  uint64_t gdn_hk = 16, gdn_dk = 128;
+  uint64_t gdn_hv = 48, gdn_dv = 128;
+  uint64_t gdn_conv = 4;
+  uint64_t qsa_hq = 24, qsa_hkv = 2, qsa_dh = 256;
+  uint64_t gr_rank = 320;
+  uint64_t shexp_mid = 640;
+  uint64_t ple_row = 160;
+  int ple_layer = 1;
+  uint64_t rb() const { return branches * d; }
+  uint64_t gdn_qk() const { return gdn_hk * gdn_dk; }
+  uint64_t gdn_v() const { return gdn_hv * gdn_dv; }
+  uint64_t gdn_nqkv() const { return 2 * gdn_qk() + gdn_v(); }
+  uint64_t qsa_q() const { return qsa_hq * qsa_dh; }
+  uint64_t qsa_qg() const { return 2 * qsa_q(); }
+  uint64_t qsa_kv() const { return qsa_hkv * qsa_dh; }
+};
+
 struct Opts {
+  Dims dims;
   bool vperm = true;  // un-tile GDN value heads
   // +1 folded into these GGUF norm kinds (subtract 1 to get the hgn/HF value)
   bool fold_hc = true, fold_qk = true, fold_idx = true, fold_ssm = false,
@@ -380,7 +402,12 @@ inline void add_u64(hgn::Checkpoint& ck, const std::string& name, const gguf::Fi
 }
 
 // GDN head/row/channel maps (engine index -> GGUF index)
-inline uint32_t vhead(const Opts& o, uint32_t h) { return o.vperm ? (h % 3) * 16 + h / 3 : h; }
+inline uint32_t vhead(const Opts& o, uint32_t h) {
+  if (!o.vperm) return h;
+  const uint32_t hk = (uint32_t)o.dims.gdn_hk;
+  const uint32_t r = (uint32_t)(o.dims.gdn_hv / o.dims.gdn_hk);
+  return (h % r) * hk + h / r;
+}
 inline Map map_heads(const Opts& o, uint32_t nh, uint32_t hd, uint32_t base_rows) {
   Map m;
   for (uint32_t r = 0; r < base_rows; r++) m.push_back(r);
@@ -393,6 +420,7 @@ inline Map map_heads(const Opts& o, uint32_t nh, uint32_t hd, uint32_t base_rows
 // ("layers.7" / "mtp.layers.0").
 inline void build_layer(hgn::Checkpoint& ck, const gguf::File& g, int bl, const std::string& P,
                         bool qsa, const Opts& o) {
+  const Dims& D = o.dims;
   const std::string B = "blk." + std::to_string(bl) + ".";
   auto G = [&](const std::string& s) -> const gguf::Tensor& { return g.at(B + s); };
   const char* hk[2] = {"attn", "mlp"};
@@ -400,30 +428,40 @@ inline void build_layer(hgn::Checkpoint& ck, const gguf::File& g, int bl, const 
   for (int i = 0; i < 2; i++) {
     const std::string hp = P + "." + hk[i] + "_hyper_connection.";
     const std::string gp = std::string("hc_") + gk[i] + "_";
-    add_q8(ck, hp + "input_mix_weight_down.weight", G(gp + "down.weight"), {320, 10240});
-    add_q8(ck, hp + "input_mix_weight_up.weight", G(gp + "up.weight"), {10240, 320});
-    add_bf16(ck, hp + "block_inject_weight.weight", G(gp + "inject.weight"), {4, 10240});
-    add_f32v(ck, hp + "hc_norm.weight", norm_vec(G(gp + "norm.weight"), o.fold_hc), {10240});
+    if (const gguf::Tensor* di = g.find(B + gp + "down_inject.weight")) {
+      Map mdown((size_t)D.gr_rank), minj((size_t)D.branches);
+      for (uint32_t r = 0; r < D.gr_rank; r++) mdown[r] = r;
+      for (uint32_t r = 0; r < D.branches; r++) minj[r] = (uint32_t)D.gr_rank + r;
+      add_q8(ck, hp + "input_mix_weight_down.weight", *di, {D.gr_rank, D.rb()}, mdown);
+      add_bf16(ck, hp + "block_inject_weight.weight", *di, {D.branches, D.rb()}, minj);
+    } else {
+      add_q8(ck, hp + "input_mix_weight_down.weight", G(gp + "down.weight"), {D.gr_rank, D.rb()});
+      add_bf16(ck, hp + "block_inject_weight.weight", G(gp + "inject.weight"), {D.branches, D.rb()});
+    }
+    add_q8(ck, hp + "input_mix_weight_up.weight", G(gp + "up.weight"), {D.rb(), D.gr_rank});
+    add_f32v(ck, hp + "hc_norm.weight", norm_vec(G(gp + "norm.weight"), o.fold_hc), {D.rb()});
   }
   add_bf16(ck, P + ".mlp.gate.weight", G("ffn_gate_inp.weight"),
-           {(uint64_t)g.kv_i(g.arch() + ".expert_count", 512), 2560});
-  add_bf16(ck, P + ".mlp.shared_expert_gate.weight", G("ffn_gate_inp_shexp.weight"), {1, 2560});
-  add_q8(ck, P + ".mlp.shared_expert.gate_proj.weight", G("ffn_gate_shexp.weight"), {640, 2560});
-  add_q8(ck, P + ".mlp.shared_expert.up_proj.weight", G("ffn_up_shexp.weight"), {640, 2560});
-  add_q8(ck, P + ".mlp.shared_expert.down_proj.weight", G("ffn_down_shexp.weight"), {2560, 640});
+           {(uint64_t)g.kv_i(g.arch() + ".expert_count", 512), D.d});
+  add_bf16(ck, P + ".mlp.shared_expert_gate.weight", G("ffn_gate_inp_shexp.weight"), {1, D.d});
+  add_q8(ck, P + ".mlp.shared_expert.gate_proj.weight", G("ffn_gate_shexp.weight"),
+         {D.shexp_mid, D.d});
+  add_q8(ck, P + ".mlp.shared_expert.up_proj.weight", G("ffn_up_shexp.weight"), {D.shexp_mid, D.d});
+  add_q8(ck, P + ".mlp.shared_expert.down_proj.weight", G("ffn_down_shexp.weight"),
+         {D.d, D.shexp_mid});
   if (qsa) {
     const std::string A = P + ".self_attn.";
-    add_q8(ck, A + "q_proj.weight", G("attn_q.weight"), {12288, 2560});
-    add_q8(ck, A + "k_proj.weight", G("attn_k.weight"), {512, 2560});
-    add_q8(ck, A + "v_proj.weight", G("attn_v.weight"), {512, 2560});
-    add_q8(ck, A + "o_proj.weight", G("attn_output.weight"), {2560, 6144});
-    add_f32v(ck, A + "q_norm.weight", norm_vec(G("attn_q_norm.weight"), o.fold_qk), {256});
-    add_f32v(ck, A + "k_norm.weight", norm_vec(G("attn_k_norm.weight"), o.fold_qk), {256});
+    add_q8(ck, A + "q_proj.weight", G("attn_q.weight"), {D.qsa_qg(), D.d});
+    add_q8(ck, A + "k_proj.weight", G("attn_k.weight"), {D.qsa_kv(), D.d});
+    add_q8(ck, A + "v_proj.weight", G("attn_v.weight"), {D.qsa_kv(), D.d});
+    add_q8(ck, A + "o_proj.weight", G("attn_output.weight"), {D.d, D.qsa_q()});
+    add_f32v(ck, A + "q_norm.weight", norm_vec(G("attn_q_norm.weight"), o.fold_qk), {D.qsa_dh});
+    add_f32v(ck, A + "k_norm.weight", norm_vec(G("attn_k_norm.weight"), o.fold_qk), {D.qsa_dh});
     std::vector<float> iq = rows_f32(G("indexer.q_proj.weight"));
     std::vector<float> ik = rows_f32(G("indexer.k_proj.weight"));
-    need(iq.size() == 512 * 2560 && ik.size() == 128 * 2560, B + "indexer shapes");
+    need(iq.size() == 512 * D.d && ik.size() == 128 * D.d, B + "indexer shapes");
     iq.insert(iq.end(), ik.begin(), ik.end());
-    add_bf16v(ck, A + "indexer.index_qk_proj.weight", iq, {640, 2560});
+    add_bf16v(ck, A + "indexer.index_qk_proj.weight", iq, {640, D.d});
     add_f32v(ck, A + "indexer.q_layernorm.weight", norm_vec(G("indexer.q_norm.weight"), o.fold_idx),
              {128});
     add_f32v(ck, A + "indexer.k_layernorm.weight", norm_vec(G("indexer.k_norm.weight"), o.fold_idx),
@@ -431,86 +469,111 @@ inline void build_layer(hgn::Checkpoint& ck, const gguf::File& g, int bl, const 
     return;
   }
   const std::string L = P + ".linear_attn.";
-  const Map mqkv = map_heads(o, 48, 128, 4096);  // q(2048) k(2048) | v 48x128
-  const Map mz = map_heads(o, 48, 128, 0);
-  const Map m48 = map_heads(o, 48, 1, 0);
-  Map mout;  // ssm_out input cols: 48 heads x 4 Q8_0 blocks
-  for (uint32_t h = 0; h < 48; h++)
-    for (uint32_t j = 0; j < 4; j++) mout.push_back(vhead(o, h) * 4 + j);
-  add_q8(ck, L + "in_proj_qkv.weight", G("attn_qkv.weight"), {10240, 2560}, mqkv);
-  add_q8(ck, L + "in_proj_z.weight", G("attn_gate.weight"), {6144, 2560}, mz);
-  add_bf16(ck, L + "in_proj_a.weight", G("ssm_alpha.weight"), {48, 2560}, m48);
-  add_bf16(ck, L + "in_proj_b.weight", G("ssm_beta.weight"), {48, 2560}, m48);
-  add_q8(ck, L + "out_proj.weight", G("ssm_out.weight"), {2560, 6144}, {}, mout);
-  add_f32v(ck, L + "conv1d.weight", rows_f32(G("ssm_conv1d.weight"), mqkv), {10240, 1, 4});
+  const uint32_t hv = (uint32_t)D.gdn_hv, dv = (uint32_t)D.gdn_dv;
+  const Map mqkv = map_heads(o, hv, dv, (uint32_t)(2 * D.gdn_qk()));  // q | k | v
+  const Map mz = map_heads(o, hv, dv, 0);
+  const Map mhv = map_heads(o, hv, 1, 0);
+  Map mout;  // ssm_out input cols: hv heads x (dv/32) Q8_0 blocks
+  const uint32_t bph = dv / 32;
+  for (uint32_t h = 0; h < hv; h++)
+    for (uint32_t j = 0; j < bph; j++) mout.push_back(vhead(o, h) * bph + j);
+  if (const gguf::Tensor* qkvg = g.find(B + "attn_qkv_gate.weight")) {
+    Map mz_m;
+    mz_m.reserve(mz.size());
+    for (uint32_t r : mz) mz_m.push_back((uint32_t)D.gdn_nqkv() + r);
+    add_q8(ck, L + "in_proj_qkv.weight", *qkvg, {D.gdn_nqkv(), D.d}, mqkv);
+    add_q8(ck, L + "in_proj_z.weight", *qkvg, {D.gdn_v(), D.d}, mz_m);
+  } else {
+    add_q8(ck, L + "in_proj_qkv.weight", G("attn_qkv.weight"), {D.gdn_nqkv(), D.d}, mqkv);
+    add_q8(ck, L + "in_proj_z.weight", G("attn_gate.weight"), {D.gdn_v(), D.d}, mz);
+  }
+  if (const gguf::Tensor* ba = g.find(B + "ssm_beta_alpha.weight")) {
+    // Merged layout: [beta (hv rows) | alpha (hv rows)]
+    Map malpha;
+    malpha.reserve(mhv.size());
+    for (uint32_t r : mhv) malpha.push_back(hv + r);
+    add_bf16(ck, L + "in_proj_a.weight", *ba, {D.gdn_hv, D.d}, malpha);
+    add_bf16(ck, L + "in_proj_b.weight", *ba, {D.gdn_hv, D.d}, mhv);
+  } else {
+    add_bf16(ck, L + "in_proj_a.weight", G("ssm_alpha.weight"), {D.gdn_hv, D.d}, mhv);
+    add_bf16(ck, L + "in_proj_b.weight", G("ssm_beta.weight"), {D.gdn_hv, D.d}, mhv);
+  }
+  add_q8(ck, L + "out_proj.weight", G("ssm_out.weight"), {D.d, D.gdn_v()}, {}, mout);
+  add_f32v(ck, L + "conv1d.weight", rows_f32(G("ssm_conv1d.weight"), mqkv),
+           {D.gdn_nqkv(), 1, D.gdn_conv});
   std::vector<float> a = rows_f32(G("ssm_a")), dt = rows_f32(G("ssm_dt.bias"));
-  need(a.size() == 48 && dt.size() == 48, B + "ssm_a/dt shapes");
-  std::vector<float> alog(48), dtb(48);
-  for (uint32_t h = 0; h < 48; h++) {
+  need(a.size() == D.gdn_hv && dt.size() == D.gdn_hv, B + "ssm_a/dt shapes");
+  std::vector<float> alog(hv), dtb(hv);
+  for (uint32_t h = 0; h < hv; h++) {
     alog[h] = logf(-a[vhead(o, h)]);
     dtb[h] = dt[vhead(o, h)];
   }
-  add_f32v(ck, L + "A_log", alog, {48});
-  add_f32v(ck, L + "dt_bias", dtb, {48});
-  add_f32v(ck, L + "norm.weight", norm_vec(G("ssm_norm.weight"), o.fold_ssm), {128});
+  add_f32v(ck, L + "A_log", alog, {D.gdn_hv});
+  add_f32v(ck, L + "dt_bias", dtb, {D.gdn_hv});
+  add_f32v(ck, L + "norm.weight", norm_vec(G("ssm_norm.weight"), o.fold_ssm), {D.gdn_dv});
 }
 
 // Main GGUF (+ optional MTP sidecar) -> synthetic tensors in `ck`.
 // Returns the number of tensors written (new or overriding hgn records).
 inline size_t build(hgn::Checkpoint& ck, const gguf::File& g, const gguf::File* mtp,
                     const Opts& o = Opts()) {
+  const Dims& D = o.dims;
   const size_t n0 = ck.synthetic_count();
   const std::string arch = g.arch();
-  const int nl = (int)g.kv_i(arch + ".block_count", 48);
+  int nl = (int)g.kv_i(arch + ".block_count", D.layers);
+  while (nl > 0 && g.find("blk." + std::to_string(nl - 1) + ".nextn.eh_proj.weight") != nullptr)
+    nl--;
   need(arch == "qwen4exp", "unexpected arch '" + arch + "'");
-  for (int l = 0; l < nl && l < 48; l++) {
+  for (int l = 0; l < nl && l < D.layers; l++) {
     if (o.layer && !o.layer(l)) continue;
     build_layer(ck, g, l, "layers." + std::to_string(l), l % 4 == 3, o);
   }
   if (o.globals) {
     add_q8(ck, "embed_tokens.weight", g.at("token_embd.weight"),
-           {g.at("token_embd.weight").rows(), 2560});
-    add_q8(ck, "lm_head.weight", g.at("output.weight"), {g.at("output.weight").rows(), 2560});
+           {g.at("token_embd.weight").rows(), D.d});
+    add_q8(ck, "lm_head.weight", g.at("output.weight"), {g.at("output.weight").rows(), D.d});
     add_q8(ck, "hyper_connection_mixer.input_mix_weight_down.weight", g.at("output_hc_down.weight"),
-           {320, 10240});
+           {D.gr_rank, D.rb()});
     add_q8(ck, "hyper_connection_mixer.input_mix_weight_up.weight", g.at("output_hc_up.weight"),
-           {10240, 320});
+           {D.rb(), D.gr_rank});
     add_f32v(ck, "hyper_connection_mixer.hc_norm.weight",
-             norm_vec(g.at("output_hc_norm.weight"), o.fold_hc), {10240});
-    const std::string E = "layers.1.ple.";
-    add_q8(ck, E + "key_proj.weight", g.at("blk.1.ple_key.weight"), {10240, 2560});
-    add_q8(ck, E + "value_proj.weight", g.at("blk.1.ple_value.weight"), {2560, 2560});
-    add_f32v(ck, E + "conv1d.weight", rows_f32(g.at("blk.1.ple_conv1d.weight")), {10240, 1, 4});
-    add_f32v(ck, E + "norm_conv.weight", norm_vec(g.at("blk.1.ple_norm_conv.weight"), o.fold_ple),
-             {10240});
-    add_f32v(ck, E + "norm_key.weight", norm_vec(g.at("blk.1.ple_norm_key.weight"), o.fold_ple),
-             {10240});
+             norm_vec(g.at("output_hc_norm.weight"), o.fold_hc), {D.rb()});
+    const std::string E = "layers." + std::to_string(D.ple_layer) + ".ple.";
+    const std::string BP = "blk." + std::to_string(D.ple_layer) + ".";
+    add_q8(ck, E + "key_proj.weight", g.at(BP + "ple_key.weight"), {D.rb(), D.d});
+    add_q8(ck, E + "value_proj.weight", g.at(BP + "ple_value.weight"), {D.d, D.d});
+    add_f32v(ck, E + "conv1d.weight", rows_f32(g.at(BP + "ple_conv1d.weight")), {D.rb(), 1, 4});
+    add_f32v(ck, E + "norm_conv.weight", norm_vec(g.at(BP + "ple_norm_conv.weight"), o.fold_ple),
+             {D.rb()});
+    add_f32v(ck, E + "norm_key.weight", norm_vec(g.at(BP + "ple_norm_key.weight"), o.fold_ple),
+             {D.rb()});
     add_f32v(ck, E + "norm_query.weight",
-             norm_vec(g.at("blk.1.ple_norm_query.weight"), o.fold_ple), {10240});
+             norm_vec(g.at(BP + "ple_norm_query.weight"), o.fold_ple), {D.rb()});
     add_u64(ck, E + "ple_embedding.layer_multipliers", g, arch + ".ple.layer_multipliers", 3);
     add_u64(ck, E + "ple_embedding.ngram_heads_offsets", g, arch + ".ple.head_offsets", 16);
     add_u64(ck, E + "ple_embedding.ngram_heads_vocab_sizes", g, arch + ".ple.head_vocab_sizes", 16);
   }
   if (mtp && o.mtp) {
     const gguf::File& m = *mtp;
-    const int bl = (int)m.kv_i(m.arch() + ".block_count", 49) - 1;
+    const int bl = (int)m.kv_i(m.arch() + ".block_count", D.layers + 1) - 1;
     const std::string N = "blk." + std::to_string(bl) + ".nextn.";
     const gguf::Tensor& eh = m.at(N + "eh_proj.weight");
-    need(eh.ne[0] == 5120 && eh.ne[1] == 2560, "eh_proj shape");
+    need(eh.ne[0] == 2 * D.d && eh.ne[1] == D.d, "eh_proj shape");
+    const uint32_t nb = (uint32_t)(D.d / 32);
     Map le, lh;
-    for (uint32_t b = 0; b < 80; b++) le.push_back(b), lh.push_back(80 + b);
-    add_q8(ck, "mtp.fc_embedding.weight", eh, {2560, 2560}, {}, le);
-    add_q8(ck, "mtp.fc_hidden.weight", eh, {2560, 2560}, {}, lh);
+    for (uint32_t b = 0; b < nb; b++) le.push_back(b), lh.push_back(nb + b);
+    add_q8(ck, "mtp.fc_embedding.weight", eh, {D.d, D.d}, {}, le);
+    add_q8(ck, "mtp.fc_hidden.weight", eh, {D.d, D.d}, {}, lh);
     add_f32v(ck, "mtp.pre_fc_norm_embedding.weight", norm_vec(m.at(N + "enorm.weight"), o.fold_mtp),
-             {2560});
+             {D.d});
     add_f32v(ck, "mtp.pre_fc_norm_hidden.weight", norm_vec(m.at(N + "hnorm.weight"), o.fold_mtp),
-             {10240});
+             {D.rb()});
     add_q8(ck, "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
-           m.at(N + "hc_head_down.weight"), {320, 10240});
+           m.at(N + "hc_head_down.weight"), {D.gr_rank, D.rb()});
     add_q8(ck, "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
-           m.at(N + "hc_head_up.weight"), {10240, 320});
+           m.at(N + "hc_head_up.weight"), {D.rb(), D.gr_rank});
     add_f32v(ck, "mtp.hyper_connection_mixer.hc_norm.weight",
-             norm_vec(m.at(N + "hc_head_norm.weight"), o.fold_hc), {10240});
+             norm_vec(m.at(N + "hc_head_norm.weight"), o.fold_hc), {D.rb()});
     build_layer(ck, m, bl, "mtp.layers.0", true, o);
   }
   return ck.synthetic_count() - n0;
@@ -590,44 +653,45 @@ inline size_t build_i4r(hgn::Checkpoint& ck, const gguf::File& g) {
   return ck.synthetic_count() - n0;
 }
 
-// PLE n-gram table: per_layer_token_embd.weight (IQ4_NL [rows][160], same row
-// order as the hgn fp8 table; Q5_0 [rows][160] also accepted) as a zero-copy
-// dtype 11 (IQ4_NL) / dtype 12 (Q5_0) view of the mmap; the engine streams
-// rows from it (40_model.inc ple_rows*, 10_ple_io.inc).
-inline void add_ple_table(hgn::Checkpoint& ck, const gguf::File& g) {
+// PLE n-gram table: per_layer_token_embd.weight (IQ4_NL / Q5_0 / Q8_0
+// [rows][ple_row]) as a zero-copy dtype 11 (IQ4_NL) / dtype 12 (Q5_0) /
+// dtype 13 (Q8_0) view of the mmap; the engine streams rows from it
+// (40_model.inc ple_rows*, 10_ple_io.inc).
+inline void add_ple_table(hgn::Checkpoint& ck, const gguf::File& g, uint64_t ple_row = 160) {
   const std::string name = "layers.1.ple.ngram_embedding.weight";
   if (g_keep && !g_keep(name)) return;
   const gguf::Tensor& t = g.at("per_layer_token_embd.weight");
-  need(t.ne[0] == 160 && (t.type == gguf::IQ4_NL || t.type == gguf::Q5_0),
-       "per_layer_token_embd: expected IQ4_NL or Q5_0 [rows][160]");
-  need(t.row_bytes() == (t.type == gguf::IQ4_NL ? 90 : 110),
-       "per_layer_token_embd: row size mismatch");
-  hgn::Tensor d = desc(name, t.type == gguf::IQ4_NL ? 11 : 12, {t.rows(), 160});
+  need(t.ne[0] == ple_row &&
+           (t.type == gguf::IQ4_NL || t.type == gguf::Q5_0 || t.type == gguf::Q8_0),
+       "per_layer_token_embd: expected IQ4_NL, Q5_0, or Q8_0 [rows][" +
+           std::to_string(ple_row) + "]");
+  const uint64_t expect_rb =
+      t.type == gguf::IQ4_NL ? ple_row / 32 * 18
+      : t.type == gguf::Q5_0 ? ple_row / 32 * 22
+                             : ple_row / 32 * 34;
+  need(t.row_bytes() == expect_rb, "per_layer_token_embd: row size mismatch");
+  const uint32_t dt = t.type == gguf::IQ4_NL ? 11 : (t.type == gguf::Q5_0 ? 12 : 13);
+  hgn::Tensor d = desc(name, dt, {t.rows(), ple_row});
   d.data = t.data;
   d.data_size = t.nbytes;
   ck.add_view(d);
 }
 
 // External standalone PLE table (QWENOX_GGUF_PLE=<path>): a GGUF holding
-// per_layer_token_embd.weight on its own, either BF16 [rows][160] (the engram
-// split — same bytes as the hgn bf16 n-gram file from tools/ple_ngram_bf16.py,
-// registered with its (128, R, 160) dims) or IQ4_NL like the built-in table.
-inline void add_ple_table_file(hgn::Checkpoint& ck, const gguf::File& g) {
+// per_layer_token_embd.weight on its own, either BF16 [rows][ple_row] or
+// IQ4_NL/Q5_0/Q8_0 like the built-in table.
+inline void add_ple_table_file(hgn::Checkpoint& ck, const gguf::File& g, uint64_t ple_row = 160) {
   const std::string name = "layers.1.ple.ngram_embedding.weight";
   if (g_keep && !g_keep(name)) return;
   const gguf::Tensor& t = g.at("per_layer_token_embd.weight");
-  if (t.type == gguf::IQ4_NL || t.type == gguf::Q5_0) {
-    need(t.ne[0] == 160 && t.row_bytes() == (t.type == gguf::IQ4_NL ? 90 : 110),
-         "external PLE: expected IQ4_NL/Q5_0 [rows][160]");
-    hgn::Tensor d = desc(name, t.type == gguf::IQ4_NL ? 11 : 12, {t.rows(), 160});
-    d.data = t.data;
-    d.data_size = t.nbytes;
-    ck.add_view(d);
+  if (t.type == gguf::IQ4_NL || t.type == gguf::Q5_0 || t.type == gguf::Q8_0) {
+    add_ple_table(ck, g, ple_row);
     return;
   }
-  need(t.type == gguf::BF16 && t.ne[0] == 160 && t.rows() % 128 == 0,
-       "external PLE: expected BF16 [128*R][160] or IQ4_NL/Q5_0 [rows][160]");
-  hgn::Tensor d = desc(name, 0, {128, t.rows() / 128, 160});
+  need(t.type == gguf::BF16 && t.ne[0] == ple_row && t.rows() % 128 == 0,
+       "external PLE: expected BF16 [128*R][" + std::to_string(ple_row) +
+           "] or IQ4_NL/Q5_0/Q8_0");
+  hgn::Tensor d = desc(name, 0, {128, t.rows() / 128, ple_row});
   d.data = t.data;
   d.data_size = t.nbytes;
   ck.add_view(d);
