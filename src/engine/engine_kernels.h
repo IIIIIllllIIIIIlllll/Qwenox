@@ -1143,7 +1143,7 @@ void launch_k_gdn_gatednorm_b_v2(int gx, int gy, int gz, int nb, int lds, const 
 void launch_k_gdn_gatednorm_b_v4(int gx, int gy, int gz, int nb, int lds, const float* y, const float* z, const float* w, float* out, float eps, int ys, int zs, uint16_t* bf16, int P, hipStream_t st_);
 void launch_k_gdn_gates(int gx, int gy, int gz, int nb, int lds, const float* a, const float* b, const float* A_log, const float* dt_bias, float* g_out, float* beta_out, int hv, int stride, hipStream_t st_);
 void launch_k_gdn_norm_128(int gx, int gy, int gz, int nb, int lds, const float* ytmp, const float* z, const float* w_gn, float* out, float eps, hipStream_t st_);
-void launch_k_gdn_rowsave(int gx, int gy, int gz, int nb, int lds, const float* convb, const float* g48, const float* b48, float* dst, size_t rs, int P, hipStream_t st_);
+void launch_k_gdn_rowsave(int gx, int gy, int gz, int nb, int lds, const float* convb, const float* g48, const float* b48, float* dst, size_t rs, int P, hipStream_t st_, int hv QWENOX_DEF_ARG(48));
 void launch_k_gdn_step(int gx, int gy, int gz, int nb, int lds, const float* q, const float* k, const float* v, const float* g, const float* beta, float* S, float* out, int dk, int dv, int hv, int hk, hipStream_t st_);
 void launch_k_gdn_step_gn(int gx, int gy, int gz, int nb, int lds, const float* q, const float* k, const float* v, const float* g, const float* beta, float* S, const float* z, const float* w_gn, float* out, float eps, hipStream_t st_);
 void launch_k_gdn_step_gn_128(int gx, int gy, int gz, int nb, int lds, const float* q, const float* k, const float* v, const float* g, const float* beta, float* S, const float* z, const float* w_gn, float* ytmp, float* out, int* cnt, float eps, hipStream_t st_);

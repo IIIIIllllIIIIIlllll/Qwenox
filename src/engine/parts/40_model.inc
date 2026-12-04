@@ -1993,9 +1993,9 @@ struct GpuModel {
           d_mkcb = d_kcb + moff;
           d_mvcb = d_vcb + moff;
         }
-        DALLOC(&d_mRb, (size_t)maxbatch_cap * 10240 * 4);
-        DALLOC(&d_mRhatb, (size_t)maxbatch_cap * 10240 * 4);
-        DALLOC(&d_mtap, (size_t)maxbatch_cap * 10240 * 4);
+        DALLOC(&d_mRb, (size_t)maxbatch_cap * rb * 4);
+        DALLOC(&d_mRhatb, (size_t)maxbatch_cap * rb * 4);
+        DALLOC(&d_mtap, (size_t)maxbatch_cap * rb * 4);
         {
           int ngdn = g_cfg.layers - g_cfg.layers / 4;
           DALLOC(&d_mring_ckpt, 512 * 4);
@@ -2004,7 +2004,7 @@ struct GpuModel {
           // Spec chunks are gamma+1 <= 9 rows (gamma <= 8), not maxbatch;
           // kVSnapRows rows are allocated for the multi-slot rendezvous (D2).
           DALLOC(&d_grow, (size_t)kVSnapRows * ngdn * kGdnRowF * 4);
-          DALLOC(&d_csnap, (size_t)kVSnapRows * ngdn * 3 * 10240 * 4);
+          DALLOC(&d_csnap, (size_t)kVSnapRows * ngdn * 3 * g_cfg.gdn_nqkv() * 4);
           DALLOC(&d_iproj_snap, (size_t)(g_cfg.layers / 4) * kVSnapRows * 128 * 4);
         }
         if (!qsa_dense) {
@@ -2016,9 +2016,9 @@ struct GpuModel {
           upload("mtp.layers.0.self_attn.indexer.k_layernorm.weight", d_minorm + 128,
                  128);
           if (index_f32) {
-            DALLOC(&d_miw, (size_t)640 * 2560 * 4);
+            DALLOC(&d_miw, (size_t)640 * g_cfg.d * 4);
             upload("mtp.layers.0.self_attn.indexer.index_qk_proj.weight", d_miw,
-                   (size_t)640 * 2560);
+                   (size_t)640 * g_cfg.d);
           }
         }
         mtp_avail = true;
@@ -2034,7 +2034,7 @@ struct GpuModel {
     if (!mtp_avail && getenv("QWENOX_DFLASH2")) {
       int ngdn = g_cfg.layers - g_cfg.layers / 4;
       DALLOC(&d_grow, (size_t)kVSnapRows * ngdn * kGdnRowF * 4);
-      DALLOC(&d_csnap, (size_t)kVSnapRows * ngdn * 3 * 10240 * 4);
+      DALLOC(&d_csnap, (size_t)kVSnapRows * ngdn * 3 * g_cfg.gdn_nqkv() * 4);
       DALLOC(&d_iproj_snap, (size_t)(g_cfg.layers / 4) * kVSnapRows * 128 * 4);
     }
     df2_init();  // no-op unless QWENOX_DFLASH2 is set
@@ -5210,17 +5210,21 @@ struct GpuModel {
           Ps[s] > 65)
         return false;
       const int vrow0 = slot_vsnap_row0_(t);
+      const int hv = g_cfg.gdn_hv, nqkv = g_cfg.gdn_nqkv(), gv = g_cfg.gdn_v();
+      const int nqkv_blk = (nqkv + 1023) / 1024;
       GdnVSeg& g = sg.s[s];
-      g.convst = slot_d_convst(t) + (size_t)gi * 3 * 10240;
-      g.S = slot_d_S(t) + (size_t)gi * 48 * 128 * 128;
-      g.csnap = d_csnap + ((size_t)vrow0 * ngdn + gi) * 3 * 10240;
+      g.convst = slot_d_convst(t) + (size_t)gi * 3 * nqkv;
+      g.S = slot_d_S(t) + (size_t)gi * hv * 128 * 128;
+      g.csnap = d_csnap + ((size_t)vrow0 * ngdn + gi) * 3 * nqkv;
       g.r0 = voffs[s];
       g.P = Ps[s];
       for (int r = 0; r < Ps[s]; r++) sg.rowseg[voffs[s] + r] = (signed char)s;
     }
-    const float* cw = d_convw + (size_t)gi * 10240 * 4;
-    const float* Alog = d_Alog + (size_t)gi * 48;
-    const float* dtb = d_dtbias + (size_t)gi * 48;
+    const int hv = g_cfg.gdn_hv, nqkv = g_cfg.gdn_nqkv(), gv = g_cfg.gdn_v();
+    const int nqkv_blk = (nqkv + 1023) / 1024;
+    const float* cw = d_convw + (size_t)gi * nqkv * 4;
+    const float* Alog = d_Alog + (size_t)gi * hv;
+    const float* dtb = d_dtbias + (size_t)gi * hv;
     const float* gnw = d_gdnnorm + (size_t)gi * 128;
     const float qscale = 1.f / sqrtf(128.f);
     KP_SUB("gdn:conv");
@@ -5229,26 +5233,26 @@ struct GpuModel {
       snprintf(ba, sizeof ba, "layers.%d.linear_attn.in_proj_a.weight", l);
       snprintf(bb, sizeof bb, "layers.%d.linear_attn.in_proj_b.weight", l);
       const WView aw = wview(ckpt.at(ba)), bw = wview(ckpt.at(bb));
-      launch_k_gdnf_vseg_pre((unsigned)(nseg * 40 + R * 3), 1, 1, 256, 0, d_qkvb, cw, d_convb, sg, (size_t)ngdn * 3 * 10240, d_grow + (size_t)gi * kGdnRowF, (size_t)ngdn * kGdnRowF, qscale, aw.data + 64, aw.data + 64 + aw.rows * aw.cols / 2, (const float*)aw.data, aw.scale_stride, bw.data + 64, bw.data + 64 + bw.rows * bw.cols / 2, (const float*)bw.data, bw.scale_stride, d_xb, (int)aw.cols, d_g48b, d_beta48b, Alog, dtb, R, g_str);
+      launch_k_gdnf_vseg_pre((unsigned)(nseg * 40 + R * 3), 1, 1, 256, 0, d_qkvb, cw, d_convb, sg, (size_t)ngdn * 3 * nqkv, d_grow + (size_t)gi * kGdnRowF, (size_t)ngdn * kGdnRowF, qscale, aw.data + 64, aw.data + 64 + aw.rows * aw.cols / 2, (const float*)aw.data, aw.scale_stride, bw.data + 64, bw.data + 64 + bw.rows * bw.cols / 2, (const float*)bw.data, bw.scale_stride, d_xb, (int)aw.cols, d_g48b, d_beta48b, Alog, dtb, R, g_str);
       KP_SUB_END();
     } else {
-      launch_k_gdn_conv_l2n_vseg(10, (unsigned)R, 1, 256, 0, d_qkvb, cw, d_convb, sg, 10240, 16, qscale, g_str);
-      launch_k_convst_snap_vseg((unsigned)R, 1, 1, 512, 0, d_qkvb, sg, 10240, (size_t)ngdn * 3 * 10240, g_str);
-      launch_k_convst_update_vseg((10240 + 255) / 256, (unsigned)nseg, 1, 256, 0, d_qkvb, sg, 10240, g_str);
-      launch_k_gdn_gates((unsigned)R, 1, 1, 64, 0, d_g48b, d_beta48b, Alog, dtb, d_g48b, d_beta48b, 48, 48, g_str);
+      launch_k_gdn_conv_l2n_vseg(nqkv_blk, (unsigned)R, 1, 256, 0, d_qkvb, cw, d_convb, sg, nqkv, 16, qscale, g_str);
+      launch_k_convst_snap_vseg((unsigned)R, 1, 1, 512, 0, d_qkvb, sg, nqkv, (size_t)ngdn * 3 * nqkv, g_str);
+      launch_k_convst_update_vseg((nqkv + 255) / 256, (unsigned)nseg, 1, 256, 0, d_qkvb, sg, nqkv, g_str);
+      launch_k_gdn_gates((unsigned)R, 1, 1, 64, 0, d_g48b, d_beta48b, Alog, dtb, d_g48b, d_beta48b, hv, hv, g_str);
       KP_SUB_END();
       // replay inputs of every row (batch row r -> d_grow row r: segment s's
       // vsnap_row0_ == its batch offset), then the read-only verify
-      launch_k_gdn_rowsave((unsigned)R, 1, 1, 256, 0, d_convb, d_g48b, d_beta48b, d_grow + (size_t)gi * kGdnRowF, (size_t)ngdn * kGdnRowF, R, g_str);
+      launch_k_gdn_rowsave((unsigned)R, 1, 1, 256, 0, d_convb, d_g48b, d_beta48b, d_grow + (size_t)gi * kGdnRowF, (size_t)ngdn * kGdnRowF, R, g_str, hv);
     }
     KP_SUB("gdn:scan");
-    launch_k_gdn_verify_vseg(48, (unsigned)nseg, 1, 512, 0, d_convb, d_g48b, d_beta48b, sg, 10240, g_str);
+    launch_k_gdn_verify_vseg(hv, (unsigned)nseg, 1, 512, 0, d_convb, d_g48b, d_beta48b, sg, nqkv, g_str);
     KP_SUB_END();
 #ifdef QWENOX_NPU
     npu_z_pend_finish(l, R, d_xb, d_zb);  // M3：合批 verify 路径同样收尾
 #endif
     KP_SUB("gdn:norm");
-    launch_k_gdn_gatednorm_b_v1(48, (unsigned)((R + 31) / 32), 1, 128, 0, d_convb + 4096, d_zb, gnw, nullptr, g_cfg.norm_eps, 10240, 6144, d_xbf16b, R, g_str);
+    launch_k_gdn_gatednorm_b_v1(hv, (unsigned)((R + 31) / 32), 1, 128, 0, d_convb + 4096, d_zb, gnw, nullptr, g_cfg.norm_eps, nqkv, gv, d_xbf16b, R, g_str);
     KP_SUB_END();
     return true;
   }
@@ -5342,7 +5346,7 @@ struct GpuModel {
       if (usnap && P <= 65) {
         const int ngdn = g_cfg.layers - g_cfg.layers / 4;
         if (!vpre)
-          launch_k_gdn_rowsave(P, 1, 1, 256, 0, convb, g48b, beta48b, d_grow + ((size_t)vrow0 * ngdn + gi) * kGdnRowF, (size_t)ngdn * kGdnRowF, P, g_str);
+          launch_k_gdn_rowsave(P, 1, 1, 256, 0, convb, g48b, beta48b, d_grow + ((size_t)vrow0 * ngdn + gi) * kGdnRowF, (size_t)ngdn * kGdnRowF, P, g_str, hv);
         if (d_S_bf16 && gdn_state_bf16_on() && bs == bound_) {
           if (!vg_capturing_ && !s_bf16_valid) gdn_s_to_bf16(g_str);
           launch_k_gdn_verify_ro_bf16(hv, 1, 1, 512, 0, convb, g48b, beta48b, d_S_bf16 + (size_t)gi * hv * 128 * 128, convb, P, nqkv, g_str);
@@ -8877,10 +8881,10 @@ struct GpuModel {
         exit(1);
       }
       if (gr_bf16) {  // d_Rb rows are bf16; d_mtap stays fp32 for ingest
-        uint64_t n = (uint64_t)P * 10240;
+        uint64_t n = (uint64_t)P * g_cfg.rb();
         launch_k_bf16_to_f32((unsigned)((n + 255) / 256), 1, 1, 256, 0, (const uint16_t*)d_Rb, d_mtap, n, g_str);
       } else {
-        CK(hipMemcpyAsync(d_mtap, d_Rb, (size_t)P * 10240 * 4,
+        CK(hipMemcpyAsync(d_mtap, d_Rb, (size_t)P * g_cfg.rb() * 4,
                           hipMemcpyDeviceToDevice, g_str));
       }
     }
@@ -9208,11 +9212,12 @@ struct GpuModel {
     const size_t ngdn = (size_t)(g_cfg.layers - g_cfg.layers / 4),
                  nqsa = (size_t)(g_cfg.layers / 4);
     const size_t esz = gr_bf16 ? 2 : 4;
-    f(0, (char*)d_Rb + (size_t)row0 * 10240 * esz, (size_t)P * 10240 * esz);
+    const size_t rb = (size_t)g_cfg.rb(), nqkv = (size_t)g_cfg.gdn_nqkv();
+    f(0, (char*)d_Rb + (size_t)row0 * rb * esz, (size_t)P * rb * esz);
     if (d_grow)
       f(1, (char*)(d_grow + (size_t)row0 * ngdn * kGdnRowF), (size_t)P * ngdn * kGdnRowF * 4);
     if (d_csnap)
-      f(2, (char*)(d_csnap + (size_t)row0 * ngdn * 3 * 10240), (size_t)P * ngdn * 3 * 10240 * 4);
+      f(2, (char*)(d_csnap + (size_t)row0 * ngdn * 3 * nqkv), (size_t)P * ngdn * 3 * nqkv * 4);
     if (d_iproj_snap)
       for (size_t qi = 0; qi < nqsa; qi++)
         f(3, (char*)(d_iproj_snap + (qi * kVSnapRows + row0) * 128), (size_t)P * 128 * 4);
@@ -9251,39 +9256,41 @@ struct GpuModel {
   // t_{p+2}. Input: e = fc_embedding(norm_e(embed(tok))), branch-grouped norm
   // (4x2560) over the tap, stream[b] = fc_hidden(norm_h[b]) + e.
   void mtp_input_1(const float* tap) {
+    const int d = g_cfg.d;
     embed_rows(wview(ckpt.at("embed_tokens.weight")), d_mtok, 1, d_emb, 0);
-    launch_k_rmsnorm_zc_grouped_v1(1, 1, 1, 1024, 0, d_emb, d_mnorm_e, d_me, 2560, g_cfg.norm_eps, 1, nullptr, g_str);
+    launch_k_rmsnorm_zc_grouped_v1(1, 1, 1, 1024, 0, d_emb, d_mnorm_e, d_me, d, g_cfg.norm_eps, 1, nullptr, g_str);
     gemv(wview(ckpt.at("mtp.fc_embedding.weight")), d_me, d_meo);
-    launch_k_rmsnorm_zc_grouped_v1(4, 1, 1, 1024, 0, tap, d_mnorm_h, d_mRhat, 2560, g_cfg.norm_eps, 4, nullptr, g_str);
+    launch_k_rmsnorm_zc_grouped_v1(4, 1, 1, 1024, 0, tap, d_mnorm_h, d_mRhat, d, g_cfg.norm_eps, 4, nullptr, g_str);
     // stream[b] = fc_hidden(norm_h[b]) + e (branch identity kept). d_mRhat IS
-    // a contiguous [4][2560] batch of branch rows, so one 4-row gemm streams
+    // a contiguous [4][d] batch of branch rows, so one 4-row gemm streams
     // fc_hidden once instead of once per branch.
-    gemm(wview(ckpt.at("mtp.fc_hidden.weight")), d_mRhat, d_mR, 4, 2560);
-    launch_k_acc_broadcast4((2560 + 255) / 256, 1, 1, 256, 0, d_meo, d_mR, 2560, g_str);
+    gemm(wview(ckpt.at("mtp.fc_hidden.weight")), d_mRhat, d_mR, 4, d);
+    launch_k_acc_broadcast4((d + 255) / 256, 1, 1, 256, 0, d_meo, d_mR, d, g_str);
   }
 
   // GR read/write on the MTP stream (mirrors gr_read/gr_write with d_mR).
   void mtp_gr_read(const std::string& prefix, float* x_out) {
     char buf[128];
+    const int d = g_cfg.d, rb = g_cfg.rb();
     float* hw = ensure_hcnorm(prefix);
-    launch_k_rmsnorm_zc_grouped_v1(4, 1, 1, 1024, 0, d_mR, hw, d_mRhat, 2560, g_cfg.norm_eps, 4, nullptr, g_str);
+    launch_k_rmsnorm_zc_grouped_v1(4, 1, 1, 1024, 0, d_mR, hw, d_mRhat, d, g_cfg.norm_eps, 4, nullptr, g_str);
     snprintf(buf, sizeof buf, "%s.input_mix_weight_down.weight", prefix.c_str());
     gemv_silu(wview(ckpt.at(buf)), d_mRhat, d_t320);  // D3: silu*0.25 epilogue
     snprintf(buf, sizeof buf, "%s.input_mix_weight_up.weight", prefix.c_str());
     gemv(wview(ckpt.at(buf)), d_t320, d_G);
     static const bool gr_sig = !env_zero("QWENOX_GR_COMBINE_SIG");
     if (gr_sig) {
-      launch_k_gr_combine_v1((2560 + 255) / 256, 1, 1, 256, 0, d_G, d_mRhat, x_out, g_cfg.d, g_cfg.branches, g_str);
+      launch_k_gr_combine_v1((d + 255) / 256, 1, 1, 256, 0, d_G, d_mRhat, x_out, d, g_cfg.branches, g_str);
     } else {
-      launch_k_sigmoid_inplace((10240 + 255) / 256, 1, 1, 256, 0, d_G, 10240, g_str);
-      launch_k_gr_combine_v2((2560 + 255) / 256, 1, 1, 256, 0, d_G, d_mRhat, x_out, g_cfg.d, g_cfg.branches, g_str);
+      launch_k_sigmoid_inplace((rb + 255) / 256, 1, 1, 256, 0, d_G, rb, g_str);
+      launch_k_gr_combine_v2((d + 255) / 256, 1, 1, 256, 0, d_G, d_mRhat, x_out, d, g_cfg.branches, g_str);
     }
   }
   void mtp_gr_write(const std::string& prefix, const float* y) {
     char buf[128];
     snprintf(buf, sizeof buf, "%s.block_inject_weight.weight", prefix.c_str());
     gemv(wview(ckpt.at(buf)), d_mRhat, d_w4);
-    launch_k_gr_write((2560 + 255) / 256, 1, 1, 256, 0, d_w4, d_mR, y, g_cfg.d, g_cfg.branches, g_str);
+    launch_k_gr_write((g_cfg.d + 255) / 256, 1, 1, 256, 0, d_w4, d_mR, y, g_cfg.d, g_cfg.branches, g_str);
   }
 
   template <typename KVT>
@@ -9291,8 +9298,9 @@ struct GpuModel {
                          const KVT* vc, const float* gs = nullptr) {
     auto* const mp = slot_d_mpos(s);
     const auto* const pt = kv_paged ? slot_d_ptab(s) : nullptr;
-    qsa_flash_st(true, false, true, qsa_kvt_id<KVT>(), q, kc, vc, out, 1, 256, 2, 24, qsa_dense ? nullptr : d_iselected, 0, mp, d_pacc, d_pml, 0, pt, nullptr, QSA_DEC_NSPLIT, 2, g_str);
-    launch_k_qsa_flash_combine_v1(12, 2, 1, 64, 0, d_pml, d_pacc, out, 12, 256, mp, gs, 0, 0, nullptr, g_str);
+    const int hq = g_cfg.qsa_hq, hkv = g_cfg.qsa_hkv, gqa = hq / hkv;
+    qsa_flash_st(true, false, true, qsa_kvt_id<KVT>(), q, kc, vc, out, 1, 256, hkv, hq, qsa_dense ? nullptr : d_iselected, 0, mp, d_pacc, d_pml, 0, pt, nullptr, QSA_DEC_NSPLIT, hkv, g_str);
+    launch_k_qsa_flash_combine_v1(gqa, hkv, 1, 64, 0, d_pml, d_pacc, out, gqa, 256, mp, gs, 0, 0, nullptr, g_str);
   }
   void mtp_index_slot(int s, const float* x) {
     const char* pfx = "mtp.layers.0.self_attn";
@@ -9345,27 +9353,28 @@ struct GpuModel {
     snprintf(buf, sizeof buf, "%s.k_norm.weight", pfx);
     float* knw = ensure_norm256(buf);
     static const bool qsa_fuse = !env_zero("QWENOX_QSA_FUSE") && g_cfg.rotary_dim == 64;
+    const int hq = g_cfg.qsa_hq, qq = g_cfg.qsa_q();
     if (qsa_fuse) {
       if (qsa_kv_q8) {
-        launch_k_qsa_prep_p1_v1(26, 1, 1, 256, 0, qg, qnw, qs, gs, kb, vb, knw, d_mkcq, d_mvcq, nullptr, pt, mp, rd, g_cfg.norm_eps, g_str);
+        launch_k_qsa_prep_p1_v1(hq + 2, 1, 1, 256, 0, qg, qnw, qs, gs, kb, vb, knw, d_mkcq, d_mvcq, nullptr, pt, mp, rd, g_cfg.norm_eps, g_str);
         mtp_qsa_attn_slot(s, qs, at, d_mkcq, d_mvcq, gs);
       } else if (qsa_kv_fp16) {
         auto* kc = reinterpret_cast<__half*>(d_mkcb);
         auto* vc = reinterpret_cast<__half*>(d_mvcb);
-        launch_k_qsa_prep_p1_v2(26, 1, 1, 256, 0, qg, qnw, qs, gs, kb, vb, knw, kc, vc, nullptr, pt, mp, rd, g_cfg.norm_eps, g_str);
+        launch_k_qsa_prep_p1_v2(hq + 2, 1, 1, 256, 0, qg, qnw, qs, gs, kb, vb, knw, kc, vc, nullptr, pt, mp, rd, g_cfg.norm_eps, g_str);
         mtp_qsa_attn_slot(s, qs, at, kc, vc, gs);
       } else if (qsa_kv_fp32) {
-        launch_k_qsa_prep_p1_v3(26, 1, 1, 256, 0, qg, qnw, qs, gs, kb, vb, knw, d_mkcf, d_mvcf, nullptr, pt, mp, rd, g_cfg.norm_eps, g_str);
+        launch_k_qsa_prep_p1_v3(hq + 2, 1, 1, 256, 0, qg, qnw, qs, gs, kb, vb, knw, d_mkcf, d_mvcf, nullptr, pt, mp, rd, g_cfg.norm_eps, g_str);
         mtp_qsa_attn_slot(s, qs, at, d_mkcf, d_mvcf, gs);
       } else {
-        launch_k_qsa_prep_p1_v4(26, 1, 1, 256, 0, qg, qnw, qs, gs, kb, vb, knw, d_mkcb, d_mvcb, nullptr, pt, mp, rd, g_cfg.norm_eps, g_str);
+        launch_k_qsa_prep_p1_v4(hq + 2, 1, 1, 256, 0, qg, qnw, qs, gs, kb, vb, knw, d_mkcb, d_mvcb, nullptr, pt, mp, rd, g_cfg.norm_eps, g_str);
         mtp_qsa_attn_slot(s, qs, at, d_mkcb, d_mvcb, gs);
       }
       return;
     }
-    launch_k_qsa_qsplit_v1(g_cfg.qsa_hq, 1, 1, 256, 0, qg, qnw, qs, gs, 256, g_cfg.norm_eps, 0, nullptr, g_str);
+    launch_k_qsa_qsplit_v1(hq, 1, 1, 256, 0, qg, qnw, qs, gs, 256, g_cfg.norm_eps, 0, nullptr, g_str);
     launch_k_rmsnorm_zc_grouped_v1(2, 1, 1, 256, 0, kb, knw, kb, 256, g_cfg.norm_eps, 1, nullptr, g_str);
-    launch_k_rope((24 * 32 + 127) / 128, 1, 1, 128, 0, qs, 24, 256, 64, mp, g_cfg.rope_theta, rd, g_str);
+    launch_k_rope((hq * 32 + 127) / 128, 1, 1, 128, 0, qs, hq, 256, 64, mp, g_cfg.rope_theta, rd, g_str);
     launch_k_rope((2 * 32 + 127) / 128, 1, 1, 128, 0, kb, 2, 256, 64, mp, g_cfg.rope_theta, rd, g_str);
     if (qsa_kv_q8) {
       launch_k_store_kv_q8(4, 1, 1, 128, 0, kb, vb, d_mkcq, d_mvcq, 1, 0, pt, mp, g_str);
@@ -9382,7 +9391,7 @@ struct GpuModel {
       launch_k_store_kv_bf16(2, 1, 1, 256, 0, kb, vb, d_mkcb, d_mvcb, mp, nullptr, pt, g_str);
       mtp_qsa_attn_slot(s, qs, at, d_mkcb, d_mvcb);
     }
-    launch_k_sigmoid_gate((24 * 256 + 255) / 256, 1, 1, 256, 0, at, gs, at, 24 * 256, g_str);
+    launch_k_sigmoid_gate((qq + 255) / 256, 1, 1, 256, 0, at, gs, at, qq, g_str);
   }
 
   void mtp_qsa(const float* x, float* y) {
@@ -9405,10 +9414,11 @@ struct GpuModel {
   }
 
   void mtp_qsa_core_slot(int s, int r) {
-    mtp_index_slot(s, d_xb + (size_t)r * 2560);
-    mtp_qsa_row(s, d_qgb + (size_t)r * 12288, d_kbb + (size_t)r * 512,
-                d_vbb + (size_t)r * 512, d_qsb + (size_t)r * 6144,
-                d_gsb + (size_t)r * 6144, d_attnb + (size_t)r * 6144);
+    const int qq = g_cfg.qsa_q(), qqg = g_cfg.qsa_qg();
+    mtp_index_slot(s, d_xb + (size_t)r * g_cfg.d);
+    mtp_qsa_row(s, d_qgb + (size_t)r * qqg, d_kbb + (size_t)r * 512,
+                d_vbb + (size_t)r * 512, d_qsb + (size_t)r * qq,
+                d_gsb + (size_t)r * qq, d_attnb + (size_t)r * qq);
   }
 
   // Row-invariant grouped batched MTP MoE for mtp_draft_batch (B>=2):
@@ -9474,22 +9484,23 @@ struct GpuModel {
       launch_k_silu_mul_g_v1((k * g_cfg.moe_mid + 255) / 256, 1, 1, 256, 0, d_guv, d_hid, g_cfg.moe_mid, k, g_str);
       moe_down1(k, dn, topids);
     }
+    const int smid = g_cfg.shexp_mid;
     {
       char ub[128];
       snprintf(buf, sizeof buf, "%s.shared_expert.gate_proj.weight", pfx);
       snprintf(ub, sizeof ub, "%s.shared_expert.up_proj.weight", pfx);
-      se_gate_up(buf, ub, x, d_guv, d_guv + 640, 1, true);
+      se_gate_up(buf, ub, x, d_guv, d_guv + smid, 1, true);
     }
-    launch_k_silu_mul((640 + 255) / 256, 1, 1, 256, 0, d_guv, d_guv + 640, d_hid, 640, g_str);
+    launch_k_silu_mul((smid + 255) / 256, 1, 1, 256, 0, d_guv, d_guv + smid, d_hid, smid, g_str);
     snprintf(buf, sizeof buf, "%s.shared_expert.down_proj.weight", pfx);
     gemv(wview(ckpt.at(buf)), d_hid, d_ey);
     snprintf(buf, sizeof buf, "%s.shared_expert_gate.weight", pfx);
     gemv(wview(ckpt.at(buf)), x, d_sg);
     static const bool axpy_out = !env_zero("QWENOX_AXPY_SG_OUT");
     if (axpy_out) {
-      launch_k_axpy_sg_out((2560 + 255) / 256, 1, 1, 256, 0, d_moeacc, d_ey, d_sg, y, g_cfg.d, g_cfg.d, g_str);
+      launch_k_axpy_sg_out((g_cfg.d + 255) / 256, 1, 1, 256, 0, d_moeacc, d_ey, d_sg, y, g_cfg.d, g_cfg.d, g_str);
     } else {
-      launch_k_axpy_sg((2560 + 255) / 256, 1, 1, 256, 0, d_moeacc, d_ey, d_sg, g_cfg.d, g_cfg.d, g_str);
+      launch_k_axpy_sg((g_cfg.d + 255) / 256, 1, 1, 256, 0, d_moeacc, d_ey, d_sg, g_cfg.d, g_cfg.d, g_str);
       CK(hipMemcpyAsync(y, d_moeacc, g_cfg.d * 4, hipMemcpyDeviceToDevice, g_str));
     }
   }
@@ -9748,10 +9759,11 @@ struct GpuModel {
   // Row j takes (tap[j] = trunk h_{base+j}, toks[j] = t_{base+j+1}) at MTP
   // position base+j. No mixer/lm_head: only the layer state (KV) is built.
   void mtp_input_b(const float* taps, int P) {
-    embed_rows(wview(ckpt.at("embed_tokens.weight")), d_tokarr, P, d_eb, 2560);
-    launch_k_rmsnorm_zc_grouped_v1(P, 1, 1, 1024, 0, d_eb, d_mnorm_e, d_eb, 2560, g_cfg.norm_eps, 1, nullptr, g_str);
+    const int d = g_cfg.d;
+    embed_rows(wview(ckpt.at("embed_tokens.weight")), d_tokarr, P, d_eb, d);
+    launch_k_rmsnorm_zc_grouped_v1(P, 1, 1, 1024, 0, d_eb, d_mnorm_e, d_eb, d, g_cfg.norm_eps, 1, nullptr, g_str);
     gemm(wview(ckpt.at("mtp.fc_embedding.weight")), d_eb, d_qnb, P);
-    launch_k_rmsnorm_zc_grouped_v1(4 * P, 1, 1, 1024, 0, taps, d_mnorm_h, d_mRhatb, 2560, g_cfg.norm_eps, 4, nullptr, g_str);
+    launch_k_rmsnorm_zc_grouped_v1(4 * P, 1, 1, 1024, 0, taps, d_mnorm_h, d_mRhatb, d, g_cfg.norm_eps, 4, nullptr, g_str);
     // Branch-batched: d_mRhatb/d_mRb rows are [p*4+b], so fc_hidden runs as
     // one R=4P-row pass (chunked <=8-row direct reads for spec-depth R, a
     // single LT gemm past that) instead of 4 full passes + 4 row copies.
@@ -9761,73 +9773,67 @@ struct GpuModel {
     if (R <= 32) {
       done = true;
       for (int off = 0; off < R && done; off += 8)
-        done = gemv_multi_q4cp(hw, d_mRhatb + (size_t)off * 2560,
-                               d_mRb + (size_t)off * 2560,
-                               std::min(8, R - off), 2560);
+        done = gemv_multi_q4cp(hw, d_mRhatb + (size_t)off * d,
+                               d_mRb + (size_t)off * d,
+                               std::min(8, R - off), d);
     }
     if (!done) {
-      // d_xbf16b (BP*6144) overflows past P > 0.6*BP, so convert into the
-      // 10240-wide d_xbf16 ourselves (mtp_gr_read_b pattern).
-      uint64_t tot = (uint64_t)R * 2560;
-      launch_k_f32_to_bf16_v4((unsigned)((tot / 4 + 255) / 256), 1, 1, 256, 0, d_mRhatb, d_xbf16, 2560, R, 2560, nullptr, g_str);
-      gemm(hw, d_mRhatb, d_mRb, R, 2560, d_xbf16);
+      // d_xbf16b overflows past P > 0.6*BP, so convert into the
+      // rb-wide d_xbf16 ourselves (mtp_gr_read_b pattern).
+      uint64_t tot = (uint64_t)R * d;
+      launch_k_f32_to_bf16_v4((unsigned)((tot / 4 + 255) / 256), 1, 1, 256, 0, d_mRhatb, d_xbf16, d, R, d, nullptr, g_str);
+      gemm(hw, d_mRhatb, d_mRb, R, d, d_xbf16);
       if (xf16_src == d_xb) xf16_src = nullptr;  // d_xbf16 clobbered
     }
-    launch_k_acc_broadcast4((unsigned)(((size_t)P * 2560 + 255) / 256), 1, 1, 256, 0, d_qnb, d_mRb, 2560, g_str);
+    launch_k_acc_broadcast4((unsigned)(((size_t)P * d + 255) / 256), 1, 1, 256, 0, d_qnb, d_mRb, d, g_str);
   }
 
   void mtp_gr_read_b(const std::string& prefix, int P) {
     char buf[128];
+    const int d = g_cfg.d, rb = g_cfg.rb(), gr = g_cfg.gr_rank;
     float* hw = ensure_hcnorm(prefix);
-    launch_k_rmsnorm_zc_grouped_v1(4 * P, 1, 1, 1024, 0, d_mRb, hw, d_mRhatb, 2560, g_cfg.norm_eps, 4, nullptr, g_str);
-    // K=10240 gemms would overflow d_xbf16b (maxbatch*6144); convert into the
-    // 10240-wide d_xbf16 ourselves and pass it as xbf. (d_xbf16 is clobbered
-    // by later d_xb gemms, so gr_write_b reconverts.)
-    uint64_t tot = (uint64_t)P * 10240;
-    launch_k_f32_to_bf16_v4((unsigned)((tot / 4 + 255) / 256), 1, 1, 256, 0, d_mRhatb, d_xbf16, 10240, P, 10240, nullptr, g_str);
+    launch_k_rmsnorm_zc_grouped_v1(4 * P, 1, 1, 1024, 0, d_mRb, hw, d_mRhatb, d, g_cfg.norm_eps, 4, nullptr, g_str);
+    uint64_t tot = (uint64_t)P * rb;
+    launch_k_f32_to_bf16_v4((unsigned)((tot / 4 + 255) / 256), 1, 1, 256, 0, d_mRhatb, d_xbf16, rb, P, rb, nullptr, g_str);
     snprintf(buf, sizeof buf, "%s.input_mix_weight_down.weight", prefix.c_str());
     gemm(wview(ckpt.at(buf)), d_mRhatb, d_t320b, P, 0, d_xbf16);
-    launch_k_silu_scale((P * 320 + 255) / 256, 1, 1, 256, 0, d_t320b, 0.25f, P * 320, g_str);
+    launch_k_silu_scale((P * gr + 255) / 256, 1, 1, 256, 0, d_t320b, 0.25f, P * gr, g_str);
     snprintf(buf, sizeof buf, "%s.input_mix_weight_up.weight", prefix.c_str());
     gemm(wview(ckpt.at(buf)), d_t320b, d_Gb, P);
-    launch_k_sigmoid_inplace((unsigned)(((size_t)P * 10240 + 255) / 256), 1, 1, 256, 0, d_Gb, P * 10240, g_str);
-    launch_k_gr_combine_b_v2((P * 2560 + 255) / 256, 1, 1, 256, 0, d_Gb, d_mRhatb, d_xb, g_cfg.d, g_cfg.branches, P, nullptr, g_str);
+    launch_k_sigmoid_inplace((unsigned)(((size_t)P * rb + 255) / 256), 1, 1, 256, 0, d_Gb, P * rb, g_str);
+    launch_k_gr_combine_b_v2((P * d + 255) / 256, 1, 1, 256, 0, d_Gb, d_mRhatb, d_xb, d, g_cfg.branches, P, nullptr, g_str);
     if (xf16_src == d_xb) xf16_src = nullptr;
   }
   void mtp_gr_write_b(const std::string& prefix, int P) {
     char buf[128];
+    const int d = g_cfg.d, rb = g_cfg.rb();
     snprintf(buf, sizeof buf, "%s.block_inject_weight.weight", prefix.c_str());
-    uint64_t tot = (uint64_t)P * 10240;
-    launch_k_f32_to_bf16_v4((unsigned)((tot / 4 + 255) / 256), 1, 1, 256, 0, d_mRhatb, d_xbf16, 10240, P, 10240, nullptr, g_str);
+    uint64_t tot = (uint64_t)P * rb;
+    launch_k_f32_to_bf16_v4((unsigned)((tot / 4 + 255) / 256), 1, 1, 256, 0, d_mRhatb, d_xbf16, rb, P, rb, nullptr, g_str);
     gemm(wview(ckpt.at(buf)), d_mRhatb, d_w4b, P, 0, d_xbf16);
-    launch_k_gr_write_b((P * 2560 + 255) / 256, 1, 1, 256, 0, d_w4b, d_mRb, d_yb, g_cfg.d, g_cfg.branches, P, g_str);
+    launch_k_gr_write_b((P * d + 255) / 256, 1, 1, 256, 0, d_w4b, d_mRb, d_yb, d, g_cfg.branches, P, g_str);
   }
 
-  // ---- D2-S3c: batched cross-slot draft (rendezvous executor) ----------
-  // mtp_gr_read_d/write_d are mtp_step's GR read/write lifted to P rows.
-  // Unlike mtp_gr_read_b/write_b (prefill ingest; bf16 gemm x), these stay
-  // on the fp32 multi-row gemv (P <= 8: k_q4cp_gemv_mr -- per-row
-  // bit-identical to the serial k_q4cp_gemv), so a batched draft round
-  // matches the serial per-slot mtp_step bursts bit for bit.
   void mtp_gr_read_d(const std::string& prefix, int P) {
     char buf[128];
+    const int d = g_cfg.d, rb = g_cfg.rb(), gr = g_cfg.gr_rank;
     float* hw = ensure_hcnorm(prefix);
-    launch_k_rmsnorm_zc_grouped_v1(4 * P, 1, 1, 1024, 0, d_mRb, hw, d_mRhatb, 2560, g_cfg.norm_eps, 4, nullptr, g_str);
+    launch_k_rmsnorm_zc_grouped_v1(4 * P, 1, 1, 1024, 0, d_mRb, hw, d_mRhatb, d, g_cfg.norm_eps, 4, nullptr, g_str);
     snprintf(buf, sizeof buf, "%s.input_mix_weight_down.weight",
              prefix.c_str());
     gemm(wview(ckpt.at(buf)), d_mRhatb, d_t320b, P);
-    launch_k_silu_scale((P * 320 + 255) / 256, 1, 1, 256, 0, d_t320b, 0.25f, P * 320, g_str);
+    launch_k_silu_scale((P * gr + 255) / 256, 1, 1, 256, 0, d_t320b, 0.25f, P * gr, g_str);
     snprintf(buf, sizeof buf, "%s.input_mix_weight_up.weight", prefix.c_str());
     gemm(wview(ckpt.at(buf)), d_t320b, d_Gb, P);
-    launch_k_sigmoid_inplace((unsigned)(((size_t)P * 10240 + 255) / 256), 1, 1, 256, 0, d_Gb, P * 10240, g_str);
-    launch_k_gr_combine_b_v2((P * 2560 + 255) / 256, 1, 1, 256, 0, d_Gb, d_mRhatb, d_xb, g_cfg.d, g_cfg.branches, P, nullptr, g_str);
+    launch_k_sigmoid_inplace((unsigned)(((size_t)P * rb + 255) / 256), 1, 1, 256, 0, d_Gb, P * rb, g_str);
+    launch_k_gr_combine_b_v2((P * d + 255) / 256, 1, 1, 256, 0, d_Gb, d_mRhatb, d_xb, d, g_cfg.branches, P, nullptr, g_str);
     if (xf16_src == d_xb) xf16_src = nullptr;  // d_xb clobbered
   }
   void mtp_gr_write_d(const std::string& prefix, int P) {
     char buf[128];
     snprintf(buf, sizeof buf, "%s.block_inject_weight.weight", prefix.c_str());
     gemm(wview(ckpt.at(buf)), d_mRhatb, d_w4b, P);
-    launch_k_gr_write_b((P * 2560 + 255) / 256, 1, 1, 256, 0, d_w4b, d_mRb, d_yb, g_cfg.d, g_cfg.branches, P, g_str);
+    launch_k_gr_write_b((P * g_cfg.d + 255) / 256, 1, 1, 256, 0, d_w4b, d_mRb, d_yb, g_cfg.d, g_cfg.branches, P, g_str);
   }
 
   // One-time gate: every gemm on the batched path must land on the fp32
@@ -9972,7 +9978,7 @@ struct GpuModel {
       mtp_gr_read_d("mtp.layers.0.mlp_hyper_connection", B);
       if (!mtp_moe_batch_ri(B)) {
         for (int r = 0; r < B; r++)
-          mtp_moe(d_xb + (size_t)r * 2560, d_yb + (size_t)r * 2560);
+          mtp_moe(d_xb + (size_t)r * g_cfg.d, d_yb + (size_t)r * g_cfg.d);
       }
       mtp_gr_write_d("mtp.layers.0.mlp_hyper_connection", B);
       mtp_gr_read_d("mtp.hyper_connection_mixer", B);
@@ -10201,7 +10207,8 @@ struct GpuModel {
       if (!kv_only) qsa_flash_b(d_mkcb, d_mvcb, P, dense_P, base, nullptr, kvpt());
     }
     if (kv_only) return;
-    launch_k_sigmoid_gate((P * 6144 + 255) / 256, 1, 1, 256, 0, d_attnb, d_gsb, d_attnb, P * 6144, g_str);
+    const int qq = g_cfg.qsa_q();
+    launch_k_sigmoid_gate((P * qq + 255) / 256, 1, 1, 256, 0, d_attnb, d_gsb, d_attnb, P * qq, g_str);
     snprintf(buf, sizeof buf, "%s.o_proj.weight", pfx);
     gemm(wview(ckpt.at(buf)), d_attnb, d_yb, P);
   }
@@ -10250,19 +10257,20 @@ struct GpuModel {
   // shared expert + gate into d_moeaccb, then d_yb = d_moeaccb
   void mtp_moe_b_shared(int P) {
     const char* pfx = "mtp.layers.0.mlp";
+    const int smid = g_cfg.shexp_mid;
     char buf[128];
     {
       char ub[128];
       snprintf(buf, sizeof buf, "%s.shared_expert.gate_proj.weight", pfx);
       snprintf(ub, sizeof ub, "%s.shared_expert.up_proj.weight", pfx);
-      se_gate_up(buf, ub, d_xb, d_guvb, d_guvb + (size_t)P * 640, P, false);
+      se_gate_up(buf, ub, d_xb, d_guvb, d_guvb + (size_t)P * smid, P, false);
     }
-    launch_k_silu_mul((P * 640 + 255) / 256, 1, 1, 256, 0, d_guvb, d_guvb + (size_t)P * 640, d_hidb, P * 640, g_str);
+    launch_k_silu_mul((P * smid + 255) / 256, 1, 1, 256, 0, d_guvb, d_guvb + (size_t)P * smid, d_hidb, P * smid, g_str);
     snprintf(buf, sizeof buf, "%s.shared_expert.down_proj.weight", pfx);
     gemm(wview(ckpt.at(buf)), d_hidb, d_eyb, P);
     snprintf(buf, sizeof buf, "%s.shared_expert_gate.weight", pfx);
     gemm(wview(ckpt.at(buf)), d_xb, d_sgb, P);
-    launch_k_axpy_sg((P * 2560 + 255) / 256, 1, 1, 256, 0, d_moeaccb, d_eyb, d_sgb, g_cfg.d, P * g_cfg.d, g_str);
+    launch_k_axpy_sg((P * g_cfg.d + 255) / 256, 1, 1, 256, 0, d_moeaccb, d_eyb, d_sgb, g_cfg.d, P * g_cfg.d, g_str);
     CK(hipMemcpyAsync(d_yb, d_moeaccb, (size_t)P * g_cfg.d * 4,
                       hipMemcpyDeviceToDevice, g_str));
   }
@@ -10344,16 +10352,18 @@ struct GpuModel {
   // mtp_input_b before anything else touches it). row0 is the slot's row base
   // in d_Rb for the D2 rendezvous; 0 for B=1.
   const float* spec_taps(int P, int row0 = 0) {
-    if (!gr_bf16) return d_Rb + (size_t)row0 * 10240;
-    uint64_t n = (uint64_t)P * 10240;
-    launch_k_bf16_to_f32((unsigned)((n + 255) / 256), 1, 1, 256, 0, (const uint16_t*)d_Rb + (size_t)row0 * 10240, d_Rhatb, n, g_str);
+    const int rb = g_cfg.rb();
+    if (!gr_bf16) return d_Rb + (size_t)row0 * rb;
+    uint64_t n = (uint64_t)P * rb;
+    launch_k_bf16_to_f32((unsigned)((n + 255) / 256), 1, 1, 256, 0, (const uint16_t*)d_Rb + (size_t)row0 * rb, d_Rhatb, n, g_str);
     return d_Rhatb;
   }
   void restore_dR_row(int d, int row0 = 0) {
+    const int rb = g_cfg.rb();
     if (gr_bf16)
-      launch_k_bf16_to_f32((10240 + 255) / 256, 1, 1, 256, 0, (const uint16_t*)d_Rb + (size_t)(row0 + d) * 10240, d_R, 10240, g_str);
+      launch_k_bf16_to_f32((rb + 255) / 256, 1, 1, 256, 0, (const uint16_t*)d_Rb + (size_t)(row0 + d) * rb, d_R, rb, g_str);
     else
-      CK(hipMemcpyAsync(d_R, d_Rb + (size_t)(row0 + d) * 10240, 10240 * 4,
+      CK(hipMemcpyAsync(d_R, d_Rb + (size_t)(row0 + d) * rb, (size_t)rb * 4,
                         hipMemcpyDeviceToDevice, g_str));
   }
   // Spec checkpoints: only the position-mod rings (PLE ring + QSA indexer raw
@@ -10378,13 +10388,14 @@ struct GpuModel {
   void batch_logits_device_(int P) {
     gr_read_b("hyper_connection_mixer", P);
     const WView& lw = wview(ckpt.at("lm_head.weight"));
+    const int d = g_cfg.d;
     // QWENOX_DENSE_WMMA: k_ht_wmma takes all P <= 48 rows in one weight
     // stream (rows are independent, so == the 8-row groups bit for bit).
     // GGUF native lm_head does the same through k_ggd_wmma (QWENOX_GG_WMMA).
     if (((lw.dtype == 16 && dense_wmma_on()) || (lw.dtype == 24 && dense_wmma_hc_on()) ||
          (lw.dtype == 8 && dense_wmma_q8_on()) ||
          (ggd_dtype(lw.dtype) && dense_wmma_gg_on())) &&
-        gemv_multi_q4cp(lw, d_xb, d_logits_b, P, 2560))
+        gemv_multi_q4cp(lw, d_xb, d_logits_b, P, d))
       return;
     // The multi-row kernel is specialized for up to eight rows. Chunk larger
     // ngram proposals into groups of eight so lm_head weights are streamed
@@ -10392,11 +10403,11 @@ struct GpuModel {
     for (int off = 0; off < P; ) {
       const int q = std::min(8, P - off);
       const bool ok = gemv_multi_q4cp(
-          lw, d_xb + (size_t)off * 2560,
-          d_logits_b + (size_t)off * g_cfg.vocab, q, 2560);
+          lw, d_xb + (size_t)off * d,
+          d_logits_b + (size_t)off * g_cfg.vocab, q, d);
       if (!ok) {
         for (int r = 0; r < q; r++) {
-          gemv(lw, d_xb + (size_t)(off + r) * 2560,
+          gemv(lw, d_xb + (size_t)(off + r) * d,
                d_logits_b + (size_t)(off + r) * g_cfg.vocab);
         }
       }
@@ -10417,16 +10428,17 @@ struct GpuModel {
     if (!scored) return;
     gr_read_b("hyper_connection_mixer", P);
     const WView& lw = wview(ckpt.at("lm_head.weight"));
+    const int d = g_cfg.d;
     float* d_losses = d_logits_b + (size_t)64 * g_cfg.vocab;
     for (int off = first; off < first + scored; off += 64) {
       int rows = std::min(64, first + scored - off);
       for (int group = 0; group < rows; group += 8) {
         int count = std::min(8, rows - group);
-        if (!gemv_multi_q4cp(lw, d_xb + (size_t)(off + group) * 2560,
+        if (!gemv_multi_q4cp(lw, d_xb + (size_t)(off + group) * d,
                               d_logits_b + (size_t)group * g_cfg.vocab,
-                              count, 2560)) {
+                              count, d)) {
           for (int row = 0; row < count; row++)
-            gemv(lw, d_xb + (size_t)(off + group + row) * 2560,
+            gemv(lw, d_xb + (size_t)(off + group + row) * d,
                  d_logits_b + (size_t)(group + row) * g_cfg.vocab);
         }
       }
@@ -10446,15 +10458,16 @@ struct GpuModel {
     if (!n) return;
     gr_read_b("hyper_connection_mixer", P);
     const WView& lw = wview(ckpt.at("lm_head.weight"));
+    const int d = g_cfg.d;
     for (int off = first; off < first + n; off += 64) {
       int rows = std::min(64, first + n - off);
       for (int group = 0; group < rows; group += 8) {
         int count = std::min(8, rows - group);
-        if (!gemv_multi_q4cp(lw, d_xb + (size_t)(off + group) * 2560,
+        if (!gemv_multi_q4cp(lw, d_xb + (size_t)(off + group) * d,
                               d_logits_b + (size_t)group * g_cfg.vocab,
-                              count, 2560)) {
+                              count, d)) {
           for (int row = 0; row < count; row++)
-            gemv(lw, d_xb + (size_t)(off + group + row) * 2560,
+            gemv(lw, d_xb + (size_t)(off + group + row) * d,
                  d_logits_b + (size_t)(group + row) * g_cfg.vocab);
         }
       }
@@ -10935,10 +10948,11 @@ struct GpuModel {
   void gdn_commit(int n) {
     if (n < 1) return;
     const int ngdn = g_cfg.layers - g_cfg.layers / 4;
+    const int hv = g_cfg.gdn_hv;
     if (d_S_bf16 && gdn_state_bf16_on() && s_bf16_valid) {
-      launch_k_gdn_commit_bf16(48, (unsigned)ngdn, 1, 512, 0, d_grow + (size_t)vsnap_row0_ * ngdn * kGdnRowF, (size_t)ngdn * kGdnRowF, d_S_bf16, n, g_str);
+      launch_k_gdn_commit_bf16(hv, (unsigned)ngdn, 1, 512, 0, d_grow + (size_t)vsnap_row0_ * ngdn * kGdnRowF, (size_t)ngdn * kGdnRowF, d_S_bf16, n, g_str);
     } else {
-      launch_k_gdn_commit(48, (unsigned)ngdn, 1, 512, 0, d_grow + (size_t)vsnap_row0_ * ngdn * kGdnRowF, (size_t)ngdn * kGdnRowF, d_S, n, g_str);
+      launch_k_gdn_commit(hv, (unsigned)ngdn, 1, 512, 0, d_grow + (size_t)vsnap_row0_ * ngdn * kGdnRowF, (size_t)ngdn * kGdnRowF, d_S, n, g_str);
     }
   }
 
@@ -11331,15 +11345,15 @@ struct GpuModel {
         // streams for the MTP ingest below.
         int ngdn = g_cfg.layers - g_cfg.layers / 4;
         gdn_commit(d + 1);  // S after the committed rows (replay)
-        CK(hipMemcpyAsync(d_convst, d_csnap + (size_t)(vsnap_row0_ + d) * ngdn * 3 * 10240,
-                          (size_t)ngdn * 3 * 10240 * 4,
+        CK(hipMemcpyAsync(d_convst, d_csnap + (size_t)(vsnap_row0_ + d) * ngdn * 3 * g_cfg.gdn_nqkv(),
+                          (size_t)ngdn * 3 * g_cfg.gdn_nqkv() * 4,
                           hipMemcpyDeviceToDevice, g_str));
         if (ckpt_iraw)
           launch_k_iraw_restore(g_cfg.layers / 4, 1, 1, 128, 0, d_iproj_snap + (size_t)vsnap_row0_ * 128, d_ckpt + (ckpt_S + ckpt_convst + ckpt_ring) / 4, d_iraw, q + 1, q + d + 1, kVSnapRows, g_str);
         const float* ckring = d_ckpt + (ckpt_S + ckpt_convst) / 4;
         for (int p = q + d + 2; p <= q + g + 1; p++)
-          CK(hipMemcpyAsync(d_ring + (size_t)(p % 9) * 10240,
-                            ckring + (size_t)(p % 9) * 10240, 10240 * 4,
+          CK(hipMemcpyAsync(d_ring + (size_t)(p % 9) * g_cfg.rb(),
+                            ckring + (size_t)(p % 9) * g_cfg.rb(), (size_t)g_cfg.rb() * 4,
                             hipMemcpyDeviceToDevice, g_str));
         chist.resize(chist_sz + d + 1);
         pos = q + d + 2;
@@ -11499,7 +11513,7 @@ struct GpuModel {
         const size_t history_size = chist.size();
         // Stash h_{base-1} (d_R) for the MTP patch below: prefill_batch
         // overwrites d_R with its last row. d_mtap is idle outside prefill.
-        CK(hipMemcpyAsync(d_mtap, d_R, 10240 * 4, hipMemcpyDeviceToDevice,
+        CK(hipMemcpyAsync(d_mtap, d_R, (size_t)g_cfg.rb() * 4, hipMemcpyDeviceToDevice,
                           g_str));
         ngram_ckpt_save();
         std::vector<int> tokens{cur};
@@ -11553,8 +11567,8 @@ struct GpuModel {
         // rounds. d_R itself already holds h_{pos-1} (verify/replay leave the
         // last processed row's stream there; mtp_ingest_b does not touch it).
         if (keep > 0)
-          CK(hipMemcpyAsync(d_mtap + 10240, spec_taps(keep),
-                            (size_t)keep * 10240 * 4, hipMemcpyDeviceToDevice,
+          CK(hipMemcpyAsync(d_mtap + g_cfg.rb(), spec_taps(keep),
+                            (size_t)keep * g_cfg.rb() * 4, hipMemcpyDeviceToDevice,
                             g_str));
         mtp_ingest_b(d_mtap,
                      std::vector<int>(tokens.begin(),
@@ -11573,7 +11587,7 @@ struct GpuModel {
         // Never submits to the rendezvous: excuse this worker for the round.
         VrExcuse vr_x(*this);
         DrExcuse dr_x(*this, dr_on);
-        CK(hipMemcpyAsync(d_mtap, d_R, 10240 * 4, hipMemcpyDeviceToDevice,
+        CK(hipMemcpyAsync(d_mtap, d_R, (size_t)g_cfg.rb() * 4, hipMemcpyDeviceToDevice,
                           g_str));
         int cur_c = cur, keep_round = 0;
         bool round_full = true;
@@ -11624,8 +11638,8 @@ struct GpuModel {
           // MTP patch for this chunk's committed positions (same tap layout
           // as the legacy round: row 0 = stash, rows 1..keep = d_Rb rows).
           if (keep > 0)
-            CK(hipMemcpyAsync(d_mtap + 10240, spec_taps(keep),
-                              (size_t)keep * 10240 * 4,
+            CK(hipMemcpyAsync(d_mtap + g_cfg.rb(), spec_taps(keep),
+                              (size_t)keep * g_cfg.rb() * 4,
                               hipMemcpyDeviceToDevice, g_str));
           mtp_ingest_b(d_mtap,
                        std::vector<int>(tokens.begin(),
@@ -11645,7 +11659,7 @@ struct GpuModel {
           di += cs + 1;
           // Stash h_{pos-1} (d_R = the accepted chunk's last row) as the next
           // chunk's tap pair before its verify overwrites d_R.
-          CK(hipMemcpyAsync(d_mtap, d_R, 10240 * 4, hipMemcpyDeviceToDevice,
+          CK(hipMemcpyAsync(d_mtap, d_R, (size_t)g_cfg.rb() * 4, hipMemcpyDeviceToDevice,
                             g_str));
         }
         cur = cur_c;
@@ -11790,15 +11804,15 @@ struct GpuModel {
           // identical to spec_loop's rollback.
           int ngdn = g_cfg.layers - g_cfg.layers / 4;
           gdn_commit(d + 1);  // S after the committed rows (replay)
-          CK(hipMemcpyAsync(d_convst, d_csnap + (size_t)(vsnap_row0_ + d) * ngdn * 3 * 10240,
-                            (size_t)ngdn * 3 * 10240 * 4,
+          CK(hipMemcpyAsync(d_convst, d_csnap + (size_t)(vsnap_row0_ + d) * ngdn * 3 * g_cfg.gdn_nqkv(),
+                            (size_t)ngdn * 3 * g_cfg.gdn_nqkv() * 4,
                             hipMemcpyDeviceToDevice, g_str));
           if (ckpt_iraw)
             launch_k_iraw_restore(g_cfg.layers / 4, 1, 1, 128, 0, d_iproj_snap + (size_t)vsnap_row0_ * 128, d_ckpt + (ckpt_S + ckpt_convst + ckpt_ring) / 4, d_iraw, q + 1, q + d + 1, kVSnapRows, g_str);
           const float* ckring = d_ckpt + (ckpt_S + ckpt_convst) / 4;
           for (int p = q + d + 2; p <= q + g + 1; p++)
-            CK(hipMemcpyAsync(d_ring + (size_t)(p % 9) * 10240,
-                              ckring + (size_t)(p % 9) * 10240, 10240 * 4,
+            CK(hipMemcpyAsync(d_ring + (size_t)(p % 9) * g_cfg.rb(),
+                              ckring + (size_t)(p % 9) * g_cfg.rb(), (size_t)g_cfg.rb() * 4,
                               hipMemcpyDeviceToDevice, g_str));
           pos = q + d + 2;
           ple_ringpos = pos % 9;
@@ -12252,15 +12266,15 @@ struct GpuModel {
         rollbacks++;
         int ngdn = g_cfg.layers - g_cfg.layers / 4;
         gdn_commit(d + 1);  // S after the committed rows (replay)
-        CK(hipMemcpyAsync(d_convst, d_csnap + (size_t)(vsnap_row0_ + d) * ngdn * 3 * 10240,
-                          (size_t)ngdn * 3 * 10240 * 4,
+        CK(hipMemcpyAsync(d_convst, d_csnap + (size_t)(vsnap_row0_ + d) * ngdn * 3 * g_cfg.gdn_nqkv(),
+                          (size_t)ngdn * 3 * g_cfg.gdn_nqkv() * 4,
                           hipMemcpyDeviceToDevice, g_str));
         if (ckpt_iraw)
           launch_k_iraw_restore(g_cfg.layers / 4, 1, 1, 128, 0, d_iproj_snap + (size_t)vsnap_row0_ * 128, d_ckpt + (ckpt_S + ckpt_convst + ckpt_ring) / 4, d_iraw, q + 1, q + d + 1, kVSnapRows, g_str);
         const float* ckring = d_ckpt + (ckpt_S + ckpt_convst) / 4;
         for (int p = q + d + 2; p <= q + g + 1; p++)
-          CK(hipMemcpyAsync(d_ring + (size_t)(p % 9) * 10240,
-                            ckring + (size_t)(p % 9) * 10240, 10240 * 4,
+          CK(hipMemcpyAsync(d_ring + (size_t)(p % 9) * g_cfg.rb(),
+                            ckring + (size_t)(p % 9) * g_cfg.rb(), (size_t)g_cfg.rb() * 4,
                             hipMemcpyDeviceToDevice, g_str));
         chist.resize(chist_sz + d + 1);
         pos = q + d + 2;
@@ -12317,7 +12331,7 @@ struct GpuModel {
             const int sk = sms_serial_k(sampler);
             const bool use_gs = gall_samp_exec && sk > 0 && sms_round_shared(sampler);
             hipStream_t cst = use_gs ? gall_hi_st_ : g_str;
-            CK(hipMemcpyAsync(d_mtap + (size_t)ci * 10240, d_R, 10240 * 4,
+            CK(hipMemcpyAsync(d_mtap + (size_t)ci * g_cfg.rb(), d_R, (size_t)g_cfg.rb() * 4,
                               hipMemcpyDeviceToDevice, cst));
             cool_toks.push_back(cur);
             int cnext = -1;
@@ -12517,7 +12531,7 @@ struct GpuModel {
         const size_t history_size = chist.size();
         if (mtp_ok)
           // Stash h_{base-1} (d_R) for the MTP patch below (as spec_loop_chain).
-          CK(hipMemcpyAsync(d_mtap, d_R, 10240 * 4, hipMemcpyDeviceToDevice,
+          CK(hipMemcpyAsync(d_mtap, d_R, (size_t)g_cfg.rb() * 4, hipMemcpyDeviceToDevice,
                             g_str));
         ngram_ckpt_save();
         std::vector<int> tokens{cur};
@@ -12616,8 +12630,8 @@ struct GpuModel {
           // tap row 0 = stashed h_{base-1} paired with cur; rows 1..keep the
           // committed tokens' trunk streams. Restores mtp_pos = pos-1.
           if (keep > 0)
-            CK(hipMemcpyAsync(d_mtap + 10240, spec_taps(keep),
-                              (size_t)keep * 10240 * 4,
+            CK(hipMemcpyAsync(d_mtap + g_cfg.rb(), spec_taps(keep),
+                              (size_t)keep * g_cfg.rb() * 4,
                               hipMemcpyDeviceToDevice, g_str));
           mtp_ingest_b(d_mtap,
                        std::vector<int>(tokens.begin(),
@@ -12633,7 +12647,7 @@ struct GpuModel {
         DrExcuseS dr_x(*this, dr_on);
         if (mtp_ok)
           // Stash h_{base-1} (d_R) for the per-chunk MTP patch below.
-          CK(hipMemcpyAsync(d_mtap, d_R, 10240 * 4, hipMemcpyDeviceToDevice,
+          CK(hipMemcpyAsync(d_mtap, d_R, (size_t)g_cfg.rb() * 4, hipMemcpyDeviceToDevice,
                             g_str));
         Sampler view = sampler;
         const size_t committed0 = out.size();
@@ -12722,8 +12736,8 @@ struct GpuModel {
           }
           if (mtp_ok) {
             if (keep > 0)
-              CK(hipMemcpyAsync(d_mtap + 10240, spec_taps(keep),
-                                (size_t)keep * 10240 * 4,
+              CK(hipMemcpyAsync(d_mtap + g_cfg.rb(), spec_taps(keep),
+                                (size_t)keep * g_cfg.rb() * 4,
                                 hipMemcpyDeviceToDevice, g_str));
             mtp_ingest_b(d_mtap,
                          std::vector<int>(tokens.begin(),
@@ -12741,7 +12755,7 @@ struct GpuModel {
           ++keep_round;  // the splice committed draft[di+cs] as a draft
           di += cs + 1;
           if (mtp_ok)
-            CK(hipMemcpyAsync(d_mtap, d_R, 10240 * 4, hipMemcpyDeviceToDevice,
+            CK(hipMemcpyAsync(d_mtap, d_R, (size_t)g_cfg.rb() * 4, hipMemcpyDeviceToDevice,
                               g_str));
         }
         sampler.rng = view.rng;
@@ -12992,15 +13006,15 @@ struct GpuModel {
           // identical to spec_loop_sample's rollback.
           int ngdn = g_cfg.layers - g_cfg.layers / 4;
           gdn_commit(d + 1);  // S after the committed rows (replay)
-          CK(hipMemcpyAsync(d_convst, d_csnap + (size_t)(vsnap_row0_ + d) * ngdn * 3 * 10240,
-                            (size_t)ngdn * 3 * 10240 * 4,
+          CK(hipMemcpyAsync(d_convst, d_csnap + (size_t)(vsnap_row0_ + d) * ngdn * 3 * g_cfg.gdn_nqkv(),
+                            (size_t)ngdn * 3 * g_cfg.gdn_nqkv() * 4,
                             hipMemcpyDeviceToDevice, g_str));
           if (ckpt_iraw)
             launch_k_iraw_restore(g_cfg.layers / 4, 1, 1, 128, 0, d_iproj_snap + (size_t)vsnap_row0_ * 128, d_ckpt + (ckpt_S + ckpt_convst + ckpt_ring) / 4, d_iraw, q + 1, q + d + 1, kVSnapRows, g_str);
           const float* ckring = d_ckpt + (ckpt_S + ckpt_convst) / 4;
           for (int p = q + d + 2; p <= q + g + 1; p++)
-            CK(hipMemcpyAsync(d_ring + (size_t)(p % 9) * 10240,
-                              ckring + (size_t)(p % 9) * 10240, 10240 * 4,
+            CK(hipMemcpyAsync(d_ring + (size_t)(p % 9) * g_cfg.rb(),
+                              ckring + (size_t)(p % 9) * g_cfg.rb(), (size_t)g_cfg.rb() * 4,
                               hipMemcpyDeviceToDevice, g_str));
           pos = q + d + 2;
           ple_ringpos = pos % 9;
@@ -13646,7 +13660,7 @@ struct GpuModel {
     }
     QWENOX_WS_DUP(d_mRb, B * 10240 * 4);
     QWENOX_WS_DUP(d_mRhatb, B * 10240 * 4);
-    QWENOX_WS_DUP(d_mtap, B * 10240 * 4);
+    QWENOX_WS_DUP(d_mtap, B * (size_t)g_cfg.rb() * 4);
 #undef QWENOX_WS_DUP
     if (d_injp[0]) {
       DALLOC(&ws_small_.d_injp0, B * 16 * 4);

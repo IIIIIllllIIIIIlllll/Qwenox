@@ -1581,31 +1581,33 @@ constexpr int kGdnRowF = 8288;
 #endif
 __global__ void k_gdn_rowsave(const float* __restrict__ convb, const float* __restrict__ g48,
                               const float* __restrict__ b48, float* __restrict__ dst,
-                              size_t rs, int P) {
+                              size_t rs, int P, int hv = 48) {
   const int t = blockIdx.x;
   if (t >= P) return;
-  const float* src = convb + (size_t)t * 10240 + 2048;
+  const int nqkv = 4096 + hv * 128;
+  const int kv4 = (2048 + hv * 128) / 4;
+  const float* src = convb + (size_t)t * nqkv + 2048;
   float* d = dst + (size_t)t * rs;
-  for (int c = threadIdx.x; c < 2048; c += blockDim.x)  // k|v as float4
+  for (int c = threadIdx.x; c < kv4; c += blockDim.x)  // k|v as float4
     *(float4*)(d + c * 4) = *(const float4*)(src + c * 4);
-  if (threadIdx.x < 48) {
-    d[8192 + threadIdx.x] = g48[t * 48 + threadIdx.x];
-    d[8240 + threadIdx.x] = b48[t * 48 + threadIdx.x];
+  if (threadIdx.x < hv) {
+    d[8192 + threadIdx.x] = g48[t * hv + threadIdx.x];
+    d[8240 + threadIdx.x] = b48[t * hv + threadIdx.x];
   }
 }
-// Install the state after the first n committed rows: grid (48, ngdn), rows
-// at rows + t*rs + gi*kGdnRowF, S layer gi at S + gi*48*128*128.
+// Install the state after the first n committed rows: grid (hv, ngdn), rows
+// at rows + t*rs + gi*kGdnRowF, S layer gi at S + gi*hv*128*128.
 __global__ void k_gdn_commit(const float* __restrict__ rows, size_t rs, float* S, int n) {
   const int gi = blockIdx.y;
   const float* r = rows + (size_t)gi * kGdnRowF;
   gdn_rec_body<false, true>(blockIdx.x, nullptr, r, r + 2048, rs, r + 8192, r + 8240, (int)rs,
-                            S + (size_t)gi * 48 * 128 * 128, nullptr, n);
+                            S + (size_t)gi * gridDim.x * 128 * 128, nullptr, n);
 }
 __global__ void k_gdn_commit_bf16(const float* __restrict__ rows, size_t rs, uint16_t* S, int n) {
   const int gi = blockIdx.y;
   const float* r = rows + (size_t)gi * kGdnRowF;
   gdn_rec_body<false, true, uint16_t>(blockIdx.x, nullptr, r, r + 2048, rs, r + 8192, r + 8240,
-                                      (int)rs, S + (size_t)gi * 48 * 128 * 128, nullptr, n);
+                                      (int)rs, S + (size_t)gi * gridDim.x * 128 * 128, nullptr, n);
 }
 
 // --- indexer proj snapshot: keep every verify row's raw ring value (the
@@ -3741,8 +3743,8 @@ QWENOX_TU_API void launch_k_gdn_norm_128(int gx, int gy, int gz, int nb, int lds
   k_gdn_norm_128<<<dim3(gx, gy, gz), nb, lds, st_>>>(ytmp, z, w_gn, out, eps);
 }
 QWENOX_TU_API void launch_k_gdn_rowsave(int gx, int gy, int gz, int nb, int lds, const float* convb, const float* g48, const float* b48, float* dst, size_t rs, int P,
-                               hipStream_t st_) {
-  k_gdn_rowsave<<<dim3(gx, gy, gz), nb, lds, st_>>>(convb, g48, b48, dst, rs, P);
+                               hipStream_t st_, int hv QWENOX_DEF_ARG(48)) {
+  k_gdn_rowsave<<<dim3(gx, gy, gz), nb, lds, st_>>>(convb, g48, b48, dst, rs, P, hv);
 }
 QWENOX_TU_API void launch_k_gdn_step(int gx, int gy, int gz, int nb, int lds, const float* q, const float* k, const float* v, const float* g, const float* beta, float* S, float* out, int dk, int dv, int hv, int hk,
                                hipStream_t st_) {
