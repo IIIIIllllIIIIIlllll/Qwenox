@@ -7,9 +7,7 @@
 
 - `tools/gguf/gguf_expert_rows.cpp` — 复用 `src/engine/gguf.h:dequant_row`，按
   专家/行 dump `blk.N.ffn_{gate,up,down}_exps` 的 f32。
-- `tools/gguf/gguf_i4r_patch.py` — 64 专家/块，gate+up 融合成
-  `[n,1280,2560]`，H128 旋转 + per-128 scale 的 i4r 编码，按
-  `[全部 codes][全部 scales]` 写 hgn payload。
+- `tools/gguf/gguf_i4r_patch.py` — 64 专家/块，自动从 GGUF 识别主干层数、`E`、`d`、`mid`（如 3.8 的 48 层/512 专家 `[1280,2560]` 与 35B 的 40 层/256 专家 `[1024,2048]`），gate+up 融合并做 H128 旋转 + per-128 scale 的 i4r 编码，按 `[全部 codes][全部 scales]` 写 hgn payload。
 - `tools/gguf/bench_i4r_patch.py` — 纯 GGUF / A4=0/2/3 的 prefill、decode
   对比 harness。
 
@@ -30,17 +28,13 @@ python3 tools/gguf/gguf_i4r_patch.py \
   --workers 12
 ```
 
-- **用途与输入**：把 48 层、512 专家的 GGUF routed experts 转成完整 i4r 补丁。
-  `--sidecar-src` 提供 192 个 `su/svh` sidecar（专家上基本是 ±1），i4r 权重全部
-  来自 `--gguf`。可以使用 BF16 GGUF 生成质量更高的补丁，运行时仍与同架构的
-  量化 GGUF 本体组合；两者的层数、专家数和张量形状必须一致。
-- **前置依赖**：Python 3、NumPy、g++、参考 v2 HGN，以及足够存放输出的磁盘。
+- **用途与输入**：自动从 `--gguf` 读取主干层数（自动剥离尾部内嵌 MTP block）、专家数与维度，将全部路由专家转成完整 i4r 补丁（支持 3.8 的 48 层/512 专家/topk=10 与 35B 的 40 层/256 专家/topk=8）。`--sidecar-src` 可选：传入参考 v2 HGN 时复用其 `su/svh` sidecar；省略时由 `--sidecar-seed` 确定性合成 `±1` Rademacher sidecar。i4r 权重全部来自 `--gguf`，可使用 Q8/BF16 GGUF 生成质量更高的补丁并与同架构量化 GGUF 本体组合（层数、专家数和张量形状必须一致）。
+- **前置依赖**：Python 3、NumPy、C++17 编译器（`--cxx`，默认 `g++`），以及足够存放输出的磁盘。
   gate/up 转换约需每 worker 2–4 GiB RAM；workers 应按可用内存调整。
 - **必须加 `OMP_NUM_THREADS=1`**：否则 BLAS 线程互相抢，明显变慢。
 - i4r 每个权重占 4 bit code，再加每 128 个权重一个 f16 scale，合计
   4.125 bit/权重。源权重精度、workers 和 `MOE_A4` 都不改变补丁大小。
-- 本模型 48 层 × 512 专家的完整补丁为 62,286,136,448 B（58.008 GiB）。
-  量化 GGUF 来源需读 46.84 GiB 专家数据；BF16 来源需读 225 GiB。
+- 完整补丁大小：3.8（48 层 × 512 专家）为 62,286,136,448 B（58.008 GiB）；35B（40 层 × 256 专家）为 16,609,932,928 B（15.469 GiB）。
 - **完成判定**：进程退出码为 0，末尾 `done:` 中的字节数等于上述完整大小；
   rel-L2 只用于转换诊断，不能代替模型质量测试。
 - **产物与失败清理**：转换器直接预分配并写入 `--out`，失败或中断留下的文件

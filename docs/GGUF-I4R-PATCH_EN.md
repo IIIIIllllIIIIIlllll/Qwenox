@@ -8,9 +8,7 @@ into an i4r patch, so prefill can run on `v_wmma_i32_16x16x16_iu4`
 
 - `tools/gguf/gguf_expert_rows.cpp` — reuses `src/engine/gguf.h:dequant_row`
   to dump `blk.N.ffn_{gate,up,down}_exps` as f32, per expert per row.
-- `tools/gguf/gguf_i4r_patch.py` — 64 experts per block, fuses gate+up into
-  `[n,1280,2560]`, encodes i4r with H128 rotation + per-128 scale, and writes
-  the hgn payload as `[all codes][all scales]`.
+- `tools/gguf/gguf_i4r_patch.py` — 64 experts per block, auto-detects trunk layer count, `E`, `d`, `mid` from GGUF (e.g., 48L/512E `[1280,2560]` for 3.8 and 40L/256E `[1024,2048]` for 35B), fuses gate+up, encodes i4r with H128 rotation + per-128 scale, and writes the hgn payload as `[all codes][all scales]`.
 - `tools/gguf/bench_i4r_patch.py` — prefill/decode comparison harness for
   pure GGUF vs A4=0/2/3.
 
@@ -31,23 +29,14 @@ python3 tools/gguf/gguf_i4r_patch.py \
   --workers 12
 ```
 
-- **Purpose and inputs**: convert all routed experts in the 48-layer, 512-expert
-  GGUF into a complete i4r patch. `--sidecar-src` provides the 192 `su/svh`
-  sidecars (essentially ±1 on expert weights); all i4r weights come from `--gguf`.
-  A BF16 GGUF can produce a higher-quality patch that still runs with a quantized
-  GGUF backbone of the same architecture; layer counts, expert counts and tensor
-  shapes must match.
-- **Dependencies**: Python 3, NumPy, g++, a reference v2 HGN and enough disk space
-  for the output. Gate/up conversion needs about 2–4 GiB RAM per worker; choose the
-  worker count to fit available memory.
+- **Purpose and inputs**: auto-detects trunk layer count (excluding any trailing embedded MTP block), expert count and dimensions from `--gguf`, and converts all routed experts into a complete i4r patch (supports both 3.8 48L/512E/topk=10 and 35B 40L/256E/topk=8). `--sidecar-src` is optional: pass a reference v2 HGN to reuse its `su/svh` sidecars, or omit it to synthesize deterministic `±1` Rademacher sidecars via `--sidecar-seed`. All i4r weights come from `--gguf`; a Q8/BF16 GGUF can produce a higher-quality patch that runs with a quantized GGUF backbone of the same architecture.
+- **Dependencies**: Python 3, NumPy, a C++17 compiler (`--cxx`, default `g++`), and enough disk space for the output. Gate/up conversion needs about 2–4 GiB RAM per worker; choose the worker count to fit available memory.
 - **`OMP_NUM_THREADS=1` is required**: otherwise the BLAS threads contend
   with each other and the run slows down noticeably.
 - Each i4r weight uses a 4-bit code plus one f16 scale per 128 weights, or
   4.125 bits/weight in total. Source precision, worker count and `MOE_A4` do not
   change the patch size.
-- A full patch for this 48-layer, 512-expert model is 62,286,136,448 B
-  (58.008 GiB). Conversion reads 46.84 GiB of expert data from the quantized
-  GGUF source, or 225 GiB from the BF16 source.
+- Full patch sizes: 62,286,136,448 B (58.008 GiB) for 3.8 (48L × 512E); 16,609,932,928 B (15.469 GiB) for 35B (40L × 256E).
 - **Pass criteria**: exit status is zero and the final `done:` byte count equals the
   full size above. Rel-L2 is a conversion diagnostic, not a model-quality test.
 - **Artifacts and failure cleanup**: the converter preallocates and writes `--out`

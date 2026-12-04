@@ -4198,32 +4198,53 @@ QWENOX_TU_API void launch_k_router_q8_gemm_b_v1(int gx, int gy, int gz, int nb, 
   k_router_q8_gemm_b<8><<<dim3(gx, gy, gz), nb, lds, st_>>>(wq, wsc, xb, out, cols, P);
 }
 QWENOX_TU_API void launch_k_v2_reduce_rot_v4(int gx, int gy, int gz, int nb, int lds, const __half* pairs, const int* pairids, const float* pw, const float* svh, const float* ey, const float* sg, float* out, int P, int d,
-                               hipStream_t st_) {
-  k_v2_reduce_rot<10, __half, float, float><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, pairids, pw, svh, ey, sg, out, P, d);
+                               hipStream_t st_, int kpt QWENOX_DEF_ARG(10)) {
+  if (kpt == 8)
+    k_v2_reduce_rot<8, __half, float, float><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, pairids, pw, svh, ey, sg, out, P, d);
+  else
+    k_v2_reduce_rot<10, __half, float, float><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, pairids, pw, svh, ey, sg, out, P, d);
 }
 QWENOX_TU_API void launch_k_v2_reduce_rot_v3(int gx, int gy, int gz, int nb, int lds, const __half* pairs, const int* pairids, const float* pw, const float* svh, const float* ey, const float* sg, uint16_t* out, int P, int d,
-                               hipStream_t st_) {
-  k_v2_reduce_rot<10, __half, float, uint16_t><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, pairids, pw, svh, ey, sg, out, P, d);
+                               hipStream_t st_, int kpt QWENOX_DEF_ARG(10)) {
+  if (kpt == 8)
+    k_v2_reduce_rot<8, __half, float, uint16_t><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, pairids, pw, svh, ey, sg, out, P, d);
+  else
+    k_v2_reduce_rot<10, __half, float, uint16_t><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, pairids, pw, svh, ey, sg, out, P, d);
 }
 QWENOX_TU_API void launch_k_v2_reduce_rot_v2(int gx, int gy, int gz, int nb, int lds, const __half* pairs, const int* pairids, const float* pw, const float* svh, const uint16_t* ey, const float* sg, float* out, int P, int d,
-                               hipStream_t st_) {
-  k_v2_reduce_rot<10, __half, uint16_t, float><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, pairids, pw, svh, ey, sg, out, P, d);
+                               hipStream_t st_, int kpt QWENOX_DEF_ARG(10)) {
+  if (kpt == 8)
+    k_v2_reduce_rot<8, __half, uint16_t, float><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, pairids, pw, svh, ey, sg, out, P, d);
+  else
+    k_v2_reduce_rot<10, __half, uint16_t, float><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, pairids, pw, svh, ey, sg, out, P, d);
 }
 QWENOX_TU_API void launch_k_v2_reduce_rot_v1(int gx, int gy, int gz, int nb, int lds, const __half* pairs, const int* pairids, const float* pw, const float* svh, const uint16_t* ey, const float* sg, uint16_t* out, int P, int d,
-                               hipStream_t st_) {
-  k_v2_reduce_rot<10, __half, uint16_t, uint16_t><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, pairids, pw, svh, ey, sg, out, P, d);
+                               hipStream_t st_, int kpt QWENOX_DEF_ARG(10)) {
+  if (kpt == 8)
+    k_v2_reduce_rot<8, __half, uint16_t, uint16_t><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, pairids, pw, svh, ey, sg, out, P, d);
+  else
+    k_v2_reduce_rot<10, __half, uint16_t, uint16_t><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, pairids, pw, svh, ey, sg, out, P, d);
 }
 QWENOX_TU_API void launch_k_v2_reduce_rot_v5(int gx, int gy, int gz, int nb, int lds, const float* pairs, const int* pairids, const float* pw, const float* svh, const float* ey, const float* sg, float* out, int P, int d,
-                               hipStream_t st_) {
-  k_v2_reduce_rot<10, float, float, float><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, pairids, pw, svh, ey, sg, out, P, d);
+                               hipStream_t st_, int kpt QWENOX_DEF_ARG(10)) {
+  if (kpt == 8)
+    k_v2_reduce_rot<8, float, float, float><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, pairids, pw, svh, ey, sg, out, P, d);
+  else
+    k_v2_reduce_rot<10, float, float, float><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, pairids, pw, svh, ey, sg, out, P, d);
 }
 QWENOX_TU_API void launch_k_v2_reduce_rot_hc_v1(int gx, int gy, int gz, int nb, int lds, const __half* pairs, const int* pairids, const float* pw, const float* svh, const float* ey, const float* sg, const float* w4, uint16_t* R, int P, int d,
-                               hipStream_t st_) {
-  k_v2_reduce_rot_hc<10, __half><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, pairids, pw, svh, ey, sg, w4, R, P, d);
+                               hipStream_t st_, int kpt QWENOX_DEF_ARG(10)) {
+  if (kpt == 8)
+    k_v2_reduce_rot_hc<8, __half><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, pairids, pw, svh, ey, sg, w4, R, P, d);
+  else
+    k_v2_reduce_rot_hc<10, __half><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, pairids, pw, svh, ey, sg, w4, R, P, d);
 }
 QWENOX_TU_API void launch_k_v2_reduce_rot_hc_v2(int gx, int gy, int gz, int nb, int lds, const float* pairs, const int* pairids, const float* pw, const float* svh, const float* ey, const float* sg, const float* w4, uint16_t* R, int P, int d,
-                               hipStream_t st_) {
-  k_v2_reduce_rot_hc<10, float><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, pairids, pw, svh, ey, sg, w4, R, P, d);
+                               hipStream_t st_, int kpt QWENOX_DEF_ARG(10)) {
+  if (kpt == 8)
+    k_v2_reduce_rot_hc<8, float><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, pairids, pw, svh, ey, sg, w4, R, P, d);
+  else
+    k_v2_reduce_rot_hc<10, float><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, pairids, pw, svh, ey, sg, w4, R, P, d);
 }
 QWENOX_TU_API void launch_k_v2_rot_v2(int gx, int gy, int gz, int nb, int lds, const float* x, uint64_t xs, void* y, uint64_t ys, const float* pre, const float* post, int n, int P,
                                hipStream_t st_) {
@@ -4246,8 +4267,11 @@ QWENOX_TU_API void launch_k_v2_rot_a4_v1(int gx, int gy, int gz, int nb, int lds
   k_v2_rot_a4<uint16_t><<<dim3(gx, gy, gz), nb, lds, st_>>>(x, xs, q, s, pre, n, P);
 }
 QWENOX_TU_API void launch_k_v2_wsum_rot_sg(int gx, int gy, int gz, int nb, int lds, const float* pairs, const float* ws, const float* svh, const float* ey, const float* sg, float* out, int P, int d, int id_stride,
-                               hipStream_t st_) {
-  k_v2_wsum_rot_sg<10><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, ws, svh, ey, sg, out, P, d, id_stride);
+                               hipStream_t st_, int kpt QWENOX_DEF_ARG(10)) {
+  if (kpt == 8)
+    k_v2_wsum_rot_sg<8><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, ws, svh, ey, sg, out, P, d, id_stride);
+  else
+    k_v2_wsum_rot_sg<10><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, ws, svh, ey, sg, out, P, d, id_stride);
 }
 QWENOX_TU_API void launch_k_vhc_fused_v2(int gx, int gy, int gz, int nb, int lds, const float* pfull, const float* pin, uint16_t* R_res, const float* y_in, const float* hw, const uint16_t* winj, float* pout, float eps, const uint8_t* w_dn, int st_dn, const uint8_t* w_up, int st_up, uint16_t* rhat, float* part, float* tout, int* cnt, uint64_t* bar, int P, float* xo, uint16_t* xo16,
                                hipStream_t st_) {

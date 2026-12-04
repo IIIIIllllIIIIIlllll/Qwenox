@@ -3851,24 +3851,36 @@ QWENOX_TU_API void launch_k_q4cp_gemv_gd_v3(int gx, int gy, int gz, int nb, int 
   k_q4cp_gemv_gd<2><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, scales, cb, xs, acc, ids, ws, rows_per, cols, scale_stride, x_stride, nslots, id_stride, acc_stride, kpt);
 }
 QWENOX_TU_API void launch_k_q4cp_gemv_gd_topk_h16_v2(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const uint8_t* scales, const float* cb, const float* xs, float* out, const int* ids, const float* ws, uint64_t rows_per, uint64_t cols, uint64_t scale_stride, uint64_t x_stride, int P, int id_stride, uint64_t out_stride,
-                               hipStream_t st_) {
-  k_q4cp_gemv_gd_topk_h16<10, 0><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, scales, cb, xs, out, ids, ws, rows_per, cols, scale_stride, x_stride, P, id_stride, out_stride);
+                               hipStream_t st_, int kpt QWENOX_DEF_ARG(10)) {
+  if (kpt == 8)
+    k_q4cp_gemv_gd_topk_h16<8, 0><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, scales, cb, xs, out, ids, ws, rows_per, cols, scale_stride, x_stride, P, id_stride, out_stride);
+  else
+    k_q4cp_gemv_gd_topk_h16<10, 0><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, scales, cb, xs, out, ids, ws, rows_per, cols, scale_stride, x_stride, P, id_stride, out_stride);
 }
 QWENOX_TU_API void launch_k_q4cp_gemv_gd_topk_h16_v3(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const uint8_t* scales, const float* cb, const float* xs, float* out, const int* ids, const float* ws, uint64_t rows_per, uint64_t cols, uint64_t scale_stride, uint64_t x_stride, int P, int id_stride, uint64_t out_stride,
-                               hipStream_t st_) {
-  k_q4cp_gemv_gd_topk_h16<10, 2><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, scales, cb, xs, out, ids, ws, rows_per, cols, scale_stride, x_stride, P, id_stride, out_stride);
+                               hipStream_t st_, int kpt QWENOX_DEF_ARG(10)) {
+  if (kpt == 8)
+    k_q4cp_gemv_gd_topk_h16<8, 2><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, scales, cb, xs, out, ids, ws, rows_per, cols, scale_stride, x_stride, P, id_stride, out_stride);
+  else
+    k_q4cp_gemv_gd_topk_h16<10, 2><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, scales, cb, xs, out, ids, ws, rows_per, cols, scale_stride, x_stride, P, id_stride, out_stride);
 }
 QWENOX_TU_API void launch_k_q4cp_gemv_gdx_4l(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const uint8_t* scales, const float* cb, const float* xs, float* pairs, uint64_t rows_per, uint64_t cols, uint64_t scale_stride, uint64_t x_stride, const int* gexp, const int* gnum, const int* gsl, const int* ngrp,
-                               hipStream_t st_) {
-  k_q4cp_gemv_gdx_4l<10, 2, 4><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, scales, cb, xs, pairs, rows_per, cols, scale_stride, x_stride, gexp, gnum, gsl, ngrp);
+                               hipStream_t st_, int kpt QWENOX_DEF_ARG(10)) {
+  if (kpt == 8)
+    k_q4cp_gemv_gdx_4l<8, 2, 4><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, scales, cb, xs, pairs, rows_per, cols, scale_stride, x_stride, gexp, gnum, gsl, ngrp);
+  else
+    k_q4cp_gemv_gdx_4l<10, 2, 4><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, scales, cb, xs, pairs, rows_per, cols, scale_stride, x_stride, gexp, gnum, gsl, ngrp);
 }
 QWENOX_TU_API void launch_k_q4cp_gemv_gdx_h16_v2(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const uint8_t* scales, const float* cb, const float* xs, float* pairs, uint64_t rows_per, uint64_t cols, uint64_t scale_stride, uint64_t x_stride, const int* gexp, const int* gnum, const int* gsl, const int* ngrp,
                                hipStream_t st_) {
   k_q4cp_gemv_gdx_h16<10, 0, 4><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, scales, cb, xs, pairs, rows_per, cols, scale_stride, x_stride, gexp, gnum, gsl, ngrp);
 }
 QWENOX_TU_API void launch_k_q4cp_gemv_gdx_h16_v1(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const uint8_t* scales, const float* cb, const float* xs, float* pairs, uint64_t rows_per, uint64_t cols, uint64_t scale_stride, uint64_t x_stride, const int* gexp, const int* gnum, const int* gsl, const int* ngrp,
-                               hipStream_t st_) {
-  k_q4cp_gemv_gdx_h16<10, 2, 4><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, scales, cb, xs, pairs, rows_per, cols, scale_stride, x_stride, gexp, gnum, gsl, ngrp);
+                               hipStream_t st_, int kpt QWENOX_DEF_ARG(10)) {
+  if (kpt == 8)
+    k_q4cp_gemv_gdx_h16<8, 2, 4><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, scales, cb, xs, pairs, rows_per, cols, scale_stride, x_stride, gexp, gnum, gsl, ngrp);
+  else
+    k_q4cp_gemv_gdx_h16<10, 2, 4><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, scales, cb, xs, pairs, rows_per, cols, scale_stride, x_stride, gexp, gnum, gsl, ngrp);
 }
 QWENOX_TU_API void launch_k_q4cp_gemv_gg_v2(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const uint8_t* scales, const float* cb, const float* x, float* y, const int* ids, uint64_t rows_per, uint64_t cols, uint64_t scale_stride, int nslots, uint64_t x_stride, int id_stride, int kpt, const int* slot_order,
                                hipStream_t st_) {

@@ -3010,7 +3010,7 @@ struct GpuModel {
   // expert order, overwriting every row (no memset). QWENOX_MOE_DOWN_ATOMIC /
   // QWENOX_MOE_ATOMIC restore the old path.
   bool moe_down_direct(int k, const WView& dn) const {
-    return moe_down_topk && k == 10 && dn.cols == 640;
+    return moe_down_topk && ((k == 10 && dn.cols == 640) || (k == 8 && dn.cols == 512));
   }
   // Routed-expert tensor -> operands of the q4cp-style grouped kernels. q4cp
   // (dtype 5): 64 B codebook header, one f16 scale per 32 cols (GSH 0). hgn v2
@@ -3030,15 +3030,15 @@ struct GpuModel {
     if (moe_down_direct(k, dn)) {
       static const bool moe_dn_fast =
           getenv("QWENOX_MOE_DN_FAST") != nullptr && !env_zero("QWENOX_MOE_DN_FAST");
-      if (moe_dn_fast && g_cfg.d % 8 == 0) {
+      if (moe_dn_fast && k == 10 && g_cfg.d % 8 == 0) {
         launch_k_q4cp_gemv_gd_topk_5w_gsh(GSH, (unsigned)(g_cfg.d / 8), 1, 1, 160, 0, c.codes, c.scales, c.cb, d_hid, d_moeacc, topids, d_topw, (uint64_t)g_cfg.d, dn.cols, dn.scale_stride, (uint64_t)g_cfg.moe_mid, g_str);
         return;
       }
       const uint64_t row_pairs = (g_cfg.d + 1) / 2, warps_per_block = 128 / 32;
       if constexpr (GSH == 2)
-        launch_k_q4cp_gemv_gd_topk_h16_v3((unsigned)((row_pairs + warps_per_block - 1) / warps_per_block), 1, 1, 128, 0, c.codes, c.scales, c.cb, d_hid, d_moeacc, topids, d_topw, (uint64_t)g_cfg.d, dn.cols, dn.scale_stride, (uint64_t)g_cfg.moe_mid, 1, 16 /*id_stride*/, (uint64_t)g_cfg.d, g_str);
+        launch_k_q4cp_gemv_gd_topk_h16_v3((unsigned)((row_pairs + warps_per_block - 1) / warps_per_block), 1, 1, 128, 0, c.codes, c.scales, c.cb, d_hid, d_moeacc, topids, d_topw, (uint64_t)g_cfg.d, dn.cols, dn.scale_stride, (uint64_t)g_cfg.moe_mid, 1, 16 /*id_stride*/, (uint64_t)g_cfg.d, g_str, k);
       else
-        launch_k_q4cp_gemv_gd_topk_h16_v2((unsigned)((row_pairs + warps_per_block - 1) / warps_per_block), 1, 1, 128, 0, c.codes, c.scales, c.cb, d_hid, d_moeacc, topids, d_topw, (uint64_t)g_cfg.d, dn.cols, dn.scale_stride, (uint64_t)g_cfg.moe_mid, 1, 16 /*id_stride*/, (uint64_t)g_cfg.d, g_str);
+        launch_k_q4cp_gemv_gd_topk_h16_v2((unsigned)((row_pairs + warps_per_block - 1) / warps_per_block), 1, 1, 128, 0, c.codes, c.scales, c.cb, d_hid, d_moeacc, topids, d_topw, (uint64_t)g_cfg.d, dn.cols, dn.scale_stride, (uint64_t)g_cfg.moe_mid, 1, 16 /*id_stride*/, (uint64_t)g_cfg.d, g_str, k);
       return;
     }
     // v3 kernel: 2 rows per warp -> k * (d/2) warp-pairs
@@ -7192,7 +7192,7 @@ struct GpuModel {
     // non-LUT per-row path so batched rows stay bit-identical to serial.
     // ngram 长验证块和短前缀重放须与 MTP 保持同一精度。
     const bool lut = !vseg && !(spec_row_invariant && (spec_snap || ngram_verify_active)) &&
-                     moe_q4w && !moe_naive && P > moe_naive_max && k == 10 && moe_deterministic &&
+                     moe_q4w && !moe_naive && P > moe_naive_max && (k == 10 || k == 8) && moe_deterministic &&
                      !moe_host_route && !moe_ordered && !moe_untiled && P <= maxbatch_cap &&
                      mid % 64 == 0 &&
                      moelut::lut_ok(moelut::kI4R, pgu, true, d) &&
@@ -7388,9 +7388,9 @@ struct GpuModel {
       const unsigned waves = (unsigned)P * (d / 128);
       if (sg_fuse && Rhc) {
         if (pairs_f16)
-          launch_k_v2_reduce_rot_hc_v1((waves + 7) / 8, 1, 1, 256, 0, (const __half*)d_guvb, d_pairids, d_pweight, dn.svh, d_eyb, d_sgb, w4hc, Rhc, P, d, g_str);
+          launch_k_v2_reduce_rot_hc_v1((waves + 7) / 8, 1, 1, 256, 0, (const __half*)d_guvb, d_pairids, d_pweight, dn.svh, d_eyb, d_sgb, w4hc, Rhc, P, d, g_str, k);
         else
-          launch_k_v2_reduce_rot_hc_v2((waves + 7) / 8, 1, 1, 256, 0, d_guvb, d_pairids, d_pweight, dn.svh, d_eyb, d_sgb, w4hc, Rhc, P, d, g_str);
+          launch_k_v2_reduce_rot_hc_v2((waves + 7) / 8, 1, 1, 256, 0, d_guvb, d_pairids, d_pweight, dn.svh, d_eyb, d_sgb, w4hc, Rhc, P, d, g_str, k);
         KP("moe:tail");
         return true;
       }
@@ -7400,16 +7400,16 @@ struct GpuModel {
                          P >= 1024 && (!gr_scatter_norm || inj_fuse_on());
       if (pairs_f16) {
         if (ey16 && out16)
-          launch_k_v2_reduce_rot_v1((waves + 7) / 8, 1, 1, 256, 0, (const __half*)d_guvb, d_pairids, d_pweight, dn.svh, sg_fuse ? (const uint16_t*)d_eyb : nullptr, d_sgb, (uint16_t*)acc, P, d, g_str);
+          launch_k_v2_reduce_rot_v1((waves + 7) / 8, 1, 1, 256, 0, (const __half*)d_guvb, d_pairids, d_pweight, dn.svh, sg_fuse ? (const uint16_t*)d_eyb : nullptr, d_sgb, (uint16_t*)acc, P, d, g_str, k);
         else if (ey16)
-          launch_k_v2_reduce_rot_v2((waves + 7) / 8, 1, 1, 256, 0, (const __half*)d_guvb, d_pairids, d_pweight, dn.svh, sg_fuse ? (const uint16_t*)d_eyb : nullptr, d_sgb, acc, P, d, g_str);
+          launch_k_v2_reduce_rot_v2((waves + 7) / 8, 1, 1, 256, 0, (const __half*)d_guvb, d_pairids, d_pweight, dn.svh, sg_fuse ? (const uint16_t*)d_eyb : nullptr, d_sgb, acc, P, d, g_str, k);
         else if (out16)
-          launch_k_v2_reduce_rot_v3((waves + 7) / 8, 1, 1, 256, 0, (const __half*)d_guvb, d_pairids, d_pweight, dn.svh, sg_fuse ? d_eyb : nullptr, d_sgb, (uint16_t*)acc, P, d, g_str);
+          launch_k_v2_reduce_rot_v3((waves + 7) / 8, 1, 1, 256, 0, (const __half*)d_guvb, d_pairids, d_pweight, dn.svh, sg_fuse ? d_eyb : nullptr, d_sgb, (uint16_t*)acc, P, d, g_str, k);
         else
-          launch_k_v2_reduce_rot_v4((waves + 7) / 8, 1, 1, 256, 0, (const __half*)d_guvb, d_pairids, d_pweight, dn.svh, sg_fuse ? d_eyb : nullptr, d_sgb, acc, P, d, g_str);
+          launch_k_v2_reduce_rot_v4((waves + 7) / 8, 1, 1, 256, 0, (const __half*)d_guvb, d_pairids, d_pweight, dn.svh, sg_fuse ? d_eyb : nullptr, d_sgb, acc, P, d, g_str, k);
         if (out16) yb_bf16_ = true;
       } else {
-        launch_k_v2_reduce_rot_v5((waves + 7) / 8, 1, 1, 256, 0, d_guvb, d_pairids, d_pweight, dn.svh, sg_fuse ? d_eyb : nullptr, d_sgb, acc, P, d, g_str);
+        launch_k_v2_reduce_rot_v5((waves + 7) / 8, 1, 1, 256, 0, d_guvb, d_pairids, d_pweight, dn.svh, sg_fuse ? d_eyb : nullptr, d_sgb, acc, P, d, g_str, k);
       }
       KP("moe:tail");
       if (sg_fuse) {
@@ -7421,7 +7421,7 @@ struct GpuModel {
       return false;
     } else {
       const XCodes cg = xcodes(gu), cd = xcodes(dn);
-      const bool direct_down = moe_down_topk && k == 10;
+      const bool direct_down = moe_down_topk && (k == 10 || k == 8);
       // QWENOX_SE_PAR (verify): shared expert || routed experts, private buffers.
       se_pv = se_st_ != nullptr && d_se_guvb && P >= 2 && P <= 16 && !dbg &&
                          !env_zero("QWENOX_SE_PAR_V");
@@ -7471,28 +7471,28 @@ struct GpuModel {
         static const bool moe_gdx = !env_zero("QWENOX_MOE_GDX");
         if (moe_gdx && moe_gg_on() && d_gx_exp && P >= 2 && P <= 16 && P * k <= 256) {
           if ((dn.cols % 128) == 0) {
-            launch_k_q4cp_gemv_gdx_4l((unsigned)((d + 127) / 128), (unsigned)(P * k), 1, 512, 0, cd.codes, cd.scales, cd.cb, d_hidb, d_guvb, (uint64_t)d, dn.cols, dn.scale_stride, (uint64_t)mid, d_gx_exp, d_gx_n, d_gx_sl, d_gx_ng, g_str);
+            launch_k_q4cp_gemv_gdx_4l((unsigned)((d + 127) / 128), (unsigned)(P * k), 1, 512, 0, cd.codes, cd.scales, cd.cb, d_hidb, d_guvb, (uint64_t)d, dn.cols, dn.scale_stride, (uint64_t)mid, d_gx_exp, d_gx_n, d_gx_sl, d_gx_ng, g_str, k);
           } else {
             const uint64_t row_pairs = (d + 1) / 2;
-            launch_k_q4cp_gemv_gdx_h16_v1((unsigned)((row_pairs + 15) / 16), (unsigned)(P * k), 1, 512, 0, cd.codes, cd.scales, cd.cb, d_hidb, d_guvb, (uint64_t)d, dn.cols, dn.scale_stride, (uint64_t)mid, d_gx_exp, d_gx_n, d_gx_sl, d_gx_ng, g_str);
+            launch_k_q4cp_gemv_gdx_h16_v1((unsigned)((row_pairs + 15) / 16), (unsigned)(P * k), 1, 512, 0, cd.codes, cd.scales, cd.cb, d_hidb, d_guvb, (uint64_t)d, dn.cols, dn.scale_stride, (uint64_t)mid, d_gx_exp, d_gx_n, d_gx_sl, d_gx_ng, g_str, k);
           }
           const unsigned waves = (unsigned)P * (d / 128);
           if (se_pv) {
             CK(hipStreamWaitEvent(g_str, se_join_ev_, 0));
-            launch_k_v2_wsum_rot_sg((waves + 7) / 8, 1, 1, 256, 0, d_guvb, d_topwb, dn.svh, d_se_eyb, d_se_sgb, direct_output ? acc : d_yb, P, d, 16, g_str);
+            launch_k_v2_wsum_rot_sg((waves + 7) / 8, 1, 1, 256, 0, d_guvb, d_topwb, dn.svh, d_se_eyb, d_se_sgb, direct_output ? acc : d_yb, P, d, 16, g_str, k);
             return false;
           }
-          launch_k_v2_wsum_rot_sg((waves + 7) / 8, 1, 1, 256, 0, d_guvb, d_topwb, dn.svh, nullptr, nullptr, acc, P, d, 16, g_str);
+          launch_k_v2_wsum_rot_sg((waves + 7) / 8, 1, 1, 256, 0, d_guvb, d_topwb, dn.svh, nullptr, nullptr, acc, P, d, 16, g_str, k);
           moe_b_shared_ey(l, P);
           if (!direct_output) {
-            launch_k_axpy_sg_out((P * 2560 + 255) / 256, 1, 1, 256, 0, acc, d_eyb, d_sgb, d_yb, g_cfg.d, P * g_cfg.d, g_str);
+            launch_k_axpy_sg_out((P * d + 255) / 256, 1, 1, 256, 0, acc, d_eyb, d_sgb, d_yb, d, P * d, g_str);
           } else {
-            launch_k_axpy_sg((P * 2560 + 255) / 256, 1, 1, 256, 0, acc, d_eyb, d_sgb, g_cfg.d, P * g_cfg.d, g_str);
+            launch_k_axpy_sg((P * d + 255) / 256, 1, 1, 256, 0, acc, d_eyb, d_sgb, d, P * d, g_str);
           }
           return false;
         } else {
         const uint64_t row_pairs = (d + 1) / 2, warps_per_block = 128 / 32;
-        launch_k_q4cp_gemv_gd_topk_h16_v3((unsigned)(((uint64_t)P * row_pairs + warps_per_block - 1) / warps_per_block), 1, 1, 128, 0, cd.codes, cd.scales, cd.cb, d_hidb, acc, d_topidsb, d_topwb, (uint64_t)d, dn.cols, dn.scale_stride, (uint64_t)mid, P, 16, (uint64_t)d, g_str);
+        launch_k_q4cp_gemv_gd_topk_h16_v3((unsigned)(((uint64_t)P * row_pairs + warps_per_block - 1) / warps_per_block), 1, 1, 128, 0, cd.codes, cd.scales, cd.cb, d_hidb, acc, d_topidsb, d_topwb, (uint64_t)d, dn.cols, dn.scale_stride, (uint64_t)mid, P, 16, (uint64_t)d, g_str, k);
         }
       } else {
         const uint64_t pairs2 = (uint64_t)P * k * ((d + 1) / 2);

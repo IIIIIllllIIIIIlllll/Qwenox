@@ -40,12 +40,10 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 import hgnc  # noqa: E402
 import v2enc  # noqa: E402
+import gguf_i4r_embed  # noqa: E402
 
 HDR, ENT = hgnc.HDR, hgnc.ENT
 CHUNK_DEFAULT = 64
-
-# per-role (O, K) for this architecture
-ROLE_SHAPE = {"gate_up": (1280, 2560), "down": (2560, 640)}
 
 SIDECAR_SUFFIX = {
     "gate_up": ("su", "gate_up_proj.svh"),
@@ -53,6 +51,63 @@ SIDECAR_SUFFIX = {
 }
 
 _G = {}
+
+
+def detect_arch(gguf_path):
+    """Read (layers, E, d, mid) from the first GGUF shard (and siblings if sharded)."""
+    readers = gguf_i4r_embed.open_shards(gguf_path)
+    try:
+        t0 = None
+        max_blk = -1
+        nextn_blks = set()
+        for r in readers:
+            for t in r.tensors:
+                if t.name == "blk.0.ffn_gate_exps.weight":
+                    t0 = t
+                if t.name.startswith("blk."):
+                    parts = t.name.split(".")
+                    if len(parts) >= 3 and parts[1].isdigit():
+                        b = int(parts[1])
+                        if ".nextn." in t.name:
+                            nextn_blks.add(b)
+                        elif t.name.endswith(".ffn_gate_exps.weight"):
+                            max_blk = max(max_blk, b)
+        if t0 is None or len(t0.dims) != 3:
+            raise RuntimeError("blk.0.ffn_gate_exps.weight not found or not 3D")
+        d, mid, E = int(t0.dims[0]), int(t0.dims[1]), int(t0.dims[2])
+        # Exclude trailing embedded MTP block (e.g. blk.40 on Qwen4-35B)
+        trunk_layers = max_blk + 1
+        while trunk_layers > 0 and (trunk_layers - 1) in nextn_blks:
+            trunk_layers -= 1
+        return trunk_layers, E, d, mid
+    finally:
+        for r in readers:
+            r.close()
+
+
+def pwrite_bytes(path, off, data):
+    if hasattr(os, "pwrite"):
+        fd = os.open(path, os.O_WRONLY)
+        try:
+            os.pwrite(fd, data, off)
+        finally:
+            os.close(fd)
+    else:
+        with open(path, "r+b") as f:
+            f.seek(off)
+            f.write(data)
+
+
+def make_synth_sidecars(layers, d, mid, seed):
+    """Deterministic +/-1.0 Rademacher f16 sidecars when no reference v2 HGN exists."""
+    rng = np.random.default_rng(seed)
+    res = {}
+    for l in layers:
+        for role, (O, K) in (("gate_up", (2 * mid, d)), ("down", (d, mid))):
+            su = np.where(rng.integers(0, 2, size=K) == 0, -1.0, 1.0).astype(np.float32)
+            sv = np.where(rng.integers(0, 2, size=O) == 0, -1.0, 1.0).astype(np.float32)
+            res[(l, role)] = (su, sv)
+    return res
 
 
 def i4r_sizes(E, O, K):
@@ -75,27 +130,34 @@ def parse_layers(s):
     return sorted(set(out))
 
 
-def build_entries(layers, E, sidecar_src):
-    """Return ordered Entry list for the patch, with sidecar payload locations."""
-    _, _, _, src_ents = hgnc.read(sidecar_src)
-    src = {e.name: e for e in src_ents}
+def build_entries(layers, E, role_shape, sidecar_src=None, synth_side=None):
+    """Return ordered Entry list for the patch, with sidecar payloads."""
+    src = None
+    if sidecar_src:
+        _, _, _, src_ents = hgnc.read(sidecar_src)
+        src = {e.name: e for e in src_ents}
     out = []
-    side = []  # (entry, source_entry)
+    side = []  # (entry, raw_bytes)
 
-    def add_side(name):
-        if name not in src:
-            raise KeyError(f"sidecar {name} not in {sidecar_src}")
+    def add_side(name, arr_f32=None):
         e = hgnc.Entry()
-        s = src[name]
-        e.name, e.store, e.shape, e.size = s.name, s.store, s.shape, s.size
+        if src is not None:
+            if name not in src:
+                raise KeyError(f"sidecar {name} not in {sidecar_src}")
+            s = src[name]
+            e.name, e.store, e.shape, e.size = s.name, s.store, s.shape, s.size
+            raw = bytes(hgnc.payload(sidecar_src, s))
+        else:
+            raw = arr_f32.astype("<f2").tobytes()
+            e.name, e.store, e.shape, e.size = name, 2, (len(arr_f32),), len(raw)
         e.checksum = 0
         e.variant = 0
         out.append(e)
-        side.append((e, s))
+        side.append((e, raw))
 
     for l in layers:
         for role in ("gate_up", "down"):
-            O, K = ROLE_SHAPE[role]
+            O, K = role_shape[role]
             codes, scales = i4r_sizes(E, O, K)
             e = hgnc.Entry()
             e.name = f"layers.{l}.mlp.experts.{role}_proj.weight"
@@ -105,8 +167,9 @@ def build_entries(layers, E, sidecar_src):
             e.checksum = 0
             e.variant = 0
             out.append(e)
-            add_side(f"layers.{l}.mlp.experts.{SIDECAR_SUFFIX[role][0]}")
-            add_side(f"layers.{l}.mlp.experts.{SIDECAR_SUFFIX[role][1]}")
+            su_arr, sv_arr = synth_side[(l, role)] if synth_side is not None else (None, None)
+            add_side(f"layers.{l}.mlp.experts.{SIDECAR_SUFFIX[role][0]}", su_arr)
+            add_side(f"layers.{l}.mlp.experts.{SIDECAR_SUFFIX[role][1]}", sv_arr)
     out.sort(key=lambda e: e.name)
     return out, side
 
@@ -142,7 +205,7 @@ def read_exact(pipe, n):
 
 def worker(task):
     layer, role, e0, e1 = task
-    O, K = ROLE_SHAPE[role]
+    O, K = _G["role_shape"][role]
     n = e1 - e0
     expected = n * O * K * 4
     p = subprocess.Popen([_G["helper"], _G["gguf"], str(layer), role,
@@ -169,13 +232,9 @@ def worker(task):
 
     codes, _ = i4r_sizes(_G["E"], O, K)
     base = _G["payload_off"][f"layers.{layer}.mlp.experts.{role}_proj.weight"]
-    fd = os.open(_G["out"], os.O_WRONLY)
-    try:
-        os.pwrite(fd, pk.tobytes(), base + e0 * O * K // 2)
-        os.pwrite(fd, sc.astype("<f2").tobytes(),
-                  base + codes + e0 * O * (K // 128) * 2)
-    finally:
-        os.close(fd)
+    pwrite_bytes(_G["out"], base + e0 * O * K // 2, pk.tobytes())
+    pwrite_bytes(_G["out"], base + codes + e0 * O * (K // 128) * 2,
+                 sc.astype("<f2").tobytes())
     del W, X
     return (layer, role, e0, e1, rl)
 
@@ -183,27 +242,40 @@ def worker(task):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--gguf", required=True, help="first GGUF shard")
-    ap.add_argument("--sidecar-src", required=True,
-                    help="hgn file providing the 192 su/svh sidecars (v2 hgn or extracted patch)")
+    ap.add_argument("--sidecar-src", default=None,
+                    help="optional reference v2 hgn providing su/svh sidecars (omit to synthesize +/-1 Rademacher sidecars)")
+    ap.add_argument("--sidecar-seed", type=int, default=20261204,
+                    help="PRNG seed for synthesized +/-1 sidecars when --sidecar-src is omitted")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--layers", default="0-47")
+    ap.add_argument("--layers", default="auto",
+                    help="layer range (e.g. 0-39 or 0-47); 'auto' detects trunk layers from GGUF")
     ap.add_argument("--chunk", type=int, default=CHUNK_DEFAULT)
     ap.add_argument("--workers", type=int, default=8)
-    ap.add_argument("--experts", type=int, default=512)
-    ap.add_argument("--helper", default=os.path.join(HERE, "gguf_expert_rows"))
+    ap.add_argument("--experts", type=int, default=0,
+                    help="experts per layer; 0 auto-detects from GGUF")
+    ap.add_argument("--cxx", default="g++", help="C++ compiler for gguf_expert_rows helper")
+    ap.add_argument("--helper", default=os.path.join(HERE, "gguf_expert_rows" + (".exe" if os.name == "nt" else "")))
     ap.add_argument("--no-rel-l2", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
-    layers = parse_layers(args.layers)
-    E = args.experts
+    det_layers, det_E, d, mid = detect_arch(args.gguf)
+    layers = list(range(det_layers)) if args.layers == "auto" else parse_layers(args.layers)
+    E = args.experts if args.experts > 0 else det_E
+    role_shape = {"gate_up": (2 * mid, d), "down": (d, mid)}
+    print(f"arch: layers={len(layers)} (gguf trunk={det_layers}), E={E}, d={d}, mid={mid}",
+          flush=True)
+    if d % 128 != 0 or mid % 128 != 0:
+        raise ValueError(f"i4r requires d and mid divisible by 128 (got d={d}, mid={mid})")
+
     if not os.path.exists(args.helper):
         print(f"building {args.helper}", flush=True)
-        subprocess.run(["g++", "-O2", "-std=c++17", "-Isrc/engine",
+        subprocess.run([args.cxx, "-O2", "-std=c++17", "-Isrc/engine",
                         "tools/gguf/gguf_expert_rows.cpp", "-o", args.helper],
                        cwd=REPO, check=True)
 
-    entries, side = build_entries(layers, E, args.sidecar_src)
+    synth_side = None if args.sidecar_src else make_synth_sidecars(layers, d, mid, args.sidecar_seed)
+    entries, side = build_entries(layers, E, role_shape, args.sidecar_src, synth_side)
     n = len(entries)
     data_off = hgnc.align64(HDR + n * ENT)
     off = data_off
@@ -226,13 +298,13 @@ def main():
             f.write(e.pack())
         if f.tell() < data_off:
             f.write(b"\0" * (data_off - f.tell()))
-        for e, s in side:
+        for e, raw in side:
             f.seek(e.offset)
-            f.write(bytes(hgnc.payload(args.sidecar_src, s)))
+            f.write(raw)
         f.truncate(total)
     print(f"wrote table + sidecars -> {args.out}", flush=True)
 
-    side_f32 = load_sidecars(args.sidecar_src, layers)
+    side_f32 = load_sidecars(args.sidecar_src, layers) if args.sidecar_src else synth_side
     tasks = []
     for l in layers:
         for role in ("gate_up", "down"):
@@ -243,7 +315,8 @@ def main():
 
     global _G
     _G = dict(helper=args.helper, gguf=args.gguf, out=args.out, E=E,
-              side=side_f32, payload_off=payload_off, rel_l2=not args.no_rel_l2)
+              role_shape=role_shape, side=side_f32, payload_off=payload_off,
+              rel_l2=not args.no_rel_l2)
     t0 = time.time()
     rels = []
     with Pool(args.workers) as pool:
