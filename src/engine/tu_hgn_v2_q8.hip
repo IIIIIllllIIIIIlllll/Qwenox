@@ -31,6 +31,11 @@ static void q8w_config(uint64_t rows, uint64_t cols, int& kw, int& gps, int& ns)
   ns = (ng + gps - 1) / gps;
 }
 static bool q8w_skip(uint64_t rows, uint64_t cols) {
+  static const bool force_pow2 = [] {
+    const char* e = getenv("QWENOX_DENSE_WMMA_Q8");
+    return e && atoi(e) == 2;
+  }();
+  if (!force_pow2 && cols >= 256 && (cols & (cols - 1)) == 0) return true;
   static const std::vector<std::pair<uint64_t, uint64_t>> sk = [] {
     std::vector<std::pair<uint64_t, uint64_t>> v;
     if (const char* e = getenv("QWENOX_Q8W_SKIP"))

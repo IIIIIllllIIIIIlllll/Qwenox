@@ -21,7 +21,7 @@ The drafter can also be set directly via the `QWENOX_DRAFTER` environment variab
 
 `MTP_GAMMA` in `service.conf` (default 0) controls how many tokens are drafted per round:
 
-- **0 = auto (recommended)**: greedy (temperature=0) plans a fixed 4 drafts, then the chain is truncated early by the draft head's top-1 confidence gate (θ = 0.9); sampling is planned dynamically by the confidence gate (the second draft needs the first draw's probability ≥ 0.95, and later drafts each need the previous one ≥ 0.98), up to 7 drafts.
+- **0 = auto (recommended)**: greedy (temperature=0) plans up to 4 drafts and checks the draft head's top-1 confidence (θ = 0.9) after each step, stopping drafting early once a step falls below the threshold (set `QWENOX_CONF_EARLY_STOP=0` to finish all planned steps before truncating for bit-exact A/B checks); sampling is planned dynamically by the confidence gate (the second draft needs the first draw's probability ≥ 0.95, and later drafts each need the previous one ≥ 0.98), up to 7 drafts.
 - **1–8**: fixed planning cap. Gating, concurrent scheduling, the remaining output budget and joint drafting can all make the actual length shorter than the cap.
 
 ```bash

@@ -1803,7 +1803,16 @@ static void q8w_config(uint64_t rows, uint64_t cols, int& kw, int& gps, int& ns)
 }
 // QWENOX_Q8W_SKIP=RxC,RxC,... (debug): these full-tensor shapes keep the old
 // q8g32 kernels (shape-only, so still consistent across P).
+// Power-of-2 row strides >= 256 (e.g. Qwen4-35B C=256/512/2048/4096/8192)
+// hit severe L1/L2 cache-set and DRAM-channel bank conflicts in k_q8g32_wmma's
+// 16-row strided loads (2.2-4.2x slower than coalesced q8g32_gemv_multi/brow);
+// skip them unless explicitly forced via QWENOX_DENSE_WMMA_Q8=2.
 static bool q8w_skip(uint64_t rows, uint64_t cols) {
+  static const bool force_pow2 = [] {
+    const char* e = getenv("QWENOX_DENSE_WMMA_Q8");
+    return e && atoi(e) == 2;
+  }();
+  if (!force_pow2 && cols >= 256 && (cols & (cols - 1)) == 0) return true;
   static const std::vector<std::pair<uint64_t, uint64_t>> sk = [] {
     std::vector<std::pair<uint64_t, uint64_t>> v;
     if (const char* e = getenv("QWENOX_Q8W_SKIP"))

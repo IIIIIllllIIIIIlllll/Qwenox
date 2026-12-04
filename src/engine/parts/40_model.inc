@@ -9103,17 +9103,18 @@ struct GpuModel {
       ple_stg_ev_ok[ple_buf] = true;
     }
     if (ple_on) {  // device phase, same shape as enq_ple_device_b over R rows
+      const int rb = g_cfg.rb();
       float* hc_storage = d_Rb;
       if (gr_bf16) {
-        uint64_t n = (uint64_t)R * 10240;
+        uint64_t n = (uint64_t)R * rb;
         launch_k_bf16_to_f32((unsigned)((n + 255) / 256), 1, 1, 256, 0, (const uint16_t*)hc_storage, d_Rhatb, n, g_str);
         d_Rb = d_Rhatb;
       }
       for (int s = 0; s < nseg; s++)
         ple_gpu_b_vseg(Ps[s], bases[s], voffs[s], slot_d_ring(sl[s]));
       if (gr_bf16) {
-        uint64_t n = (uint64_t)R * 10240;
-        launch_k_f32_to_bf16_v4((unsigned)((n / 4 + 255) / 256), 1, 1, 256, 0, d_Rb, (uint16_t*)hc_storage, 10240, R, 10240, nullptr, g_str);
+        uint64_t n = (uint64_t)R * rb;
+        launch_k_f32_to_bf16_v4((unsigned)((n / 4 + 255) / 256), 1, 1, 256, 0, d_Rb, (uint16_t*)hc_storage, rb, R, rb, nullptr, g_str);
         d_Rb = hc_storage;
       }
     }
@@ -9124,13 +9125,14 @@ struct GpuModel {
     }
     // per-segment tail: hand the last row to that slot's decode state
     I32Set iset{};
+    const int rb = g_cfg.rb();
     for (int s = 0; s < nseg; s++) {
       const int lastrow = voffs[s] + Ps[s] - 1;
       if (gr_bf16)
-        launch_k_bf16_to_f32((10240 + 255) / 256, 1, 1, 256, 0, (const uint16_t*)d_Rb + (size_t)lastrow * 10240, slot_d_R(sl[s]), 10240, g_str);
+        launch_k_bf16_to_f32((rb + 255) / 256, 1, 1, 256, 0, (const uint16_t*)d_Rb + (size_t)lastrow * rb, slot_d_R(sl[s]), rb, g_str);
       else
-        CK(hipMemcpyAsync(slot_d_R(sl[s]), d_Rb + (size_t)lastrow * 10240,
-                          10240 * 4, hipMemcpyDeviceToDevice, g_str));
+        CK(hipMemcpyAsync(slot_d_R(sl[s]), d_Rb + (size_t)lastrow * rb,
+                          (size_t)rb * 4, hipMemcpyDeviceToDevice, g_str));
       int& p = slot_pos(sl[s]);
       int& rp = slot_ple_ringpos(sl[s]);
       p = bases[s] + Ps[s];
@@ -9165,7 +9167,7 @@ struct GpuModel {
     // Pack each segment's rollback-snapshot window at its batch row offset so
     // the post-verify restore/ingest (vsnap_row0_-relative) finds its own rows.
     int voff = 0;
-    const size_t s_elems = (size_t)(g_cfg.layers - g_cfg.layers / 4) * 48 * 128 * 128;
+    const size_t s_elems = (size_t)(g_cfg.layers - g_cfg.layers / 4) * g_cfg.gdn_hv * 128 * 128;
     for (int s = 0; s < nseg; s++) {
       const int sl = segs[s].slot;
       if (slot_d_S_bf16(sl) && slot_s_bf16_valid(sl)) {
@@ -11243,32 +11245,73 @@ struct GpuModel {
                                     : draft_vocab > 0
                                           ? std::min(draft_vocab, g_cfg.vocab)
                                           : g_cfg.vocab;
+      static const bool conf_early = !env_zero("QWENOX_CONF_EARLY_STOP");
       if (draft_desync) {
         mtp_step(d_R, cur, nullptr, true, nullptr, d_argmax_arr);
         if (d_conf) top1_prob_enq(d_logits, dvn_conf, d_conf, g_str);
         CK(hipMemcpyAsync(d_mring_ckpt, d_miraw, 512 * 4, hipMemcpyDeviceToDevice,
                           g_str));
-        for (int j = 1; j < gd; j++) {
-          mtp_step(d_mR, 0, nullptr, true, d_argmax_arr + j - 1,
-                   d_argmax_arr + j);
-          if (d_conf) top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
+        int produced = 1;
+        if (d_conf && conf_early && gd > 1) {
+          float p0 = 1.f;
+          CK(hipMemcpy(&p0, d_conf, sizeof(float), hipMemcpyDeviceToHost));
+          if (p0 >= gth) {
+            for (; produced < gd; ++produced) {
+              const int j = produced;
+              mtp_step(d_mR, 0, nullptr, true, d_argmax_arr + j - 1,
+                       d_argmax_arr + j);
+              if (j + 1 < gd) {
+                top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
+                float pj = 1.f;
+                CK(hipMemcpy(&pj, d_conf + j, sizeof(float), hipMemcpyDeviceToHost));
+                if (pj < gth) { ++produced; break; }
+              }
+            }
+          }
+          CK(hipMemcpy(drafts.data(), d_argmax_arr, (size_t)produced * sizeof(int),
+                       hipMemcpyDeviceToHost));
+          g = std::min(g, produced);
+        } else {
+          for (int j = 1; j < gd; j++) {
+            mtp_step(d_mR, 0, nullptr, true, d_argmax_arr + j - 1,
+                     d_argmax_arr + j);
+            if (d_conf) top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
+          }
+          CK(hipMemcpy(drafts.data(), d_argmax_arr, (size_t)gd * sizeof(int),
+                       hipMemcpyDeviceToHost));
+          if (d_conf) g = conf_truncate(g, gd, gth, d_conf);
         }
-        CK(hipMemcpy(drafts.data(), d_argmax_arr, (size_t)gd * sizeof(int),
-                     hipMemcpyDeviceToHost));
-        if (d_conf) g = conf_truncate(g, gd, gth, d_conf);
       } else {
         drafts[0] = mtp_step(d_R, cur);
         if (d_conf) top1_prob_enq(d_logits, dvn_conf, d_conf, g_str);
         CK(hipMemcpyAsync(d_mring_ckpt, d_miraw, 512 * 4, hipMemcpyDeviceToDevice,
                           g_str));
         int produced = 1;
-        for (; produced < gd && !(eos && eos->count(drafts[produced - 1])); ++produced) {
-          const int j = produced;
-          drafts[j] = mtp_step(d_mR, drafts[j - 1]);
-          if (d_conf) top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
+        if (d_conf && conf_early && gd > 1) {
+          float p0 = 1.f;
+          CK(hipMemcpy(&p0, d_conf, sizeof(float), hipMemcpyDeviceToHost));
+          if (p0 >= gth) {
+            for (; produced < gd && !(eos && eos->count(drafts[produced - 1])); ++produced) {
+              const int j = produced;
+              drafts[j] = mtp_step(d_mR, drafts[j - 1]);
+              if (j + 1 < gd) {
+                top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
+                float pj = 1.f;
+                CK(hipMemcpy(&pj, d_conf + j, sizeof(float), hipMemcpyDeviceToHost));
+                if (pj < gth) { ++produced; break; }
+              }
+            }
+          }
+          g = std::min(g, produced);
+        } else {
+          for (; produced < gd && !(eos && eos->count(drafts[produced - 1])); ++produced) {
+            const int j = produced;
+            drafts[j] = mtp_step(d_mR, drafts[j - 1]);
+            if (d_conf) top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
+          }
+          g = std::min(g, produced);
+          if (d_conf) g = conf_truncate(g, produced, gth, d_conf);
         }
-        g = std::min(g, produced);
-        if (d_conf) g = conf_truncate(g, produced, gth, d_conf);
       }
       }
       // Asynchronous and pooled draft bursts already have their ids on host.
@@ -11708,29 +11751,71 @@ struct GpuModel {
                                       : draft_vocab > 0
                                             ? std::min(draft_vocab, g_cfg.vocab)
                                             : g_cfg.vocab;
+        static const bool conf_early = !env_zero("QWENOX_CONF_EARLY_STOP");
         if (draft_desync) {
           mtp_step(d_R, cur, nullptr, true, nullptr, d_argmax_arr);
           if (d_conf) top1_prob_enq(d_logits, dvn_conf, d_conf, g_str);
           CK(hipMemcpyAsync(d_mring_ckpt, d_miraw, 512 * 4,
                             hipMemcpyDeviceToDevice, g_str));
-          for (int j = 1; j < gd; j++) {
-            mtp_step(d_mR, 0, nullptr, true, d_argmax_arr + j - 1,
-                     d_argmax_arr + j);
-            if (d_conf) top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
+          if (d_conf && conf_early && gd > 1) {
+            int produced = 1;
+            float p0 = 1.f;
+            CK(hipMemcpy(&p0, d_conf, sizeof(float), hipMemcpyDeviceToHost));
+            if (p0 >= gth) {
+              for (; produced < gd; ++produced) {
+                const int j = produced;
+                mtp_step(d_mR, 0, nullptr, true, d_argmax_arr + j - 1,
+                         d_argmax_arr + j);
+                if (j + 1 < gd) {
+                  top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
+                  float pj = 1.f;
+                  CK(hipMemcpy(&pj, d_conf + j, sizeof(float), hipMemcpyDeviceToHost));
+                  if (pj < gth) { ++produced; break; }
+                }
+              }
+            }
+            CK(hipMemcpy(drafts.data(), d_argmax_arr, (size_t)produced * sizeof(int),
+                         hipMemcpyDeviceToHost));
+            g = std::min(g, produced);
+          } else {
+            for (int j = 1; j < gd; j++) {
+              mtp_step(d_mR, 0, nullptr, true, d_argmax_arr + j - 1,
+                       d_argmax_arr + j);
+              if (d_conf) top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
+            }
+            CK(hipMemcpy(drafts.data(), d_argmax_arr, (size_t)gd * sizeof(int),
+                         hipMemcpyDeviceToHost));
+            if (d_conf) g = conf_truncate(g, gd, gth, d_conf);
           }
-          CK(hipMemcpy(drafts.data(), d_argmax_arr, (size_t)gd * sizeof(int),
-                       hipMemcpyDeviceToHost));
-          if (d_conf) g = conf_truncate(g, gd, gth, d_conf);
         } else {
           drafts[0] = mtp_step(d_R, cur);
           if (d_conf) top1_prob_enq(d_logits, dvn_conf, d_conf, g_str);
           CK(hipMemcpyAsync(d_mring_ckpt, d_miraw, 512 * 4,
                             hipMemcpyDeviceToDevice, g_str));
-          for (int j = 1; j < gd; j++) {
-            drafts[j] = mtp_step(d_mR, drafts[j - 1]);
-            if (d_conf) top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
+          if (d_conf && conf_early && gd > 1) {
+            int produced = 1;
+            float p0 = 1.f;
+            CK(hipMemcpy(&p0, d_conf, sizeof(float), hipMemcpyDeviceToHost));
+            if (p0 >= gth) {
+              for (; produced < gd; ++produced) {
+                const int j = produced;
+                drafts[j] = mtp_step(d_mR, drafts[j - 1]);
+                if (j + 1 < gd) {
+                  top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
+                  float pj = 1.f;
+                  CK(hipMemcpy(&pj, d_conf + j, sizeof(float), hipMemcpyDeviceToHost));
+                  if (pj < gth) { ++produced; break; }
+                }
+              }
+            }
+            g = std::min(g, produced);
+          } else {
+            for (int j = 1; j < gd; j++) {
+              drafts[j] = mtp_step(d_mR, drafts[j - 1]);
+              if (d_conf) top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
+            }
+            if (d_conf) g = conf_truncate(g, gd, gth, d_conf);
           }
-          if (d_conf) g = conf_truncate(g, gd, gth, d_conf);
         }
         }
         // 联合起草（QWENOX_JOINT）：MTP 链定稿后按扩展历史（chist + cur +
@@ -13452,10 +13537,11 @@ struct GpuModel {
         const bool flush_mlp = !gr_scatter_norm || l == g_cfg.layers - 1;
         enq_layer_b(l, P, fuse_prev, flush_mlp, base, d_vbase, false);
       }
+      const int rb = g_cfg.rb();
       if (gr_bf16)
-        launch_k_bf16_to_f32((10240 + 255) / 256, 1, 1, 256, 0, (const uint16_t*)d_Rb + (size_t)(P - 1) * 10240, d_R, 10240, cap);
+        launch_k_bf16_to_f32((rb + 255) / 256, 1, 1, 256, 0, (const uint16_t*)d_Rb + (size_t)(P - 1) * rb, d_R, rb, cap);
       else
-        CK(hipMemcpyAsync(d_R, d_Rb + (size_t)(P - 1) * 10240, 10240 * 4,
+        CK(hipMemcpyAsync(d_R, d_Rb + (size_t)(P - 1) * rb, (size_t)rb * 4,
                           hipMemcpyDeviceToDevice, cap));
       batch_logits_device(P);
       ok = end_seg();
@@ -13605,28 +13691,32 @@ struct GpuModel {
   void ws_alloc_small(int R) {
     if (ws_ok_ || R < 1) return;
     const size_t B = (size_t)R;
+    const size_t gd = (size_t)g_cfg.d, rb = (size_t)g_cfg.rb(),
+                 gr = (size_t)g_cfg.gr_rank, nqkv = (size_t)g_cfg.gdn_nqkv(),
+                 hv = (size_t)g_cfg.gdn_hv, gv = (size_t)g_cfg.gdn_v(),
+                 qq = (size_t)g_cfg.qsa_q(), qqg = (size_t)g_cfg.qsa_qg();
 #define QWENOX_WS_DUP(p, bytes) \
     if (p) DALLOC(&ws_small_.p, (bytes))
-    QWENOX_WS_DUP(d_Rb, B * 10240 * 4);
-    QWENOX_WS_DUP(d_Rhatb, B * 10240 * 4);
-    QWENOX_WS_DUP(d_Rhatbf16, B * 10240 * 2);
+    QWENOX_WS_DUP(d_Rb, B * rb * 4);
+    QWENOX_WS_DUP(d_Rhatb, B * rb * 4);
+    QWENOX_WS_DUP(d_Rhatbf16, B * rb * 2);
     QWENOX_WS_DUP(d_hcsc, B * 4 * 4);
-    QWENOX_WS_DUP(d_xb, B * 2560 * 4);
-    QWENOX_WS_DUP(d_yb, B * 2560 * 4);
-    QWENOX_WS_DUP(d_Gb, B * 10240 * 4);
-    QWENOX_WS_DUP(d_t320b, B * 320 * 4);
+    QWENOX_WS_DUP(d_xb, B * gd * 4);
+    QWENOX_WS_DUP(d_yb, B * gd * 4);
+    QWENOX_WS_DUP(d_Gb, B * rb * 4);
+    QWENOX_WS_DUP(d_t320b, B * gr * 4);
     QWENOX_WS_DUP(d_w4b, B * 4 * 4);
-    QWENOX_WS_DUP(d_qkvb, B * 10240 * 4);
-    QWENOX_WS_DUP(d_zb, B * 6144 * 4);
-    QWENOX_WS_DUP(d_g48b, B * 48 * 4);
-    QWENOX_WS_DUP(d_beta48b, B * 48 * 4);
-    QWENOX_WS_DUP(d_qgb, B * 12288 * 4);
-    QWENOX_WS_DUP(d_qsb, B * 6144 * 4);
-    QWENOX_WS_DUP(d_gsb, B * 6144 * 4);
+    QWENOX_WS_DUP(d_qkvb, B * nqkv * 4);
+    QWENOX_WS_DUP(d_zb, B * std::max(gv, qq) * 4);
+    QWENOX_WS_DUP(d_g48b, B * hv * 4);
+    QWENOX_WS_DUP(d_beta48b, B * hv * 4);
+    QWENOX_WS_DUP(d_qgb, B * qqg * 4);
+    QWENOX_WS_DUP(d_qsb, B * qq * 4);
+    QWENOX_WS_DUP(d_gsb, B * qq * 4);
     QWENOX_WS_DUP(d_kbb, B * 512 * 4);
     QWENOX_WS_DUP(d_vbb, B * 512 * 4);
     QWENOX_WS_DUP(d_ropecs, B * 32 * sizeof(float2));
-    QWENOX_WS_DUP(d_attnb, B * 6144 * 4);
+    QWENOX_WS_DUP(d_attnb, B * std::max(gv, qq) * 4);
     QWENOX_WS_DUP(d_routerb, B * 512 * 4);
     QWENOX_WS_DUP(d_topidsb, B * 16 * 4);
     QWENOX_WS_DUP(d_topwb, B * 16 * 4);
@@ -13634,24 +13724,24 @@ struct GpuModel {
     QWENOX_WS_DUP(d_pair_a, 256 * 4);
     QWENOX_WS_DUP(d_pair_b, 256 * 4);
     QWENOX_WS_DUP(d_ngrp, 4);
-    QWENOX_WS_DUP(d_guvb, B * g_cfg.topk * (moe_deterministic ? 2560 : 1280) * 4);
-    QWENOX_WS_DUP(d_hidb, B * g_cfg.topk * 640 * 4);
-    QWENOX_WS_DUP(d_moeaccb, B * 2560 * 4);
-    QWENOX_WS_DUP(d_eyb, B * 2560 * 4);
+    QWENOX_WS_DUP(d_guvb, B * g_cfg.topk * (moe_deterministic ? gd : (size_t)g_cfg.moe_mid * 2) * 4);
+    QWENOX_WS_DUP(d_hidb, B * g_cfg.topk * (size_t)g_cfg.moe_mid * 4);
+    QWENOX_WS_DUP(d_moeaccb, B * gd * 4);
+    QWENOX_WS_DUP(d_eyb, B * gd * 4);
     QWENOX_WS_DUP(d_sgb, B * 4);
-    QWENOX_WS_DUP(d_eb, B * 2560 * 4);
-    QWENOX_WS_DUP(d_xbf16, B * 10240 * 2);
-    QWENOX_WS_DUP(d_xbf16b, B * 6144 * 2);
+    QWENOX_WS_DUP(d_eb, B * gd * 4);
+    QWENOX_WS_DUP(d_xbf16, B * std::max(rb, nqkv) * 2);
+    QWENOX_WS_DUP(d_xbf16b, B * std::max(gv, qq) * 2);
     QWENOX_WS_DUP(d_tokidx, B * g_cfg.topk * 4);
     QWENOX_WS_DUP(d_pweight, B * g_cfg.topk * 4);
     QWENOX_WS_DUP(d_pairids, B * g_cfg.topk * 4);
-    QWENOX_WS_DUP(d_convb, B * 10240 * 4);
-    QWENOX_WS_DUP(d_keysb, B * 10240 * 4);
-    QWENOX_WS_DUP(d_plevb, B * 2560 * 4);
-    QWENOX_WS_DUP(d_qnb, B * 10240 * 4);
-    QWENOX_WS_DUP(d_Ub, B * 10240 * 4);
-    QWENOX_WS_DUP(d_Unb, B * 10240 * 4);
-    QWENOX_WS_DUP(d_convoutb, B * 10240 * 4);
+    QWENOX_WS_DUP(d_convb, B * nqkv * 4);
+    QWENOX_WS_DUP(d_keysb, B * nqkv * 4);
+    QWENOX_WS_DUP(d_plevb, B * gd * 4);
+    QWENOX_WS_DUP(d_qnb, B * nqkv * 4);
+    QWENOX_WS_DUP(d_Ub, B * nqkv * 4);
+    QWENOX_WS_DUP(d_Unb, B * nqkv * 4);
+    QWENOX_WS_DUP(d_convoutb, B * nqkv * 4);
     QWENOX_WS_DUP(d_tokarr, B * 4);
     QWENOX_WS_DUP(d_img_inj, B * sizeof(int2));
     if (d_iproj) {  // !qsa_dense indexer block
@@ -13662,16 +13752,16 @@ struct GpuModel {
       DALLOC(&ws_small_.d_iscores,
              (size_t)std::min(R, INDEX_BATCH) * 4 * index_blocks * 4);
     }
-    QWENOX_WS_DUP(d_mRb, B * 10240 * 4);
-    QWENOX_WS_DUP(d_mRhatb, B * 10240 * 4);
-    QWENOX_WS_DUP(d_mtap, B * (size_t)g_cfg.rb() * 4);
+    QWENOX_WS_DUP(d_mRb, B * rb * 4);
+    QWENOX_WS_DUP(d_mRhatb, B * rb * 4);
+    QWENOX_WS_DUP(d_mtap, B * rb * 4);
 #undef QWENOX_WS_DUP
     if (d_injp[0]) {
       DALLOC(&ws_small_.d_injp0, B * 16 * 4);
       DALLOC(&ws_small_.d_injp1, B * 16 * 4);
     }
     if (ple_eb) {
-      CK(hipHostMalloc((void**)&ws_small_.ple_eb, B * 2560 * 4,
+      CK(hipHostMalloc((void**)&ws_small_.ple_eb, B * gd * 4,
                        hipHostMallocDefault));
       CK(hipHostGetDevicePointer((void**)&ws_small_.ple_eb_dev,
                                  ws_small_.ple_eb, 0));
