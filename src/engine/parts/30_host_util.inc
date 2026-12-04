@@ -606,6 +606,11 @@ static void gguf_cfg_apply(const gguf::File& f) {
   g_cfg.norm_eps = neps;
   g_cfg.vocab = vocab;
   g_gguf_cfg_applied = true;
+  if (f.kv_s("tokenizer.chat_template").empty()) {
+    fprintf(stderr,
+            "qwenox: ERROR: GGUF tokenizer.chat_template is missing or empty; "
+            "this weight may be abnormal. Chat API requests will be rejected.\n");
+  }
   fprintf(stderr,
           "gguf cfg: arch=%s d=%d layers=%d gdn=%d/%d qsa=%d/%d gr=%d moe=%d/top%d/mid%d "
           "shexp=%d ple=%dx16 vocab=%d ctx=%d\n",

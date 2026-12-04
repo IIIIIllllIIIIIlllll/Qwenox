@@ -315,7 +315,7 @@ bool parse_tool_choice(const json* input, const json& tools, ToolChoice* output,
     return true;
 }
 
-bool normalize_messages(json* messages, std::string* error) {
+bool normalize_messages(json* messages, std::string* error, bool sort_tool_results) {
     error->clear();
     if (!messages->is_array()) {
         *error = "messages must be an array";
@@ -370,6 +370,8 @@ bool normalize_messages(json* messages, std::string* error) {
             }
         }
     }
+
+    if (!sort_tool_results) return true;
 
     json ordered = json::array();
     for (size_t i = 0; i < messages->size();) {

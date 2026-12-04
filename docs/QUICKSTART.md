@@ -48,6 +48,8 @@ v2 主模型已包含 MTP 草稿头，不需要独立的 `qwen38-flash-next-mtp.
 
 GGUF 主模型已包含词表，不需要 `models/tokenizer/`。主模型的所有分片必须放在同一目录。在网页启动器中将权重类型切换为 GGUF，并填写第一个分片的路径。MTP sidecar 和视觉塔 `mmproj` 按需准备；不使用时，清空对应路径。
 
+聊天、Responses 和 Messages 端点直接执行 GGUF 内嵌的 `tokenizer.chat_template`，包括该权重定义的 system、thinking 和工具消息格式。该字段必须存在且非空；缺失时引擎和 API 日志会指出权重可能异常，这些端点返回 503，原始 `/v1/completions` 仍可运行。HGN 权重使用 API 内置模板。
+
 使用内嵌 i4r 的专用 GGUF 时，直接把它作为 `GGUF_FILE`，同时保持
 `GGUF_I4R_PATCH=""`；`GGUF_MTP_FILE` 按需指向独立的 MTP sidecar（如
 `mtp-*.gguf`），不用 MTP 时留空。这种文件只能由 Qwenox 的扩展加载器使用，

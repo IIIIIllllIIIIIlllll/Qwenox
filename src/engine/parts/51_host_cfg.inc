@@ -4739,6 +4739,46 @@ static void conn_main(GpuModel& m, sockfd_t cfd, const kvsnap::Cfg& kvs) {
     if (verb == "PING") {
       alive = c.send("PONG\n");
     } else if (verb == "INFO") {
+      std::string sub;
+      if (ss >> sub && sub == "META") {
+        auto quote = [](const std::string& s) {
+          std::string out = "\"";
+          static const char* hex = "0123456789abcdef";
+          for (unsigned char ch : s) {
+            switch (ch) {
+              case '\"': out += "\\\""; break;
+              case '\\': out += "\\\\"; break;
+              case '\b': out += "\\b"; break;
+              case '\f': out += "\\f"; break;
+              case '\n': out += "\\n"; break;
+              case '\r': out += "\\r"; break;
+              case '\t': out += "\\t"; break;
+              default:
+                if (ch < 0x20) {
+                  out += "\\u00";
+                  out += hex[ch >> 4];
+                  out += hex[ch & 15];
+                } else {
+                  out += (char)ch;
+                }
+            }
+          }
+          out += "\"";
+          return out;
+        };
+        const bool gg = g_gguf != nullptr;
+        std::string meta = "I META {\"weights\":";
+        meta += quote(gg ? "gguf" : "hgn");
+        if (gg) {
+          meta += ",\"model\":";
+          meta += quote(g_gguf->kv_s("general.name"));
+          meta += ",\"chat_template\":";
+          meta += quote(g_gguf->kv_s("tokenizer.chat_template"));
+        }
+        meta += "}\n";
+        alive = c.send(meta);
+        continue;
+      }
       char ib[160];
       // fields: mtp draft_head ctx spec_rows default drafter_weights dflash2
       //         cache_mb cache_align kv_slots slot_ctx cache_mode sampling

@@ -1,12 +1,14 @@
 // tpl_cli.cpp — stdin/stdout driver for chat_template A/B testing.
 // Reads one JSON object per stdin line:
-//   {"messages": [...], "tools": ...|absent, "add_generation_prompt": bool,
+//   {"messages": [...], "chat_template": "... optional GGUF Jinja source ...",
+//    "tools": ...|absent, "add_generation_prompt": bool,
 //    "reasoning_effort": "...", "enable_thinking": bool,
 //    "preserve_thinking": bool, "add_vision_id": bool}
 // Any option may be absent (= template-undefined; distinct from JSON null).
 // Prints one JSON line per request:
 //   {"ok": true, "text": "..."}  or  {"ok": false, "error": "..."}
 #include <iostream>
+#include <stdexcept>
 #include <string>
 
 #include "chat_template.h"
@@ -23,6 +25,10 @@ int main() {
                 return it != req.end() ? &*it : nullptr;
             };
             chat_template::Options opts;
+            if (const chat_template::json* source = pick("chat_template")) {
+                if (!source->is_string()) throw std::runtime_error("chat_template must be a string");
+                opts.jinja_source = &source->get_ref<const std::string&>();
+            }
             opts.tools = pick("tools");
             opts.add_generation_prompt = pick("add_generation_prompt");
             opts.reasoning_effort = pick("reasoning_effort");

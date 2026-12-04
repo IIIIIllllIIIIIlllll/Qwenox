@@ -466,9 +466,15 @@ build_api() {
     gen_static_inc
     gui_ldflags
     mkres "$(basename "$api_out")" "Qwenox API Server" Qwenox.Tray 1
-    echo "[Compiling] $api_out (16 TUs in parallel, static WebP)"
-    local srcs=(http engine_client tokenizer chat_template json_py toolparse vision
+    echo "[Compiling] $api_out (API + Jinja engine, static WebP)"
+    local srcs=(http engine_client tokenizer chat_template jinja_template json_py toolparse vision
                 reqstat reqstat_read power engine_sup tray_win snap_cuts reqlog diagpack main)
+    local jinja_srcs=(third_party/llama/common/unicode.cpp
+                      third_party/llama/common/jinja/lexer.cpp
+                      third_party/llama/common/jinja/parser.cpp
+                      third_party/llama/common/jinja/runtime.cpp
+                      third_party/llama/common/jinja/string.cpp
+                      third_party/llama/common/jinja/value.cpp)
     local dbg=() pdbl=()
     if (( PDB_ON )); then
       dbg=(-g)
@@ -489,12 +495,25 @@ build_api() {
     local pids=() s i fail=0
     for s in "${srcs[@]}"; do
         "$CXX" -O2 -std=c++17 ${dbg[@]+"${dbg[@]}"} -D_CRT_SECURE_NO_WARNINGS "${VER_FLAGS[@]}" \
-          -Isrc/api -Ithird_party -Ithird_party/miniz -I"$TR/include" -I"$WEBP_INCLUDE" \
+          -Isrc/api -Ithird_party -Ithird_party/miniz -Ithird_party/llama/common \
+          -I"$TR/include" -I"$WEBP_INCLUDE" \
           -c "src/api/$s.cpp" -o "$objdir/$s.o" >"$objdir/$s.log" 2>&1 &
+        pids+=($!)
+    done
+    for s in "${jinja_srcs[@]}"; do
+        local obj="${s//\//_}"
+        "$CXX" -O2 -std=c++17 ${dbg[@]+"${dbg[@]}"} -D_CRT_SECURE_NO_WARNINGS "${VER_FLAGS[@]}" \
+          -Isrc/api -Ithird_party -Ithird_party/llama/common \
+          -c "$s" -o "$objdir/$obj.o" >"$objdir/$obj.log" 2>&1 &
         pids+=($!)
     done
     for i in "${!srcs[@]}"; do
         wait "${pids[$i]}" || { fail=1; echo "  [Failed] ${srcs[$i]}.cpp:" >&2; tail -15 "$objdir/${srcs[$i]}.log" >&2; }
+    done
+    for i in "${!jinja_srcs[@]}"; do
+        local obj="${jinja_srcs[$i]//\//_}"
+        local pid_index=$((${#srcs[@]} + i))
+        wait "${pids[$pid_index]}" || { fail=1; echo "  [Failed] ${jinja_srcs[$i]}" >&2; tail -15 "$objdir/$obj.log" >&2; }
     done
     [[ $fail == 0 ]] || exit 1
     # wevtapi：诊断包读 Windows 事件日志（diagpack.cpp）

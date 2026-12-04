@@ -227,6 +227,8 @@ jobs:
           cp -a data/qsa-oracle "$out/data/"
           mkdir -p "$out/data/tokenizer"
           cp -a data/tokenizer/tokenizer.json "$out/data/tokenizer/"
+          mkdir -p "$out/build/third-party-licenses/llama"
+          cp -a third_party/llama/LICENSE "$out/build/third-party-licenses/llama/"
           # 控制向量（refusal）：发行包默认附带，CVEC 开箱可用。
           cp -a refusal "$out/"
           cat > "$out/models/README.txt" <<'EOF'

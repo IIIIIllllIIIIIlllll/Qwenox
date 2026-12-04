@@ -76,7 +76,7 @@ QWENOX_TIMEOUT_SCALE=6 bash build.sh engine
 
 引擎使用 `-O3 -Werror --offload-arch=gfx1151`，链接 rocBLAS 和 hipBLASLt。默认拆分多个 GPU translation unit 并行编译，并单独编译、链接 `src/api/tokenizer.cpp`；`QWENOX_SPLIT_TU=0` 可退回单 TU。不要自行添加 `-ffast-math`，它会改变数值行为。
 
-API 使用 C++17、`-O2 -Wall -Wextra -Wpedantic -Werror`，链接 `-lpng -ljpeg -lwebp -lpthread`。`tools/pipeline/build_api.sh` 只是 `build.sh api` 的兼容包装。
+API 使用 C++17、`-O2 -Wall -Wextra -Wpedantic -Werror`，链接 `-lpng -ljpeg -lwebp -lpthread`。GGUF 模板由 `third_party/llama/` 中的 llama.cpp Jinja 引擎执行，其 MIT 许可证随源码和发行包提供。`tools/pipeline/build_api.sh` 只是 `build.sh api` 的兼容包装。
 
 只有 `--bundle` 构建会添加 `$ORIGIN/lib` RPATH 并收集运行库。
 
@@ -116,6 +116,26 @@ build/snap_cuts_test ./models/tokenizer 100  # SNAPS 切点；需要真实 token
 `inject_test` 和 `snap_cuts_test` 的最后一个参数是随机用例轮数，可按需要增大。它们只使用词表，不加载模型权重。
 
 `build/http_selftest` 默认在 `127.0.0.1:8799` 提供 `/v1/models`、`/echo`、`/sse` 等手动测试路由，会持续运行直到按 **Ctrl+C**，不要把它当作自动返回测试结果的程序。
+
+### GGUF 聊天模板回归
+
+模板路由测试验证 HGN 内部模板、GGUF 内嵌模板、缺模板时聊天端点返回 503 以及原始 completions 不受影响。先运行 `bash build.sh api`，再执行：
+
+```bash
+python3 tools/api/api_chat_template_test.py --api build/qwenox-api
+```
+
+该测试只需要 Python 3 标准库，在临时目录创建合成词表并启动本地假引擎和 API，不需要 GPU 或模型权重。成功时末尾输出 `RESULT PASS`；测试自动停止子进程并清理临时目录。
+
+真实权重对拍验证 `tpl_cli` 与 Jinja2 对 GGUF 内嵌模板的渲染一致性，覆盖 thinking/effort、system/developer、工具调用和结果排序、图像内容、注入文本及错误路径。依赖 `bash build.sh api` 生成的 `build/tpl_cli`、Python 3 和 Jinja2 3.1.6，以及 GGUF 第一个分片；不需要 GPU：
+
+```bash
+python3 tools/api/chat_template_ab_test.py --tpl-cli build/tpl_cli \
+  --gguf /path/to/model-00001-of-00002.gguf \
+  --gguf /path/to/another-model.gguf
+```
+
+每个权重的每个用例必须输出一致的成功/失败状态，成功时正文逐字节一致；末尾输出 `PASS: <数量> comparisons, 0 failures`。`--gguf` 可重复。该测试只读取 GGUF 元数据，不生成文件。
 
 ### API 断连回归
 

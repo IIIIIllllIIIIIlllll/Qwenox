@@ -291,6 +291,10 @@ bool EngineClient::info(std::string* line, std::string* err) {
     return send_ping_pong_c("INFO", line, err);
 }
 
+bool EngineClient::metadata(std::string* line, std::string* err) {
+    return send_ping_pong_c("INFO META", line, err);
+}
+
 bool EngineClient::memory(std::string* line, std::string* err) {
     return send_ping_pong_c("MEM", line, err);
 }

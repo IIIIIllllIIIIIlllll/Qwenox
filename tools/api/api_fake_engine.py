@@ -21,6 +21,9 @@ SLOTS = 1
 POOL = 0
 REPEAT_SUPPORT = 1
 LEGACY_INFO = False
+WEIGHTS_KIND = "hgn"
+CHAT_TEMPLATE = ""
+MODEL_NAME = "fake-qwen"
 TRACE = []
 TRACE_LOCK = threading.Lock()
 
@@ -147,7 +150,14 @@ def handle(conn):
             if line == "PING":
                 send_line(conn, "PONG")
                 continue
-            if line == "INFO":
+            if line == "INFO META" and not LEGACY_INFO:
+                meta = {"weights": WEIGHTS_KIND}
+                if WEIGHTS_KIND == "gguf":
+                    meta["model"] = MODEL_NAME
+                    meta["chat_template"] = CHAT_TEMPLATE
+                send_line(conn, "I META " + json.dumps(meta))
+                continue
+            if line == "INFO" or (line == "INFO META" and LEGACY_INFO):
                 if LEGACY_INFO:
                     pool = f" {POOL}" if POOL > 0 else ""
                     send_line(conn, f"I 1 0 262144 8 1 1 0 0 0 {SLOTS} 262144 0 1{pool}")
@@ -326,11 +336,19 @@ def main():
                         help="INFO kv_pool_tokens (0 = unknown)")
     parser.add_argument("--legacy-info", action="store_true",
                         help="omit kv_pool_tokens and repeat_penalties like an old engine")
+    parser.add_argument("--weights", choices=("hgn", "gguf"), default="hgn")
+    parser.add_argument("--chat-template-file", default="")
+    parser.add_argument("--model-name", default="fake-qwen")
     args = parser.parse_args()
-    global SLOTS, POOL, LEGACY_INFO
+    global SLOTS, POOL, LEGACY_INFO, WEIGHTS_KIND, CHAT_TEMPLATE, MODEL_NAME
     SLOTS = args.slots
     POOL = args.pool
     LEGACY_INFO = args.legacy_info
+    WEIGHTS_KIND = args.weights
+    MODEL_NAME = args.model_name
+    if args.chat_template_file:
+        with open(args.chat_template_file, encoding="utf-8") as f:
+            CHAT_TEMPLATE = f.read()
     with socket.socket() as server:
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind(("127.0.0.1", args.port))

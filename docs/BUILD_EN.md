@@ -99,7 +99,9 @@ The RPATH flags above are added only to `--bundle` distribution builds.
 Do not add `-ffast-math` yourself; it changes numerical behavior.
 
 API: C++17, `-O2 -Wall -Wextra -Wpedantic -Werror`, linked with
-`-lpng -ljpeg -lwebp -lpthread`. `tools/pipeline/build_api.sh` is just a compatibility
+`-lpng -ljpeg -lwebp -lpthread`. GGUF templates are executed by the llama.cpp
+Jinja engine in `third_party/llama/`; its MIT license is included with the sources
+and release packages. `tools/pipeline/build_api.sh` is just a compatibility
 wrapper pointing to `build.sh api`.
 
 ## Kernel unit tests (no model loaded)
@@ -110,6 +112,26 @@ round-trip (`tools/gguf/gguf_i4r_embed_test.py`), whose expected output ends wit
 `GGUF I4R EMBED TEST: PASS`. These tests do not replace full-model numerical and
 performance regression (for the full regression see the "Reproduction" section of
 NGRAM_EN.md).
+
+## GGUF chat-template regression
+
+The template-routing test covers the HGN internal template, GGUF embedded templates, HTTP 503 from chat endpoints when the GGUF template is missing, and unaffected raw completions. Run `bash build.sh api` first, then:
+
+```bash
+python3 tools/api/api_chat_template_test.py --api build/qwenox-api
+```
+
+It requires only the Python 3 standard library. The test creates a synthetic tokenizer and starts a local fake engine and API in a temporary directory; no GPU or model weights are needed. Success ends with `RESULT PASS`. Child processes and temporary files are cleaned up automatically.
+
+The real-weight A/B test compares `tpl_cli` against Jinja2 rendering of the GGUF embedded template. It covers thinking/effort, system/developer, tool calls and result ordering, image content, injected text, and error paths. It requires `build/tpl_cli` from `bash build.sh api`, Python 3, Jinja2 3.1.6, and the first GGUF shard; no GPU is used:
+
+```bash
+python3 tools/api/chat_template_ab_test.py --tpl-cli build/tpl_cli \
+  --gguf /path/to/model-00001-of-00002.gguf \
+  --gguf /path/to/another-model.gguf
+```
+
+Every case must have the same success/failure status on both sides, and successful renders must match byte for byte. Success ends with `PASS: <count> comparisons, 0 failures`. Repeat `--gguf` for additional weights. The test only reads GGUF metadata and creates no files.
 
 ## Starting the Service
 

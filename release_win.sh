@@ -173,8 +173,9 @@ done
 for f in COPYING PATENTS AUTHORS SOURCE.txt; do
     [[ -f "build/third-party-licenses/libwebp/$f" ]] || die "缺少 libwebp 许可文件：$f（请重建 Windows API）"
 done
-mkdir -p "$OUT/build/third-party-licenses"
+mkdir -p "$OUT/build/third-party-licenses/llama"
 cp -a build/third-party-licenses/libwebp "$OUT/build/third-party-licenses/"
+cp -a third_party/llama/LICENSE "$OUT/build/third-party-licenses/llama/"
 cp -a "build/rocblas/library/$GPU_ARCH" "$OUT/build/rocblas/library/"
 cp -a "build/hipblaslt/library/$GPU_ARCH" "$OUT/build/hipblaslt/library/"
 # rocBLAS 顶层可能还有按架构命名的 fallback 分片（KB 级）

@@ -425,7 +425,11 @@ build_engine() {
 }
 
 API_FLAGS=(-O2 -std=c++17 "${VER_FLAGS[@]}" -Isrc/api -Ithird_party -Ithird_party/miniz
-           -Wall -Wextra -Wpedantic -Werror "${BUNDLE_RPATH[@]}")
+           -Ithird_party/llama/common -Wall -Wextra -Wpedantic -Werror "${BUNDLE_RPATH[@]}")
+JINJA_SRCS=(src/api/jinja_template.cpp third_party/llama/common/unicode.cpp
+            third_party/llama/common/jinja/lexer.cpp third_party/llama/common/jinja/parser.cpp
+            third_party/llama/common/jinja/runtime.cpp third_party/llama/common/jinja/string.cpp
+            third_party/llama/common/jinja/value.cpp)
 # 静态页嵌入:编译生成器并重新生成 src/api/static_gen.inc。生成器输出是确定性的,
 # 内容未变不会重写文件;static_gen.inc 是生成物,不入库(.gitignore),此处按需重新生成。
 # api 与 launcher 目标并行时会同时需要生成器:编译走 tmp+mv,避免并发写坏。
@@ -464,7 +468,7 @@ build_api() {
   done
   compile build/qwenox-api 8 120 "$CXX" "${API_FLAGS[@]}" \
     src/api/http.cpp src/api/engine_client.cpp src/api/tokenizer.cpp \
-    src/api/chat_template.cpp src/api/json_py.cpp src/api/toolparse.cpp \
+    src/api/chat_template.cpp "${JINJA_SRCS[@]}" src/api/json_py.cpp src/api/toolparse.cpp \
     src/api/vision.cpp src/api/reqstat.cpp src/api/reqstat_read.cpp \
     src/api/power.cpp src/api/engine_sup.cpp src/api/snap_cuts.cpp \
     src/api/reqlog.cpp src/api/diagpack.cpp "$objdir"/miniz.o "$objdir"/miniz_tdef.o \
@@ -473,7 +477,7 @@ build_api() {
   compile build/tok_cli 8 120 "$CXX" "${API_FLAGS[@]}" \
     src/api/tokenizer.cpp src/api/tok_cli.cpp || return 1
   compile build/tpl_cli 8 120 "$CXX" "${API_FLAGS[@]}" \
-    src/api/chat_template.cpp src/api/json_py.cpp src/api/tpl_cli.cpp || return 1
+    src/api/chat_template.cpp "${JINJA_SRCS[@]}" src/api/json_py.cpp src/api/tpl_cli.cpp || return 1
   compile build/eng_cli 8 120 "$CXX" "${API_FLAGS[@]}" \
     src/api/engine_client.cpp src/api/tokenizer.cpp src/api/eng_cli.cpp || return 1
 }
@@ -486,11 +490,11 @@ build_api_tests() {
   compile build/toolparse_test 8 120 "$CXX" "${API_FLAGS[@]}" \
     src/api/toolparse.cpp src/api/json_py.cpp src/api/toolparse_test.cpp || return 1
   compile build/snap_cuts_test 8 120 "$CXX" "${API_FLAGS[@]}" \
-    src/api/snap_cuts.cpp src/api/chat_template.cpp src/api/json_py.cpp \
+    src/api/snap_cuts.cpp src/api/chat_template.cpp "${JINJA_SRCS[@]}" src/api/json_py.cpp \
     src/api/tokenizer.cpp src/api/vision.cpp src/api/snap_cuts_test.cpp \
     -lpng -ljpeg -lwebp -lpthread || return 1
   compile build/inject_test 8 120 "$CXX" "${API_FLAGS[@]}" \
-    src/api/chat_template.cpp src/api/json_py.cpp src/api/tokenizer.cpp \
+    src/api/chat_template.cpp "${JINJA_SRCS[@]}" src/api/json_py.cpp src/api/tokenizer.cpp \
     src/api/vision.cpp src/api/inject_test.cpp -lpng -ljpeg -lwebp -lpthread || return 1
   compile build/vision_test 8 120 "$CXX" "${API_FLAGS[@]}" \
     src/api/vision.cpp src/api/tokenizer.cpp src/api/vision_test.cpp \

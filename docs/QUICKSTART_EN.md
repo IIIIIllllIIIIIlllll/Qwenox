@@ -48,6 +48,8 @@ Before choosing GGUF, note the following:
 
 The GGUF main model embeds the tokenizer, so `models/tokenizer/` is not needed. All shards of the main model must be in the same directory. In the web launcher, change the weight type to GGUF and set the path to the first shard. Prepare the MTP sidecar and vision tower `mmproj` only if needed; otherwise, clear their paths.
 
+Chat, Responses, and Messages endpoints execute the GGUF's embedded `tokenizer.chat_template` directly, including its system, thinking, and tool-message formats. This field must be present and non-empty. If it is missing, the engine and API logs report that the weight may be abnormal and these endpoints return 503; raw `/v1/completions` remains available. HGN weights use the API's internal template.
+
 For a Qwenox-specific GGUF with embedded i4r, select it directly as `GGUF_FILE`
 and keep `GGUF_I4R_PATCH=""`; point `GGUF_MTP_FILE` to a standalone MTP sidecar
 (such as `mtp-*.gguf`) if you want MTP speculation, or leave it empty otherwise.

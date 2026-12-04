@@ -1,5 +1,6 @@
-// chat_template.h — C++17 port of the model's chat template
-// (chat_template.jinja, Apache-2.0).
+// chat_template.h — internal HGN template plus GGUF Jinja dispatch.
+// The internal renderer is a C++17 port of the HGN chat_template.jinja
+// (Apache-2.0). GGUF sources execute in jinja_template.cpp.
 //
 // Hand-ported against public Jinja2 semantics and verified byte-exact
 // against jinja2 3.1.6 (tools/template_ab.py). Jinja behaviors that
@@ -66,6 +67,9 @@ using json = nlohmann::ordered_json;
 // UNDEFINED (absent from the request). A JSON null value is *not* the
 // same as undefined — see note 3 above.
 struct Options {
+    // Non-null selects the template embedded in the loaded GGUF. Null uses
+    // the internal HGN template below.
+    const std::string* jinja_source = nullptr;
     const json* tools = nullptr;
     const json* add_generation_prompt = nullptr;
     const json* reasoning_effort = nullptr;

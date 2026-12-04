@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "json_py.h"
+#include "jinja_template.h"
 
 namespace chat_template {
 namespace {
@@ -874,6 +875,8 @@ class Renderer {
 }  // namespace
 
 RenderResult render_chat_template(const json* messages, const Options& opts) {
+    if (opts.jinja_source != nullptr)
+        return render_jinja_chat_template(*opts.jinja_source, messages, opts);
     RenderResult result;
     try {
         Renderer renderer(opts);

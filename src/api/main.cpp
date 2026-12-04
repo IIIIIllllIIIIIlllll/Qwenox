@@ -107,6 +107,11 @@ std::string g_conf_root = ".";  // conf 所在目录（引擎 exe/logs 的基准
 qwenox::Tokenizer g_tok;
 bool g_tok_ready = false;  // 词表缺失降级：控制台/配置/引擎管理可用，推理 503
 std::mutex g_conn_mtx;  // serialize (re)connects
+std::mutex g_chat_template_mtx;
+std::atomic<bool> g_chat_template_ready{false};
+bool g_chat_template_gguf = false;
+std::string g_chat_template_source;
+std::string g_chat_template_error;
 std::atomic<long long> g_req_seq{0};
 
 // The engine runs INFO kv_slots sequences at once (QWENOX_PARALLEL, sharing
@@ -252,6 +257,82 @@ class SlotGuard {
 };
 
 void refresh_engine_info(qwenox::EngineClient& eng);
+
+bool using_gguf_chat_template() { return g_chat_template_gguf; }
+
+chat_template::Options make_chat_template_options() {
+    chat_template::Options opts;
+    if (g_chat_template_gguf) opts.jinja_source = &g_chat_template_source;
+    return opts;
+}
+
+void apply_chat_template_metadata(const std::string& line) {
+    if (line.rfind("I META ", 0) != 0) {
+        g_chat_template_ready = true;
+        g_chat_template_gguf = false;
+        fprintf(stderr, "qwenox-api: chat template: internal (legacy engine INFO)\n");
+        return;
+    }
+    try {
+        const json meta = json::parse(line.substr(7));
+        const std::string weights = meta.at("weights").get<std::string>();
+        if (weights == "hgn") {
+            g_chat_template_ready = true;
+            g_chat_template_gguf = false;
+            fprintf(stderr, "qwenox-api: chat template: internal (HGN weights)\n");
+            return;
+        }
+        if (weights != "gguf") throw std::runtime_error("unknown weights kind '" + weights + "'");
+        g_chat_template_gguf = true;
+        g_chat_template_source = meta.value("chat_template", "");
+        if (g_chat_template_source.empty()) {
+            g_chat_template_error =
+                "GGUF tokenizer.chat_template is missing or empty; this weight may be "
+                "abnormal. Chat requests are rejected; use a GGUF weight with an embedded "
+                "chat template.";
+            fprintf(stderr, "qwenox-api: ERROR: %s\n", g_chat_template_error.c_str());
+            g_chat_template_ready.store(true, std::memory_order_release);
+            return;
+        }
+        const std::string model = meta.value("model", "");
+        fprintf(stderr, "qwenox-api: chat template: GGUF embedded (%zu bytes, model=%s)\n",
+                g_chat_template_source.size(), model.c_str());
+        g_chat_template_ready.store(true, std::memory_order_release);
+    } catch (const std::exception& e) {
+        g_chat_template_gguf = false;
+        g_chat_template_error = std::string("invalid engine INFO META response: ") + e.what();
+        fprintf(stderr, "qwenox-api: ERROR: %s\n", g_chat_template_error.c_str());
+        g_chat_template_ready.store(true, std::memory_order_release);
+    }
+}
+
+void refresh_chat_template(qwenox::EngineClient& eng) {
+    std::lock_guard<std::mutex> lk(g_chat_template_mtx);
+    if (g_chat_template_ready) return;
+    std::string line, err;
+    if (!eng.metadata(&line, &err)) {
+        fprintf(stderr, "qwenox-api: engine INFO META unavailable (%s)\n", err.c_str());
+        return;
+    }
+    apply_chat_template_metadata(line);
+}
+
+void require_chat_template() {
+    if (!g_chat_template_ready) {
+        qwenox::EngineClient eng;
+        eng.set_timeouts(5.0, 5.0);
+        std::string err;
+        if (!eng.connect(g_cfg.engine_addr, &err, 0.3))
+            http::fail(502, "engine not reachable while querying chat template: " + err,
+                       "server_error", "server_error");
+        refresh_chat_template(eng);
+    }
+    if (!g_chat_template_ready)
+        http::fail(502, "engine did not provide chat-template metadata", "server_error",
+                   "server_error");
+    if (!g_chat_template_error.empty())
+        http::fail(503, g_chat_template_error, "server_error", "server_error");
+}
 
 bool engine_ready(qwenox::EngineClient& eng, std::string* err, bool* repeat_supported) {
     std::lock_guard<std::mutex> lk(g_conn_mtx);
@@ -1278,6 +1359,10 @@ bool stream_wants_usage(const json& body) {
 const json* normalize_reasoning_effort(const json* value, json* storage) {
     if (value == nullptr || value->is_null()) return nullptr;
     if (!value->is_string()) http::fail(400, "reasoning_effort must be a string");
+    if (using_gguf_chat_template()) {
+        *storage = *value;
+        return storage;
+    }
     std::string effort = value->get_ref<const std::string&>();
     std::transform(effort.begin(), effort.end(), effort.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -2180,7 +2265,7 @@ std::string responses_text_content(const json& content, const char* field) {
     return text;
 }
 
-json normalize_responses_input(const json& body) {
+json normalize_responses_input(const json& body, bool sort_tool_results) {
     if (!body.contains("input") || body["input"].is_null())
         http::fail(400, "input is required");
 
@@ -2339,7 +2424,8 @@ json normalize_responses_input(const json& body) {
     if (has_system) messages.push_back(json{{"role", "system"}, {"content", system_text}});
     for (auto& item : ordinary) messages.push_back(std::move(item));
     std::string error;
-    if (!toolparse::normalize_messages(&messages, &error)) http::fail(400, error);
+    if (!toolparse::normalize_messages(&messages, &error, sort_tool_results))
+        http::fail(400, error);
     return messages;
 }
 
@@ -3838,6 +3924,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
     if (!g_tok_ready)
         http::fail(503, "tokenizer not loaded (" + g_cfg.tokenizer_dir +
                         "); check TOKENIZER_DIR in service.conf");
+    require_chat_template();
     json mutable_body = parse_body(q);
     apply_overrides(&mutable_body, Api::Chat, r);
     const json& body = mutable_body;
@@ -3846,14 +3933,14 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
         http::fail(400, "No messages provided.");
     json messages = body["messages"];
     std::string normalize_error;
-    if (!toolparse::normalize_messages(&messages, &normalize_error))
+    if (!toolparse::normalize_messages(&messages, &normalize_error, !using_gguf_chat_template()))
         http::fail(400, normalize_error);
     std::vector<vision::Frame> frames;
     if (!vision::prepare_messages(messages, &frames, &normalize_error))
         http::fail(400, normalize_error);
 
     ToolSetup tool_setup = parse_tool_setup(body);
-    chat_template::Options opts;
+    chat_template::Options opts = make_chat_template_options();
     if (tool_setup.enabled()) opts.tools = &tool_setup.tools;
     static const json kTrue = true;
     opts.add_generation_prompt = &kTrue;
@@ -4104,10 +4191,11 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
     if (!g_tok_ready)
         http::fail(503, "tokenizer not loaded (" + g_cfg.tokenizer_dir +
                         "); check TOKENIZER_DIR in service.conf");
+    require_chat_template();
     json mutable_body = parse_body(q);
     apply_overrides(&mutable_body, Api::Responses, r);
     const json& body = mutable_body;
-    json messages = normalize_responses_input(body);
+    json messages = normalize_responses_input(body, !using_gguf_chat_template());
     std::vector<vision::Frame> frames;
     std::string vision_error;
     if (!vision::prepare_messages(messages, &frames, &vision_error))
@@ -4118,7 +4206,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
     require_optional_boolean(body, "preserve_thinking");
 
     ToolSetup tool_setup = parse_tool_setup(body);
-    chat_template::Options opts;
+    chat_template::Options opts = make_chat_template_options();
     static const json kTrue = true;
     opts.add_generation_prompt = &kTrue;
     if (tool_setup.enabled()) opts.tools = &tool_setup.tools;
@@ -4895,18 +4983,21 @@ void prepare_messages_request(const http::Request& q, http::Response* r, Message
     if (!g_tok_ready)
         http::fail(503, "tokenizer not loaded (" + g_cfg.tokenizer_dir +
                         "); check TOKENIZER_DIR in service.conf");
+    require_chat_template();
     p->body = anthropic_to_chat(parse_body(q), &p->prefill);
     apply_overrides(&p->body, Api::Chat, r);
     const json& body = p->body;
     p->messages = body["messages"];
     std::string error;
-    if (!toolparse::normalize_messages(&p->messages, &error)) http::fail(400, error);
+    if (!toolparse::normalize_messages(&p->messages, &error, !using_gguf_chat_template()))
+        http::fail(400, error);
     std::vector<vision::Frame> frames;
     if (!vision::prepare_messages(p->messages, &frames, &error)) http::fail(400, error);
 
     p->tool_setup = parse_tool_setup(body);
     if (p->tool_setup.choice.forced() && !p->prefill.empty())
         http::fail(400, "an assistant prefill cannot be combined with a forced tool_choice");
+    p->opts = make_chat_template_options();
     chat_template::Options& opts = p->opts;
     if (p->tool_setup.enabled()) opts.tools = &p->tool_setup.tools;
     static const json kTrue = true;
@@ -5388,6 +5479,7 @@ void reprobe_engine_loop() {
         EngineInfo ei;
         if (!parse_engine_info(line, &ei)) continue;
         apply_engine_info(ei);
+        refresh_chat_template(c);
         fprintf(stderr, "qwenox-api: engine INFO (re-probe): %s\n", line.c_str());
         log_slots();
         return;
@@ -5414,6 +5506,7 @@ bool probe_engine() {
             apply_engine_info(ei);
             ok = true;
         }
+        refresh_chat_template(g_ctl);
         fprintf(stderr, "qwenox-api: engine INFO: %s\n", line.c_str());
     } else {
         fprintf(stderr, "qwenox-api: engine INFO unavailable (%s); continuing with "
