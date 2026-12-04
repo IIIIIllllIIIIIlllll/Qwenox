@@ -8253,7 +8253,7 @@ struct GpuModel {
     const bool hc2_skip_xb = hc_noxb2 && !dbg && P >= 1024 && P <= maxbatch_cap &&
                              !(spec_row_invariant && (spec_snap || ngram_verify_active)) &&
                              ((gu_t && gu_t->dtype == 23 && !gg_on() && moe_q4w && !moe_naive &&
-                               P > moe_naive_max && g_cfg.topk == 10 && moe_deterministic &&
+                               P > moe_naive_max && (g_cfg.topk == 10 || g_cfg.topk == 8) && moe_deterministic &&
                                !moe_host_route && !moe_ordered && !moe_untiled &&
                                g_cfg.moe_mid % 64 == 0) ||
                               (gg_on() && gr_bf16 && prefill_fused && g_cfg.d % 8 == 0));
