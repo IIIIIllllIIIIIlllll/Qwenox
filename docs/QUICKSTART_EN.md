@@ -48,7 +48,7 @@ Before choosing GGUF, note the following:
 
 The GGUF main model embeds the tokenizer, so `models/tokenizer/` is not needed. All shards of the main model must be in the same directory. In the web launcher, change the weight type to GGUF and set the path to the first shard. Prepare the MTP sidecar and vision tower `mmproj` only if needed; otherwise, clear their paths.
 
-Chat, Responses, and Messages endpoints execute the GGUF's embedded `tokenizer.chat_template` directly, including its system, thinking, and tool-message formats. This field must be present and non-empty. If it is missing, the engine and API logs report that the weight may be abnormal and these endpoints return 503; raw `/v1/completions` remains available. HGN weights use the API's internal template.
+Chat, Responses, and Messages endpoints execute the GGUF's embedded `tokenizer.chat_template` directly, including its system, thinking, and tool-message formats. This field must be present and non-empty. If it is missing, the engine and API logs report that the weight may be abnormal and these endpoints return 503; raw `/v1/completions` remains available. Unless overridden via `--model`, `/v1/models` and response `model` fields automatically use the GGUF `general.name` metadata (for example `Qwen4-35B-A3B`). HGN weights use the API's internal template and the default model name `qwen3.8-flash-next`.
 
 For a Qwenox-specific GGUF with embedded i4r, select it directly as `GGUF_FILE`
 and keep `GGUF_I4R_PATCH=""`; point `GGUF_MTP_FILE` to a standalone MTP sidecar
@@ -80,7 +80,12 @@ With a graphical environment, the launcher attempts to open a browser automatica
 http://127.0.0.1:8729
 ```
 
-Check the weight type, model paths, and deployment settings, then click **Save & start** and wait until the page reports that the service is ready.
+Select the model (**Qwen3.8-Flash-Next** or **Qwen4-35B-A3B**), check the weight type, model paths, and deployment settings, then click **Save & start** and wait until the page reports that the service is ready. The web launcher hides inapplicable options and adjusts validation for the selected model:
+
+- **Qwen3.8-Flash-Next**: supports V1 / V2 / GGUF, 256K native context (YaRN turns on automatically above 256K), `MOE_A4` shown only for V2, supports control vectors (`CVEC*`).
+- **Qwen4-35B-A3B**: locks weight format to GGUF (hides V1 / V2, tokenizer directory, control vectors, and `MOE_A4`), 1M native context (saves `ROPE_FACTOR=1` and `ROPE_ORIGINAL_CTX=1048576` without YaRN).
+
+When a GGUF main model file is selected, the launcher inspects its GGUF header metadata and shows a one-click switch warning if the file does not match the selected model. The model choice is stored via `# start_win: model=` in `service.conf` and saved with each launcher profile.
 
 On Windows, allocate **96 GiB of VRAM** to the GPU in the BIOS. If the default KV pool is too large, reduce `KV_POOL_TOKENS` in the launcher.
 

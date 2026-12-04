@@ -137,6 +137,7 @@ h3{font-size:12.5px;margin:18px 0 4px;color:var(--dim);font-weight:600;letter-sp
 .fmsg.err{display:block;color:var(--bad)}
 .fmsg.warn{display:block;color:var(--warn)}
 .fmsg.info{display:block;color:var(--dim)}
+.fmsg button{margin-left:8px;vertical-align:baseline}
 .ex{font-size:12px;white-space:nowrap}
 .ex.ok{color:var(--ok)} .ex.no{color:var(--warn)}
 .reset{visibility:hidden}
@@ -183,6 +184,7 @@ input:disabled,select:disabled{opacity:.42}
 .seg button:hover{background:var(--hover)}
 .seg button.on{background:var(--btn);color:#fff}
 .seg button:disabled{opacity:.4;cursor:not-allowed}
+.mcards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:12px 0 6px}
 .wvcards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:12px 0 6px}
 .wvc{border:1px solid var(--line2);border-radius:8px;padding:9px 12px;cursor:pointer;
   background:rgba(16,22,40,.5)}
@@ -272,7 +274,7 @@ pre#log{background:var(--card2);border:1px solid var(--line);border-radius:8px;
   .frow{grid-template-columns:1fr}
   .flab{display:flex;gap:8px;align-items:baseline;padding-top:0}
   .runtop{grid-template-columns:1fr}
-  .wvcards{grid-template-columns:1fr}
+  .mcards,.wvcards{grid-template-columns:1fr}
   .pill .sub{max-width:160px}
 }
 </style>
@@ -322,11 +324,15 @@ zh:{
   w_note:"选中的方案就是下次启动用的配置。点左侧方案即切换；这里的修改先存在草稿里，点「保存」才写入。",
   i_note:"推理设置属于方案，跟权重一起保存、一起切换。",
   m_note:"本机设置不属于任何方案，所有方案共用（端口、请求日志）。",
+  model_title:"模型",
+  m_qwen38:"Qwen3.8-Flash-Next", m_qwen38_s:"48 层 · 原生 256K（超 256K 自动开 YaRN）· 支持 V1 / V2 / GGUF", m_qwen38_short:"Qwen3.8",
+  m_qwen4_35b:"Qwen4-35B-A3B", m_qwen4_35b_s:"40 层 · 原生 1M 上下文（无需 YaRN）· 仅 GGUF", m_qwen4_35b_short:"Qwen4-35B",
   wv_title:"权重格式",
   wv_v1:"V1", wv_v1s:"w4b 单文件 + 可选 overlay",
   wv_v2:"V2", wv_v2s:"主模型 + 独立 n-gram 表",
   wv_gguf:"GGUF", wv_ggufs:"分片 GGUF，内嵌词表",
   gguf_tok:"GGUF 权重内嵌词表，不需要 tokenizer 目录。",
+  gguf_only_note:"Qwen4-35B 仅使用 GGUF 格式（内嵌词表，无需 tokenizer 目录）。",
   mtp_v2_note:"v2 主模型已内嵌 8-bit MTP 草稿头，无需单独文件；是否做 MTP 由推理页的「启用 MTP 投机草稿」开关决定。",
   browse:"浏览…", enable:"启用", env_tag:"环境变量",
   env_help:"该项被同名环境变量覆盖，这里改了也不生效",
@@ -379,12 +385,13 @@ zh:{
   fb_empty:"（空目录或过滤后无匹配）",
   // 校验
   v_int:"需要整数", v_range:"范围 {a}–{b}", v_req:"必填", v_port:"不能和引擎端口相同",
-  v_par:"并发大于 1 需要开启分页 KV", v_pool:"有效 KV 池超过上限（q8 为 1M，其他 512K）",
+  v_par:"并发大于 1 需要开启分页 KV", v_pool:"有效 KV 池超过上限（q8 为 1M，其他 512K）", v_pool_35b:"有效 KV 池超过上限（1M）",
   v_cvec_mode:"控制向量模式只允许 project 或 add", v_cvec_scale:"控制向量 scale 必须是大于 0 的小数",
   v_cvec_layers:"层区间必须是 \"起 止\"，1≤起≤止≤47",
   v_ip:"需要 IPv4 地址", v_aff:"需要非零整数掩码（如 0xFFFF）",
   // 字段补充
-  yarn:"超过 256K，自动开启 YaRN", pool_auto:"0 = 一条最大上下文",
+  yarn:"超过 256K，自动开启 YaRN", native_1m:"原生支持 1M 上下文，无需开启 YaRN", pool_auto:"0 = 一条最大上下文",
+  gguf_mismatch:"检测到该 GGUF 为 {m}，与当前所选模型不符", switch_to_model:"切换到 {m}",
   aff_unset:"不设置（默认）", aff_custom:"自定义掩码…", aff_ph:"掩码，如 0xFFFF",
   sum_par:"并发 {n}",
 },
@@ -399,11 +406,15 @@ en:{
   w_note:"The selected profile is what the next start uses. Click a profile on the left to switch; edits here stay in a draft until you click Save.",
   i_note:"Inference settings belong to the profile and switch together with the weights.",
   m_note:"Machine settings are shared by all profiles (ports, request logging).",
+  model_title:"Model",
+  m_qwen38:"Qwen3.8-Flash-Next", m_qwen38_s:"48 layers · 256K native (auto YaRN above 256K) · V1 / V2 / GGUF", m_qwen38_short:"Qwen3.8",
+  m_qwen4_35b:"Qwen4-35B-A3B", m_qwen4_35b_s:"40 layers · 1M native context (no YaRN) · GGUF only", m_qwen4_35b_short:"Qwen4-35B",
   wv_title:"Weight format",
   wv_v1:"V1", wv_v1s:"w4b single file + optional overlay",
   wv_v2:"V2", wv_v2s:"main model + separate n-gram table",
   wv_gguf:"GGUF", wv_ggufs:"sharded GGUF, embedded tokenizer",
   gguf_tok:"GGUF embeds the tokenizer; no tokenizer directory needed.",
+  gguf_only_note:"Qwen4-35B uses GGUF only (embedded tokenizer, no tokenizer directory needed).",
   mtp_v2_note:"The v2 main model embeds an 8-bit MTP draft head — no separate file needed. Whether MTP runs is controlled by the inference tab's MTP switch.",
   browse:"Browse…", enable:"Enable", env_tag:"env",
   env_help:"Overridden by an environment variable; edits here have no effect",
@@ -452,11 +463,12 @@ en:{
   fb_hint_dir:"Click a directory to enter, then pick it", fb_hint_file:"Click a file to pick; ↑ goes up; type a path + Enter",
   fb_empty:"(empty or filtered out)",
   v_int:"Integer required", v_range:"Range {a}–{b}", v_req:"Required", v_port:"Must differ from engine port",
-  v_par:"Concurrency > 1 needs paged KV", v_pool:"Effective KV pool exceeds the cap (1M for q8, 512K otherwise)",
+  v_par:"Concurrency > 1 needs paged KV", v_pool:"Effective KV pool exceeds the cap (1M for q8, 512K otherwise)", v_pool_35b:"Effective KV pool exceeds the 1M cap",
   v_cvec_mode:"CVEC mode must be project or add", v_cvec_scale:"CVEC scale must be a number > 0",
   v_cvec_layers:"CVEC layer range must be \"lo hi\" with 1 <= lo <= hi <= 47",
   v_ip:"IPv4 address required", v_aff:"Non-zero integer mask required (e.g. 0xFFFF)",
-  yarn:"Above 256K — YaRN turns on automatically", pool_auto:"0 = one max context",
+  yarn:"Above 256K — YaRN turns on automatically", native_1m:"Native 1M context — no YaRN needed", pool_auto:"0 = one max context",
+  gguf_mismatch:"This GGUF looks like {m}, which does not match the selected model", switch_to_model:"Switch to {m}",
   aff_unset:"(unset)", aff_custom:"Custom mask…", aff_ph:"mask, e.g. 0xFFFF",
   sum_par:"×{n}",
 }};
@@ -514,26 +526,26 @@ const FIELDS = [
   {k:"KVSNAP_DIR", tab:"i", grp:"cache", type:"dir", nameZh:"SSD 缓存目录", nameEn:"SSD cache dir",
    helpZh:"留空 = data/kvsnap", helpEn:"Empty = data/kvsnap"},
   // ---- 推理：选项 ----
-  // 控制向量（docs/CVEC.md）：模型资产，与权重版本无关，三种格式都显示。
-  {k:"CVEC", tab:"w", wv:["v1","v2","gguf"], type:"file", opt:1, ext:[".gguf"],
+  // 控制向量（docs/CVEC.md）：仅支持 Qwen3.8（d=2560），三种权重格式通用。
+  {k:"CVEC", tab:"w", wv:["v1","v2","gguf"], models:["qwen38"], type:"file", opt:1, ext:[".gguf"],
    nameZh:"控制向量", nameEn:"Control vector",
    helpZh:"llama.cpp 控制向量 GGUF（refusal projection）；关闭 = 不启用", helpEn:"llama.cpp control-vector GGUF (refusal projection); off = disabled"},
-  {k:"CVEC_MODE", tab:"w", wv:["v1","v2","gguf"], type:"select", nameZh:"控制向量模式", nameEn:"CVEC mode",
+  {k:"CVEC_MODE", tab:"w", wv:["v1","v2","gguf"], models:["qwen38"], type:"select", nameZh:"控制向量模式", nameEn:"CVEC mode",
    helpZh:"project 投影消融（默认）；add 加法引导", helpEn:"project = ablation (default); add = steering",
    opts:[["project","project（投影）","project (ablation)"],["add","add（加法）","add (steering)"]]},
-  {k:"CVEC_SCALE", tab:"w", wv:["v1","v2","gguf"], type:"text", nameZh:"控制向量 scale", nameEn:"CVEC scale",
+  {k:"CVEC_SCALE", tab:"w", wv:["v1","v2","gguf"], models:["qwen38"], type:"text", nameZh:"控制向量 scale", nameEn:"CVEC scale",
    helpZh:"project 用 1.0；add 用 0.05–0.15", helpEn:"1.0 for project; 0.05-0.15 for add"},
-  {k:"CVEC_LAYERS", tab:"w", wv:["v1","v2","gguf"], type:"range", min:1, max:47,
+  {k:"CVEC_LAYERS", tab:"w", wv:["v1","v2","gguf"], models:["qwen38"], type:"range", min:1, max:47,
    nameZh:"控制向量层区间", nameEn:"CVEC layer range",
    helpZh:"双端拖动；1–47，默认 4 44（参考配置）", helpEn:"Drag both ends; 1-47, default 4 44 (reference)"},
-  {k:"MOE_A4", tab:"i", grp:"misc", type:"select", nameZh:"prefill 4-bit 加速", nameEn:"Prefill 4-bit act",
+  {k:"MOE_A4", tab:"i", grp:"misc", models:["qwen38"], wv:["v2"], type:"select", nameZh:"prefill 4-bit 加速", nameEn:"Prefill 4-bit act",
    helpZh:"仅 hgn v2；快约 9%，精度略降", helpEn:"hgn v2 only; ~9% faster, slightly less precise",
    opts:[["0","关闭","Off"],["1","gate/up","gate/up"],["2","down","down"],["3","两者","Both"]]},
   {k:"MTP", tab:"i", grp:"misc", type:"check", nameZh:"启用 MTP 投机草稿", nameEn:"MTP speculative draft",
    helpZh:"关闭后完全不跑 MTP（ngram 轮保留，重启生效）", helpEn:"Off = no MTP at all (ngram rounds kept; applies after restart)"},
   {k:"NGRAM", tab:"i", grp:"misc", type:"check", nameZh:"启用 n-gram 草稿", nameEn:"n-gram draft",
-   helpZh:"默认关闭：v2 内嵌 MTP 草稿头已覆盖重复性内容（纯 MTP 实测更快）；仅合成周期序列等 MTP 学不了的内容才值得开（重启生效）",
-   helpEn:"Off by default: v2's built-in MTP head already covers repetitive content (pure MTP measured faster); only enable for synthetic periodic sequences MTP cannot learn (applies after restart)"},
+   helpZh:"默认关闭：MTP 草稿头已覆盖多数重复内容（纯 MTP 实测更快）；仅合成周期序列等 MTP 学不了的内容才值得开（重启生效）",
+   helpEn:"Off by default: the MTP draft head already covers most repetitive content (pure MTP measured faster); only enable for synthetic periodic sequences MTP cannot learn (applies after restart)"},
   {k:"MAX_IMAGES", tab:"i", grp:"misc", type:"int", nameZh:"单请求图片上限", nameEn:"Images per request", helpZh:"1–256", helpEn:"1–256"},
   {k:"VIZ", tab:"i", grp:"misc", type:"check", nameZh:"运行时可视化", nameEn:"Runtime viz",
    helpZh:"开启后局域网可看到生成内容", helpEn:"LAN can see generated content when on"},
@@ -636,11 +648,19 @@ $("#toast").addEventListener("click", () => toast(""));
 // 草稿与比较
 // ============================================================================
 const isEnv = k => (S.cfg?.env_overridden || []).includes(k);
+const normModel = m => (m === "qwen4-35b" ? "qwen4-35b" : "qwen38");
+const effWvOf = (wv, model) => (normModel(model) === "qwen4-35b" ? "gguf" : (wv || "v2"));
+const modelLabel = m => t(normModel(m) === "qwen4-35b" ? "m_qwen4_35b" : "m_qwen38");
+const modelShort = m => t(normModel(m) === "qwen4-35b" ? "m_qwen4_35b_short" : "m_qwen38_short");
 const fieldOn = f => (!f.plat || f.plat === S.plat);
-const fieldVisible = (f, wv) => fieldOn(f) && (!f.wv || f.wv.includes(wv));
+const fieldVisible = (f, wv, model) => {
+  const m = normModel(model ?? S.draft?.model);
+  const ew = effWvOf(wv ?? S.draft?.wv, m);
+  return fieldOn(f) && (!f.models || f.models.includes(m)) && (!f.wv || f.wv.includes(ew));
+};
 
 function draftFromCfg(){
-  const c = S.cfg, d = {wv: c.weights_ver || "v2", v:{}, on:{}};
+  const c = S.cfg, m = normModel(c.model), d = {model: m, wv: effWvOf(c.weights_ver, m), v:{}, on:{}};
   for (const f of FIELDS){
     const v = (c.values && f.k in c.values) ? String(c.values[f.k]) : "";
     d.v[f.k] = v;
@@ -648,7 +668,7 @@ function draftFromCfg(){
   }
   return d;
 }
-const clone = d => ({wv:d.wv, v:{...d.v}, on:{...d.on}});
+const clone = d => ({model:d.model, wv:d.wv, v:{...d.v}, on:{...d.on}});
 
 // 字段的生效值（落盘值）
 function eff(d, k){
@@ -663,9 +683,10 @@ function eff(d, k){
 function dirtyKeys(){
   if (!S.base || !S.draft) return [];
   const out = [];
-  if (S.draft.wv !== S.base.wv) out.push("weights_ver");
+  if (S.draft.model !== S.base.model) out.push("model");
+  if (effWvOf(S.draft.wv, S.draft.model) !== effWvOf(S.base.wv, S.base.model)) out.push("weights_ver");
   for (const f of FIELDS){
-    if (!fieldVisible(f, S.draft.wv) || isEnv(f.k)) continue;
+    if (!fieldVisible(f, S.draft.wv, S.draft.model) || isEnv(f.k)) continue;
     if (eff(S.draft, f.k) !== eff(S.base, f.k)) out.push(f.k);
   }
   return out;
@@ -677,7 +698,8 @@ const parseIntStrict = s => /^-?\d+$/.test(s) ? parseInt(s, 10) : NaN;
 const IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 function validate(d){
   const err = {};
-  const vis = f => fieldVisible(f, d.wv) && !isEnv(f.k);
+  const m = normModel(d.model);
+  const vis = f => fieldVisible(f, d.wv, m) && !isEnv(f.k);
   for (const f of FIELDS){
     if (!vis(f)) continue;
     const v = eff(d, f.k);
@@ -686,10 +708,6 @@ function validate(d){
       if (Number.isNaN(n)){ err[f.k] = t("v_int"); continue; }
       const r = RANGES[f.k];
       if (r && (n < r[0] || n > r[1])) err[f.k] = t("v_range", {a:r[0], b:r[1]});
-    } else if (f.type === "range"){
-      const p = String(v).trim().split(/[\s,]+/).map(Number);
-      if (p.length !== 2 || !(p[0] >= f.min && p[1] >= p[0] && p[1] <= f.max))
-        err[f.k] = t("v_cvec_layers");
     } else if ((f.type === "file" || f.type === "dir") && f.req && !v){
       err[f.k] = t("v_req");
     } else if (f.k === "API_HOST" || f.k === "ENGINE_HOST"){
@@ -702,15 +720,18 @@ function validate(d){
   const n = k => parseIntStrict(eff(d, k));
   if (!err.API_PORT && !err.ENGINE_PORT && n("API_PORT") === n("ENGINE_PORT")) err.API_PORT = t("v_port");
   if (!err.PARALLEL && n("PARALLEL") > 1 && eff(d, "KV_PAGED") !== "1") err.PARALLEL = t("v_par");
-  const poolMax = eff(d, "KV_TYPE") === "q8" ? 1048576 : 524288;
+  const poolMax = (m === "qwen4-35b" || eff(d, "KV_TYPE") === "q8") ? 1048576 : 524288;
   if (!err.MAX_CONTEXT && !err.KV_POOL_TOKENS && Math.max(n("MAX_CONTEXT"), n("KV_POOL_TOKENS")) > poolMax)
-    err[n("MAX_CONTEXT") > poolMax ? "MAX_CONTEXT" : "KV_POOL_TOKENS"] = t("v_pool");
-  // 控制向量（CVEC，见 docs/CVEC.md）：只有启用时才校验模式/scale/层区间。
-  if (eff(d, "CVEC")) {
+    err[n("MAX_CONTEXT") > poolMax ? "MAX_CONTEXT" : "KV_POOL_TOKENS"] = t(m === "qwen4-35b" ? "v_pool_35b" : "v_pool");
+  // 控制向量（CVEC，见 docs/CVEC.md）：仅 Qwen3.8 支持，启用时才校验模式/scale/层区间。
+  if (m === "qwen38" && eff(d, "CVEC")) {
     const mode = eff(d, "CVEC_MODE");
     if (mode !== "project" && mode !== "add") err.CVEC_MODE = t("v_cvec_mode");
     const cs = parseFloat(eff(d, "CVEC_SCALE"));
     if (!(cs > 0) || !Number.isFinite(cs)) err.CVEC_SCALE = t("v_cvec_scale");
+    const p = String(eff(d, "CVEC_LAYERS")).trim().split(/[\s,]+/).map(Number);
+    if (p.length !== 2 || !(p[0] >= 1 && p[1] >= p[0] && p[1] <= 47))
+      err.CVEC_LAYERS = t("v_cvec_layers");
   }
   return err;
 }
@@ -719,19 +740,22 @@ function validate(d){
 // 方案
 // ============================================================================
 function profileFromCfg(){
-  const c = S.cfg, wv = c.weights_ver || "v2", data = {weights_ver: wv};
+  const c = S.cfg, m = normModel(c.model), wv = effWvOf(c.weights_ver, m), data = {model: m, weights_ver: wv};
   for (const k of [...PF_WKEYS[wv], ...PF_IKEYS]){
     const f = FMAP[k];
-    if (f && !fieldOn(f)) continue;
+    if (f && !fieldVisible(f, wv, m)) continue;
     if (c.values && k in c.values) data[k] = String(c.values[k]);
   }
   return data;
 }
 function profileMatches(data){
   const c = S.cfg;
-  if (!c || (data.weights_ver || "v2") !== (c.weights_ver || "v2")) return false;
+  const dm = normModel(data.model), cm = normModel(c?.model);
+  if (!c || dm !== cm || effWvOf(data.weights_ver, dm) !== effWvOf(c.weights_ver, cm)) return false;
   for (const [k, v] of Object.entries(data)){
-    if (k === "weights_ver") continue;
+    if (k === "weights_ver" || k === "model") continue;
+    const f = FMAP[k];
+    if (f && !fieldVisible(f, effWvOf(c.weights_ver, cm), cm)) continue;
     if (String(c.values?.[k] ?? "") !== String(v)) return false;
   }
   return true;
@@ -753,10 +777,11 @@ function fmtK(n){
 }
 const baseName = p => String(p || "").replace(/\\/g, "/").split("/").pop();
 function summarize(data){
-  const wv = data.weights_ver || "v2";
+  const m = normModel(data.model);
+  const wv = effWvOf(data.weights_ver, m);
   const main = wv === "gguf" ? data.GGUF_FILE : data.MODEL_FILE;
   return {
-    line: `${t("wv_" + wv)} · ${fmtK(data.MAX_CONTEXT)} · ${t("sum_par", {n: data.PARALLEL || "?"})}`,
+    line: `${modelShort(m)} · ${t("wv_" + wv)} · ${fmtK(data.MAX_CONTEXT)} · ${t("sum_par", {n: data.PARALLEL || "?"})}`,
     file: baseName(main),
   };
 }
@@ -771,7 +796,7 @@ function renderSide(){
   const running = ACTIVE.includes(S.svc.state) && !S.svc.engine?.external;
   const dirty = isDirty();
   if (!S.sel){
-    const d = S.cfg ? {weights_ver:S.cfg.weights_ver, ...S.cfg.values} : {};
+    const d = S.cfg ? {model:S.cfg.model, weights_ver:S.cfg.weights_ver, ...S.cfg.values} : {};
     const sm = summarize(d);
     host.append(el("div", {class:"pitem on unsaved"}, [
       el("div", {class:"pname"}, [el("span", {class:"nm", text:t("unsaved_name")}),
@@ -817,7 +842,7 @@ function renderTabs(){
   host.innerHTML = "";
   const dk = dirtyKeys(), errs = validate(S.draft);
   const cnt = tab => {
-    const ks = dk.filter(k => tab === "w" ? (k === "weights_ver" || FMAP[k]?.tab === "w") : FMAP[k]?.tab === tab);
+    const ks = dk.filter(k => tab === "w" ? (k === "model" || k === "weights_ver" || FMAP[k]?.tab === "w") : FMAP[k]?.tab === tab);
     const es = Object.keys(errs).filter(k => FMAP[k]?.tab === tab);
     if (es.length) return el("span", {class:"cnt err", text:es.length});
     if (ks.length) return el("span", {class:"cnt", text:ks.length});
@@ -839,31 +864,51 @@ function gotoTab(id){
   if (id === "r") refreshLog(true);
 }
 
+function selectModel(m){
+  const nm = normModel(m);
+  if (S.draft.model === nm) return;
+  S.draft.model = nm;
+  if (nm === "qwen4-35b") S.draft.wv = "gguf";
+  renderPane(); changed();
+}
+
 function renderPane(){
   const pane = $("#pane");
   pane.innerHTML = "";
   pane.className = "pane" + (S.tab === "r" ? " runpane" : "");
   if (!S.draft) return;
   if (S.tab === "r") return renderRun(pane);
+  const m = normModel(S.draft.model), ew = effWvOf(S.draft.wv, m);
   if (S.tab === "w"){
     pane.append(el("div", {class:"note", text:t("w_note")}));
-    pane.append(el("h3", {text:t("wv_title")}));
-    const cards = el("div", {class:"wvcards"});
-    for (const wv of ["v1","v2","gguf"])
-      cards.append(el("div", {class:"wvc" + (S.draft.wv === wv ? " on" : ""), onclick:() => {
-        if (S.draft.wv === wv) return;
-        S.draft.wv = wv; renderPane(); changed(); }},
-        [el("b", {text:t("wv_" + wv)}), el("span", {text:t("wv_" + wv + "s")})]));
-    pane.append(cards);
+    pane.append(el("h3", {text:t("model_title")}));
+    const mcards = el("div", {class:"mcards"});
+    for (const id of ["qwen38", "qwen4-35b"]){
+      const key = id === "qwen4-35b" ? "m_qwen4_35b" : "m_qwen38";
+      mcards.append(el("div", {class:"wvc" + (m === id ? " on" : ""), onclick:() => selectModel(id)},
+        [el("b", {text:t(key)}), el("span", {text:t(key + "_s")})]));
+    }
+    pane.append(mcards);
+    if (m === "qwen38"){
+      pane.append(el("h3", {text:t("wv_title")}));
+      const cards = el("div", {class:"wvcards"});
+      for (const wv of ["v1","v2","gguf"])
+        cards.append(el("div", {class:"wvc" + (S.draft.wv === wv ? " on" : ""), onclick:() => {
+          if (S.draft.wv === wv) return;
+          S.draft.wv = wv; renderPane(); changed(); }},
+          [el("b", {text:t("wv_" + wv)}), el("span", {text:t("wv_" + wv + "s")})]));
+      pane.append(cards);
+    }
     pane.append(el("h3", {text: LANG === "zh" ? "权重文件" : "Weight files"}));
-    for (const f of FIELDS) if (f.tab === "w" && fieldVisible(f, S.draft.wv)) pane.append(mkRow(f));
-    if (S.draft.wv === "v2") pane.append(el("div", {class:"fhelp", style:"margin-top:8px", text:t("mtp_v2_note")}));
-    if (S.draft.wv === "gguf") pane.append(el("div", {class:"fhelp", style:"margin-top:8px", text:t("gguf_tok")}));
+    for (const f of FIELDS) if (f.tab === "w" && fieldVisible(f, ew, m)) pane.append(mkRow(f));
+    if (m === "qwen4-35b") pane.append(el("div", {class:"fhelp", style:"margin-top:8px", text:t("gguf_only_note")}));
+    else if (ew === "v2") pane.append(el("div", {class:"fhelp", style:"margin-top:8px", text:t("mtp_v2_note")}));
+    else if (ew === "gguf") pane.append(el("div", {class:"fhelp", style:"margin-top:8px", text:t("gguf_tok")}));
   } else {
     pane.append(el("div", {class:"note", text:t(S.tab + "_note")}));
     let g = null;
     for (const f of FIELDS){
-      if (f.tab !== S.tab || !fieldOn(f)) continue;
+      if (f.tab !== S.tab || !fieldVisible(f, ew, m)) continue;
       if (f.grp !== g){ g = f.grp; pane.append(el("h3", {text:GROUPS[g][LANG === "zh" ? 0 : 1]})); }
       pane.append(mkRow(f));
     }
@@ -951,7 +996,10 @@ function mkRow(f){
       human.textContent = Number.isNaN(n) ? "tokens" : "tokens = " + fmtK(n);
       chips.querySelectorAll(".chip").forEach(c => c.classList.toggle("on", c.dataset.v === String(n)));
     };
-    for (const [lab, v] of [["32K",32768],["64K",65536],["128K",131072],["256K",262144],["512K",524288]])
+    const ctxPresets = normModel(d.model) === "qwen4-35b"
+      ? [["32K",32768],["64K",65536],["128K",131072],["256K",262144],["512K",524288],["1M",1048576]]
+      : [["32K",32768],["64K",65536],["128K",131072],["256K",262144],["512K",524288]];
+    for (const [lab, v] of ctxPresets)
       chips.append(el("span", {class:"chip", "data-v":String(v), text:lab, onclick:() => {
         if (env) return; inp.value = String(v); setVal(k, String(v)); sync(); }}));
     inp.addEventListener("input", sync);
@@ -1018,7 +1066,18 @@ function refreshMarks(){
     msg.className = "fmsg"; msg.textContent = "";
     if (errs[k]){ msg.className = "fmsg err"; msg.textContent = errs[k]; }
     else if (k === "MAX_CONTEXT" && parseIntStrict(eff(S.draft, k)) > 262144){
-      msg.className = "fmsg info"; msg.textContent = t("yarn");
+      msg.className = "fmsg info";
+      msg.textContent = t(normModel(S.draft.model) === "qwen4-35b" ? "native_1m" : "yarn");
+    } else if (k === "GGUF_FILE"){
+      const p = eff(S.draft, k), r = p ? S.ex[p] : null;
+      if (r && r.gguf_model && r.gguf_model !== normModel(S.draft.model)){
+        const target = r.gguf_model, lab = modelLabel(target);
+        msg.className = "fmsg warn";
+        msg.replaceChildren(
+          document.createTextNode(t("gguf_mismatch", {m: lab})),
+          el("button", {class:"btn ghost mini", text:t("switch_to_model", {m: modelShort(target)}),
+            onclick:() => selectModel(target)}));
+      }
     }
     const ex = row.querySelector(".ex");
     if (ex){
@@ -1041,7 +1100,7 @@ function scheduleCheck(){
   checkTimer = setTimeout(async () => {
     const paths = new Set();
     for (const f of FIELDS){
-      if ((f.type !== "file" && f.type !== "dir") || !fieldVisible(f, S.draft.wv)) continue;
+      if ((f.type !== "file" && f.type !== "dir") || !fieldVisible(f, S.draft.wv, S.draft.model)) continue;
       const p = eff(S.draft, f.k);
       if (!p) continue;
       paths.add(f.tok ? p.replace(/[\\/]+$/, "") + "/tokenizer.json" : p);
@@ -1050,7 +1109,7 @@ function scheduleCheck(){
     if (!list.length){ refreshMarks(); return; }
     try{
       const res = await api("/api/check", "POST", {paths:list});
-      for (const r of res) S.ex[r.path] = {exists:!!r.exists, is_dir:!!r.is_dir};
+      for (const r of res) S.ex[r.path] = {exists:!!r.exists, is_dir:!!r.is_dir, gguf_model:r.gguf_model || ""};
     }catch(e){}
     refreshMarks();
   }, 350);
@@ -1075,7 +1134,7 @@ function renderSavebar(){
   let msg;
   if (nErr) msg = [t("sb_bad", {n:nErr})];
   else if (dk.length) msg = ["● " + t("sb_dirty", {n:dk.length}) + (hasM ? t("sb_note_m") : ""),
-    el("span", {class:"keys", text: dk.slice(0, 4).map(k => k === "weights_ver" ? "WEIGHTS" : k).join(", ") + (dk.length > 4 ? " …" : "")})];
+    el("span", {class:"keys", text: dk.slice(0, 4).map(k => k === "model" ? "MODEL" : k === "weights_ver" ? "WEIGHTS" : k).join(", ") + (dk.length > 4 ? " …" : "")})];
   else msg = ["✓ " + t("sb_clean")];
   bar.append(el("div", {class:"msg"}, msg));
   bar.append(el("button", {class:"btn ghost", text:t("revert"), disabled:!dk.length, onclick:doRevert}));
@@ -1141,9 +1200,11 @@ function renderHeader(){
 function preflight(){
   const c = S.cfg, out = [];
   if (!c) return out;
-  const wv = c.weights_ver || "v2", fl = c.files || {};
+  const m = normModel(c.model), wv = effWvOf(c.weights_ver, m), fl = c.files || {};
   for (const k of PF_WKEYS[wv]){
     if (k === "TOKENIZER_DIR") continue;
+    const fld = FMAP[k];
+    if (fld && !fieldVisible(fld, wv, m)) continue;
     const f = fl[k]; if (!f) continue;
     if (!f.path) out.push({k, st: f.optional ? "skip" : "bad", note: f.optional ? t("ck_off") : t("ck_empty")});
     else out.push({k, st: f.exists ? "ok" : "bad", note: f.path});
@@ -1319,7 +1380,8 @@ function markRestartIfActive(){ if (ACTIVE.includes(S.svc.state)) LS.set("restar
 
 // 把草稿写进 service.conf；target 非空时再用规范化后的配置覆盖该方案
 async function commit(target){
-  await api("/api/config", "POST", {values:collectAll(), weights_ver:S.draft.wv});
+  const m = normModel(S.draft.model), wv = effWvOf(S.draft.wv, m);
+  await api("/api/config", "POST", {values:collectAll(), model:m, weights_ver:wv});
   await reloadCfg();
   if (target){
     await api("/api/profiles", "POST", {name:target, data:profileFromCfg()});
@@ -1387,9 +1449,10 @@ async function doSwitch(name){
   const data = S.prof[name];
   if (!data) return;
   const vals = {};
-  for (const [k, v] of Object.entries(data)) if (k !== "weights_ver") vals[k] = String(v);
+  for (const [k, v] of Object.entries(data)) if (k !== "weights_ver" && k !== "model") vals[k] = String(v);
+  const pm = normModel(data.model), pwv = effWvOf(data.weights_ver, pm);
   try{
-    await api("/api/config", "POST", {values:vals, weights_ver:data.weights_ver || "v2"});
+    await api("/api/config", "POST", {values:vals, model:pm, weights_ver:pwv});
     await reloadCfg();
     // 后端会规范化部分值（如 KV 池按最大上下文取整）：回写方案，保证与 conf 一致
     if (!profileMatches(data)){

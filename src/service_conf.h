@@ -215,6 +215,18 @@ inline std::string conf_marker(const std::string& path, const char* prefix) {
     return trim(text.substr(b, e == std::string::npos ? std::string::npos : e - b));
 }
 
+// 模型系列标记：qwen38（默认，Qwen3.8-Flash-Next，48 层 / 原生 256K）
+// 或 qwen4-35b（Qwen4-35B-A3B，40 层 / 原生 1M / 仅 GGUF）。
+inline const char* kModelMarker = "# start_win: model=";
+
+inline std::string normalize_model(const std::string& m) {
+    return m == "qwen4-35b" ? "qwen4-35b" : "qwen38";
+}
+
+inline std::string read_model_marker(const std::string& path) {
+    return normalize_model(conf_marker(path, kModelMarker));
+}
+
 // 写 "# <prefix><value>" 注释标记行：已有该前缀行则整行改写，否则追加到文件末尾。
 // 只动这一行注释，不触碰任何键值、其它注释，也不生成 .bak——供 UI 状态（如界面语言
 // lang 标记）即时落盘；与 save_conf 的 marker 参数同语义，之后的 save_conf 重写会
@@ -330,7 +342,9 @@ inline bool save_conf(const std::string& path,
 // 非退出版配置校验（网页/面板保存用；启动器自己仍有 fail 版检查）。
 // 校验的是"有效值"（env > conf > 内置默认解析后的 Conf），规则与
 // launch_win.cpp 的启动检查一致；错误信息为英文，调用方自行翻译。
-inline bool validate_conf(const Conf& conf, std::string* err) {
+inline bool validate_conf(const Conf& conf, std::string* err,
+                          const std::string& model = "qwen38") {
+    const bool is_qwen4_35b = (model == "qwen4-35b");
     auto get_int = [&](const char* key, long dflt, long lo, long hi, long* out) -> bool {
         const std::string v = cfg(conf, key, "");
         long n = dflt;
@@ -367,7 +381,9 @@ inline bool validate_conf(const Conf& conf, std::string* err) {
     if (!get_int("KV_POOL_TOKENS", 0, 0, 1 << 24, &kv_pool_tokens)) return false;
     if (!get_int("PREFILL_CHUNK", 0, 0, 1 << 20, &prefill_chunk)) return false;
     if (!get_int("KVSNAP_MAX_GB", 20, 0, 1 << 16, &kvsnap_max_gb)) return false;
-    if (!get_int("ROPE_ORIGINAL_CTX", 262144, 1, 1 << 30, &rope_original)) return false;
+    if (!get_int("ROPE_ORIGINAL_CTX", is_qwen4_35b ? 1048576 : 262144, 1, 1 << 30,
+                 &rope_original))
+        return false;
     (void)prefill_chunk;   // 只校验范围，值本身不再参与后续规则
     (void)kvsnap_max_gb;
     if (engine_port == api_port) {
@@ -384,7 +400,7 @@ inline bool validate_conf(const Conf& conf, std::string* err) {
     // 对 9.50 GiB，所以 q8 放到 2× token 数（1M）仍比 bf16 的 512K 池省。
     const long kv_pool_effective =
         kv_pool_tokens > max_context ? kv_pool_tokens : max_context;
-    const long kv_pool_limit = kv_type == "q8" ? 1048576 : 524288;
+    const long kv_pool_limit = (kv_type == "q8" || is_qwen4_35b) ? 1048576 : 524288;
     if (kv_pool_effective > kv_pool_limit) {
         *err = "effective KV pool " + std::to_string(kv_pool_effective) +
                " tokens exceeds the " + std::to_string(kv_pool_limit) +
@@ -418,6 +434,10 @@ inline bool validate_conf(const Conf& conf, std::string* err) {
     // 控制向量（CVEC，见 docs/CVEC.md）：只在启用时校验模式/scale/层区间，
     // 关闭（CVEC 留空）时不理会残留参数。
     if (!cfg_optional(conf, "CVEC", "").empty()) {
+        if (is_qwen4_35b) {
+            *err = "CVEC is only supported on Qwen3.8-Flash-Next (d=2560)";
+            return false;
+        }
         const std::string cvec_mode = cfg(conf, "CVEC_MODE", "project");
         if (cvec_mode != "project" && cvec_mode != "add") {
             *err = "CVEC_MODE must be project or add";

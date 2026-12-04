@@ -84,6 +84,7 @@ struct Config {
     std::string engine_addr = "127.0.0.1:8730";
     std::string listen = "0.0.0.0:8731";
     std::string model = "qwen3.8-flash-next";
+    bool model_explicit = false;  // --model 显式指定时不随 GGUF general.name 覆盖
     int context = 262144;
     RopeConfig rope;
     // Server-side sampling/thinking overrides (see apply_overrides). Relative
@@ -112,6 +113,13 @@ std::atomic<bool> g_chat_template_ready{false};
 bool g_chat_template_gguf = false;
 std::string g_chat_template_source;
 std::string g_chat_template_error;
+std::string g_detected_model;  // INFO META 返回的 GGUF general.name（g_chat_template_mtx 保护）
+
+std::string effective_model() {
+    if (g_cfg.model_explicit) return g_cfg.model;
+    std::lock_guard<std::mutex> lk(g_chat_template_mtx);
+    return g_detected_model.empty() ? g_cfg.model : g_detected_model;
+}
 std::atomic<long long> g_req_seq{0};
 
 // The engine runs INFO kv_slots sequences at once (QWENOX_PARALLEL, sharing
@@ -279,12 +287,15 @@ void apply_chat_template_metadata(const std::string& line) {
         if (weights == "hgn") {
             g_chat_template_ready = true;
             g_chat_template_gguf = false;
+            g_detected_model.clear();
             fprintf(stderr, "qwenox-api: chat template: internal (HGN weights)\n");
             return;
         }
         if (weights != "gguf") throw std::runtime_error("unknown weights kind '" + weights + "'");
         g_chat_template_gguf = true;
         g_chat_template_source = meta.value("chat_template", "");
+        const std::string model = svcconf::trim(meta.value("model", ""));
+        if (!model.empty()) g_detected_model = model;
         if (g_chat_template_source.empty()) {
             g_chat_template_error =
                 "GGUF tokenizer.chat_template is missing or empty; this weight may be "
@@ -294,7 +305,6 @@ void apply_chat_template_metadata(const std::string& line) {
             g_chat_template_ready.store(true, std::memory_order_release);
             return;
         }
-        const std::string model = meta.value("model", "");
         fprintf(stderr, "qwenox-api: chat template: GGUF embedded (%zu bytes, model=%s)\n",
                 g_chat_template_source.size(), model.c_str());
         g_chat_template_ready.store(true, std::memory_order_release);
@@ -2007,7 +2017,8 @@ void handle_config_post(const http::Request& q, http::Response* r, http::Stream*
         // 合并到当前有效值后整表校验（端口互异、YaRN 上限、KV 池上限等）
         svcconf::Conf merged = g_svc_conf;
         for (const auto& kv : vals) merged[kv.first] = kv.second;
-        if (!svcconf::validate_conf(merged, &err)) http::fail(400, err);
+        if (!svcconf::validate_conf(merged, &err, svcconf::read_model_marker(g_conf_path)))
+            http::fail(400, err);
         if (!svcconf::save_conf(g_conf_path, vals, &err,
                                 weights_ver.empty() ? nullptr : kWeightsMarker,
                                 weights_ver))
@@ -2154,7 +2165,8 @@ void handle_engine_start(const http::Request& q, http::Response* r, http::Stream
     }
     conf[enginesup::kWeightsVerKey] = svcconf::conf_marker(g_conf_path, kWeightsMarker);
     std::string err;
-    if (!svcconf::validate_conf(conf, &err)) http::fail(400, err);
+    if (!svcconf::validate_conf(conf, &err, svcconf::read_model_marker(g_conf_path)))
+        http::fail(400, err);
     if (!enginesup::start(g_conf_root, conf, &err)) http::fail(400, err);
     fprintf(stderr, "qwenox-api: engine start requested by %s\n", q.remote.c_str());
     r->body = json_py::dumps(engine_status_json(), /*spaced=*/false);
@@ -2432,9 +2444,15 @@ json normalize_responses_input(const json& body, bool sort_tool_results) {
 // ------------------------------------------------------------------ routes --
 
 void handle_models(const http::Request&, http::Response* r, http::Stream*) {
+    if (!g_chat_template_ready.load(std::memory_order_acquire)) {
+        qwenox::EngineClient eng;
+        eng.set_timeouts(2.0, 2.0);
+        std::string err;
+        if (eng.connect(g_cfg.engine_addr, &err, 0.3)) refresh_chat_template(eng);
+    }
     json j;
     j["object"] = "list";
-    j["data"] = json::array({json{{"id", g_cfg.model},
+    j["data"] = json::array({json{{"id", effective_model()},
                                   {"object", "model"},
                                   {"owned_by", "local"},
                                   {"created", 0}}});
@@ -3202,7 +3220,7 @@ void handle_health(const http::Request&, http::Response* r, http::Stream*) {
     j["status"] = "ok";
     j["version"] = QWENOX_VERSION;
     j["build"] = QWENOX_GIT;
-    j["model"] = g_cfg.model;
+    j["model"] = effective_model();
     j["tokenizer"] = g_tok_ready;  // false = 词表缺失，推理端点 503
     j["endpoints"] = json::array(
         {"/v1/chat/completions", "/v1/completions", "/v1/models", "/v1/responses",
@@ -3326,7 +3344,7 @@ void handle_completions(const http::Request& q, http::Response* r, http::Stream*
         json j;
         j["id"] = id;
         j["created"] = created;
-        j["model"] = g_cfg.model;
+        j["model"] = effective_model();
         j["object"] = "text_completion";
         return j;
     };
@@ -4026,7 +4044,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
         json j;
         j["id"] = id;
         j["created"] = created;
-        j["model"] = g_cfg.model;
+        j["model"] = effective_model();
         j["object"] = "chat.completion.chunk";
         j["choices"] = json::array(
             {json{{"index", 0},
@@ -4074,7 +4092,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
         json j;
         j["id"] = id;
         j["created"] = created;
-        j["model"] = g_cfg.model;
+        j["model"] = effective_model();
         j["object"] = "chat.completion";
         // finish_reason says why generation stopped, nothing else: a partial
         // tool call on a natural stop stays "stop" (never upgraded to
@@ -4174,7 +4192,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
         json u;
         u["id"] = id;
         u["created"] = created;
-        u["model"] = g_cfg.model;
+        u["model"] = effective_model();
         u["object"] = "chat.completion.chunk";
         u["choices"] = json::array();
         u["usage"] = usage_json(o, spec.ids);
@@ -4318,7 +4336,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
         response["object"] = "response";
         response["created_at"] = created;
         response["status"] = status;
-        response["model"] = g_cfg.model;
+        response["model"] = effective_model();
         response["output"] = output;
         response["parallel_tool_calls"] = parallel_tool_calls;
         response["max_output_tokens"] =
@@ -5119,7 +5137,7 @@ void messages_impl(const http::Request& q, http::Response* r, http::Stream* st) 
         m["id"] = id;
         m["type"] = "message";
         m["role"] = "assistant";
-        m["model"] = g_cfg.model;
+        m["model"] = effective_model();
         m["content"] = std::move(content);
         m["stop_reason"] = std::move(reason);
         m["stop_sequence"] = std::move(sequence);
@@ -5721,7 +5739,7 @@ int main(int argc, char** argv) {
             g_cfg.listen = h + ":" + g_cfg.listen.substr(g_cfg.listen.rfind(':') + 1);
             arg_listen = true;
         } else if (a == "--context") { g_cfg.context = std::atoi(next().c_str()); arg_context = true; }
-        else if (a == "--model") g_cfg.model = next();
+        else if (a == "--model") { g_cfg.model = next(); g_cfg.model_explicit = true; }
         else if (a == "--listen") { g_cfg.listen = next(); arg_listen = true; }
         else if (a == "--overrides") g_cfg.overrides_path = next();  // "" = memory only
         else if (a == "--service-conf") g_cfg.service_conf = next();
@@ -6056,7 +6074,7 @@ int main(int argc, char** argv) {
         return gexit(1);
     }
     fprintf(stderr, "qwenox-api %s: listening on :%d model=%s ctx=%d slots=%d\n",
-            QWENOX_VERSION_FULL, srv.port(), g_cfg.model.c_str(), g_cfg.context, g_slots);
+            QWENOX_VERSION_FULL, srv.port(), effective_model().c_str(), g_cfg.context, g_slots);
     // 双击运行时给用户一个可直接点的入口
     fprintf(stderr, "qwenox-api: console: http://127.0.0.1:%d/\n", srv.port());
 

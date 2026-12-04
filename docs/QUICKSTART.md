@@ -48,7 +48,7 @@ v2 主模型已包含 MTP 草稿头，不需要独立的 `qwen38-flash-next-mtp.
 
 GGUF 主模型已包含词表，不需要 `models/tokenizer/`。主模型的所有分片必须放在同一目录。在网页启动器中将权重类型切换为 GGUF，并填写第一个分片的路径。MTP sidecar 和视觉塔 `mmproj` 按需准备；不使用时，清空对应路径。
 
-聊天、Responses 和 Messages 端点直接执行 GGUF 内嵌的 `tokenizer.chat_template`，包括该权重定义的 system、thinking 和工具消息格式。该字段必须存在且非空；缺失时引擎和 API 日志会指出权重可能异常，这些端点返回 503，原始 `/v1/completions` 仍可运行。HGN 权重使用 API 内置模板。
+聊天、Responses 和 Messages 端点直接执行 GGUF 内嵌的 `tokenizer.chat_template`，包括该权重定义的 system、thinking 和工具消息格式。该字段必须存在且非空；缺失时引擎和 API 日志会指出权重可能异常，这些端点返回 503，原始 `/v1/completions` 仍可运行。未通过 `--model` 显式覆盖时，`/v1/models` 与响应中的 `model` 字段自动使用 GGUF 元数据 `general.name`（例如 `Qwen4-35B-A3B`）。HGN 权重使用 API 内置模板与默认模型名 `qwen3.8-flash-next`。
 
 使用内嵌 i4r 的专用 GGUF 时，直接把它作为 `GGUF_FILE`，同时保持
 `GGUF_I4R_PATCH=""`；`GGUF_MTP_FILE` 按需指向独立的 MTP sidecar（如
@@ -79,7 +79,12 @@ Linux 启动服务需要普通用户的 systemd 用户会话。默认配置要�
 http://127.0.0.1:8729
 ```
 
-在页面中确认权重类型、模型路径和部署参数，点击“保存并启动”，等待页面显示服务就绪。
+在页面中先选择模型（**Qwen3.8-Flash-Next** 或 **Qwen4-35B-A3B**），再确认权重类型、模型路径和部署参数，点击“保存并启动”，等待页面显示服务就绪。网页启动器按所选模型自动隐藏无效参数并联动校验：
+
+- **Qwen3.8-Flash-Next**：支持 V1 / V2 / GGUF，原生上下文 256K（超过 256K 自动开启 YaRN），`MOE_A4` 仅在 V2 下显示，支持控制向量（`CVEC*`）。
+- **Qwen4-35B-A3B**：锁定 GGUF 格式（隐藏 V1 / V2、词表目录、控制向量与 `MOE_A4`），原生支持 1M 上下文（保存时固定 `ROPE_FACTOR=1`、`ROPE_ORIGINAL_CTX=1048576`，不启用 YaRN）。
+
+选择 GGUF 主模型文件时，启动器会读取 GGUF 头部元数据；若文件所属模型与当前所选模型不符，会在路径下方提示并提供一键切换。模型选择通过 `# start_win: model=` 写入 `service.conf`，并随左侧方案一并保存与切换。
 
 Windows 需要在 BIOS 中为 GPU 划分 **96 GiB 显存**。如果默认 KV 页池过大，可在启动器中减小 `KV_POOL_TOKENS`。
 

@@ -228,7 +228,12 @@ std::string resolved(const svcconf::Conf& conf, const std::string& key) {
     return svcconf::cfg_optional(conf, key.c_str(), default_of(key));
 }
 
+std::string current_model() {
+    return svcconf::read_model_marker(g_conf_path);
+}
+
 std::string weights_ver() {
+    if (current_model() == "qwen4-35b") return "gguf";
     const std::string marker = svcconf::conf_marker(g_conf_path, kWeightsMarker);
     if (marker == "v1" || marker == "v2" || marker == "gguf") return marker;
     std::lock_guard<std::mutex> lk(g_conf_mtx);
@@ -837,7 +842,7 @@ void do_start_windows(uint64_t gen) {
         conf = g_conf;
     }
     std::string err;
-    if (!svcconf::validate_conf(conf, &err)) {
+    if (!svcconf::validate_conf(conf, &err, current_model())) {
         set_state("failed", "配置无效：" + err);
         log_event("启动前校验失败：" + err);
         return;
@@ -1104,7 +1109,7 @@ void do_start_linux(uint64_t gen) {
         conf = g_conf;
     }
     std::string err;
-    if (!svcconf::validate_conf(conf, &err)) {
+    if (!svcconf::validate_conf(conf, &err, current_model())) {
         set_state("failed", "配置无效：" + err);
         log_event("启动前校验失败：" + err);
         return;
@@ -1342,6 +1347,14 @@ void handle_profiles_post(const http::Request& q, http::Response* r, http::Strea
         http::fail(400, "expected {name, data:{...}}");
     json data = json::object();
     for (auto it = body["data"].begin(); it != body["data"].end(); ++it) {
+        if (it.key() == "model") {
+            if (!it.value().is_string()) http::fail(400, "model must be a string");
+            const std::string m = it.value().get<std::string>();
+            if (m != "qwen38" && m != "qwen4-35b")
+                http::fail(400, "model must be one of qwen38, qwen4-35b");
+            data["model"] = m;
+            continue;
+        }
         if (it.key() == "weights_ver") {
             const std::string wv = it.value().get<std::string>();
             if (wv != "v1" && wv != "v2" && wv != "gguf")
@@ -1454,6 +1467,106 @@ void handle_files(const http::Request& q, http::Response* r, http::Stream*) {
     send_json(r, j);
 }
 
+// 轻量级 GGUF 头部探测（只读元数据 KV，不加载张量）：识别 qwen4exp 家族的
+// Qwen3.8-Flash-Next（d=2560 / 48 层 / ctx=262144）与 Qwen4-35B-A3B（d=2048 / 40 层 / ctx=1048576），
+// 供启动器前端在用户选错模型系列时给出非阻塞防呆提示。识别失败或非 qwen4exp 返回空串。
+std::string probe_gguf_model(const std::filesystem::path& path) {
+    FILE* f = nullptr;
+#ifdef _WIN32
+    f = _wfopen(path.wstring().c_str(), L"rb");
+#else
+    f = fopen(path.c_str(), "rb");
+#endif
+    if (!f) return "";
+    struct Closer { FILE* fp; ~Closer() { if (fp) fclose(fp); } } closer{f};
+
+    auto rd = [&](void* dst, size_t n) -> bool { return fread(dst, 1, n, f) == n; };
+    auto skip = [&](uint64_t n) -> bool {
+        if (n > (1ULL << 30)) return false;
+#ifdef _WIN32
+        return _fseeki64(f, static_cast<long long>(n), SEEK_CUR) == 0;
+#else
+        return fseeko(f, static_cast<off_t>(n), SEEK_CUR) == 0;
+#endif
+    };
+    auto rd_u32 = [&](uint32_t* out) -> bool { return rd(out, 4); };
+    auto rd_u64 = [&](uint64_t* out) -> bool { return rd(out, 8); };
+    auto rd_str = [&](std::string* out, size_t max_keep) -> bool {
+        uint64_t len = 0;
+        if (!rd_u64(&len) || len > (1ULL << 26)) return false;
+        if (out && len <= max_keep) {
+            out->resize(static_cast<size_t>(len));
+            return len == 0 || rd(&(*out)[0], static_cast<size_t>(len));
+        }
+        if (out) out->clear();
+        return skip(len);
+    };
+    auto scalar_size = [](uint32_t t) -> size_t {
+        switch (t) {
+            case 0: case 1: case 7: return 1;  // U8/I8/BOOL
+            case 2: case 3: return 2;          // U16/I16
+            case 4: case 5: case 6: return 4;  // U32/I32/F32
+            case 10: case 11: case 12: return 8;  // U64/I64/F64
+            default: return 0;
+        }
+    };
+    auto rd_int_val = [&](uint32_t t, int64_t* out) -> bool {
+        if (t == 4) { uint32_t v = 0; if (!rd(&v, 4)) return false; *out = v; return true; }
+        if (t == 5) { int32_t v = 0; if (!rd(&v, 4)) return false; *out = v; return true; }
+        if (t == 10) { uint64_t v = 0; if (!rd(&v, 8)) return false; *out = static_cast<int64_t>(v); return true; }
+        if (t == 11) { int64_t v = 0; if (!rd(&v, 8)) return false; *out = v; return true; }
+        return false;
+    };
+    auto skip_val = [&](uint32_t t, auto& self, int depth) -> bool {
+        if (depth > 4) return false;
+        if (const size_t sz = scalar_size(t)) return skip(sz);
+        if (t == 8) return rd_str(nullptr, 0);
+        if (t == 9) {  // ARRAY
+            uint32_t et = 0;
+            uint64_t cnt = 0;
+            if (!rd_u32(&et) || !rd_u64(&cnt) || cnt > (1ULL << 24)) return false;
+            if (const size_t esz = scalar_size(et)) return skip(cnt * esz);
+            for (uint64_t i = 0; i < cnt; ++i)
+                if (!self(et, self, depth + 1)) return false;
+            return true;
+        }
+        return false;
+    };
+
+    char magic[4];
+    uint32_t ver = 0;
+    uint64_t n_tensors = 0, n_kv = 0;
+    if (!rd(magic, 4) || memcmp(magic, "GGUF", 4) != 0) return "";
+    if (!rd_u32(&ver) || (ver != 2 && ver != 3)) return "";
+    if (!rd_u64(&n_tensors) || !rd_u64(&n_kv)) return "";
+    if (n_kv > 4096) n_kv = 4096;
+
+    std::string arch;
+    int64_t block_count = -1, embd = -1, ctx = -1;
+    for (uint64_t i = 0; i < n_kv; ++i) {
+        std::string key;
+        uint32_t vtype = 0;
+        if (!rd_str(&key, 256) || !rd_u32(&vtype)) break;
+        if (key == "general.architecture" && vtype == 8) {
+            if (!rd_str(&arch, 64)) break;
+        } else if (key == "qwen4exp.block_count") {
+            if (!rd_int_val(vtype, &block_count) && !skip_val(vtype, skip_val, 0)) break;
+        } else if (key == "qwen4exp.embedding_length") {
+            if (!rd_int_val(vtype, &embd) && !skip_val(vtype, skip_val, 0)) break;
+        } else if (key == "qwen4exp.context_length") {
+            if (!rd_int_val(vtype, &ctx) && !skip_val(vtype, skip_val, 0)) break;
+        } else {
+            if (!skip_val(vtype, skip_val, 0)) break;
+        }
+        if (!arch.empty() && block_count > 0 && embd > 0 && ctx > 0) break;
+    }
+    if (arch != "qwen4exp") return "";
+    if (embd == 2048 || ctx >= 1048576 || block_count == 40 || block_count == 41)
+        return "qwen4-35b";
+    if (embd == 2560 || block_count == 48 || block_count == 49) return "qwen38";
+    return "";
+}
+
 // ---- /api/check：批量探测路径存在性（配置页随输入实时显示"已找到/找不到"） --------
 // 相对路径相对项目根；绝对路径原样检查（文件浏览器可选项目外的文件，口径须一致）。
 void handle_check(const http::Request& q, http::Response* r, http::Stream*) {
@@ -1475,8 +1588,18 @@ void handle_check(const http::Request& q, http::Response* r, http::Stream*) {
         if (sub.is_relative()) sub = root / sub;
         const fs::path canon = fs::weakly_canonical(sub, ec);
         const bool ok = !ec;
-        e["exists"] = ok && fs::exists(canon, ec) && !ec;
-        e["is_dir"] = ok && fs::is_directory(canon, ec) && !ec;
+        const bool exists = ok && fs::exists(canon, ec) && !ec;
+        const bool is_dir = ok && fs::is_directory(canon, ec) && !ec;
+        e["exists"] = exists;
+        e["is_dir"] = is_dir;
+        if (exists && !is_dir && rel.size() > 5) {
+            std::string ext = rel.substr(rel.size() - 5);
+            for (char& c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+            if (ext == ".gguf") {
+                const std::string gm = probe_gguf_model(canon);
+                if (!gm.empty()) e["gguf_model"] = gm;
+            }
+        }
         out.push_back(std::move(e));
     }
     send_json(r, out);
@@ -1563,6 +1686,7 @@ void handle_config_get(const http::Request&, http::Response* r, http::Stream*) {
 #endif
     j["conf_path"] = g_conf_path;
     j["lang"] = current_lang();
+    j["model"] = current_model();
     j["weights_ver"] = weights_ver();
     json vals = json::object(), defs = json::object(), present = json::object(),
          envov = json::array();
@@ -1707,12 +1831,21 @@ void handle_config_post(const http::Request& q, http::Response* r, http::Stream*
     if (body.is_discarded()) http::fail(400, "invalid JSON body");
     const json& vals_j = body.contains("values") ? body["values"] : body;
     if (!vals_j.is_object()) http::fail(400, "expected {\"values\": {KEY: \"value\"}}");
+    std::string model;
+    if (body.contains("model") && body["model"].is_string()) {
+        model = body["model"].get<std::string>();
+        if (model != "qwen38" && model != "qwen4-35b")
+            http::fail(400, "model must be one of qwen38, qwen4-35b");
+    }
+    const std::string eff_model = model.empty() ? current_model() : model;
+    const bool is_qwen4_35b = (eff_model == "qwen4-35b");
     std::string wv;
     if (body.contains("weights_ver") && body["weights_ver"].is_string()) {
         wv = body["weights_ver"].get<std::string>();
         if (wv != "v1" && wv != "v2" && wv != "gguf")
             http::fail(400, "weights_ver must be one of v1, v2, gguf");
     }
+    if (is_qwen4_35b && (!wv.empty() || !model.empty())) wv = "gguf";
     std::string lang;
     if (body.contains("lang") && body["lang"].is_string()) {
         lang = body["lang"].get<std::string>();
@@ -1725,6 +1858,7 @@ void handle_config_post(const http::Request& q, http::Response* r, http::Stream*
         if (!it.value().is_string()) http::fail(400, "value must be a string: " + it.key());
         vals[it.key()] = it.value().get<std::string>();
     }
+    const bool saving_cfg = !vals.empty() || !wv.empty() || !model.empty();
     // 权重键按版本过滤（与 API /admin/config 同语义）
     if (!wv.empty()) {
         static const std::vector<std::string> kWeightKeys = {
@@ -1752,23 +1886,32 @@ void handle_config_post(const http::Request& q, http::Response* r, http::Stream*
         // v2 主模型内嵌 8-bit MTP 草稿头：独立 MTP_FILE 只对 v1 有意义，v2 保存固定写空
         // （与 OVERLAY_FILE 同理）；是否做 MTP 由 MTP 开关决定。
         if (wv == "v2") vals["MTP_FILE"] = "";
+        // MOE_A4 仅在 HGN v2 下有效（未对外暴露 GGUF_I4R_PATCH）
+        if (wv != "v2") vals["MOE_A4"] = "0";
+    }
+    if (is_qwen4_35b && saving_cfg) {
+        // 未对外暴露 GGUF_I4R_PATCH，Qwen4-35B 仅走标准 GGUF，MOE_A4 无效；
+        // 引擎控制向量仅支持 d=2560（Qwen3.8），切到 35B 时清空 CVEC 避免残留报错。
+        vals["MOE_A4"] = "0";
+        vals["CVEC"] = "";
     }
     std::string err;
     json envov = json::array();
-    {
+    if (saving_cfg) {
         std::lock_guard<std::mutex> lk(g_conf_mtx);
         // 合并到当前有效值后整表校验（端口互异、YaRN 上限、KV 池上限等）
         svcconf::Conf merged = g_conf;
         for (const auto& kv : vals) merged[kv.first] = kv.second;
-        // ROPE_FACTOR 不在网页暴露：按 MAX_CONTEXT 自动推导写回——超过原生
-        // 上下文（ROPE_ORIGINAL_CTX，默认 256K）自动开 YaRN，factor =
-        // ⌈MAX_CONTEXT / ROPE_ORIGINAL_CTX⌉，否则回落 1。
-        long mc = 262144, orig = 262144, pool = 0;
+        // ROPE_FACTOR / ROPE_ORIGINAL_CTX 不在网页暴露：
+        // - Qwen4-35B 原生 1M 上下文：固定 ROPE_ORIGINAL_CTX=1048576, ROPE_FACTOR=1（不开 YaRN）。
+        // - Qwen3.8 原生 256K：固定 ROPE_ORIGINAL_CTX=262144，超过 256K 自动开 YaRN。
+        long mc = 262144, pool = 0;
         svcconf::parse_int(svcconf::cfg(merged, "MAX_CONTEXT", "262144"), &mc);
-        svcconf::parse_int(svcconf::cfg(merged, "ROPE_ORIGINAL_CTX", "262144"), &orig);
         svcconf::parse_int(svcconf::cfg(merged, "KV_POOL_TOKENS", "0"), &pool);
-        if (orig < 1) orig = 1;
-        const long factor = mc > orig ? (mc + orig - 1) / orig : 1;
+        const long orig = is_qwen4_35b ? 1048576 : 262144;
+        const long factor = (!is_qwen4_35b && mc > orig) ? (mc + orig - 1) / orig : 1;
+        vals["ROPE_ORIGINAL_CTX"] = std::to_string(orig);
+        merged["ROPE_ORIGINAL_CTX"] = vals["ROPE_ORIGINAL_CTX"];
         vals["ROPE_FACTOR"] = std::to_string(factor);
         merged["ROPE_FACTOR"] = vals["ROPE_FACTOR"];
         // KV 页池小于 MAX_CONTEXT 时按 MAX_CONTEXT 算（与引擎语义一致，落盘对齐）
@@ -1776,18 +1919,17 @@ void handle_config_post(const http::Request& q, http::Response* r, http::Stream*
             vals["KV_POOL_TOKENS"] = std::to_string(mc);
             merged["KV_POOL_TOKENS"] = vals["KV_POOL_TOKENS"];
         }
-        if (!svcconf::validate_conf(merged, &err)) http::fail(400, err);
+        if (!svcconf::validate_conf(merged, &err, eff_model)) http::fail(400, err);
         if (!extra_validate(merged, &err)) http::fail(400, err);
-        if (!vals.empty() || !wv.empty()) {
-            if (!svcconf::save_conf(g_conf_path, vals, &err,
-                                    wv.empty() ? nullptr : kWeightsMarker, wv))
-                http::fail(500, err);
-            g_conf.clear();
-            svcconf::load_conf(g_conf_path, &g_conf);
-        }
+        if (!svcconf::save_conf(g_conf_path, vals, &err,
+                                wv.empty() ? nullptr : kWeightsMarker, wv))
+            http::fail(500, err);
+        g_conf.clear();
+        svcconf::load_conf(g_conf_path, &g_conf);
         for (const auto& kv : vals)
             if (env_overridden(kv.first)) envov.push_back(kv.first);
     }
+    if (!model.empty()) svcconf::conf_write_marker(g_conf_path, svcconf::kModelMarker, model);
     if (!lang.empty()) svcconf::conf_write_marker(g_conf_path, kLangMarker, lang);
     log_event("配置已保存（" + std::to_string(vals.size()) + " 项）");
     json j;
