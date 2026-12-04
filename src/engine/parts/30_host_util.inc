@@ -2374,7 +2374,8 @@ static bool gemv_multi_q4cp_le8(const WView& w, const void* x, float* y, int P,
     // HC down 10240) a full wave, the 2560-col majority 16.
     const int8_t* q = (const int8_t*)w.data;
     const __half* s = (const __half*)(w.data + w.rows * w.cols);
-    const int lpr = w.cols < 1024 ? 8 : w.cols >= 4096 ? 32 : 16;
+    const int lpr = w.cols < 1024 ? 8
+                  : (w.cols >= 4096 || (w.cols >= 2048 && w.cols % 1024 == 0)) ? 32 : 16;
     // bf16 x, few long rows (HC down 320x10240, out_proj 2560x6144 in spec
     // verify): one 128-thread block per row (bench P=4: 39->23 / 113->93 us).
     if (xbf16 && w.cols >= 4096 && w.rows <= 4096) {

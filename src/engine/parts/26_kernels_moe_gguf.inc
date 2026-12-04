@@ -1374,16 +1374,18 @@ void k_moe_gg_gemv_dn_uq(const uint8_t* __restrict__ wd, const float* __restrict
     }
   }
 }
-// out[tok][r] = sum_s ws[tok][s] * pairs[tok*KPT+s][r], expert-rank order
-// (same order as k_moe_gg_gemv_dn -> same values).
+// out[tok][r] = sum_s ws[tok][s] * pairs[tok*KPT+s][r] (+ sigmoid(sg[tok]) * ey[tok][r])
+// in expert-rank order (same order as k_moe_gg_gemv_dn -> bit-identical).
 template <int KPT>
 __global__ void k_moe_gg_pairs_sum(const float* __restrict__ pairs, const float* __restrict__ ws,
-                                   float* __restrict__ out, int m, int id_stride) {
+                                   float* __restrict__ out, int m, int id_stride,
+                                   const float* __restrict__ ey, const float* __restrict__ sg) {
   const int tok = blockIdx.y, r = blockIdx.x * blockDim.x + threadIdx.x;
   if (r >= m) return;
   float y = 0.f;
 #pragma unroll
   for (int s = 0; s < KPT; s++) y += ws[tok * id_stride + s] * pairs[((size_t)tok * KPT + s) * m + r];
+  if (ey && sg) y += (1.f / (1.f + expf(-sg[tok]))) * ey[(size_t)tok * m + r];
   out[(size_t)tok * m + r] = y;
 }
 
@@ -1440,7 +1442,10 @@ QWENOX_TU_API bool moe_gg_gemv(int tgu, int tdn, const uint8_t* gate, const uint
                         float* hid, float* out, int P, int d, int mid, int id_stride,
                         hipStream_t st, int* uq_meta QWENOX_DEF_ARG(nullptr),
                         float* uq_pairs QWENOX_DEF_ARG(nullptr),
-                        int topk QWENOX_DEF_ARG(10)) {
+                        int topk QWENOX_DEF_ARG(10),
+                        const float* ey QWENOX_DEF_ARG(nullptr),
+                        const float* sg QWENOX_DEF_ARG(nullptr),
+                        hipEvent_t se_wait QWENOX_DEF_ARG(nullptr)) {
   if (d % 256 || mid % 32) return false;
   if (!moegg::gemv_gu_ok(tgu) || !moegg::gemv_dn_ok(tdn)) return false;
   constexpr int LPR = MOE_GG_DN_LPR, RPW = 32 / LPR;
@@ -1459,7 +1464,9 @@ QWENOX_TU_API bool moe_gg_gemv(int tgu, int tdn, const uint8_t* gate, const uint
         constexpr int T = decltype(tc_)::value;
         k_moe_gg_gemv_dn_uq<T, LPR><<<db, 256, 0, st>>>(down, hid, uq_meta, uq_pairs, d, mid);
       });
-      k_moe_gg_pairs_sum<KPT><<<dim3((d + 255) / 256, P), 256, 0, st>>>(uq_pairs, ws, out, d, id_stride);
+      if (se_wait) (void)hipStreamWaitEvent(st, se_wait, 0);
+      k_moe_gg_pairs_sum<KPT><<<dim3((d + 255) / 256, P), 256, 0, st>>>(
+          uq_pairs, ws, out, d, id_stride, ey, sg);
       return true;
     }
     const unsigned gu_blocks = (unsigned)(((size_t)P * KPT * mid + 7) / 8);

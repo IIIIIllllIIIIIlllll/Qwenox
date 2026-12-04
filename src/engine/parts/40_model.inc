@@ -3095,7 +3095,8 @@ struct GpuModel {
   // call. Returns true when they were consumed; false means the caller must
   // still add them (small-P GEMV path).
   bool moe_gguf(const GgExperts& g, const float* x, const int* topids, const float* topw,
-                float* acc, int P, const float* ey = nullptr, const float* sg = nullptr) {
+                float* acc, int P, const float* ey = nullptr, const float* sg = nullptr,
+                hipEvent_t se_wait = nullptr) {
     const int k = g_cfg.topk, E = g_cfg.experts, d = g_cfg.d, mid = g_cfg.moe_mid;
     // Small P (decode, spec verify): raw-block GEMVs, FP32 hid, weighted sum in
     // expert-rank order written straight to acc (26_kernels_moe_gguf.inc).
@@ -3119,8 +3120,10 @@ struct GpuModel {
     if (P <= gemv_max && P <= maxbatch_cap &&
         moe_gg_gemv(g.tgu, g.tdn, g.gate, g.up, g.down, x, topids, topw,
                     P == 1 ? d_hid : d_hidb, acc, P, d, mid, 16, g_str,
-                    uq ? d_gg_uq : nullptr, uq ? d_guvb : nullptr, k))
-      return false;  // GEMV path: ey/sg not consumed
+                    uq ? d_gg_uq : nullptr, uq ? d_guvb : nullptr, k,
+                    uq ? ey : nullptr, uq ? sg : nullptr, uq ? se_wait : nullptr))
+      return uq && ey && sg;  // dedup path consumes ey/sg directly into acc
+    if (se_wait) CK(hipStreamWaitEvent(g_str, se_wait, 0));
     int *tokidx, *pairids, *ntiles;
     float *pw, *pairs;
     MoeTile* tiles;
@@ -6689,13 +6692,14 @@ struct GpuModel {
     float* const acc = direct_output ? d_yb : d_moeaccb;
     snprintf(buf, sizeof buf, "layers.%d.mlp.gate.weight", l);
     const WView rtw = wview(ckpt.at(buf));
-    if (router_q8_on() && P <= 16 && rtw.dtype == 0 && rtw.rows == 512 &&
-        (rtw.cols & 15) == 0) {
+    if (router_q8_on() && P <= 16 && rtw.dtype == 0 &&
+        (rtw.rows == 512 || rtw.rows == 256) && (rtw.cols & 15) == 0) {
       const auto rq = ensure_router_q8(l, rtw);
+      const int rblk = (int)(rtw.rows / 4);
       if (P <= 8)
-        launch_k_router_q8_gemm_b_v1(128, 1, 1, 128, 0, rq.q, rq.sc, d_xb, d_routerb, (int)rtw.cols, P, g_str);
+        launch_k_router_q8_gemm_b_v1(rblk, 1, 1, 128, 0, rq.q, rq.sc, d_xb, d_routerb, (int)rtw.cols, P, g_str);
       else
-        launch_k_router_q8_gemm_b_v2(128, 1, 1, 128, 0, rq.q, rq.sc, d_xb, d_routerb, (int)rtw.cols, P, g_str);
+        launch_k_router_q8_gemm_b_v2(rblk, 1, 1, 128, 0, rq.q, rq.sc, d_xb, d_routerb, (int)rtw.cols, P, g_str);
     } else {
       gemm(rtw, d_xb, d_routerb, P);
     }
@@ -6704,19 +6708,18 @@ struct GpuModel {
     if (l == g_cfg.layers - 1) vz_publish(P, true);
     if (gg_on()) {
       // P1: shared expert first (its d_guvb/d_hidb/d_xbf16b scratch is dead
-      // after it returns), then fold its add into the routed reduce.
+      // after it returns), then fold its add directly into k_moe_gg_pairs_sum /
+      // routed reduce -> d_yb (skips k_axpy_sg + D2D copy).
       // QWENOX_GG_SG_FUSE=0 restores the old order + k_axpy_sg.
       static const bool gg_sg_fuse = !env_zero("QWENOX_GG_SG_FUSE");
       if (gg_sg_fuse) {
         KP("moe:shared");
         moe_b_shared_ey(l, P);
-        if (!moe_gguf(g_ggx.at(l), d_xb, d_topidsb, d_topwb, acc, P, d_eyb, d_sgb)) {
-          // Small-P GEMV path: shared add still has to run separately.
-          launch_k_axpy_sg((P * g_cfg.d + 255) / 256, 1, 1, 256, 0, acc, d_eyb, d_sgb, g_cfg.d, P * g_cfg.d, g_str);
+        if (!moe_gguf(g_ggx.at(l), d_xb, d_topidsb, d_topwb, d_yb, P, d_eyb, d_sgb)) {
+          // Non-dedup GEMV path (P=1): shared add runs separately on d_yb.
+          launch_k_axpy_sg((P * g_cfg.d + 255) / 256, 1, 1, 256, 0, d_yb,
+                           d_eyb, d_sgb, g_cfg.d, P * g_cfg.d, g_str);
         }
-        if (!direct_output)
-          CK(hipMemcpyAsync(d_yb, acc, (size_t)P * g_cfg.d * 4, hipMemcpyDeviceToDevice,
-                            g_str));
       } else {
         moe_gguf(g_ggx.at(l), d_xb, d_topidsb, d_topwb, acc, P);
         moe_b_shared(l, P, acc, direct_output);

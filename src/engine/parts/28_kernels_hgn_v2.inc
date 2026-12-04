@@ -2893,7 +2893,7 @@ __global__ __launch_bounds__(128) void k_router_q8_gemm_b(
       v += __shfl_xor(v, 4, 32);
       v += __shfl_xor(v, 2, 32);
       v += __shfl_xor(v, 1, 32);
-      if (lane == 0) out[(size_t)p * 512 + r] = v * sc;
+      if (lane == 0) out[(size_t)p * (gridDim.x * 4) + r] = v * sc;
     }
   }
 }
