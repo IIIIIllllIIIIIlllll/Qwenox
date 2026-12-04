@@ -852,9 +852,9 @@ void launch_vit_gelu_tanh_split(const float* x, uint16_t* hi, uint16_t* lo, uint
 void launch_vit_gelu_erf_fp16(const float* x, uint16_t* y, uint64_t n, hipStream_t st_);
 void launch_vit_f32_to_bf16(const float* x, uint16_t* y, uint64_t n, hipStream_t st_);
 void launch_img_inject_f32(const uint16_t* emb, const int2* map, float* Rb, unsigned count,
-                           hipStream_t st_);
+                           hipStream_t st_, int D QWENOX_DEF_ARG(2560));
 void launch_img_inject_bf16(const uint16_t* emb, const int2* map, uint16_t* Rb,
-                            unsigned count, hipStream_t st_);
+                            unsigned count, hipStream_t st_, int D QWENOX_DEF_ARG(2560));
 
 // tu_dflash2.hip
 void launch_df2_rope_tab_init(double theta, int rotary, float mscale, hipStream_t st_);

@@ -2514,6 +2514,10 @@ struct GpuModel {
     vt.d_ltws = d_ltws;
     vt.lt_ws = lt_ws_bytes;
     vt.load(path);
+    if (vt.out_dim != g_cfg.d) {
+      throw std::runtime_error("vision: projection_dim " + std::to_string(vt.out_dim) +
+                               " != model d " + std::to_string(g_cfg.d));
+    }
     vision_on = true;
   }
 
@@ -2588,7 +2592,7 @@ struct GpuModel {
         // overflowed (first multi-image request per slot past 4096 rows).
         size_t ncap = std::max<size_t>(emb_off + M, 4096);
         uint16_t* nbuf = nullptr;
-        const size_t bytes = ncap * 2560 * 2;
+        const size_t bytes = ncap * (size_t)g_cfg.d * 2;
         static std::atomic<bool> test_fired{false};
         const char* test = getenv("QWENOX_VISION_EMBED_OOM");
         const bool inject = test && atoi(test) != 0 && !test_fired.exchange(true);
@@ -2602,7 +2606,7 @@ struct GpuModel {
         if (error != hipSuccess)
           vision_alloc_fail("d_img_emb", bytes, P, error, memstats_snapshot());
         if (d_img_emb && emb_off)
-          CK(hipMemcpy(nbuf, d_img_emb, emb_off * 2560 * 2,
+          CK(hipMemcpy(nbuf, d_img_emb, emb_off * (size_t)g_cfg.d * 2,
                        hipMemcpyDeviceToDevice));
         if (d_img_emb) (void)hipFree(d_img_emb);
         d_img_emb = nbuf;
@@ -2614,8 +2618,8 @@ struct GpuModel {
       // forward only enqueues; the stitch copy must observe the finished
       // embeds (and the log line should report real forward time).
       CK(hipStreamSynchronize(g_str));
-      CK(hipMemcpy(d_img_emb + emb_off * 2560, vt.d_emb_bf16,
-                   (size_t)M * 2560 * 2, hipMemcpyDeviceToDevice));
+      CK(hipMemcpy(d_img_emb + emb_off * (size_t)g_cfg.d, vt.d_emb_bf16,
+                   (size_t)M * (size_t)g_cfg.d * 2, hipMemcpyDeviceToDevice));
       double ms = std::chrono::duration<double, std::milli>(
                       std::chrono::steady_clock::now() - t0)
                       .count();
@@ -8781,9 +8785,9 @@ struct GpuModel {
                           hipMemcpyHostToDevice, g_str));
         if (gr_bf16)
           launch_img_inject_bf16(d_img_emb, d_img_inj, (uint16_t*)d_Rb,
-                                 (unsigned)h_img_inj.size(), g_str);
+                                 (unsigned)h_img_inj.size(), g_str, g_cfg.d);
         else
-          launch_img_inject_f32(d_img_emb, d_img_inj, d_Rb, (unsigned)h_img_inj.size(), g_str);
+          launch_img_inject_f32(d_img_emb, d_img_inj, d_Rb, (unsigned)h_img_inj.size(), g_str, g_cfg.d);
       }
     }
     DpfScope dpf(*this, P);

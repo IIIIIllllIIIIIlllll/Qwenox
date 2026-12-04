@@ -483,34 +483,34 @@ __global__ void k_vit_f32_to_bf16(const float* x, uint16_t* y, uint64_t n) {
 }
 
 // masked_scatter injection: overwrite prefill stream rows (chunk-local,
-// [P,10240], 4 repeated 2560 branches) at image placeholder positions with
+// [P,4*D], 4 repeated D branches) at image placeholder positions with
 // the ViT embeds. One block per token; map[i] = (src embed row, dst row).
 __global__ void k_img_inject_f32(const uint16_t* __restrict__ emb,
                                  const int2* __restrict__ map,
-                                 float* __restrict__ Rb) {
+                                 float* __restrict__ Rb, int D = 2560) {
   int src = map[blockIdx.x].x, dst = map[blockIdx.x].y;
-  const uint16_t* s = emb + (size_t)src * 2560;
-  float* r = Rb + (size_t)dst * 10240;
-  for (int d = threadIdx.x; d < 2560; d += blockDim.x) {
+  const uint16_t* s = emb + (size_t)src * D;
+  float* r = Rb + (size_t)dst * 4 * D;
+  for (int d = threadIdx.x; d < D; d += blockDim.x) {
     float v = bf2f(s[d]);
     r[d] = v;
-    r[2560 + d] = v;
-    r[5120 + d] = v;
-    r[7680 + d] = v;
+    r[D + d] = v;
+    r[2 * D + d] = v;
+    r[3 * D + d] = v;
   }
 }
 __global__ void k_img_inject_bf16(const uint16_t* __restrict__ emb,
                                   const int2* __restrict__ map,
-                                  uint16_t* __restrict__ Rb) {
+                                  uint16_t* __restrict__ Rb, int D = 2560) {
   int src = map[blockIdx.x].x, dst = map[blockIdx.x].y;
-  const uint16_t* s = emb + (size_t)src * 2560;
-  uint16_t* r = Rb + (size_t)dst * 10240;
-  for (int d = threadIdx.x; d < 2560; d += blockDim.x) {
+  const uint16_t* s = emb + (size_t)src * D;
+  uint16_t* r = Rb + (size_t)dst * 4 * D;
+  for (int d = threadIdx.x; d < D; d += blockDim.x) {
     uint16_t v = s[d];
     r[d] = v;
-    r[2560 + d] = v;
-    r[5120 + d] = v;
-    r[7680 + d] = v;
+    r[D + d] = v;
+    r[2 * D + d] = v;
+    r[3 * D + d] = v;
   }
 }
 
@@ -562,12 +562,12 @@ QWENOX_TU_API void launch_vit_f32_to_bf16(const float* x, uint16_t* y, uint64_t 
   k_vit_f32_to_bf16<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(x, y, n);
 }
 QWENOX_TU_API void launch_img_inject_f32(const uint16_t* emb, const int2* map, float* Rb,
-                                         unsigned count, hipStream_t st) {
-  k_img_inject_f32<<<count, 256, 0, st>>>(emb, map, Rb);
+                                         unsigned count, hipStream_t st, int D QWENOX_DEF_ARG(2560)) {
+  k_img_inject_f32<<<count, 256, 0, st>>>(emb, map, Rb, D);
 }
 QWENOX_TU_API void launch_img_inject_bf16(const uint16_t* emb, const int2* map, uint16_t* Rb,
-                                          unsigned count, hipStream_t st) {
-  k_img_inject_bf16<<<count, 256, 0, st>>>(emb, map, Rb);
+                                          unsigned count, hipStream_t st, int D QWENOX_DEF_ARG(2560)) {
+  k_img_inject_bf16<<<count, 256, 0, st>>>(emb, map, Rb, D);
 }
 
 #endif  // !QWENOX_SPLIT_TU || QWENOX_VISION_KERNELS_ONLY
@@ -721,7 +721,8 @@ struct VisionTower {
   BlockW blk[27];
   float *mg_ln_w = nullptr, *mg_ln_b = nullptr, *mg_fc1_b = nullptr,
         *mg_fc2_b = nullptr;
-  uint16_t *mg_fc1_w = nullptr, *mg_fc2_w = nullptr;  // 4608x4608, 2560x4608
+  int out_dim = 2560;
+  uint16_t *mg_fc1_w = nullptr, *mg_fc2_w = nullptr;  // 4608x4608, out_dim x 4608
 
   struct LtEntry {
     hipblasLtMatmulDesc_t opd;
@@ -911,8 +912,9 @@ struct VisionTower {
     mg_fc1_b = f32("visual.merger.linear_fc1.bias");
     mg_fc2_w = bf("visual.merger.linear_fc2.weight");
     mg_fc2_b = f32("visual.merger.linear_fc2.bias");
-    fprintf(stderr, "vision: tower loaded from %s (%zu tensors)\n", path,
-            ck.tensor_count());
+    out_dim = (int)ck.at("visual.merger.linear_fc2.bias").numel();
+    fprintf(stderr, "vision: tower loaded from %s (%zu tensors, out_dim=%d)\n", path,
+            ck.tensor_count(), out_dim);
   }
 
   static uint16_t vit_f2h_host(float f) {
@@ -1015,13 +1017,13 @@ struct VisionTower {
       alloc(&d_qkv, (size_t)Pm * 3456 * 4, "d_qkv", true);
       alloc(&d_attn, (size_t)Pm * 1152 * 4, "d_attn", true);
       alloc(&d_mlp, (size_t)Pm * 4608 * 4, "d_mlp", true);
-      alloc(&d_out, (size_t)Mm * 2560 * 4, "d_out", true);
+      alloc(&d_out, (size_t)Mm * out_dim * 4, "d_out", true);
       alloc(&d_xbf, (size_t)Pm * 4608 * 2, "d_xbf", true);
       alloc(&d_xlo, (size_t)Pm * 4608 * 2, "d_xlo", true);
       alloc(&d_qb, (size_t)Pm * 1152 * 2, "d_qb", true);
       alloc(&d_kb, (size_t)Pm * 1152 * 2, "d_kb", true);
       alloc(&d_vb, (size_t)Pm * 1152 * 2, "d_vb", true);
-      alloc(&d_emb_bf16, (size_t)Mm * 2560 * 2, "d_emb_bf16", true);
+      alloc(&d_emb_bf16, (size_t)Mm * out_dim * 2, "d_emb_bf16", true);
       alloc(&d_cos, (size_t)Pm * 72 * 4, "d_cos", true);
       alloc(&d_sin, (size_t)Pm * 72 * 4, "d_sin", true);
       alloc(&d_idx, (size_t)Pm * 4 * 4, "d_idx", true);
@@ -1040,13 +1042,13 @@ struct VisionTower {
     alloc(&d_qkv, (size_t)P * 3456 * 4, "d_qkv", false);
     alloc(&d_attn, (size_t)P * 1152 * 4, "d_attn", false);
     alloc(&d_mlp, (size_t)P * 4608 * 4, "d_mlp", false);  // merger fc1 also needs 4608
-    alloc(&d_out, (size_t)M * 2560 * 4, "d_out", false);
+    alloc(&d_out, (size_t)M * out_dim * 4, "d_out", false);
     alloc(&d_xbf, (size_t)P * 4608 * 2, "d_xbf", false);
     alloc(&d_xlo, (size_t)P * 4608 * 2, "d_xlo", false);
     alloc(&d_qb, (size_t)P * 1152 * 2, "d_qb", false);
     alloc(&d_kb, (size_t)P * 1152 * 2, "d_kb", false);
     alloc(&d_vb, (size_t)P * 1152 * 2, "d_vb", false);
-    alloc(&d_emb_bf16, (size_t)M * 2560 * 2, "d_emb_bf16", false);
+    alloc(&d_emb_bf16, (size_t)M * out_dim * 2, "d_emb_bf16", false);
     alloc(&d_cos, (size_t)P * 72 * 4, "d_cos", false);
     alloc(&d_sin, (size_t)P * 72 * 4, "d_sin", false);
     alloc(&d_idx, (size_t)P * 4 * 4, "d_idx", false);
@@ -1204,14 +1206,14 @@ struct VisionTower {
     launch_vit_bias_add(d_mlp, mg_fc1_b, M, 4608, g_str);
     dump_f32("merger_fc1.npy", d_mlp, M, 4608);
     launch_vit_gelu_erf_fp16(d_mlp, d_xbf, (size_t)M * 4608, g_str);
-    proj_gemm(d_xbf, mg_fc2_w, d_out, M, 2560, 4608);
-    launch_vit_bias_add(d_out, mg_fc2_b, M, 2560, g_str);
-    launch_vit_f32_to_bf16(d_out, d_emb_bf16, (size_t)M * 2560, g_str);
-    dump_f32("merged.npy", d_out, M, 2560);
+    proj_gemm(d_xbf, mg_fc2_w, d_out, M, out_dim, 4608);
+    launch_vit_bias_add(d_out, mg_fc2_b, M, out_dim, g_str);
+    launch_vit_f32_to_bf16(d_out, d_emb_bf16, (size_t)M * out_dim, g_str);
+    dump_f32("merged.npy", d_out, M, out_dim);
     if (dump_prefix) {
-      std::vector<uint16_t> h((size_t)M * 2560);
+      std::vector<uint16_t> h((size_t)M * out_dim);
       CK(hipMemcpy(h.data(), d_emb_bf16, h.size() * 2, hipMemcpyDeviceToHost));
-      vit_npy_write_u16((ddir + "/embeds.bf16.npy").c_str(), h.data(), M, 2560);
+      vit_npy_write_u16((ddir + "/embeds.bf16.npy").c_str(), h.data(), M, out_dim);
     }
     return M;
   }

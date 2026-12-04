@@ -39,7 +39,7 @@ The v2 main model already contains the MTP draft head, so a separate `qwen38-fla
 
 ### Using GGUF Weights
 
-The engine reads `qwen4exp.*` GGUF metadata to detect model dimensions automatically, supporting both Qwen3.8-Flash-Next (`d=2560`, 48 layers, 512 experts / top-10) and Qwen4-35B-A3B (`d=2048`, 40 layers, 256 experts / top-8, including merged tensor layouts, `Q8_0` PLE tables, and matching MTP sidecars), across common Q4/Q8-quantized GGUF weights such as Unsloth releases. Some less common quantization formats may not run; this is expected within the current support scope.
+The engine reads `qwen4exp.*` GGUF metadata to detect model dimensions automatically, supporting both Qwen3.8-Flash-Next (`d=2560`, 48 layers, 512 experts / top-10) and Qwen4-35B-A3B (`d=2048`, 40 layers, 256 experts / top-8, including merged tensor layouts, `Q8_0` PLE tables, matching MTP sidecars, and `mmproj` vision towers), across common Q4/Q8-quantized GGUF weights such as Unsloth releases. Some less common quantization formats may not run; this is expected within the current support scope.
 
 Before choosing GGUF, note the following:
 

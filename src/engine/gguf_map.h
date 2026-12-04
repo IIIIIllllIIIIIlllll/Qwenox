@@ -714,7 +714,8 @@ inline size_t build_vision(hgn::Checkpoint& ck, const gguf::File& g) {
   const uint64_t H = (uint64_t)g.kv_i("clip.vision.embedding_length", 0);
   const uint64_t F = (uint64_t)g.kv_i("clip.vision.feed_forward_length", 0);
   const uint64_t O = (uint64_t)g.kv_i("clip.vision.projection_dim", 0);
-  need(nb == 27 && H == 1152 && F == 4304 && O == 2560, "mmproj: unexpected vision dims");
+  need(nb == 27 && H == 1152 && F == 4304 && (O == 2560 || O == 2048),
+       "mmproj: unexpected vision dims");
   const uint64_t M = 4 * H;  // 2x2 spatial merge
   auto mat = [&](const std::string& n, const std::string& gn, uint64_t r, uint64_t c) {
     const gguf::Tensor& t = g.at(gn);

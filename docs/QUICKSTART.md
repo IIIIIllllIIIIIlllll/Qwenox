@@ -39,7 +39,7 @@ v2 主模型已包含 MTP 草稿头，不需要独立的 `qwen38-flash-next-mtp.
 
 ### 使用 GGUF 权重
 
-引擎按 GGUF 元数据（`qwen4exp.*`）自动识别同架构模型维度，支持 Qwen3.8-Flash-Next（`d=2560`、48 层、512 专家/top-10）和 Qwen4-35B-A3B（`d=2048`、40 层、256 专家/top-8，支持合并张量布局、`Q8_0` PLE 表及同维度 MTP sidecar），并支持常见 Q4/Q8 量化的 GGUF 权重（例如 Unsloth 发布的量化权重）。少数特殊量化格式可能无法运行，这是符合当前支持范围的预期行为。
+引擎按 GGUF 元数据（`qwen4exp.*`）自动识别同架构模型维度，支持 Qwen3.8-Flash-Next（`d=2560`、48 层、512 专家/top-10）和 Qwen4-35B-A3B（`d=2048`、40 层、256 专家/top-8，支持合并张量布局、`Q8_0` PLE 表、同维度 MTP sidecar 及 `mmproj` 视觉塔），并支持常见 Q4/Q8 量化的 GGUF 权重（例如 Unsloth 发布的量化权重）。少数特殊量化格式可能无法运行，这是符合当前支持范围的预期行为。
 
 选择 GGUF 前需要注意：
 
