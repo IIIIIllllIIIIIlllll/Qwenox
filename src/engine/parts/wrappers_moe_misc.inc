@@ -130,6 +130,20 @@ QWENOX_TU_API void launch_k_moe_reduce_pw_sg_8___half(dim3 g_, dim3 b_, size_t l
   k_moe_reduce_pw_sg<8, __half><<<g_, b_, lds_, st_>>>(pairs, pairids, pw, ey, sg, out, P, Dd);
 }
 
+QWENOX_TU_API void launch_k_moe_reduce_pw_sg_v2_8(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const __half* pairs, const int* pairids, const float* pw, const void* ey, const float* sg, void* out, int P, int Dd, bool ey_bf16, bool out_bf16) {
+  if (ey_bf16 && out_bf16)      k_moe_reduce_pw_sg_v2<8, true, true><<<g_, b_, lds_, st_>>>(pairs, pairids, pw, ey, sg, out, P, Dd);
+  else if (ey_bf16)             k_moe_reduce_pw_sg_v2<8, true, false><<<g_, b_, lds_, st_>>>(pairs, pairids, pw, ey, sg, out, P, Dd);
+  else if (out_bf16)            k_moe_reduce_pw_sg_v2<8, false, true><<<g_, b_, lds_, st_>>>(pairs, pairids, pw, ey, sg, out, P, Dd);
+  else                          k_moe_reduce_pw_sg_v2<8, false, false><<<g_, b_, lds_, st_>>>(pairs, pairids, pw, ey, sg, out, P, Dd);
+}
+
+QWENOX_TU_API void launch_k_moe_reduce_pw_sg_v2_10(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const __half* pairs, const int* pairids, const float* pw, const void* ey, const float* sg, void* out, int P, int Dd, bool ey_bf16, bool out_bf16) {
+  if (ey_bf16 && out_bf16)      k_moe_reduce_pw_sg_v2<10, true, true><<<g_, b_, lds_, st_>>>(pairs, pairids, pw, ey, sg, out, P, Dd);
+  else if (ey_bf16)             k_moe_reduce_pw_sg_v2<10, true, false><<<g_, b_, lds_, st_>>>(pairs, pairids, pw, ey, sg, out, P, Dd);
+  else if (out_bf16)            k_moe_reduce_pw_sg_v2<10, false, true><<<g_, b_, lds_, st_>>>(pairs, pairids, pw, ey, sg, out, P, Dd);
+  else                          k_moe_reduce_pw_sg_v2<10, false, false><<<g_, b_, lds_, st_>>>(pairs, pairids, pw, ey, sg, out, P, Dd);
+}
+
 QWENOX_TU_API void launch_k_moe_reduce_pw_8___half(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const __half* pairs, const int* pairids, const float* pw, float* out, int P, int Dd) {
   k_moe_reduce_pw<8, __half><<<g_, b_, lds_, st_>>>(pairs, pairids, pw, out, P, Dd);
 }

@@ -1981,6 +1981,17 @@ __global__ void k_silu_scale(float* __restrict__ v, float inv_div, int n) {
     v[i] = x / (1.f + expf(-x));
   }
 }
+__global__ void k_silu_scale_bf16(uint16_t* __restrict__ v, float inv_div, int n2) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n2) {
+    uint32_t u = reinterpret_cast<uint32_t*>(v)[i];
+    float x0 = bf2f((uint16_t)(u & 0xffffu)) * inv_div;
+    float x1 = bf2f((uint16_t)(u >> 16)) * inv_div;
+    float y0 = x0 / (1.f + expf(-x0));
+    float y1 = x1 / (1.f + expf(-x1));
+    reinterpret_cast<uint32_t*>(v)[i] = (uint32_t)f2bf(y0) | ((uint32_t)f2bf(y1) << 16);
+  }
+}
 __global__ void k_sigmoid_inplace(float* __restrict__ v, int n) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) v[i] = 1.f / (1.f + expf(-v[i]));
@@ -2113,7 +2124,7 @@ __global__ void k_router_topk(const float* __restrict__ logits, int* __restrict_
 // round is the same argmax (largest p, ties -> the lowest index, which is
 // what the strict-> tree keeps). The old kernel spends ~100 block barriers
 // per token (2.25 ms/layer at P=16K); this one none.
-template <int k>
+template <int k, int J = 16>
 __global__ void __launch_bounds__(256) k_router_topk_w32(const float* __restrict__ logits,
                                                          int* __restrict__ ids,
                                                          float* __restrict__ ws, int P, int n,
@@ -2124,39 +2135,39 @@ __global__ void __launch_bounds__(256) k_router_topk_w32(const float* __restrict
   logits += (size_t)tok * n;
   ids += (size_t)tok * 16;
   ws += (size_t)tok * 16;
-  float v[16], p[16];
+  float v[J], p[J];
 #pragma unroll
-  for (int j = 0; j < 16; j++) {
+  for (int j = 0; j < J; j++) {
     const int idx = lane + 32 * j;
     v[j] = idx < n ? logits[idx] : -1e30f;
   }
   float mx = v[0];
 #pragma unroll
-  for (int j = 1; j < 16; j++) mx = fmaxf(mx, v[j]);
+  for (int j = 1; j < J; j++) mx = fmaxf(mx, v[j]);
 #pragma unroll
   for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 32));
 #pragma unroll
-  for (int j = 0; j < 16; j++) p[j] = expf(v[j] - mx);
-  // tree sum in the LDS kernel's order: s[t] += s[t+off] for off = 512/2..1
-  float a[16];
+  for (int j = 0; j < J; j++) p[j] = expf(v[j] - mx);
+  // tree sum in the LDS kernel's order: s[t] += s[t+off] for off = (J*32)/2..1
+  float a[J];
 #pragma unroll
-  for (int j = 0; j < 16; j++) a[j] = p[j];
+  for (int j = 0; j < J; j++) a[j] = p[j];
 #pragma unroll
-  for (int o = 8; o; o >>= 1)
+  for (int o = J / 2; o; o >>= 1)
 #pragma unroll
-    for (int j = 0; j < o; j++) a[j] += a[j + o];  // off 256..32 (in-lane)
+    for (int j = 0; j < o; j++) a[j] += a[j + o];  // off >=32 (in-lane)
   float s = a[0];
 #pragma unroll
   for (int o = 16; o; o >>= 1) s += __shfl_down(s, o, 32);  // off 16..1 (lane 0 chain)
   s = __shfl(s, 0, 32);
   const float inv_se = 1.f / s;
 #pragma unroll
-  for (int j = 0; j < 16; j++) p[j] *= inv_se;
+  for (int j = 0; j < J; j++) p[j] *= inv_se;
   float vz_ent = 0.f;
   if (vt.ring) {  // QWENOX_VIZ only: router softmax entropy (outputs untouched)
     float e = 0.f;
 #pragma unroll
-    for (int j = 0; j < 16; j++)
+    for (int j = 0; j < J; j++)
       if (p[j] > 0.f) e -= p[j] * __logf(p[j]);
 #pragma unroll
     for (int o = 16; o; o >>= 1) e += __shfl_xor(e, o, 32);
@@ -2168,7 +2179,7 @@ __global__ void __launch_bounds__(256) k_router_topk_w32(const float* __restrict
     float bv = p[0];
     int bi = lane;
 #pragma unroll
-    for (int j = 1; j < 16; j++)
+    for (int j = 1; j < J; j++)
       if (p[j] > bv) { bv = p[j]; bi = lane + 32 * j; }
 #pragma unroll
     for (int o = 16; o; o >>= 1) {
@@ -2180,7 +2191,7 @@ __global__ void __launch_bounds__(256) k_router_topk_w32(const float* __restrict
     if (lane == 0) ids[r] = bi;
     if ((bi & 31) == lane) {
 #pragma unroll
-      for (int j = 0; j < 16; j++)
+      for (int j = 0; j < J; j++)
         if (j == (bi >> 5)) p[j] = -1e30f;
     }
   }
@@ -3967,8 +3978,15 @@ QWENOX_TU_API void launch_k_router_topk(int gx, int gy, int gz, int nb, int lds,
   k_router_topk<<<dim3(gx, gy, gz), nb, lds, st_>>>(logits, ids, ws, n, k, vt);
 }
 QWENOX_TU_API void launch_k_router_topk_w32(int gx, int gy, int gz, int nb, int lds, const float* logits, int* ids, float* ws, int P, int n, VizTap vt,
-                               hipStream_t st_) {
-  k_router_topk_w32<10><<<dim3(gx, gy, gz), nb, lds, st_>>>(logits, ids, ws, P, n, vt);
+                               hipStream_t st_, int k QWENOX_DEF_ARG(10)) {
+  if (k == 8) {
+    if (n <= 256)
+      k_router_topk_w32<8, 8><<<dim3(gx, gy, gz), nb, lds, st_>>>(logits, ids, ws, P, n, vt);
+    else
+      k_router_topk_w32<8, 16><<<dim3(gx, gy, gz), nb, lds, st_>>>(logits, ids, ws, P, n, vt);
+  } else {
+    k_router_topk_w32<10, 16><<<dim3(gx, gy, gz), nb, lds, st_>>>(logits, ids, ws, P, n, vt);
+  }
 }
 QWENOX_TU_API void launch_k_sigmoid_gate(int gx, int gy, int gz, int nb, int lds, const float* a, const float* g, float* out, int n,
                                hipStream_t st_) {
@@ -3993,6 +4011,10 @@ QWENOX_TU_API void launch_k_silu_mul_g_v2(int gx, int gy, int gz, int nb, int ld
 QWENOX_TU_API void launch_k_silu_scale(int gx, int gy, int gz, int nb, int lds, float* v, float inv_div, int n,
                                hipStream_t st_) {
   k_silu_scale<<<dim3(gx, gy, gz), nb, lds, st_>>>(v, inv_div, n);
+}
+QWENOX_TU_API void launch_k_silu_scale_bf16(int gx, int gy, int gz, int nb, int lds, uint16_t* v, float inv_div, int n2,
+                               hipStream_t st_) {
+  k_silu_scale_bf16<<<dim3(gx, gy, gz), nb, lds, st_>>>(v, inv_div, n2);
 }
 QWENOX_TU_API void launch_k_step_incr(int gx, int gy, int gz, int nb, int lds, int* d_pos, int* d_ringpos,
                                hipStream_t st_) {

@@ -1353,8 +1353,7 @@ QWENOX_TU_API bool moe_ggx_up(int type, const uint8_t* gate, const uint8_t* up, 
                        __half* hid, int m, int k, hipStream_t st,
                        bool mt QWENOX_DEF_ARG(false)) {
   if (!ggx_is_lut(type)) {
-    if (mt) return false;  // k_moe_gg is 64-slot only
-    return moe_gg_up(type, gate, up, x, tokidx, tiles, ntiles, max_tiles, hid, m, k, st);
+    return moe_gg_up(type, gate, up, x, tokidx, tiles, ntiles, max_tiles, hid, m, k, st, mt);
   }
   moelut::LutW p{};
   p.w = gate;
@@ -1369,8 +1368,7 @@ QWENOX_TU_API bool moe_ggx_down(int type, const uint8_t* dn, const __half* hid, 
                          hipStream_t st, bool mt QWENOX_DEF_ARG(false),
                          bool f16 QWENOX_DEF_ARG(false)) {
   if (!ggx_is_lut(type)) {
-    if (mt) return false;  // k_moe_gg is 64-slot only
-    return moe_gg_down(type, dn, hid, tiles, ntiles, max_tiles, pairs, m, k, st, f16);
+    return moe_gg_down(type, dn, hid, tiles, ntiles, max_tiles, pairs, m, k, st, f16, mt);
   }
   moelut::LutW p{};
   p.w = p.w_up = dn;

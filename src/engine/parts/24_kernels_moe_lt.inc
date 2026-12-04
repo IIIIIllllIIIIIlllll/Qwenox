@@ -123,6 +123,59 @@ __global__ void k_moe_reduce_pw_sg(const PT* __restrict__ pairs,
   out[i] = sum;
 }
 
+// Vectorized __half2 (128B-coalesced) variant of k_moe_reduce_pw_sg for F16
+// pairs (Dd % 2 == 0), caching slot weights in LDS and optionally reading BF16
+// ey / writing BF16 out (halving shared-expert and HC-writeback DRAM traffic).
+template <int K, bool EyBF16, bool OutBF16>
+__global__ void k_moe_reduce_pw_sg_v2(const __half* __restrict__ pairs,
+                                      const int* __restrict__ pairids,
+                                      const float* __restrict__ pw,
+                                      const void* __restrict__ ey,
+                                      const float* __restrict__ sg,
+                                      void* __restrict__ out, int P, int Dd) {
+  __shared__ int ids[K];
+  __shared__ float ws[K];
+  const int tid = threadIdx.x;
+  const int t = blockIdx.y;
+  const int d2 = tid + (int)blockIdx.x * blockDim.x;
+  if (t >= P) return;
+  if (tid < K) {
+    const int id = pairids[t * K + tid];
+    ids[tid] = id;
+    ws[tid] = pw[id];
+  }
+  __syncthreads();
+  const int Dd2 = Dd >> 1;
+  if (d2 >= Dd2) return;
+  float sum0 = 0.f, sum1 = 0.f;
+#pragma unroll
+  for (int s = 0; s < K; s++) {
+    const __half2 p2 = reinterpret_cast<const __half2*>(pairs + (size_t)ids[s] * Dd)[d2];
+    const float w = ws[s];
+    sum0 += w * __low2float(p2);
+    sum1 += w * __high2float(p2);
+  }
+  const float sc = 1.f / (1.f + expf(-sg[t]));
+  if constexpr (EyBF16) {
+    const uint32_t e32 =
+        reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint16_t*>(ey) + (size_t)t * Dd)[d2];
+    sum0 += sc * bf2f((uint16_t)(e32 & 0xffffu));
+    sum1 += sc * bf2f((uint16_t)(e32 >> 16));
+  } else {
+    const float2 e2 =
+        reinterpret_cast<const float2*>(reinterpret_cast<const float*>(ey) + (size_t)t * Dd)[d2];
+    sum0 += sc * e2.x;
+    sum1 += sc * e2.y;
+  }
+  if constexpr (OutBF16) {
+    reinterpret_cast<uint32_t*>(reinterpret_cast<uint16_t*>(out) + (size_t)t * Dd)[d2] =
+        (uint32_t)f2bf(sum0) | ((uint32_t)f2bf(sum1) << 16);
+  } else {
+    reinterpret_cast<float2*>(reinterpret_cast<float*>(out) + (size_t)t * Dd)[d2] =
+        make_float2(sum0, sum1);
+  }
+}
+
 // k_moe_reduce_pw_sg + the HC write-back (k_gr_write_b_hc_bf16 /
 // k_gr_scatter_norm_inj_bf16's write part) in one pass: instead of storing
 // out f32, add the result straight into the bf16 HC state R using the same

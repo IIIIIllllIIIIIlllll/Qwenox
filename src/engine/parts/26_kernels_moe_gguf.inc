@@ -116,7 +116,7 @@ __launch_bounds__(256) __global__
                   float* __restrict__ out, __half* __restrict__ out_half, int m, int k) {
   using namespace moegg;
   constexpr int BM = 128, BK = 2;
-  static_assert(BN % 16 == 0 && BN <= 64, "BN must match the MoeTile size (<= 64)");
+  static_assert(BN % 16 == 0 && BN <= 128, "BN must match the MoeTile size (<= 128)");
   constexpr int kTokTiles = BN / 16;
   constexpr bool kQ50t = kType == kQ50;
   constexpr bool kQ5 = kQ50t || kType == kQ51;
@@ -175,7 +175,7 @@ __launch_bounds__(256) __global__
   uint4 f_qh[2];
   uint32_t f_high = 0, f_dm = 0;
   int f_sb32 = 0;
-  constexpr int kActFetch = 2;
+  constexpr int kActFetch = (BN * BK * 4 + 255) / 256;
   constexpr int kActChunks = BN * BK * 4;
   static_assert(kActChunks <= kActFetch * 256, "activation fetch");
   uint4 a_data[kActFetch];
@@ -531,52 +531,57 @@ __global__ void k_moe_gg_route1(const int* __restrict__ topids, const float* __r
 
 // Host launchers: return false for an unsupported type combination.
 // gate/up: hid[slot][m] F16 = up * silu(gate), x = F16 [P][k] via tokidx.
+template <int kT>
+static void moe_gg_up_launch(dim3 grid, bool mt, const uint8_t* gate, const uint8_t* up,
+                             const __half* x, const int* tokidx, const MoeTile* tiles,
+                             const int* ntiles, __half* hid, int m, int k, hipStream_t st) {
+  if (mt)
+    k_moe_gg<kT, true, 128><<<grid, 256, 0, st>>>(gate, up, x, tokidx, tiles, ntiles, nullptr, hid, m, k);
+  else
+    k_moe_gg<kT, true, 64><<<grid, 256, 0, st>>>(gate, up, x, tokidx, tiles, ntiles, nullptr, hid, m, k);
+}
+
 QWENOX_TU_API bool moe_gg_up(int type, const uint8_t* gate, const uint8_t* up, const __half* x,
                       const int* tokidx, const MoeTile* tiles, const int* ntiles, int max_tiles,
-                      __half* hid, int m, int k, hipStream_t st) {
+                      __half* hid, int m, int k, hipStream_t st,
+                      bool mt QWENOX_DEF_ARG(false)) {
   if (m % 64 || k % (type == moegg::kQ80 ? 64 : 256)) return false;
   dim3 grid(m / 64, max_tiles);
-  if (type == moegg::kQ4K)
-    k_moe_gg<moegg::kQ4K, true><<<grid, 256, 0, st>>>(gate, up, x, tokidx, tiles, ntiles, nullptr, hid, m, k);
-  else if (type == moegg::kQ5K)
-    k_moe_gg<moegg::kQ5K, true><<<grid, 256, 0, st>>>(gate, up, x, tokidx, tiles, ntiles, nullptr, hid, m, k);
-  else if (type == moegg::kQ80)  // MTP sidecar experts
-    k_moe_gg<moegg::kQ80, true><<<grid, 256, 0, st>>>(gate, up, x, tokidx, tiles, ntiles, nullptr, hid, m, k);
-  else
-    return false;
+  if (type == moegg::kQ4K)       moe_gg_up_launch<moegg::kQ4K>(grid, mt, gate, up, x, tokidx, tiles, ntiles, hid, m, k, st);
+  else if (type == moegg::kQ5K)  moe_gg_up_launch<moegg::kQ5K>(grid, mt, gate, up, x, tokidx, tiles, ntiles, hid, m, k, st);
+  else if (type == moegg::kQ80)  moe_gg_up_launch<moegg::kQ80>(grid, mt, gate, up, x, tokidx, tiles, ntiles, hid, m, k, st);
+  else return false;
   return true;
+}
+
+template <int kT>
+static void moe_gg_down_launch(dim3 grid, bool mt, bool f16, const uint8_t* dn, const __half* hid,
+                               const MoeTile* tiles, const int* ntiles, float* pairs, __half* hp,
+                               int m, int k, hipStream_t st) {
+  if (mt) {
+    if (f16) k_moe_gg<kT, false, 128, true><<<grid, 256, 0, st>>>(dn, nullptr, hid, nullptr, tiles, ntiles, nullptr, hp, m, k);
+    else     k_moe_gg<kT, false, 128, false><<<grid, 256, 0, st>>>(dn, nullptr, hid, nullptr, tiles, ntiles, pairs, nullptr, m, k);
+  } else {
+    if (f16) k_moe_gg<kT, false, 64, true><<<grid, 256, 0, st>>>(dn, nullptr, hid, nullptr, tiles, ntiles, nullptr, hp, m, k);
+    else     k_moe_gg<kT, false, 64, false><<<grid, 256, 0, st>>>(dn, nullptr, hid, nullptr, tiles, ntiles, pairs, nullptr, m, k);
+  }
 }
 
 // down: pairs[slot][m] F32 or F16 (unweighted), hid = F16 [slot][k].
 QWENOX_TU_API bool moe_gg_down(int type, const uint8_t* dn, const __half* hid, const MoeTile* tiles,
                         const int* ntiles, int max_tiles, float* pairs, int m, int k,
-                        hipStream_t st, bool f16 QWENOX_DEF_ARG(false)) {
+                        hipStream_t st, bool f16 QWENOX_DEF_ARG(false),
+                        bool mt QWENOX_DEF_ARG(false)) {
   if (m % 128 || k % 64) return false;
   dim3 grid(m / 128, max_tiles);
   __half* hp = reinterpret_cast<__half*>(pairs);
-  if (type == moegg::kQ50) {
-    if (f16) k_moe_gg<moegg::kQ50, false, 64, true><<<grid, 256, 0, st>>>(dn, nullptr, hid, nullptr, tiles, ntiles, nullptr, hp, m, k);
-    else     k_moe_gg<moegg::kQ50, false><<<grid, 256, 0, st>>>(dn, nullptr, hid, nullptr, tiles, ntiles, pairs, nullptr, m, k);
-  } else if (type == moegg::kQ51) {
-    if (f16) k_moe_gg<moegg::kQ51, false, 64, true><<<grid, 256, 0, st>>>(dn, nullptr, hid, nullptr, tiles, ntiles, nullptr, hp, m, k);
-    else     k_moe_gg<moegg::kQ51, false><<<grid, 256, 0, st>>>(dn, nullptr, hid, nullptr, tiles, ntiles, pairs, nullptr, m, k);
-  } else if (type == moegg::kQ80) {
-    if (f16) k_moe_gg<moegg::kQ80, false, 64, true><<<grid, 256, 0, st>>>(dn, nullptr, hid, nullptr, tiles, ntiles, nullptr, hp, m, k);
-    else     k_moe_gg<moegg::kQ80, false><<<grid, 256, 0, st>>>(dn, nullptr, hid, nullptr, tiles, ntiles, pairs, nullptr, m, k);
-  } else if (type == moegg::kQ4K) {
-    if (k % 256) return false;
-    if (f16) k_moe_gg<moegg::kQ4K, false, 64, true><<<grid, 256, 0, st>>>(dn, nullptr, hid, nullptr, tiles, ntiles, nullptr, hp, m, k);
-    else     k_moe_gg<moegg::kQ4K, false><<<grid, 256, 0, st>>>(dn, nullptr, hid, nullptr, tiles, ntiles, pairs, nullptr, m, k);
-  } else if (type == moegg::kQ5K) {
-    if (k % 256) return false;
-    if (f16) k_moe_gg<moegg::kQ5K, false, 64, true><<<grid, 256, 0, st>>>(dn, nullptr, hid, nullptr, tiles, ntiles, nullptr, hp, m, k);
-    else     k_moe_gg<moegg::kQ5K, false><<<grid, 256, 0, st>>>(dn, nullptr, hid, nullptr, tiles, ntiles, pairs, nullptr, m, k);
-  } else if (type == moegg::kQ6K) {
-    if (k % 256) return false;
-    if (f16) k_moe_gg<moegg::kQ6K, false, 64, true><<<grid, 256, 0, st>>>(dn, nullptr, hid, nullptr, tiles, ntiles, nullptr, hp, m, k);
-    else     k_moe_gg<moegg::kQ6K, false><<<grid, 256, 0, st>>>(dn, nullptr, hid, nullptr, tiles, ntiles, pairs, nullptr, m, k);
-  } else
-    return false;
+  if (type == moegg::kQ50)       moe_gg_down_launch<moegg::kQ50>(grid, mt, f16, dn, hid, tiles, ntiles, pairs, hp, m, k, st);
+  else if (type == moegg::kQ51)  moe_gg_down_launch<moegg::kQ51>(grid, mt, f16, dn, hid, tiles, ntiles, pairs, hp, m, k, st);
+  else if (type == moegg::kQ80)  moe_gg_down_launch<moegg::kQ80>(grid, mt, f16, dn, hid, tiles, ntiles, pairs, hp, m, k, st);
+  else if (type == moegg::kQ4K)  { if (k % 256) return false; moe_gg_down_launch<moegg::kQ4K>(grid, mt, f16, dn, hid, tiles, ntiles, pairs, hp, m, k, st); }
+  else if (type == moegg::kQ5K)  { if (k % 256) return false; moe_gg_down_launch<moegg::kQ5K>(grid, mt, f16, dn, hid, tiles, ntiles, pairs, hp, m, k, st); }
+  else if (type == moegg::kQ6K)  { if (k % 256) return false; moe_gg_down_launch<moegg::kQ6K>(grid, mt, f16, dn, hid, tiles, ntiles, pairs, hp, m, k, st); }
+  else return false;
   return true;
 }
 

@@ -3096,7 +3096,7 @@ struct GpuModel {
   // still add them (small-P GEMV path).
   bool moe_gguf(const GgExperts& g, const float* x, const int* topids, const float* topw,
                 float* acc, int P, const float* ey = nullptr, const float* sg = nullptr,
-                hipEvent_t se_wait = nullptr) {
+                hipEvent_t se_wait = nullptr, bool ey_bf16 = false, bool out_bf16 = false) {
     const int k = g_cfg.topk, E = g_cfg.experts, d = g_cfg.d, mid = g_cfg.moe_mid;
     // Small P (decode, spec verify): raw-block GEMVs, FP32 hid, weighted sum in
     // expert-rank order written straight to acc (26_kernels_moe_gguf.inc).
@@ -3149,8 +3149,15 @@ struct GpuModel {
         return !(s && *s == '0');
       }();
       const bool mt_ok = gg_mt_env && P > 1 && (int64_t)P * k >= 80 * E;
-      mt_up = mt_ok && ggx_is_lut(g.tgu);
-      mt_dn = mt_ok && ggx_is_lut(g.tdn);
+      auto gg_has_mt_up = [](int t) {
+        return ggx_is_lut(t) || t == moegg::kQ80 || t == moegg::kQ4K || t == moegg::kQ5K;
+      };
+      auto gg_has_mt_dn = [](int t) {
+        return ggx_is_lut(t) || t == moegg::kQ80 || t == moegg::kQ4K || t == moegg::kQ5K ||
+               t == moegg::kQ6K || t == moegg::kQ50 || t == moegg::kQ51;
+      };
+      mt_up = mt_ok && gg_has_mt_up(g.tgu);
+      mt_dn = mt_ok && gg_has_mt_dn(g.tdn);
       launch_k_moe_tiles(1, 512, 0, g_str, d_eoff, d_moetiles, d_moentiles, E, mt_up ? 128 : 64);
       tokidx = d_tokidx, pairids = d_pairids, ntiles = d_moentiles, pw = d_pweight;
       tiles = d_moetiles, x16 = (__half*)d_xbf16b, hid = (__half*)d_hidb, pairs = d_guvb;
@@ -3160,12 +3167,18 @@ struct GpuModel {
         static bool logged = false;
         if (!logged) {
           logged = true;
-          fprintf(stderr, "gguf moe prefill: LUT mt BN=128 (QWENOX_GG_MT=0 disables)\n");
+          fprintf(stderr, "gguf moe prefill: mt BN=128 (QWENOX_GG_MT=0 disables)\n");
         }
       }
     }
-    const size_t n4 = (size_t)P * d / 4;
-    launch_f32_to_f16_v4(x, x16, n4, g_str);
+    const bool x16_in = xb_bf16_only_ && x == d_xb;
+    if (x16_in) {
+      xb_bf16_only_ = false;
+      launch_bf16_to_f16_v8(d_xbf16, x16, (size_t)P * d / 8, g_str);
+    } else {
+      const size_t n4 = (size_t)P * d / 4;
+      launch_f32_to_f16_v4(x, x16, n4, g_str);
+    }
     // QWENOX_GG_A4 (deprecated, forbidden for production/benchmarks, default
     // off): linearizes each 128-K weight group in-kernel (per-32 GGUF scales
     // -> one per-128 q map) and runs iu4 WMMA. Q8_0 down and MTP experts keep
@@ -3215,11 +3228,17 @@ struct GpuModel {
       }
     }
     const dim3 rgrid((d + 255) / 256, P);
+    const dim3 rgrid2(((d >> 1) + 255) / 256, P);
     if (k == 10) {
       if (a4_dn_ok || pairs_f16)
-        if (ey)
-          launch_k_moe_reduce_pw_sg_10___half(rgrid, 256, 0, g_str, (const __half*)pairs, pairids, pw, ey, sg, acc, P, d);
-        else
+        if (ey) {
+          if (d % 2 == 0) {
+            launch_k_moe_reduce_pw_sg_v2_10(rgrid2, 256, 0, g_str, (const __half*)pairs, pairids, pw, ey, sg, acc, P, d, ey_bf16, out_bf16);
+            if (out_bf16 && acc == d_yb) yb_bf16_ = true;
+          } else {
+            launch_k_moe_reduce_pw_sg_10___half(rgrid, 256, 0, g_str, (const __half*)pairs, pairids, pw, ey, sg, acc, P, d);
+          }
+        } else
           launch_k_moe_reduce_pw_10___half(rgrid, 256, 0, g_str, (const __half*)pairs, pairids, pw, acc, P, d);
       else if (ey)
         launch_k_moe_reduce_pw_sg_10(rgrid, 256, 0, g_str, pairs, pairids, pw, ey, sg, acc, P, d);
@@ -3227,9 +3246,14 @@ struct GpuModel {
         launch_k_moe_reduce_pw_10(rgrid, 256, 0, g_str, pairs, pairids, pw, acc, P, d);
     } else if (k == 8) {
       if (a4_dn_ok || pairs_f16)
-        if (ey)
-          launch_k_moe_reduce_pw_sg_8___half(rgrid, 256, 0, g_str, (const __half*)pairs, pairids, pw, ey, sg, acc, P, d);
-        else
+        if (ey) {
+          if (d % 2 == 0) {
+            launch_k_moe_reduce_pw_sg_v2_8(rgrid2, 256, 0, g_str, (const __half*)pairs, pairids, pw, ey, sg, acc, P, d, ey_bf16, out_bf16);
+            if (out_bf16 && acc == d_yb) yb_bf16_ = true;
+          } else {
+            launch_k_moe_reduce_pw_sg_8___half(rgrid, 256, 0, g_str, (const __half*)pairs, pairids, pw, ey, sg, acc, P, d);
+          }
+        } else
           launch_k_moe_reduce_pw_8___half(rgrid, 256, 0, g_str, (const __half*)pairs, pairids, pw, acc, P, d);
       else if (ey)
         launch_k_moe_reduce_pw_sg_8(rgrid, 256, 0, g_str, pairs, pairids, pw, ey, sg, acc, P, d);
@@ -3508,8 +3532,8 @@ struct GpuModel {
       // Same switch as router_topk_b: the wave32 kernel is bit-identical and
       // needs no block barriers (1 block of n: ~10.5 us -> 1 wave).
       static const bool w32 = !env_zero("QWENOX_ROUTER_W32");
-      if (w32 && k == 10)
-        launch_k_router_topk_w32(1, 1, 1, 32, 0, d_router, d_topids, d_topw, 1, g_cfg.experts, vz_tap(l, false), g_str);
+      if (w32 && (k == 10 || k == 8))
+        launch_k_router_topk_w32(1, 1, 1, 32, 0, d_router, d_topids, d_topw, 1, g_cfg.experts, vz_tap(l, false), g_str, k);
       else
         launch_k_router_topk(1, 1, 1, 512, 0, d_router, d_topids, d_topw, g_cfg.experts, k, vz_tap(l, false), g_str);
     }
@@ -4298,9 +4322,9 @@ struct GpuModel {
         hipblasLtMatmulPreferenceCreate(&pref);
         hipblasLtMatmulPreferenceSetAttribute(
             pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt_ws_bytes, sizeof(lt_ws_bytes));
-        hipblasLtMatmulHeuristicResult_t hres[16];
+        hipblasLtMatmulHeuristicResult_t hres[32];
         int nres = 0;
-        hipblasLtMatmulAlgoGetHeuristic(lth, e.opd, e.Al, bBl, bCl, bDl, pref, 16, hres, &nres);
+        hipblasLtMatmulAlgoGetHeuristic(lth, e.opd, e.Al, bBl, bCl, bDl, pref, 32, hres, &nres);
         hipblasLtMatrixLayoutDestroy(bBl);
         hipblasLtMatrixLayoutDestroy(bCl);
         hipblasLtMatrixLayoutDestroy(bDl);
@@ -4333,6 +4357,62 @@ struct GpuModel {
                    hres[2].state == HIPBLAS_STATUS_SUCCESS &&
                    hres[2].workspaceSize <= lt_ws_bytes && try_run(2)) {
           bi = 2;
+        } else if (N == 8192 && K == 2048 && Pb >= 4096 && nres > 6 &&
+                   hres[6].state == HIPBLAS_STATUS_SUCCESS &&
+                   hres[6].workspaceSize <= lt_ws_bytes && try_run(6)) {
+          bi = 6;
+        } else if (N == 8192 && K == 2048 && Pb < 4096 && nres > 14 &&
+                   hres[14].state == HIPBLAS_STATUS_SUCCESS &&
+                   hres[14].workspaceSize <= lt_ws_bytes && try_run(14)) {
+          bi = 14;
+        } else if (N == 4096 && K == 2048 && Pb >= 4096 && nres > 0 &&
+                   hres[0].state == HIPBLAS_STATUS_SUCCESS &&
+                   hres[0].workspaceSize <= lt_ws_bytes && try_run(0)) {
+          bi = 0;
+        } else if (N == 4096 && K == 2048 && Pb < 4096 && nres > 3 &&
+                   hres[3].state == HIPBLAS_STATUS_SUCCESS &&
+                   hres[3].workspaceSize <= lt_ws_bytes && try_run(3)) {
+          bi = 3;
+        } else if (N == 2048 && K == 4096 && Pb >= 8192 && nres > 12 &&
+                   hres[12].state == HIPBLAS_STATUS_SUCCESS &&
+                   hres[12].workspaceSize <= lt_ws_bytes && try_run(12)) {
+          bi = 12;
+        } else if (N == 2048 && K == 4096 && Pb < 8192 && nres > 0 &&
+                   hres[0].state == HIPBLAS_STATUS_SUCCESS &&
+                   hres[0].workspaceSize <= lt_ws_bytes && try_run(0)) {
+          bi = 0;
+        } else if (N == 1024 && K == 2048 && Pb >= 8192 && nres > 5 &&
+                   hres[5].state == HIPBLAS_STATUS_SUCCESS &&
+                   hres[5].workspaceSize <= lt_ws_bytes && try_run(5)) {
+          bi = 5;
+        } else if (N == 1024 && K == 2048 && Pb >= 4096 && Pb < 8192 && nres > 11 &&
+                   hres[11].state == HIPBLAS_STATUS_SUCCESS &&
+                   hres[11].workspaceSize <= lt_ws_bytes && try_run(11)) {
+          bi = 11;
+        } else if (N == 1024 && K == 2048 && Pb < 4096 && nres > 29 &&
+                   hres[29].state == HIPBLAS_STATUS_SUCCESS &&
+                   hres[29].workspaceSize <= lt_ws_bytes && try_run(29)) {
+          bi = 29;
+        } else if (N == 2048 && K == 512 && Pb >= 8192 && nres > 8 &&
+                   hres[8].state == HIPBLAS_STATUS_SUCCESS &&
+                   hres[8].workspaceSize <= lt_ws_bytes && try_run(8)) {
+          bi = 8;
+        } else if (N == 2048 && K == 512 && Pb >= 4096 && Pb < 8192 && nres > 23 &&
+                   hres[23].state == HIPBLAS_STATUS_SUCCESS &&
+                   hres[23].workspaceSize <= lt_ws_bytes && try_run(23)) {
+          bi = 23;
+        } else if (N == 2048 && K == 512 && Pb < 4096 && nres > 2 &&
+                   hres[2].state == HIPBLAS_STATUS_SUCCESS &&
+                   hres[2].workspaceSize <= lt_ws_bytes && try_run(2)) {
+          bi = 2;
+        } else if (N == 256 && K == 8192 && Pb >= 8192 && nres > 0 &&
+                   hres[0].state == HIPBLAS_STATUS_SUCCESS &&
+                   hres[0].workspaceSize <= lt_ws_bytes && try_run(0)) {
+          bi = 0;
+        } else if (N == 256 && K == 8192 && Pb < 8192 && nres > 1 &&
+                   hres[1].state == HIPBLAS_STATUS_SUCCESS &&
+                   hres[1].workspaceSize <= lt_ws_bytes && try_run(1)) {
+          bi = 1;
         } else {
           const int scan_lim = std::min(nres, 4);
           double best = 1e30;
@@ -4882,7 +4962,23 @@ struct GpuModel {
                       .count();
     } else {
       if (vhc_try(prefix, P)) return;
-      gemm(wview(ckpt.at(buf)), d_Rhatb, d_t320b, P, 0,
+      const int gr = g_cfg.gr_rank;
+      if (prefill_fused && gr_bf16 && P >= 1024 && lt_bf16_on(1) &&
+          !getenv("QWENOX_GEMM_RB") && !env_zero("QWENOX_HC_FUSE") &&
+          wdn.rows == 256 && wdn.cols == 8192 && gr == 256) {
+        gemm(wdn, d_Rhatb, d_t320b, P, 0, d_Rhatbf16, d_xbf16b);
+        const int n2 = (P * gr) >> 1;
+        launch_k_silu_scale_bf16((n2 + 255) / 256, 1, 1, 256, 0, d_xbf16b, 0.25f, n2, g_str);
+        snprintf(buf, sizeof buf, "%s.input_mix_weight_up.weight", prefix.c_str());
+        const WView wup = wview(ckpt.at(buf));
+        if (hc_up_fused(wup, P, nullptr, nullptr, /*x_ready=*/true)) {
+          xf16_src = d_xb;
+          xf16_xs = xf16_K = g_cfg.d;
+          xf16_P = P;
+          return;
+        }
+      }
+      gemm(wdn, d_Rhatb, d_t320b, P, 0,
            gr_bf16 ? d_Rhatbf16 : nullptr);
     }
     const int gr = g_cfg.gr_rank, gd = g_cfg.d, rb = g_cfg.rb(), br = g_cfg.branches;
@@ -6678,8 +6774,8 @@ struct GpuModel {
   // identical, aggr 10-05); QWENOX_ROUTER_W32=0 restores the block-per-token one.
   void router_topk_b(int P, int k, VizTap vt = {}) {
     static const bool w32 = !env_zero("QWENOX_ROUTER_W32");
-    if (w32 && k == 10)
-      launch_k_router_topk_w32((P + 7) / 8, 1, 1, 256, 0, d_routerb, d_topidsb, d_topwb, P, g_cfg.experts, vt, g_str);
+    if (w32 && (k == 10 || k == 8))
+      launch_k_router_topk_w32((P + 7) / 8, 1, 1, 256, 0, d_routerb, d_topidsb, d_topwb, P, g_cfg.experts, vt, g_str, k);
     else
       launch_k_router_topk(P, 1, 1, 512, 0, d_routerb, d_topidsb, d_topwb, g_cfg.experts, k, vt, g_str);
   }
@@ -6714,8 +6810,13 @@ struct GpuModel {
       static const bool gg_sg_fuse = !env_zero("QWENOX_GG_SG_FUSE");
       if (gg_sg_fuse) {
         KP("moe:shared");
-        moe_b_shared_ey(l, P);
-        if (!moe_gguf(g_ggx.at(l), d_xb, d_topidsb, d_topwb, d_yb, P, d_eyb, d_sgb)) {
+        const bool gg_bf16_io = !dbg && P >= 1024 && gr_bf16 && lt_bf16_on(1) &&
+                                !getenv("QWENOX_GEMM_RB") && !env_zero("QWENOX_GG_PAIRS_F16");
+        moe_b_shared_ey(l, P, gg_bf16_io);
+        const bool se_ey16 = ey_bf16_;
+        ey_bf16_ = false;
+        if (!moe_gguf(g_ggx.at(l), d_xb, d_topidsb, d_topwb, d_yb, P, d_eyb, d_sgb,
+                      nullptr, se_ey16, gg_bf16_io)) {
           // Non-dedup GEMV path (P=1): shared add runs separately on d_yb.
           launch_k_axpy_sg((P * g_cfg.d + 255) / 256, 1, 1, 256, 0, d_yb,
                            d_eyb, d_sgb, g_cfg.d, P * g_cfg.d, g_str);
@@ -8150,11 +8251,12 @@ struct GpuModel {
     static const bool hc_noxb2 = !env_zero("QWENOX_HC_NOXB") && !env_zero("QWENOX_HC_NOXB_ALL");
     const Tensor* gu_t = ckpt.find("layers.0.mlp.experts.gate_up_proj.weight");
     const bool hc2_skip_xb = hc_noxb2 && !dbg && P >= 1024 && P <= maxbatch_cap &&
-                             gu_t && gu_t->dtype == 23 && !gg_on() && moe_q4w && !moe_naive &&
-                             P > moe_naive_max && g_cfg.topk == 10 && moe_deterministic &&
-                             !moe_host_route && !moe_ordered && !moe_untiled &&
-                             g_cfg.moe_mid % 64 == 0 &&
-                             !(spec_row_invariant && (spec_snap || ngram_verify_active));
+                             !(spec_row_invariant && (spec_snap || ngram_verify_active)) &&
+                             ((gu_t && gu_t->dtype == 23 && !gg_on() && moe_q4w && !moe_naive &&
+                               P > moe_naive_max && g_cfg.topk == 10 && moe_deterministic &&
+                               !moe_host_route && !moe_ordered && !moe_untiled &&
+                               g_cfg.moe_mid % 64 == 0) ||
+                              (gg_on() && gr_bf16 && prefill_fused && g_cfg.d % 8 == 0));
 #ifndef QWENOX_NPU
     hc_skip_xb_f32_ = hc2_skip_xb;
     xb_bf16_only_ = hc2_skip_xb;
