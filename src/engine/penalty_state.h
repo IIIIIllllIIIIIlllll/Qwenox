@@ -78,11 +78,12 @@ struct LlamaPenaltyRows {
 inline bool llama_penalty_rows(const LlamaPenaltyState& base, const int* drafts,
                                int base_off, int rows, size_t stride,
                                LlamaPenaltyRows& out) {
-  if (base_off < 0 || rows < 0 || (rows && !stride)) return false;
+  if (base_off < 0 || rows < 0 || (rows && !stride) || (base_off > 0 && !drafts)) return false;
   out.counts.assign(rows, 0);
   out.ids.assign((size_t)rows * stride, 0);
   out.values.assign((size_t)rows * stride, 0.0f);
   LlamaPenaltyState view = base;
+  for (int j = 0; j < base_off; j++) view.accept(drafts[j]);
   for (int r = 0; r < rows; r++) {
     if (view.counts.size() > stride) return false;
     int n = 0;

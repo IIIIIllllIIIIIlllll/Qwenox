@@ -107,6 +107,7 @@ bash build.sh api-tests
 ```bash
 build/toolparse_test                         # 工具调用解析，无需词表或模型
 build/engine_host_test                       # 监听地址解析与实际 bind/connect
+clang++ -std=c++17 -O2 tools/repeat_penalty_test.cpp -o build/repeat_penalty_test && build/repeat_penalty_test  # llama.cpp 风格惩罚滑窗与分块草稿行计划（无需 GPU 或模型；末尾输出 TOTAL: PASS）
 python3 tools/gguf/gguf_i4r_embed_test.py --cxx g++  # 专用 GGUF 嵌入/加载往返
 build/vision_test --decode-only              # PNG/JPEG/WebP 解码，无需模型或词表
 build/inject_test ./models/tokenizer 100     # 注入防护；需要真实 tokenizer.json

@@ -156,6 +156,13 @@ Engine listen-address regression (no model needed):
 build/engine_host_test
 ```
 
+Host-only penalty window and chunked draft row-plan regression (no GPU or model needed; expects `TOTAL: PASS`):
+
+```bash
+clang++ -std=c++17 -O2 tools/repeat_penalty_test.cpp -o build/repeat_penalty_test
+build/repeat_penalty_test
+```
+
 Qwenox-specific GGUF i4r embed/loader round-trip (no GPU or model needed):
 
 ```bash

@@ -50,9 +50,14 @@ static qwenox::GenParams params_from_json(const json& q, qwenox::Tokenizer* tok)
     }
     p.presence = q.value("presence_penalty", 0.0f);
     p.frequency = q.value("frequency_penalty", 0.0f);
-    p.llama_penalties = q.contains("repeat_last_n") || q.contains("repeat_penalty");
+    const bool has_rp = q.contains("repeat_penalty") && !q["repeat_penalty"].is_null();
+    const bool has_rep = q.contains("repetition_penalty") && !q["repetition_penalty"].is_null();
+    const bool has_rln = q.contains("repeat_last_n") && !q["repeat_last_n"].is_null();
+    p.llama_penalties =
+        has_rln || has_rp || has_rep || p.presence != 0.0f || p.frequency != 0.0f;
     p.repeat_last_n = q.value("repeat_last_n", 64LL);
-    p.repeat_penalty = q.value("repeat_penalty", 1.0f);
+    p.repeat_penalty = has_rp ? q["repeat_penalty"].get<float>()
+                              : (has_rep ? q["repetition_penalty"].get<float>() : 1.0f);
     if (q.contains("logit_bias")) {
         for (auto& [k, v] : q["logit_bias"].items())
             p.bias.emplace_back(std::stoi(k), v.get<float>());

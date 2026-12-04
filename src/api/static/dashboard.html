@@ -342,7 +342,7 @@ const OVR_FIELDS = [
   { k: "repeat_last_n", label: "repeat_last_n", type: "int", min: -1, max: 2147483647, step: 1, def: 64,
     note: "默认 64；0 = 禁用整个 penalties，-1 = 本请求全历史；共享 prompt + accepted tokens 窗口" },
   { k: "repeat_penalty", label: "repeat_penalty", type: "num", min: 0, max: Number.MAX_VALUE, positive: true,
-    step: 0.05, def: 1.0, note: "默认 1.0，必须 > 0；显式设置即进入 llama.cpp penalties 模式" },
+    step: 0.05, def: 1.0, note: "默认 1.0，必须 > 0（兼容 repetition_penalty 别名）；与 presence/frequency 共用 repeat_last_n 窗口" },
   { k: "max_tokens", label: "max_tokens", type: "int", min: 1, max: 2147483647, step: 1, def: 32768,
     note: "默认值 = 客户端没给输出上限时用它；强制 = 输出上限，客户端给得更大时压到此值" },
 ];

@@ -954,7 +954,12 @@ GenOutcome run_generation(GenSpec& spec,
     p.frequency = spec.frequency;
     p.repeat_last_n = spec.repeat_last_n;
     p.repeat_penalty = spec.repeat_penalty;
-    p.llama_penalties = spec.llama_penalties;
+    // Unified llama.cpp penalties: when the engine supports REPEAT, any active
+    // presence/frequency penalty shares the same prompt+accepted rolling window
+    // (default repeat_last_n=64) instead of switching modes when repeat_penalty=1.0
+    // is passed explicitly. Old engines (repeat_supported=false) keep legacy mode.
+    p.llama_penalties =
+        repeat_supported && (spec.llama_penalties || spec.presence != 0.0f || spec.frequency != 0.0f);
     p.bias = spec.bias;
     p.logprobs = spec.logprobs;
     p.mrope_grids = spec.mrope_grids;
@@ -1235,12 +1240,30 @@ void apply_sampling(const json& body, GenSpec* spec) {
         http::fail(400, "presence_penalty must be between -2 and 2");
     if (spec->frequency < -2.0f || spec->frequency > 2.0f)
         http::fail(400, "frequency_penalty must be between -2 and 2");
-    spec->llama_penalties = body.contains("repeat_last_n") || body.contains("repeat_penalty");
+    const bool has_repeat_last_n =
+        body.contains("repeat_last_n") && !body["repeat_last_n"].is_null();
+    const bool has_repeat_penalty =
+        body.contains("repeat_penalty") && !body["repeat_penalty"].is_null();
+    const bool has_repetition_penalty =
+        body.contains("repetition_penalty") && !body["repetition_penalty"].is_null();
+    spec->llama_penalties = has_repeat_last_n || has_repeat_penalty || has_repetition_penalty;
     spec->repeat_last_n = integer_field(body, "repeat_last_n", 64);
     if (spec->repeat_last_n < -1 || spec->repeat_last_n > std::numeric_limits<int>::max())
         http::fail(400, "repeat_last_n must be between -1 and 2147483647");
-    spec->repeat_penalty = static_cast<float>(number_field(body, "repeat_penalty", 1.0));
-    if (!std::isfinite(spec->repeat_penalty) || spec->repeat_penalty <= 0.0f)
+    double rp = 1.0;
+    if (has_repeat_penalty && has_repetition_penalty) {
+        const double r1 = number_field(body, "repeat_penalty", 1.0);
+        const double r2 = number_field(body, "repetition_penalty", 1.0);
+        if (r1 != r2) http::fail(400, "repetition_penalty conflicts with repeat_penalty");
+        rp = r1;
+    } else if (has_repetition_penalty) {
+        rp = number_field(body, "repetition_penalty", 1.0);
+    } else {
+        rp = number_field(body, "repeat_penalty", 1.0);
+    }
+    spec->repeat_penalty = static_cast<float>(rp);
+    if (!std::isfinite(spec->repeat_penalty) || spec->repeat_penalty <= 0.0f ||
+        !std::isfinite(1.0f / spec->repeat_penalty))
         http::fail(400, "repeat_penalty must be finite and greater than 0");
 
     spec->logprobs = request_wants_logprobs(body);
@@ -1479,8 +1502,9 @@ json validate_overrides(const json& in) {
             const bool ok = f->kind == 'i' ? (v.is_number_integer() || v.is_number_unsigned())
                                            : v.is_number();
             const double d = ok ? v.get<double>() : 0.0;
+            const float df = static_cast<float>(d);
             if (!ok || !std::isfinite(d) || d < f->lo || d > f->hi ||
-                (f->kind == 'p' && d <= 0.0)) {
+                (f->kind == 'p' && (!std::isfinite(df) || df <= 0.0f || !std::isfinite(1.0f / df)))) {
                 if (f->kind == 'p')
                     http::fail(400, k + " must be a finite number greater than 0");
                 http::fail(400, k + " must be " + (f->kind == 'i' ? "an integer" : "a number") +
@@ -1578,6 +1602,21 @@ void apply_overrides(json* body, Api api, http::Response* r) {
             if (!any) {
                 (*body)[api == Api::Responses ? "max_output_tokens" : "max_tokens"] = cap;
                 changed.push_back("max_tokens");
+            }
+        } else if (k == "repeat_penalty") {
+            const bool has_rp =
+                body->contains("repeat_penalty") && !(*body)["repeat_penalty"].is_null();
+            const bool has_alias =
+                body->contains("repetition_penalty") && !(*body)["repetition_penalty"].is_null();
+            if (e["mode"] == "force") {
+                if (!has_rp || (*body)["repeat_penalty"] != e["value"] || has_alias) {
+                    (*body)["repeat_penalty"] = e["value"];
+                    body->erase("repetition_penalty");
+                    changed.push_back(k);
+                }
+            } else if (!has_rp && !has_alias) {
+                (*body)["repeat_penalty"] = e["value"];
+                changed.push_back(k);
             }
         } else {
             put(*body, k.c_str(), e, k);
@@ -3286,7 +3325,7 @@ void handle_health(const http::Request&, http::Response* r, http::Stream*) {
          "max_tool_response_chars", "stop",
          "max_tokens", "max_completion_tokens", "max_output_tokens", "stream",
          "seed", "temperature", "top_p", "top_k", "min_p", "presence_penalty",
-         "frequency_penalty", "repeat_last_n", "repeat_penalty", "logit_bias", "logprobs", "tools", "tool_choice",
+         "frequency_penalty", "repeat_last_n", "repeat_penalty", "repetition_penalty", "logit_bias", "logprobs", "tools", "tool_choice",
          "parallel_tool_calls", "image_url", "input_image", "add_vision_id"});
     j["token_budget_aliases"] =
         json::array({"max_tokens", "max_completion_tokens", "max_output_tokens"});
@@ -3297,7 +3336,7 @@ void handle_health(const http::Request&, http::Response* r, http::Stream*) {
     j["sampling"] = {
         {"implemented", json::array({"temperature", "top_p", "top_k", "min_p", "seed",
                                      "presence_penalty", "frequency_penalty",
-                                     "repeat_last_n", "repeat_penalty",
+                                     "repeat_last_n", "repeat_penalty", "repetition_penalty",
                                      "logit_bias", "logprobs"})}};
     j["max_tokens_cap"] = nullptr;
     j["reasoning_effort_values"] =

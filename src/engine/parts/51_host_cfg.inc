@@ -2392,7 +2392,7 @@ static GenReq parse_gen(std::istringstream& ss) {
     } else if (tok == "REPEAT") {
       if (!(ss >> g.repeat_last_n >> g.repeat_penalty) || g.repeat_last_n < -1 ||
           g.repeat_last_n > 2147483647LL || !std::isfinite(g.repeat_penalty) ||
-          g.repeat_penalty <= 0.0f) {
+          g.repeat_penalty <= 0.0f || !std::isfinite(1.0f / g.repeat_penalty)) {
         g.reject = true;
         return g;
       }

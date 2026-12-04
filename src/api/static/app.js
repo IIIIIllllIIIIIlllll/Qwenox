@@ -107,7 +107,7 @@ const I18N = {
     "ovr.n_min_p": "客户端不传时为 0",
     "ovr.n_presence": "-2 ~ 2", "ovr.n_frequency": "-2 ~ 2",
     "ovr.n_repeat_last_n": "默认 64；0 = 禁用整个 penalties，-1 = 本请求全历史；共享 prompt + accepted tokens 窗口",
-    "ovr.n_repeat_penalty": "默认 1.0，必须 > 0；显式设置即进入 llama.cpp penalties 模式",
+    "ovr.n_repeat_penalty": "默认 1.0，必须 > 0（兼容 repetition_penalty 别名）；与 presence/frequency 共用 repeat_last_n 窗口",
     "ovr.n_max_tokens": "默认值 = 客户端没给输出上限时用它；强制 = 输出上限，客户端给得更大时压到此值",
     "ovr.preset_label": "方案",
     "ovr.preset_save": "另存为方案…", "ovr.preset_del": "删除方案",
@@ -244,7 +244,7 @@ const I18N = {
     "ovr.n_min_p": "0 when the client omits it",
     "ovr.n_presence": "-2 ~ 2", "ovr.n_frequency": "-2 ~ 2",
     "ovr.n_repeat_last_n": "64 by default; 0 disables all penalties, -1 uses this request's full history; shared prompt + accepted-token window",
-    "ovr.n_repeat_penalty": "1.0 by default, must be > 0; explicitly setting it selects llama.cpp penalties",
+    "ovr.n_repeat_penalty": "1.0 by default, must be > 0 (also accepts repetition_penalty); shares the repeat_last_n window with presence/frequency penalties",
     "ovr.n_max_tokens": "default = used when the client gives no output cap; " +
       "force = cap, larger client values clamp to it",
     "ovr.preset_label": "Preset",

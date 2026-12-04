@@ -133,11 +133,14 @@ int main() {
     }
     check(exact, "row plans match dense apply through repeats and evictions");
 
-    LlamaPenaltyState tail = base;
-    tail.accept(drafts[0]);
-    tail.accept(drafts[1]);
+    // base_off advances an internal copy of base by drafts[0..base_off) before
+    // emitting rows for drafts[base_off..base_off+rows), matching chunked verify.
     LlamaPenaltyRows chunk;
-    check(llama_penalty_rows(tail, drafts, 2, 4, 4, chunk), "chunked row plan builds");
+    check(llama_penalty_rows(base, drafts, 2, 4, 4, chunk), "chunked row plan builds");
+    check(base.recent == saved_recent && base.counts == saved_counts && base.next == saved_next,
+          "chunked row plan leaves base state untouched");
+    check(!llama_penalty_rows(base, nullptr, 2, 4, 4, chunk),
+          "chunked row plan rejects null drafts when base_off > 0");
     bool chunk_same = chunk.counts.size() == 4;
     for (int r = 0; r < 4 && chunk_same; r++) {
       chunk_same &= chunk.counts[r] == plan.counts[r + 2];

@@ -68,7 +68,7 @@ def run_repeat_checks(base, engine, slots):
     supported = health.get("supported", [])
     implemented = health.get("sampling", {}).get("implemented", [])
     check(status == 200 and all(k in supported and k in implemented
-                               for k in ("repeat_last_n", "repeat_penalty")),
+                               for k in ("repeat_last_n", "repeat_penalty", "repetition_penalty")),
           "repeat-health-declarations", raw[:600])
 
     invalid = [
@@ -77,7 +77,10 @@ def run_repeat_checks(base, engine, slots):
         ("repeat-last-n-type", {"repeat_last_n": 1.5}),
         ("repeat-penalty-zero", {"repeat_penalty": 0}),
         ("repeat-penalty-negative", {"repeat_penalty": -1}),
+        ("repeat-penalty-subnormal", {"repeat_penalty": 1e-40}),
         ("repeat-penalty-type", {"repeat_penalty": "bad"}),
+        ("repetition-penalty-zero", {"repetition_penalty": 0}),
+        ("repetition-penalty-conflict", {"repeat_penalty": 1.1, "repetition_penalty": 1.2}),
     ]
     for name, fields in invalid:
         body = {"prompt": "x", "temperature": 0, "max_tokens": 2, **fields}
@@ -104,8 +107,15 @@ def run_repeat_checks(base, engine, slots):
 
     wire_case("repeat-default-omitted", "/v1/completions", {
         "prompt": "x", "temperature": 0, "max_tokens": 2,
-        "presence_penalty": 0.25, "frequency_penalty": 0.5,
     }, None)
+    wire_case("repeat-unified-with-presence-frequency", "/v1/completions", {
+        "prompt": "x", "temperature": 0, "max_tokens": 2,
+        "presence_penalty": 0.25, "frequency_penalty": 0.5,
+    }, [64, 1.0])
+    wire_case("repeat-repetition-penalty-alias", "/v1/completions", {
+        "prompt": "x", "temperature": 0.75, "seed": 7, "max_tokens": 2,
+        "repetition_penalty": 1.25,
+    }, [64, 1.25])
     wire_case("repeat-explicit-completions", "/v1/completions", {
         "prompt": "x", "temperature": 0.75, "seed": 7, "max_tokens": 2,
         "repeat_last_n": 32, "repeat_penalty": 1.25,
@@ -132,10 +142,26 @@ def run_repeat_checks(base, engine, slots):
         wire_case("repeat-override-injected", "/v1/completions", {
             "prompt": "x", "temperature": 0, "max_tokens": 2,
         }, [16, 1.25])
+        wire_case("repeat-override-force-replaces-alias", "/v1/completions", {
+            "prompt": "x", "temperature": 0, "max_tokens": 2,
+            "repetition_penalty": 1.1,
+        }, [16, 1.25])
+        status, _, raw = request(base, "/admin/overrides", {
+            "repeat_penalty": {"mode": "default", "value": 1.25},
+        })
+        check(status == 200, "repeat-override-default-set", raw[:400])
+        wire_case("repeat-override-default-keeps-alias", "/v1/completions", {
+            "prompt": "x", "temperature": 0, "max_tokens": 2,
+            "repetition_penalty": 1.125,
+        }, [64, 1.125])
         status, _, raw = request(base, "/admin/overrides", {
             "repeat_penalty": {"mode": "force", "value": 0},
         })
         check(status == 400, "repeat-override-positive-validation", raw[:300])
+        status, _, raw = request(base, "/admin/overrides", {
+            "repeat_penalty": {"mode": "force", "value": 1e-40},
+        })
+        check(status == 400, "repeat-override-subnormal-validation", raw[:300])
     finally:
         request(base, "/admin/overrides", {})
 
