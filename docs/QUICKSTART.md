@@ -55,6 +55,8 @@ GGUF 主模型已包含词表，不需要 `models/tokenizer/`。主模型的所�
 `mtp-*.gguf`，指定后优先于主模型内置 MTP 头），留空时若 `MTP=1` 且主模型内嵌 MTP 头则自动启用内置 MTP，完全关闭 MTP 请设 `MTP=0`。这种文件只能由 Qwenox 的扩展加载器使用，
 不能替代通用 GGUF 分发。
 
+对于稠密层为 Q8/BF16 的 GGUF 权重，可通过环境变量在加载时重压缩稠密层以降低解码带宽占用（不影响词嵌入与 MTP 草稿头）：`QWENOX_GGUF_DENSE_Q6=1` 将稠密层转为 `q6g64`（约 0.76× 字节）；`QWENOX_GGUF_DENSE_Q4=1` 将稠密层与 `lm_head` 转为 `IQ4_NL`（约 0.53× 字节），`QWENOX_GGUF_DENSE_Q4=2` 仅压缩稠密层、保留 `lm_head` 为 `q8g32`。
+
 文件名或目录与默认配置不同时，可以直接在网页启动器中修改，也可以编辑 `service.conf`。
 
 ## 3. 启动网页启动器

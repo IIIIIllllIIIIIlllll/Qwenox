@@ -56,6 +56,8 @@ and keep `GGUF_I4R_PATCH=""`; point `GGUF_MTP_FILE` to a standalone external MTP
 It requires Qwenox's extended loader and is not a general-purpose GGUF
 distribution format.
 
+For GGUF weights whose dense layers are Q8/BF16, optional load-time dense requantization reduces decode bandwidth (keeping token embeddings and the MTP draft head untouched): `QWENOX_GGUF_DENSE_Q6=1` converts dense layers to `q6g64` (~0.76x bytes); `QWENOX_GGUF_DENSE_Q4=1` converts dense layers and `lm_head` to `IQ4_NL` (~0.53x bytes), while `QWENOX_GGUF_DENSE_Q4=2` keeps `lm_head` at `q8g32`.
+
 If your filenames or directories differ from the defaults, change them in the web launcher or edit `service.conf`.
 
 ## 3. Start the Web Launcher

@@ -890,6 +890,12 @@ static void gguf_dense_apply(Checkpoint& ck) {
     const char* q6 = getenv("QWENOX_GGUF_DENSE_Q6");
     gguf_map::g_dense_q6 = q6 && q6[0] == '1' && q6[1] == 0;
   }
+  // QWENOX_GGUF_DENSE_Q4=1|2: dense matrices go to dtype 120 IQ4_NL (~0.53x
+  // the bytes of q8g32; 1 = include lm_head, 2 = keep lm_head at q8g32/q6g64).
+  {
+    const char* q4 = getenv("QWENOX_GGUF_DENSE_Q4");
+    gguf_map::g_dense_q4 = (q4 && *q4) ? atoi(q4) : 0;
+  }
   gguf_map::Opts map_opts;
   map_opts.dims.d = g_cfg.d;
   map_opts.dims.layers = g_cfg.layers;

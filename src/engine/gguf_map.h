@@ -152,6 +152,11 @@ inline bool g_native_dense = false;
 // bandwidth-bound). The token embedding stays q8g32 (gather kernels), MTP
 // tensors keep q8g32. Consumed by the hgn v2 q6g64 kernels.
 inline bool g_dense_q6 = false;
+// QWENOX_GGUF_DENSE_Q4=1|2: dense matrices (except embed_tokens and mtp.*)
+// are requantized to dtype 120 (GGUF IQ4_NL, 18 B / 32 = 4.5 bpw, ~0.53x the
+// bytes of q8g32) and run on the native 26_kernels_dense_gguf.inc GEMV/WMMA
+// kernels. 1 = include lm_head; 2 = keep lm_head at q8g32/q6g64.
+inline int g_dense_q4 = 0;
 inline bool native_dense_ok(const std::string& name, const gguf::Tensor& t, const Map& blks) {
   if (!g_native_dense || !blks.empty() || name == "embed_tokens.weight") return false;
   if (!(t.type == gguf::Q4_K || t.type == gguf::Q5_K || t.type == gguf::Q6_K ||
@@ -249,6 +254,90 @@ inline void add_q6(hgn::Checkpoint& ck, const std::string& name, const gguf::Ten
   put(ck, d, std::move(buf));
 }
 
+// Any dense matrix -> dtype 120 (100 + gguf::IQ4_NL): 18 B / 32 elements
+// (f16 scale + 16 packed nibble bytes, nonlinear 16-level kvalues_iq4nl).
+// Requires Co % 64 == 0 so row_bytes = (Co/32)*18 is 4-byte aligned for
+// 26_kernels_dense_gguf.inc GEMV/WMMA and lm_head draft-vocab gather.
+inline void add_q4(hgn::Checkpoint& ck, const std::string& name, const gguf::Tensor& t,
+                   std::initializer_list<uint64_t> dims, const Map& rows = {},
+                   const Map& blks = {}) {
+  uint32_t be, bb;
+  gguf::block_info(t.type, be, bb);
+  need(be != 0, name + " <- " + t.name + ": unsupported type " + gguf::type_name(t.type));
+  const uint64_t C = t.ne[0], R = t.rows(), nbs = C / 32, rb = t.row_bytes();
+  need(C % 32 == 0, name + ": cols not a multiple of 32");
+  const uint64_t Ro = rows.empty() ? R : rows.size();
+  const uint64_t nbo = blks.empty() ? nbs : blks.size(), Co = nbo * 32;
+  need(Co % 64 == 0, name + ": cols not a multiple of 64");
+  hgn::Tensor d = desc(name, 100 + gguf::IQ4_NL, dims);
+  need(d.numel() == Ro * Co, name + ": shape mismatch vs " + t.name);
+  for (uint32_t r : rows) need(r < R, name + ": row map out of range");
+  for (uint32_t b : blks) need(b < nbs, name + ": block map out of range");
+  const uint64_t out_rb = nbo * 18;
+  std::vector<uint8_t> buf(Ro * out_rb);
+  static constexpr float kv[16] = {-127.f, -104.f, -83.f, -65.f, -49.f, -35.f, -22.f, -10.f,
+                                   1.f,    13.f,   25.f,  38.f,  53.f,  69.f,  89.f,  113.f};
+  static constexpr float mid[15] = {-115.5f, -93.5f, -74.0f, -57.0f, -42.0f, -28.5f, -16.0f, -4.5f,
+                                    7.0f,    19.0f,  31.5f,  45.5f,  61.0f,  79.0f,  101.0f};
+  auto nearest = [](float x) -> uint8_t {
+    int lo = 0, hi = 15;
+    while (lo < hi) {
+      int m = (lo + hi) >> 1;
+      if (x > mid[m]) lo = m + 1;
+      else hi = m;
+    }
+    return (uint8_t)lo;
+  };
+  par_for(Ro, [&](uint64_t r0, uint64_t r1) {
+    std::vector<float> f(Co);
+    std::vector<float> tmp;
+    if (!blks.empty()) tmp.resize(C);
+    for (uint64_t r = r0; r < r1; r++) {
+      if (blks.empty()) {
+        gguf::dequant_row(t.type, t.data + (uint64_t)(rows.empty() ? r : rows[r]) * rb,
+                          f.data(), C);
+      } else {
+        gguf::dequant_row(t.type, t.data + (uint64_t)(rows.empty() ? r : rows[r]) * rb,
+                          tmp.data(), C);
+        for (uint64_t b = 0; b < nbo; b++)
+          memcpy(f.data() + b * 32, tmp.data() + (uint64_t)blks[b] * 32, 32 * 4);
+      }
+      uint8_t* out = buf.data() + r * out_rb;
+      for (uint64_t b = 0; b < nbo; b++) {
+        const float* v = f.data() + b * 32;
+        float amax = 0.f, vmax = 0.f;
+        for (int j = 0; j < 32; j++) {
+          float av = std::fabs(v[j]);
+          if (av > amax) { amax = av; vmax = v[j]; }
+        }
+        uint8_t* blk = out + b * 18;
+        if (amax == 0.f) {
+          memset(blk, 0, 18);
+          continue;
+        }
+        // Initial scale puts vmax on -127 (sign-matched); 1-step LS refinement.
+        float sc = vmax / -127.f;
+        float inv = 1.f / sc;
+        uint8_t q[32];
+        float sum_vk = 0.f, sum_kk = 0.f;
+        for (int j = 0; j < 32; j++) {
+          q[j] = nearest(v[j] * inv);
+          float k = kv[q[j]];
+          sum_vk += v[j] * k;
+          sum_kk += k * k;
+        }
+        const uint16_t dh = f2h(sum_kk > 0.f ? sum_vk / sum_kk : sc);
+        const float df = gguf::h2f(dh);
+        const float inv2 = df != 0.f ? 1.f / df : 0.f;
+        for (int j = 0; j < 32; j++) q[j] = nearest(v[j] * inv2);
+        memcpy(blk, &dh, 2);
+        for (int j = 0; j < 16; j++) blk[2 + j] = (uint8_t)(q[j] | (q[j + 16] << 4));
+      }
+    }
+  }, 256);
+  put(ck, d, std::move(buf));
+}
+
 // Q8_0 [R][C] -> q8g32 [R'][C'] taking source row rows[r] (identity if empty)
 // and source 32-col block blks[b] (identity if empty). Other block types (the
 // UD-IQ4_XS lm_head is Q6_K) are dequantized (ggml semantics) and requantized
@@ -263,6 +352,16 @@ inline void add_q8(hgn::Checkpoint& ck, const std::string& name, const gguf::Ten
   // hyper_connection/shared_expert/ple/kv tensors kept on q8g32, gfx1151
   // 2026-11-27): the q6g64 small-shape kernels' standalone-bench deficit
   // (>96 MB cycling) does not reproduce in-situ.
+  if (g_dense_q4 > 0 && name != "embed_tokens.weight" && name.rfind("mtp.", 0) != 0 &&
+      !(g_dense_q4 == 2 && name == "lm_head.weight")) {
+    uint32_t be, bb;
+    gguf::block_info(t.type, be, bb);
+    const uint64_t Co = (blks.empty() ? t.ne[0] / 32 : blks.size()) * 32;
+    if (be != 0 && t.ne[0] % 32 == 0 && Co % 64 == 0) {
+      add_q4(ck, name, t, dims, rows, blks);
+      return;
+    }
+  }
   if (g_dense_q6 && name != "embed_tokens.weight" && name.rfind("mtp.", 0) != 0) {
     uint32_t be, bb;
     gguf::block_info(t.type, be, bb);
