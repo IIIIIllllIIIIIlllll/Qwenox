@@ -984,7 +984,7 @@ void qsa_wmma_split_st(bool paged, int kvt, const float* q, const void* kc,
                               int grid_y, int grid_z, hipStream_t st);
 void qsa_wmma_u_st(bool paged, int kvt, const float* q, const void* kc,
                    const uint16_t* vct, float* out, int dh, int hkv, int hq,
-                   const uint16_t* ublk, const uint16_t* umask, const int* ucount,
+                   const uint32_t* ublk, const uint16_t* umask, const int* ucount,
                    int cap, int g0, int kbase, const int* ptab, int dvb_P,
                    const int* dvb, int grid_x, int grid_y, hipStream_t st);
 void launch_k_convst_snap_vseg(int gx, int gy, int gz, int nb, int lds, const float* qkvb, GdnVSegs sg, int qkv, size_t snaptstride, hipStream_t st_);
@@ -1112,7 +1112,7 @@ void launch_k_qsa_kprep_v2(int gx, int gy, int gz, int nb, int lds, const float*
 void launch_k_qsa_qsplit_v1(int gx, int gy, int gz, int nb, int lds, const float* qg, const float* qnw, float* qs, float* gs, int dh, float eps, int rope_base, const float2* ropecs, hipStream_t st_);
 void launch_k_qsa_qsplit_v3(int gx, int gy, int gz, int nb, int lds, const float* qg, const float* qnw, float* qs, float* gs, int dh, float eps, int rope_base, const float2* ropecs, hipStream_t st_);
 void launch_k_qsa_qsplit_v2(int gx, int gy, int gz, int nb, int lds, const uint16_t* qg, const float* qnw, float* qs, float* gs, int dh, float eps, int rope_base, const float2* ropecs, hipStream_t st_);
-void launch_k_qsa_union_merge(int gx, int gy, int gz, int nb, int lds, const int* sel, int g0, uint16_t* ublk, uint16_t* umask, int* ucount, int cap, int sbase, int dvb_P, const int* dvb, hipStream_t st_);
+void launch_k_qsa_union_merge(int gx, int gy, int gz, int nb, int lds, const int* sel, int g0, uint32_t* ublk, uint16_t* umask, int* ucount, int cap, int sbase, int dvb_P, const int* dvb, hipStream_t st_);
 void launch_k_qsa_wmma6(int gx, int gy, int gz, int nb, int lds, const float* q, const uint16_t* kc, const uint16_t* vc, const uint16_t* vct, float* out, int P, int dh, int hkv, int hq, const int* selected, int first, int kbase, hipStream_t st_);
 void launch_k_qsa_wmma_vseg_v2(int gx, int gy, int gz, int nb, int lds, const float* q, const uint16_t* kc, const uint16_t* vc, const uint16_t* vct, float* out, int dh, int hkv, int hq, QsaVSegs sg, hipStream_t st_);
 void launch_k_qsa_wmma_vseg_v1(int gx, int gy, int gz, int nb, int lds, const float* q, const uint16_t* kc, const uint16_t* vc, const uint16_t* vct, float* out, int dh, int hkv, int hq, QsaVSegs sg, hipStream_t st_);

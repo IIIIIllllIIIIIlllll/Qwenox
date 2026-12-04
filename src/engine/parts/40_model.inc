@@ -552,15 +552,15 @@ struct GpuModel {
   bool qsa_wmma6 = !qsa_kv_fp16 && g_index_budget == 512 && qsa_wmma_btv &&
                    getenv("QWENOX_QSA_WMMA6") != nullptr;
   // 4-query 块并集 WMMA prefill（k_qsa_union_merge + k_qsa_wmma_u），叠加在转置 V
-  // 路径上；组边缘回退 k_qsa_wmma<true>。默认常开（>256K 因 uint16 块号自动关）。
+  // 路径上；组边缘回退 k_qsa_wmma<true>。默认常开（32-bit 块号，QWENOX_QSA_UNION=0 可关）。
   // D2-S1b: spec verify chunks (spec_snap) never take the union path — group
   // membership depends on (base+P)&~3, i.e. on gamma, breaking row invariance
   // (γ=2 vs γ=3 near-tie flip at pos 8193; d2s1b_vgd_* probes pcL3).
-  bool qsa_union = g_index_budget == 512 && qsa_wmma_btv && (g_cfg.qsa_hq == 24 || g_cfg.qsa_hq == 16);
+  bool qsa_union = !env_zero("QWENOX_QSA_UNION") && g_index_budget == 512 && qsa_wmma_btv && (g_cfg.qsa_hq == 24 || g_cfg.qsa_hq == 16);
   bool q8_prefill_expand = q8_prefill_expand_env();
   bool q8_prefill_union = q8_prefill_expand && g_index_budget == 512 && (g_cfg.qsa_hq == 24 || g_cfg.qsa_hq == 16);
   int q8_prefill_min = q8_prefill_min_env();
-  uint16_t* d_ublk = nullptr;  // [ngroups][QSA_UCAP] 并集块号
+  uint32_t* d_ublk = nullptr;  // [ngroups][QSA_UCAP] 并集块号
   uint16_t* d_umask = nullptr; // [ngroups][QSA_UCAP] 4 query x 4 slot 掩码
   int* d_ucount = nullptr;     // [ngroups] 并集块数（含 pad，4 的倍数）
   size_t qsa_vt_blocks = 0;
@@ -1340,12 +1340,6 @@ struct GpuModel {
   }();
 
   explicit GpuModel(const Checkpoint& c, int mc) : ckpt(c), maxctx(mc) {
-    if ((qsa_union || q8_prefill_union) && maxctx > 262144) {  // uint16 block ids
-      fprintf(stderr, "qsa: disabling union attention above 256K because its "
-                      "block ids are uint16\n");
-      qsa_union = false;
-      q8_prefill_union = false;
-    }
     rope_tab_ensure_all(g_cfg.rope_theta, g_cfg.rotary_dim);
     CK(hipStreamSynchronize(nullptr));
     // Prefill workspace is sized by maxbatch, NOT maxctx: long prompts are
@@ -1656,7 +1650,7 @@ struct GpuModel {
     if (qsa_union || q8_prefill_union) {
         // 并集工作区按单 chunk 的组数分配（maxbatch_cap/4 组，每组 ≤ 2052 块）
         const size_t ng = (size_t)maxbatch_cap / 4 + 1;
-        DALLOC(&d_ublk, ng * QSA_UCAP * 2);
+        DALLOC(&d_ublk, ng * QSA_UCAP * 4);
         DALLOC(&d_umask, ng * QSA_UCAP * 2);
         DALLOC(&d_ucount, ng * 4);
     }

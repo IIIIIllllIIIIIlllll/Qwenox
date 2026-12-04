@@ -108,7 +108,7 @@ QWENOX_TU_API void qsa_wmma_st(bool tv, bool paged, bool dense, int kvt, const f
 // bool combos at call sites: paged in {true, false}.
 QWENOX_TU_API void qsa_wmma_u_st(bool paged, int kvt, const float* q, const void* kc,
                                  const uint16_t* vct, float* out, int dh, int hkv, int hq,
-                                 const uint16_t* ublk, const uint16_t* umask,
+                                 const uint32_t* ublk, const uint16_t* umask,
                                  const int* ucount, int cap, int g0, int kbase,
                                  const int* ptab, int dvb_P, const int* dvb,
                                  int grid_x, int grid_y, hipStream_t st) {

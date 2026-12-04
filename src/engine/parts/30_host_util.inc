@@ -279,9 +279,9 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
       const size_t rows = (mc + 3) & ~(size_t)3;
       add(rows * 512 * 2);  // one layer's BF16 K
       add(rows * 512 * 2);  // one layer's transposed BF16 V
-      if (g_index_budget == 512 && mc <= 262144) {
+      if (g_index_budget == 512) {
         const size_t ng = std::min(mc, BP) / 4 + 1;
-        add(ng * QSA_UCAP * 2);
+        add(ng * QSA_UCAP * 4);
         add(ng * QSA_UCAP * 2);
         add(ng * 4);
       }
@@ -291,10 +291,10 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
   } else {
     add(2 * nkv * kv_rows * 512 * 2);       // d_kcb + d_vcb（含 MTP 层）
     if (btv) add(nqsa * ((kv_rows + 3) / 4) * 2 * 256 * 4 * 2);  // d_vcbt
-    // QSA union: d_ublk + d_umask + d_ucount（按单 chunk 组数，>256K 自动关）
-    if (btv && g_index_budget == 512 && mc <= 262144) {
+    // QSA union: d_ublk (uint32) + d_umask (uint16) + d_ucount（按单 chunk 组数）
+    if (btv && g_index_budget == 512) {
       const size_t ng = (size_t)BP / 4 + 1;
-      add(ng * QSA_UCAP * 4 + ng * 4);
+      add(ng * QSA_UCAP * 6 + ng * 4);
     }
   }
   add(2 * mc * 4);                          // d_posarr + d_ringarr
