@@ -2248,33 +2248,142 @@ struct GpuModel {
     return (uint16_t)(sign | ((uint32_t)e << 10) | (m >> 13));
   }
 
+  // 从已加载的 GGUF 内嵌词表（tokenizer.ggml.tokens / token_type）自动构建
+  // QDV1 高频子词表：前缀 32768 + 特殊 token + 全部 CJK token，并补齐到 4 的
+  // 倍数（满足采样路径 k_f32_copy_vec4_hdr 的 float4 对齐）。
+  bool build_auto_gguf_draft_vocab() {
+    if (!g_gguf || !mtp_avail) return false;
+    const auto* tv = g_gguf->kv("tokenizer.ggml.tokens");
+    if (!tv || !tv->is_array || tv->as.empty()) return false;
+    const auto* tt = g_gguf->kv("tokenizer.ggml.token_type");
+    const size_t nv = std::min<size_t>(tv->as.size(), (size_t)g_cfg.vocab);
+    if (nv <= 32768) return false;
+
+    // GPT-2 byte-level BPE 逆映射表：Unicode 码点 (0..323) -> 原始字节 (0..255)
+    int u2b[324];
+    for (int i = 0; i < 324; i++) u2b[i] = -1;
+    bool in_bs[256] = {};
+    for (int b = 33; b <= 126; b++) { in_bs[b] = true; u2b[b] = b; }
+    for (int b = 161; b <= 172; b++) { in_bs[b] = true; u2b[b] = b; }
+    for (int b = 174; b <= 255; b++) { in_bs[b] = true; u2b[b] = b; }
+    int extra = 0;
+    for (int b = 0; b < 256; b++) {
+      if (!in_bs[b]) u2b[256 + extra++] = b;
+    }
+
+    auto has_cjk = [&](const std::string& raw) -> bool {
+      // 将 GPT-2 BPE UTF-8 字符串还原为原始字节流
+      std::string bytes;
+      bytes.reserve(raw.size());
+      for (size_t i = 0; i < raw.size();) {
+        const unsigned char c0 = (unsigned char)raw[i];
+        uint32_t cp = 0;
+        if (c0 < 0x80) {
+          cp = c0;
+          i += 1;
+        } else if ((c0 & 0xE0) == 0xC0 && i + 1 < raw.size()) {
+          cp = ((uint32_t)(c0 & 0x1F) << 6) | ((unsigned char)raw[i + 1] & 0x3F);
+          i += 2;
+        } else {
+          // 非 GPT-2 byte-level 编码，直接按原始 UTF-8 扫描
+          bytes = raw;
+          break;
+        }
+        if (cp < 324 && u2b[cp] >= 0) {
+          bytes.push_back((char)(unsigned char)u2b[cp]);
+        } else {
+          bytes = raw;
+          break;
+        }
+      }
+      // 扫描还原后的 UTF-8 字节流是否包含 CJK 汉字
+      for (size_t i = 0; i < bytes.size();) {
+        const unsigned char b0 = (unsigned char)bytes[i];
+        uint32_t cp = 0;
+        if (b0 < 0x80) {
+          i += 1;
+          continue;
+        } else if ((b0 & 0xE0) == 0xC0 && i + 1 < bytes.size()) {
+          cp = ((uint32_t)(b0 & 0x1F) << 6) | ((unsigned char)bytes[i + 1] & 0x3F);
+          i += 2;
+        } else if ((b0 & 0xF0) == 0xE0 && i + 2 < bytes.size()) {
+          cp = ((uint32_t)(b0 & 0x0F) << 12) |
+               ((uint32_t)((unsigned char)bytes[i + 1] & 0x3F) << 6) |
+               ((unsigned char)bytes[i + 2] & 0x3F);
+          i += 3;
+        } else if ((b0 & 0xF8) == 0xF0 && i + 3 < bytes.size()) {
+          cp = ((uint32_t)(b0 & 0x07) << 18) |
+               ((uint32_t)((unsigned char)bytes[i + 1] & 0x3F) << 12) |
+               ((uint32_t)((unsigned char)bytes[i + 2] & 0x3F) << 6) |
+               ((unsigned char)bytes[i + 3] & 0x3F);
+          i += 4;
+        } else {
+          i += 1;
+          continue;
+        }
+        if ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) ||
+            (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0x20000 && cp <= 0x2A6DF))
+          return true;
+      }
+      return false;
+    };
+
+    std::vector<uint8_t> keep(nv, 0);
+    const size_t prefix = std::min<size_t>(32768, nv);
+    for (size_t i = 0; i < prefix; i++) keep[i] = 1;
+    const bool has_tt = tt && tt->is_array && tt->ai.size() >= nv;
+    for (size_t i = prefix; i < nv; i++) {
+      if (has_tt && (tt->ai[i] == 3 || tt->ai[i] == 4)) {
+        keep[i] = 1;
+        continue;
+      }
+      if (has_cjk(tv->as[i])) keep[i] = 1;
+    }
+    size_t cnt = 0;
+    for (size_t i = 0; i < nv; i++) cnt += keep[i];
+    // 补齐到 4 的倍数，供采样图路径 k_f32_copy_vec4_hdr 使用
+    for (size_t i = prefix; (cnt & 3) != 0 && i < nv; i++) {
+      if (!keep[i]) { keep[i] = 1; cnt++; }
+    }
+    if (cnt == 0 || cnt >= nv) return false;
+    h_dv_ids.clear();
+    h_dv_ids.reserve(cnt);
+    for (size_t i = 0; i < nv; i++)
+      if (keep[i]) h_dv_ids.push_back((int)i);
+    return true;
+  }
+
   // QWENOX_DRAFT_VOCAB_FILE=<QDV1>：草稿头 lm_head 的子词表重打包。
   // 文件：u32 magic 0x31564451('QDV1') + u32 n + n 个升序 u32 全局 id。
-  // 启动时把选中行从 ht 的 lm_head 解出（复用 k_ht_deq_bf16 的 tile 内核，
-  // 按 4096 行一块过 GPU），宿主机量化成 q4cp 紧凑表（codebook 取
-  // embed_tokens 的 64B 头），上传为 w_dv。只服务 greedy 草稿 argmax
-  //（采样草稿需要完整分布，host_logits/argmax_out=false 时不启用）；
-  // verify 不经过，提交输出不变——草稿弱一点只掉接受率。
+  // 设 "0"/"off"/"none" 可显式关闭；未设且为 GGUF + MTP 时自动从 GGUF 内嵌词表
+  // 构建高频子词表（前缀 32768 + CJK + 特殊 token）。
+  // verify 始终走完整 lm_head，提交输出/采样分布数学严格无偏。
   void setup_draft_vocab_list() {
     const char* path = getenv("QWENOX_DRAFT_VOCAB_FILE");
-    if (!path || !*path) return;
-    FILE* f = fopen(path, "rb");
-    if (!f)
-      throw std::runtime_error(std::string("draft vocab: cannot open ") + path);
-    uint32_t magic = 0, n = 0;
-    bool ok = fread(&magic, 4, 1, f) == 1 && magic == 0x31564451u &&
-              fread(&n, 4, 1, f) == 1 && n > 0 && n <= (uint32_t)g_cfg.vocab;
-    if (ok) {
-      h_dv_ids.resize(n);
-      ok = fread(h_dv_ids.data(), 4, n, f) == n;
+    if (path && *path) {
+      if (strcmp(path, "0") == 0 || strcmp(path, "off") == 0 || strcmp(path, "none") == 0)
+        return;
+      FILE* f = fopen(path, "rb");
+      if (!f)
+        throw std::runtime_error(std::string("draft vocab: cannot open ") + path);
+      uint32_t magic = 0, n = 0;
+      bool ok = fread(&magic, 4, 1, f) == 1 && magic == 0x31564451u &&
+                fread(&n, 4, 1, f) == 1 && n > 0 && n <= (uint32_t)g_cfg.vocab;
+      if (ok) {
+        h_dv_ids.resize(n);
+        ok = fread(h_dv_ids.data(), 4, n, f) == n;
+      }
+      fclose(f);
+      if (!ok) throw std::runtime_error("draft vocab: bad or truncated QDV1 file");
+      for (size_t i = 0; i < h_dv_ids.size(); i++) {
+        const int v = h_dv_ids[i];
+        if (v < 0 || v >= g_cfg.vocab || (i && v <= h_dv_ids[i - 1]))
+          throw std::runtime_error("draft vocab: ids must be sorted, unique, in range");
+      }
+    } else {
+      if (!build_auto_gguf_draft_vocab()) return;
     }
-    fclose(f);
-    if (!ok) throw std::runtime_error("draft vocab: bad or truncated QDV1 file");
-    for (size_t i = 0; i < h_dv_ids.size(); i++) {
-      const int v = h_dv_ids[i];
-      if (v < 0 || v >= g_cfg.vocab || (i && v <= h_dv_ids[i - 1]))
-        throw std::runtime_error("draft vocab: ids must be sorted, unique, in range");
-    }
+    const uint32_t n = (uint32_t)h_dv_ids.size();
     const Tensor& lm = ckpt.at("lm_head.weight");
     if (lm.dtype != 16) {  // 非 ht：行收集路径（GGUF 原生 / bf16 / q8g32），不重量化
       setup_draft_vocab_gather(lm);
@@ -9681,9 +9790,9 @@ struct GpuModel {
     }
   }
 
-  // Full-vocab MTP draft body (capturable into per-slot mg_exec_[0/1]: every
-  // kernel reads d_mpos/d_mtok/d_ptab on device and uses static grids).
-  void mtp_step_body(const float* tap, bool capturing) {
+  // MTP draft body (capturable into per-slot mg_exec_[0/1] / mg_samp_exec_[0/1]:
+  // every kernel reads d_mpos/d_mtok/d_ptab on device and uses static grids).
+  void mtp_step_body(const float* tap, bool capturing, bool use_dv = false) {
     mtp_input_1(tap);
     if (!capturing) win_kick();
     mtp_gr_read("mtp.layers.0.attn_hyper_connection", d_x);
@@ -9693,8 +9802,12 @@ struct GpuModel {
     mtp_moe(d_x, d_y);
     mtp_gr_write("mtp.layers.0.mlp_hyper_connection", d_y);
     mtp_gr_read("mtp.hyper_connection_mixer", d_x);
-    WView lm = dlm_on ? w_dlm : wview(ckpt.at("lm_head.weight"));
-    gemv(lm, d_x, d_logits);
+    if (use_dv) {
+      gemv(w_dv, d_x, d_logits, 0, (uint64_t)n_dv);
+    } else {
+      WView lm = dlm_on ? w_dlm : wview(ckpt.at("lm_head.weight"));
+      gemv(lm, d_x, d_logits);
+    }
   }
 
   // One full MTP draft step: appends (tap, tok) at mtp_pos. Greedy callers get
@@ -9725,7 +9838,8 @@ struct GpuModel {
         (!dvl && draft_vocab > 0 && !host_logits) ? std::min(draft_vocab, g_cfg.vocab)
                                                   : 0;
     static const bool mgraph_off = env_zero("QWENOX_MGRAPH");
-    const bool can_mg = !mgraph_off && !dvl && dvn == 0 &&
+    // mg_exec_ 在 n_dv > 0 时捕获子词表 body，因此要求 dvl 与 (n_dv > 0) 一致
+    const bool can_mg = !mgraph_off && dvn == 0 && (dvl == (n_dv > 0)) &&
                         (tap == d_R || tap == d_mR) && !dbg && !perf &&
                         !g_kprof_on && !ws_lent_;
     bool ran_graph = false;
@@ -9745,7 +9859,7 @@ struct GpuModel {
           g_kprof_mute = true;
           xf16_src = nullptr;
           if (hipStreamBeginCapture(cap, hipStreamCaptureModeGlobal) == hipSuccess) {
-            mtp_step_body(tap, true);
+            mtp_step_body(tap, true, dvl);
             hipGraph_t gr = nullptr;
             if (hipStreamEndCapture(cap, &gr) == hipSuccess && gr) {
               ok = hipGraphInstantiate(&mg_exec_[gk], gr, nullptr, nullptr, 0) ==
@@ -9775,7 +9889,7 @@ struct GpuModel {
                   bound_, gk ? "mR" : "R");
         }
       } else if (mg_state_[gk] == 0) {
-        mtp_step_body(tap, false);
+        mtp_step_body(tap, false, dvl);
         mg_state_[gk] = 1;  // warmed lazy norms and GEMM descriptors
         ran_graph = true;
       }
@@ -9824,7 +9938,9 @@ struct GpuModel {
   int mtp_step_sample_graph(const float* tap, int tok, int k,
                             int* out_ids, float* out_vals) {
     static const bool mgraph_off = env_zero("QWENOX_MGRAPH");
-    if (mgraph_off || n_dv > 0 || draft_vocab > 0 ||
+    const bool use_dv = (n_dv > 0);
+    if (mgraph_off || draft_vocab > 0 ||
+        (use_dv && ((n_dv & 3) != 0 || n_dv < k)) ||
         (tap != d_R && tap != d_mR) || dbg || perf || g_kprof_on || ws_lent_ ||
         !p_zc_sm_hdr || !d_zc_sm_hdr || !p_sm_ci || !p_sm_cv || !d_sm_ci_zc ||
         !d_sm_cv_zc || !p_sm_cand_n_zc || !d_sm_cand_n_zc ||
@@ -9835,7 +9951,7 @@ struct GpuModel {
     if (mg_samp_state_[gk] < 0) return -1;
     if (!d_sm_scratch)
       DALLOC(&d_sm_scratch, (size_t)SMS_ROWS * g_cfg.vocab * 4);
-    const int vocab = g_cfg.vocab;
+    const int vocab = use_dv ? n_dv : g_cfg.vocab;
     auto enq_samp_tail = [&](hipStream_t st) {
       launch_k_f32_copy_vec4_hdr(std::min<unsigned>(256u, (unsigned)((vocab / 4 + 255) / 256)), 256, 0, st, d_sm_scratch, d_logits, vocab, d_zc_sm_hdr);
       launch_k_corr_apply_hdr(dim3(1, 1), 256, 0, st, d_sm_scratch, vocab, d_sm_ci_zc,
@@ -9855,8 +9971,10 @@ struct GpuModel {
                                                    SMS_TCAP, d_zc_sm_hdr);
     };
     kv_prepare(mtp_pos, mtp_pos + 1);
-    p_zc_sm_hdr[0] = sm_nb;
-    p_zc_sm_hdr[1] = sm_nh;
+    // 子词表草稿下 d_logits 按子表下标排列，跳过全局 id 索引的 bias/penalty 修正
+    // （verify 阶段仍对完整分布施加全部修正，拒绝采样保持严格无偏）。
+    p_zc_sm_hdr[0] = use_dv ? 0 : sm_nb;
+    p_zc_sm_hdr[1] = use_dv ? 0 : sm_nh;
     p_zc_sm_hdr[2] = k;
     int rb;
     memcpy(&rb, &sm_repeat, 4);
@@ -9876,7 +9994,7 @@ struct GpuModel {
         g_kprof_mute = true;
         xf16_src = nullptr;
         if (hipStreamBeginCapture(cap, hipStreamCaptureModeGlobal) == hipSuccess) {
-          mtp_step_body(tap, true);
+          mtp_step_body(tap, true, use_dv);
           enq_samp_tail(cap);
           hipGraph_t gr = nullptr;
           if (hipStreamEndCapture(cap, &gr) == hipSuccess && gr) {
@@ -9896,19 +10014,19 @@ struct GpuModel {
       }
       if (ok) {
         mg_samp_state_[gk] = 2;
-        fprintf(stderr, "mtp samp graph captured (slot %d, tap=%s)\n", bound_,
-                gk ? "mR" : "R");
+        fprintf(stderr, "mtp samp graph captured (slot %d, tap=%s, dv=%d)\n", bound_,
+                gk ? "mR" : "R", use_dv ? n_dv : 0);
         CK(hipGraphLaunch(mg_samp_exec_[gk], g_str));
         xf16_src = nullptr;
       } else {
         mg_samp_state_[gk] = -1;
         fprintf(stderr, "mtp samp graph: capture failed (slot %d, tap=%s)\n",
                 bound_, gk ? "mR" : "R");
-        mtp_step_body(tap, false);
+        mtp_step_body(tap, false, use_dv);
         enq_samp_tail(g_str);
       }
     } else {
-      mtp_step_body(tap, false);
+      mtp_step_body(tap, false, use_dv);
       enq_samp_tail(g_str);
       mg_samp_state_[gk] = 1;
     }
@@ -9925,7 +10043,8 @@ struct GpuModel {
       return ids[a] < ids[b];
     });
     for (int j = 0; j < k; j++) {
-      out_ids[j] = ids[sms_ord_[j]];
+      const int rid = ids[sms_ord_[j]];
+      out_ids[j] = use_dv ? h_dv_ids[rid] : rid;
       out_vals[j] = vals[sms_ord_[j]];
     }
     return 1;
@@ -12255,9 +12374,17 @@ struct GpuModel {
           }
         } else if (gres == 0) {
           // Candidate overflow: d_logits is pristine; run dense draw on it.
-          q_rows[j].resize(g_cfg.vocab);
-          CK(hipMemcpy(q_rows[j].data(), d_logits, (size_t)g_cfg.vocab * 4,
-                       hipMemcpyDeviceToHost));
+          if (n_dv > 0) {
+            std::vector<float> sub((size_t)n_dv);
+            CK(hipMemcpy(sub.data(), d_logits, (size_t)n_dv * 4,
+                         hipMemcpyDeviceToHost));
+            q_rows[j].assign(g_cfg.vocab, -1e30f);
+            for (int ii = 0; ii < n_dv; ii++) q_rows[j][h_dv_ids[ii]] = sub[ii];
+          } else {
+            q_rows[j].resize(g_cfg.vocab);
+            CK(hipMemcpy(q_rows[j].data(), d_logits, (size_t)g_cfg.vocab * 4,
+                         hipMemcpyDeviceToHost));
+          }
           draft_sampler.prepare(q_rows[j]);
           drafts[j] = draft_sampler.draw_prepared(q_rows[j], &draft_lps[j], false);
           if ((eos && eos->count(drafts[j])) ||

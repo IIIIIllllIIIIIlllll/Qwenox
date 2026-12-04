@@ -17,6 +17,13 @@
 
 drafter 也可以用 `QWENOX_DRAFTER` 环境变量直接指定（启动器不覆盖已 export 的值）：`mtp`（纯 MTP）、`chain`（ngram 优先 + MTP 兜底，采样时 ngram 轮按 llama.cpp 语义从目标分布重采样、按 token id 比对接受，MTP 轮维持精确拒绝采样，输出分布仍与串行采样一致）、`ngram`（纯 n-gram）、`serial`（串行基线，不投机）。
 
+### 草稿头高频子词表（QDV1）
+
+GGUF + MTP 部署默认从 GGUF 内嵌词表自动构建高频子词表（`32K` 前缀高频区 + 全部 CJK 汉字 + 特殊 token，约 `88K` 词，占完整 248K 词表的 35.5%），直接从 `lm_head` 原样收集子表供 Greedy 与采样草稿 HIP Graph 使用，降低草稿阶段 `lm_head` 访存耗时；验证阶段始终使用完整词表，输出分布保持严格无偏。
+
+- `QWENOX_DRAFT_VOCAB_FILE=<path>`：使用自定义 QDV1 文件（可由 `tools/mtp/make_draft_vocab.py` 生成）。
+- `QWENOX_DRAFT_VOCAB_FILE=0`（或 `off` / `none`）：显式关闭子词表，草稿头回退完整词表。
+
 ## 草稿长度 γ
 
 `service.conf` 的 `MTP_GAMMA`（默认 0）控制每轮最多起草多少个 token：
