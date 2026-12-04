@@ -49,7 +49,7 @@ static void test_q8_prefill_expand() {
     float *a = dalloc(q.size()), *ref = dalloc(q.size());
     if (sparse) {
       const int ga = (base + 3) & ~3, ge = (base + P) & ~3, ng = (ge - ga) / 4;
-      auto* ub = dup(std::vector<uint16_t>((size_t)ng * QSA_UCAP));
+      auto* ub = dup(std::vector<uint32_t>((size_t)ng * QSA_UCAP));
       auto* um = dup(std::vector<uint16_t>((size_t)ng * QSA_UCAP));
       auto* uc = dup(std::vector<int>(ng));
       k_qsa_union_merge<<<ng, 128>>>(ds, ga, ub, um, uc, QSA_UCAP, base, P);

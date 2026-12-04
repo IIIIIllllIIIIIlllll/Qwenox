@@ -23,14 +23,27 @@ precisions, selected at engine start:
   authorize reuse, and snapshots of different encodings cannot be restored
   into one another.
 - The sparse indexer and GDN states keep their existing storage precision
-  regardless of the KV choice.
-- Only BF16 allocates the full-context transposed V cache (BTV). FP16 and
-  Q8 keep row-major K/V only, so BTV, union and WMMA6 do not apply to them,
-  and multi-segment verification uses per-segment attention launches.
+  regardless of the KV choice. By default the indexer uses FP16 WMMA tiled
+  scoring with 16-key group-maxima pruned Top-512 selection
+  (`QWENOX_INDEX_F16=0` or `QWENOX_INDEX_FAST=0` disables each stage).
+- BF16 and FP16 allocate the full-context transposed V cache (BTV) with WMMA
+  sparse prefill enabled by default: within a single 32 MiB MALL zone (`<= 32K`
+  tokens by default) sparse prefill uses query-group block union (`4-query`
+  union when `hq/hkv == 12`, `8-query` union controlled by `QWENOX_QSA_UNION8`
+  when `hq/hkv == 8`), and beyond one zone (`> 32K` tokens by default,
+  `b_zone = 8192` blocks = 32 MiB per KV head) it uses `QWENOX_QSA_ZONE`
+  MALL-pinned zone-split reduction with in-place FP32 online-softmax
+  accumulation (`QWENOX_QSA_WMMA=0`, `QWENOX_QSA_UNION=0`,
+  `QWENOX_QSA_UNION8=0`, and `QWENOX_QSA_ZONE=0` disable the respective paths;
+  `QWENOX_QSA_ZONE>=512` sets the zone width in blocks). Q8 keeps row-major K/V
+  without a full-context transposed twin and expands one layer at a time into a
+  BF16 K + transposed V scratch workspace to share the same path for ordinary
+  prefill chunks.
 - Cache-array sizes at 262144 pooled tokens, 12 trunk layers plus MTP
-  (excluding guard pages and the indexer): BF16 + transposed V ≈ 9.50 GiB;
-  FP16 row-major ≈ 6.50 GiB; Q8 row-major ≈ 3.45 GiB. These are cache
-  sizes, not estimates of total engine memory or performance.
+  (excluding guard pages and the indexer): BF16 or FP16 + transposed V
+  ≈ 9.50 GiB; row-major alone ≈ 6.50 GiB; Q8 row-major ≈ 3.45 GiB (plus
+  ≈ 0.50 GiB single-layer expand scratch). These are cache sizes, not
+  estimates of total engine memory or performance.
 
 ## BF16 (default)
 
@@ -60,7 +73,10 @@ with one independent FP16 scale per group. A group occupies 34 bytes; one
 across tokens, so appends and speculative rollbacks do not requantize
 accepted history.
 
-Prefill and verify expand fragments to BF16 inside row-major WMMA
+Ordinary prefill chunks (`P >= 256` by default, tunable via
+`QWENOX_Q8_PREFILL_MIN`) expand each layer's K/V into the single-layer BF16 K
+and transposed V scratch workspace to run WMMA and block-union attention;
+small chunks and verify expand fragments to BF16 inside row-major WMMA
 attention; decode expands values to FP32 in the split attention kernel.
 
 ## Testing

@@ -927,8 +927,8 @@ int main() {
           int ngw = 0;
           for (int r = 0; r < 4; r++)
             ngw = std::max(ngw, (((r + P) & ~3) - ((r + 3) & ~3)) >> 2);
-          uint16_t *ub0 = (uint16_t*)dalloc((size_t)ngw * QSA_UCAP * 2 / 4 + 4),
-                   *ub1 = (uint16_t*)dalloc((size_t)ngw * QSA_UCAP * 2 / 4 + 4);
+          uint32_t *ub0 = (uint32_t*)dalloc((size_t)ngw * QSA_UCAP + 4),
+                   *ub1 = (uint32_t*)dalloc((size_t)ngw * QSA_UCAP + 4);
           uint16_t *um0 = (uint16_t*)dalloc((size_t)ngw * QSA_UCAP * 2 / 4 + 4),
                    *um1 = (uint16_t*)dalloc((size_t)ngw * QSA_UCAP * 2 / 4 + 4);
           int *uc0 = (int*)dalloc(ngw + 1), *uc1 = (int*)dalloc(ngw + 1);
@@ -937,7 +937,7 @@ int main() {
           if (ngw > 0)
             k_qsa_union_merge<<<ngw, 128>>>(dsel, 0, ub1, um1, uc1, QSA_UCAP, 0, P, dvb);
           snprintf(nm, sizeof nm, "vbase_union_merge@%d", base);
-          bit_eq(nm, ub0, ub1, (size_t)ngw * QSA_UCAP * 2);
+          bit_eq(nm, ub0, ub1, (size_t)ngw * QSA_UCAP * 4);
           snprintf(nm, sizeof nm, "vbase_union_mask@%d", base);
           bit_eq(nm, um0, um1, (size_t)ngw * QSA_UCAP * 2);
           snprintf(nm, sizeof nm, "vbase_union_cnt@%d", base);
@@ -3110,9 +3110,10 @@ int main() {
     int* dsel = dup(sel);
     float* dout5 = dalloc((size_t)P * HQ * DH);
     float* doutu = dalloc((size_t)P * HQ * DH);
-    uint16_t *dublk, *dumask;
+    uint32_t* dublk;
+    uint16_t* dumask;
     int* ducount;
-    TCK(hipMalloc(&dublk, (size_t)NG * QSA_UCAP * 2));
+    TCK(hipMalloc(&dublk, (size_t)NG * QSA_UCAP * 4));
     TCK(hipMalloc(&dumask, (size_t)NG * QSA_UCAP * 2));
     TCK(hipMalloc(&ducount, NG * 4));
     const int* sel0 = dsel + (size_t)FIRST * 512;
@@ -3126,10 +3127,10 @@ int main() {
     TCK(hipGetLastError());
     // host 侧精确校验 merge 输出（升序并集 + 掩码 + 自身块补登 + pad）
     {
-      std::vector<uint16_t> hblk((size_t)NG * QSA_UCAP),
-          hmsk((size_t)NG * QSA_UCAP);
+      std::vector<uint32_t> hblk((size_t)NG * QSA_UCAP);
+      std::vector<uint16_t> hmsk((size_t)NG * QSA_UCAP);
       std::vector<int> hcnt(NG);
-      TCK(hipMemcpy(hblk.data(), dublk, hblk.size() * 2, hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(hblk.data(), dublk, hblk.size() * 4, hipMemcpyDeviceToHost));
       TCK(hipMemcpy(hmsk.data(), dumask, hmsk.size() * 2, hipMemcpyDeviceToHost));
       TCK(hipMemcpy(hcnt.data(), ducount, NG * 4, hipMemcpyDeviceToHost));
       int merge_bad = 0;
@@ -3144,13 +3145,13 @@ int main() {
         std::vector<std::pair<int, uint32_t>> exp(u.begin(), u.end());
         if (u.find(own) == u.end() || !(u[own] & (0xFu << 12)))
           exp.push_back({own, 0});  // 补登（mask=0）
-        while (exp.size() & 3) exp.push_back({(uint16_t)(own - 1), 0});
+        while (exp.size() & 3) exp.push_back({own - 1, 0});
         if ((int)exp.size() > QSA_UCAP || hcnt[g] != (int)exp.size()) {
           merge_bad++;
           continue;
         }
         for (size_t i = 0; i < exp.size(); i++)
-          if (hblk[(size_t)g * QSA_UCAP + i] != (uint16_t)exp[i].first ||
+          if (hblk[(size_t)g * QSA_UCAP + i] != (uint32_t)exp[i].first ||
               hmsk[(size_t)g * QSA_UCAP + i] != (uint16_t)exp[i].second)
             merge_bad++;
       }
@@ -3219,6 +3220,353 @@ int main() {
     TCK(hipFree(dublk));
     TCK(hipFree(dumask));
     TCK(hipFree(ducount));
+  }
+
+  // ---- 9b. 8-query union (HQ=16, HKV=2): k_qsa_union_merge8 + k_qsa_wmma_u8 ----
+  {
+    const int P = 2088, DH = 256, HKV = 2, HQ = 16, FIRST = 2051, G0 = 2056,
+              NG8 = (P - G0) / 8;  // 4 groups of 8 queries
+    std::mt19937 r9b(8816);
+    auto u9b = [&]() {
+      return std::uniform_real_distribution<float>(-0.5f, 0.5f)(r9b);
+    };
+    std::vector<float> q((size_t)P * HQ * DH), qr((size_t)P * HQ * DH),
+        kr((size_t)P * HKV * DH), vr((size_t)P * HKV * DH);
+    std::vector<uint16_t> kb((size_t)P * HKV * DH), vb((size_t)P * HKV * DH);
+    for (size_t i = 0; i < q.size(); i++) {
+      q[i] = u9b();
+      qr[i] = bf16_round(q[i]);
+    }
+    for (size_t i = 0; i < kb.size(); i++) {
+      const float xk = u9b(), xv = u9b();
+      kb[i] = bf16_bits(xk);
+      vb[i] = bf16_bits(xv);
+      kr[i] = bf16_round(xk);
+      vr[i] = bf16_round(xv);
+    }
+    std::vector<int> sel((size_t)P * 512, -1);
+    for (int t = FIRST; t < P; t++) {
+      int nblk = (t + 1) / 4;
+      std::vector<int> pool(nblk);
+      std::iota(pool.begin(), pool.end(), 0);
+      std::shuffle(pool.begin(), pool.end(), r9b);
+      std::vector<int> blocks(pool.begin(), pool.begin() + 512);
+      std::sort(blocks.begin(), blocks.end());
+      // Exercise own0 / own1 missing vs present cases across groups 0..3:
+      int g = (t - G0) / 8, qi = (t - G0) % 8;
+      if (t >= G0) {
+        int own0 = (G0 + 8 * g) / 4, own1 = own0 + 1;
+        if (g == 0) {
+          // Force neither own0 nor own1 selected -> both appended with mask=0
+          if (blocks[511] >= own0) blocks[511] = own0 - 1;
+          for (int k = 510; k >= 0 && blocks[k] >= blocks[k + 1]; k--)
+            blocks[k] = blocks[k + 1] - 1;
+        } else if (g == 1 && qi == 3) {
+          // Force qi=3 NOT selecting own0 while qi=5 DOES select own0
+          if (blocks[511] == own0) blocks[511] = own0 - 1;
+          for (int k = 510; k >= 0 && blocks[k] >= blocks[k + 1]; k--)
+            blocks[k] = blocks[k + 1] - 1;
+        } else if (g == 1 && qi == 5) {
+          blocks[511] = own0;
+        } else if (g == 2 && qi == 7) {
+          // Force qi=7 having BOTH own0 (at [510]) and own1 (at [511])
+          if (blocks[509] >= own0) blocks[509] = own0 - 1;
+          for (int k = 508; k >= 0 && blocks[k] >= blocks[k + 1]; k--)
+            blocks[k] = blocks[k + 1] - 1;
+          blocks[510] = own0;
+          blocks[511] = own1;
+        }
+      }
+      for (int i = 0; i < 512; i++) sel[(size_t)t * 512 + i] = blocks[i];
+    }
+    std::vector<uint16_t> vct(((size_t)(P + 3) / 4) * HKV * DH * 4, 0);
+    for (int t = 0; t < P; t++)
+      for (int h = 0; h < HKV; h++)
+        for (int d = 0; d < DH; d++)
+          vct[(((size_t)(t / 4) * HKV + h) * DH + d) * 4 + t % 4] =
+              vb[((size_t)t * HKV + h) * DH + d];
+    float* dq = dup(q);
+    uint16_t *dkc = dup(kb), *dvc = dup(vb), *dvct = dup(vct);
+    int* dsel = dup(sel);
+    float* dout5 = dalloc((size_t)P * HQ * DH);
+    float* doutu = dalloc((size_t)P * HQ * DH);
+    uint32_t *dublk, *dumask32;
+    int* ducount;
+    TCK(hipMalloc(&dublk, (size_t)NG8 * QSA_UCAP8 * 4));
+    TCK(hipMalloc(&dumask32, (size_t)NG8 * QSA_UCAP8 * 4));
+    TCK(hipMalloc(&ducount, NG8 * 4));
+    const int* sel0 = dsel + (size_t)FIRST * 512;
+    k_qsa_wmma<true><<<dim3(P - FIRST, HKV), 256>>>(dq, dkc, dvc, dvct, dout5, P,
+                                                    DH, HKV, HQ, sel0, FIRST);
+    TCK(hipGetLastError());
+    k_qsa_union_merge8<<<NG8, 128>>>(dsel, G0, dublk, dumask32, ducount, QSA_UCAP8);
+    TCK(hipGetLastError());
+    k_qsa_wmma_u8<<<dim3(NG8, HKV), 256>>>(dq, dkc, dvct, doutu, DH, HKV, HQ,
+                                           dublk, dumask32, ducount, QSA_UCAP8, G0, 0);
+    TCK(hipGetLastError());
+    {
+      std::vector<uint32_t> hblk((size_t)NG8 * QSA_UCAP8);
+      std::vector<uint32_t> hmsk((size_t)NG8 * QSA_UCAP8);
+      std::vector<int> hcnt(NG8);
+      TCK(hipMemcpy(hblk.data(), dublk, hblk.size() * 4, hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(hmsk.data(), dumask32, hmsk.size() * 4, hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(hcnt.data(), ducount, NG8 * 4, hipMemcpyDeviceToHost));
+      int merge_bad = 0;
+      for (int g = 0; g < NG8; g++) {
+        const int t0 = G0 + 8 * g, own0 = t0 / 4, own1 = own0 + 1;
+        std::map<int, uint32_t> u;
+        for (int qi = 0; qi < 8; qi++)
+          for (int i = 0; i < 512; i++) {
+            int b = sel[(size_t)(t0 + qi) * 512 + i];
+            u[b] |= 0xFu << (4 * qi);
+          }
+        std::vector<std::pair<int, uint32_t>> exp(u.begin(), u.end());
+        if (u.find(own0) == u.end()) exp.push_back({own0, 0u});
+        if (u.find(own1) == u.end()) exp.push_back({own1, 0u});
+        while (exp.size() & 3) exp.push_back({own0 - 1, 0u});
+        if ((int)exp.size() > QSA_UCAP8 || hcnt[g] != (int)exp.size()) {
+          merge_bad++;
+          continue;
+        }
+        for (size_t i = 0; i < exp.size(); i++)
+          if (hblk[(size_t)g * QSA_UCAP8 + i] != (uint32_t)exp[i].first ||
+              hmsk[(size_t)g * QSA_UCAP8 + i] != exp[i].second)
+            merge_bad++;
+      }
+      printf("%-28s %s\n", "qsa_union_merge8", merge_bad ? "FAIL" : "PASS");
+      fails += merge_bad != 0;
+    }
+    std::vector<float> o5 = dget(dout5, (size_t)P * HQ * DH),
+                       ou = dget(doutu, (size_t)P * HQ * DH);
+    std::vector<float> ref((size_t)P * HQ * DH, 0.f);
+    float scale = 1.f / sqrtf((float)DH);
+    for (int t = G0; t < P; t++) {
+      int visible = t + 1;
+      int ntok = 2048 + visible % 4;
+      const int* blocks = sel.data() + (size_t)t * 512;
+      for (int h = 0; h < HQ; h++) {
+        int kvh = h / (HQ / HKV);
+        const float* qh = qr.data() + ((size_t)t * HQ + h) * DH;
+        float mx = -1e30f;
+        std::vector<float> s(ntok);
+        std::vector<int> src(ntok);
+        for (int p = 0; p < ntok; p++) {
+          src[p] = p < 2048 ? 4 * blocks[p / 4] + p % 4
+                            : (visible / 4) * 4 + p - 2048;
+          const float* kp = kr.data() + ((size_t)src[p] * HKV + kvh) * DH;
+          float a = 0;
+          for (int i = 0; i < DH; i++) a += qh[i] * kp[i];
+          s[p] = a * scale;
+          mx = std::max(mx, s[p]);
+        }
+        float se = 0;
+        for (int p = 0; p < ntok; p++) se += expf(s[p] - mx);
+        for (int i = 0; i < DH; i++) {
+          float a = 0;
+          for (int p = 0; p < ntok; p++)
+            a += expf(s[p] - mx) / se * vr[((size_t)src[p] * HKV + kvh) * DH + i];
+          ref[((size_t)t * HQ + h) * DH + i] = a;
+        }
+      }
+    }
+    double mabs5 = 0, mrel5 = 0, mabsu = 0, mrelu = 0, mabsuv = 0;
+    for (int t = G0; t < P; t++)
+      for (size_t i = (size_t)t * HQ * DH; i < (size_t)(t + 1) * HQ * DH; i++) {
+        double d5 = fabs((double)o5[i] - ref[i]), du = fabs((double)ou[i] - ref[i]);
+        mabs5 = std::max(mabs5, d5);
+        mabsu = std::max(mabsu, du);
+        mabsuv = std::max(mabsuv, (double)fabs(o5[i] - ou[i]));
+        if (fabs((double)ref[i]) > 1e-3) {
+          mrel5 = std::max(mrel5, d5 / fabs((double)ref[i]));
+          mrelu = std::max(mrelu, du / fabs((double)ref[i]));
+        }
+      }
+    double tola = std::min(3 * mabs5, 1e-2), tolr = 3 * mrel5;
+    printf("%-28s maxabs=%.3e maxrel=%.3e |o5-ou8|=%.3e tol=(%.1e, %.1e)  %s\n",
+           "qsa_wmma_u8", mabsu, mrelu, mabsuv, tola, tolr,
+           (mabsu <= tola && mrelu <= tolr) ? "PASS" : "FAIL");
+    if (mabsu > tola || mrelu > tolr) fails++;
+    TCK(hipFree(dq));
+    TCK(hipFree(dkc));
+    TCK(hipFree(dvc));
+    TCK(hipFree(dvct));
+    TCK(hipFree(dsel));
+    TCK(hipFree(dout5));
+    TCK(hipFree(doutu));
+    TCK(hipFree(dublk));
+    TCK(hipFree(dumask32));
+    TCK(hipFree(ducount));
+  }
+
+  // ---- 9c. MALL zone-split sparse QSA (HQ=16 & HQ=24, unpaged & paged) ----
+  for (int HQ : {16, 24}) {
+    for (int paged : {0, 1}) {
+      const int P = 2103, DH = 256, HKV = 2, FIRST = 2051, NSPARSE = P - FIRST,
+                NB_MAX = (P + 3) / 4, B_ZONE = 128;
+      std::mt19937 r9c(9900 + HQ * 10 + paged);
+      auto u9c = [&]() {
+        return std::uniform_real_distribution<float>(-0.5f, 0.5f)(r9c);
+      };
+      std::vector<float> q((size_t)P * HQ * DH), qr((size_t)P * HQ * DH),
+          kr((size_t)P * HKV * DH), vr((size_t)P * HKV * DH);
+      std::vector<uint16_t> kb((size_t)P * HKV * DH), vb((size_t)P * HKV * DH);
+      for (size_t i = 0; i < q.size(); i++) {
+        q[i] = u9c();
+        qr[i] = bf16_round(q[i]);
+      }
+      for (size_t i = 0; i < kb.size(); i++) {
+        const float xk = u9c(), xv = u9c();
+        kb[i] = bf16_bits(xk);
+        vb[i] = bf16_bits(xv);
+        kr[i] = bf16_round(xk);
+        vr[i] = bf16_round(xv);
+      }
+      std::vector<int> sel((size_t)P * 512, -1);
+      for (int t = FIRST; t < P; t++) {
+        int nblk = (t + 1) / 4;
+        std::vector<int> pool(nblk);
+        std::iota(pool.begin(), pool.end(), 0);
+        std::shuffle(pool.begin(), pool.end(), r9c);
+        std::vector<int> blocks(pool.begin(), pool.begin() + 512);
+        std::sort(blocks.begin(), blocks.end());
+        for (int i = 0; i < 512; i++) sel[(size_t)t * 512 + i] = blocks[i];
+      }
+      const int npages = (P + KV_PAGE - 1) / KV_PAGE;
+      std::vector<int> ptab(npages);
+      std::iota(ptab.begin(), ptab.end(), 0);
+      if (paged) std::shuffle(ptab.begin(), ptab.end(), r9c);
+      const int P_phys = npages * KV_PAGE;
+      std::vector<uint16_t> kb_p((size_t)P_phys * HKV * DH, 0),
+          vb_p((size_t)P_phys * HKV * DH, 0),
+          vct_p(((size_t)P_phys / 4) * HKV * DH * 4, 0);
+      for (int t = 0; t < P; t++) {
+        int pt = paged ? ptab[t / KV_PAGE] * KV_PAGE + (t % KV_PAGE) : t;
+        for (int h = 0; h < HKV; h++)
+          for (int d = 0; d < DH; d++) {
+            kb_p[((size_t)pt * HKV + h) * DH + d] =
+                kb[((size_t)t * HKV + h) * DH + d];
+            vb_p[((size_t)pt * HKV + h) * DH + d] =
+                vb[((size_t)t * HKV + h) * DH + d];
+            vct_p[(((size_t)(pt / 4) * HKV + h) * DH + d) * 4 + pt % 4] =
+                vb[((size_t)t * HKV + h) * DH + d];
+          }
+      }
+      float* dq = dup(q);
+      uint16_t *dkc = dup(kb_p), *dvc = dup(vb_p), *dvct = dup(vct_p);
+      int* dsel = dup(sel);
+      int* dptab = paged ? dup(ptab) : nullptr;
+      float* dout5 = dalloc((size_t)P * HQ * DH);
+      float* doutz = dalloc((size_t)P * HQ * DH);
+      uint16_t* dq16;
+      float2* dml;
+      TCK(hipMalloc(&dq16, (size_t)NSPARSE * HQ * DH * sizeof(uint16_t)));
+      TCK(hipMalloc(&dml, (size_t)NSPARSE * HQ * sizeof(float2)));
+      const int* sel0 = dsel + (size_t)FIRST * 512;
+      if (paged)
+        k_qsa_wmma<true, true><<<dim3(NSPARSE, HKV), 256>>>(
+            dq, dkc, dvc, dvct, dout5, P, DH, HKV, HQ, sel0, FIRST, 0, dptab);
+      else
+        k_qsa_wmma<true, false><<<dim3(NSPARSE, HKV), 256>>>(
+            dq, dkc, dvc, dvct, dout5, P, DH, HKV, HQ, sel0, FIRST);
+      TCK(hipGetLastError());
+
+      k_qsa_zone_pack_q<uint16_t><<<64, 256>>>(
+          dq + (size_t)FIRST * HQ * DH, dq16, dml, NSPARSE, HKV, HQ);
+      TCK(hipGetLastError());
+      const int nzones = (NB_MAX + B_ZONE - 1) / B_ZONE;
+      for (int kvh = 0; kvh < HKV; ++kvh)
+        for (int z = 0; z < nzones; ++z) {
+          if (HQ == 16) {
+            if (paged)
+              k_qsa_wmma_zone<true, uint16_t, 8><<<NSPARSE, 128>>>(
+                  dq16, dkc, dvct, doutz + (size_t)FIRST * HQ * DH, dml, sel0,
+                  FIRST, NSPARSE, HKV, HQ, kvh, z * B_ZONE, (z + 1) * B_ZONE,
+                  NB_MAX, dptab);
+            else
+              k_qsa_wmma_zone<false, uint16_t, 8><<<NSPARSE, 128>>>(
+                  dq16, dkc, dvct, doutz + (size_t)FIRST * HQ * DH, dml, sel0,
+                  FIRST, NSPARSE, HKV, HQ, kvh, z * B_ZONE, (z + 1) * B_ZONE,
+                  NB_MAX, nullptr);
+          } else {
+            if (paged)
+              k_qsa_wmma_zone<true, uint16_t, 12><<<NSPARSE, 128>>>(
+                  dq16, dkc, dvct, doutz + (size_t)FIRST * HQ * DH, dml, sel0,
+                  FIRST, NSPARSE, HKV, HQ, kvh, z * B_ZONE, (z + 1) * B_ZONE,
+                  NB_MAX, dptab);
+            else
+              k_qsa_wmma_zone<false, uint16_t, 12><<<NSPARSE, 128>>>(
+                  dq16, dkc, dvct, doutz + (size_t)FIRST * HQ * DH, dml, sel0,
+                  FIRST, NSPARSE, HKV, HQ, kvh, z * B_ZONE, (z + 1) * B_ZONE,
+                  NB_MAX, nullptr);
+          }
+        }
+      TCK(hipGetLastError());
+
+      std::vector<float> o5 = dget(dout5, (size_t)P * HQ * DH),
+                         oz = dget(doutz, (size_t)P * HQ * DH);
+      std::vector<float> ref((size_t)P * HQ * DH, 0.f);
+      float scale = 1.f / sqrtf((float)DH);
+      for (int t = FIRST; t < P; t++) {
+        int visible = t + 1;
+        int ntok = 2048 + visible % 4;
+        const int* blocks = sel.data() + (size_t)t * 512;
+        for (int h = 0; h < HQ; h++) {
+          int kvh = h / (HQ / HKV);
+          const float* qh = qr.data() + ((size_t)t * HQ + h) * DH;
+          float mx = -1e30f;
+          std::vector<float> s(ntok);
+          std::vector<int> src(ntok);
+          for (int p = 0; p < ntok; p++) {
+            src[p] = p < 2048 ? 4 * blocks[p / 4] + p % 4
+                              : (visible / 4) * 4 + p - 2048;
+            const float* kp = kr.data() + ((size_t)src[p] * HKV + kvh) * DH;
+            float a = 0;
+            for (int i = 0; i < DH; i++) a += qh[i] * kp[i];
+            s[p] = a * scale;
+            mx = std::max(mx, s[p]);
+          }
+          float se = 0;
+          for (int p = 0; p < ntok; p++) se += expf(s[p] - mx);
+          for (int i = 0; i < DH; i++) {
+            float a = 0;
+            for (int p = 0; p < ntok; p++)
+              a += expf(s[p] - mx) / se * vr[((size_t)src[p] * HKV + kvh) * DH + i];
+            ref[((size_t)t * HQ + h) * DH + i] = a;
+          }
+        }
+      }
+      double mabs5 = 0, mrel5 = 0, mabsz = 0, mrelz = 0, mabs5z = 0;
+      for (int t = FIRST; t < P; t++)
+        for (size_t i = (size_t)t * HQ * DH; i < (size_t)(t + 1) * HQ * DH; i++) {
+          double d5 = fabs((double)o5[i] - ref[i]),
+                 dz = fabs((double)oz[i] - ref[i]);
+          mabs5 = std::max(mabs5, d5);
+          mabsz = std::max(mabsz, dz);
+          mabs5z = std::max(mabs5z, (double)fabs(o5[i] - oz[i]));
+          if (fabs((double)ref[i]) > 1e-3) {
+            mrel5 = std::max(mrel5, d5 / fabs((double)ref[i]));
+            mrelz = std::max(mrelz, dz / fabs((double)ref[i]));
+          }
+        }
+      double tola = std::min(3 * mabs5, 1e-2), tolr = 3 * mrel5;
+      char tname[64];
+      snprintf(tname, sizeof(tname), "qsa_wmma_zone_hq%d_%s", HQ,
+               paged ? "pg" : "unpg");
+      printf("%-28s maxabs=%.3e maxrel=%.3e |o5-oz|=%.3e tol=(%.1e, %.1e)  %s\n",
+             tname, mabsz, mrelz, mabs5z, tola, tolr,
+             (mabsz <= tola && mrelz <= tolr) ? "PASS" : "FAIL");
+      if (mabsz > tola || mrelz > tolr) fails++;
+      TCK(hipFree(dq));
+      TCK(hipFree(dkc));
+      TCK(hipFree(dvc));
+      TCK(hipFree(dvct));
+      TCK(hipFree(dsel));
+      if (dptab) TCK(hipFree(dptab));
+      TCK(hipFree(dout5));
+      TCK(hipFree(doutz));
+      TCK(hipFree(dq16));
+      TCK(hipFree(dml));
+    }
   }
 
   // ---- 10. k_qsa_qsplit batched (grid.y = token) ----
@@ -4089,6 +4437,63 @@ int main() {
     run_case("index_select_rs", 4096, 2, false);
     run_case("index_select_rs", 8192, 2, false);
     run_case("index_select_rs", 8192, 2, true);
+    // k_index_scores_wmma32<false> + k_index_select_tmax bitwise parity vs
+    // k_index_scores_wmma16<false> + select_rs/select_2p
+    auto run_wmma32 = [&](int nb, int count, int first, bool zero_ties) {
+      std::mt19937 rr(9901 + nb * 7 + count + (int)zero_ties * 31);
+      std::uniform_real_distribution<float> uf(-1.f, 1.f);
+      std::vector<uint16_t> hq((size_t)count * 4 * 128), hk((size_t)nb * 128);
+      for (auto& v : hq) v = __half_as_ushort(__float2half_rn(uf(rr)));
+      for (size_t i = 0; i < hk.size(); i++) {
+        if (zero_ties && (i / 128) >= 300) {
+          hk[i] = hq[i % 128] ^ 0x8000u;
+        } else {
+          hk[i] = __half_as_ushort(__float2half_rn(uf(rr)));
+        }
+      }
+      if (zero_ties && nb > 600) {
+        for (int b = 64; b < 280; b++)
+          memcpy(&hk[(size_t)b * 128], &hk[(size_t)(b & 15) * 128], 128 * 2);
+      }
+      const int nb_blocks = (nb + 127) / 128;
+      const int count_pad = (count + 31) & ~31;
+      const int tmax_stride = nb_blocks * 8;
+      uint16_t *dq = dup(hq), *dk = dup(hk);
+      uint16_t *dsc, *dout_t, *dtmax;
+      TCK(hipMalloc(&dsc, (size_t)count * nb * 2));
+      TCK(hipMalloc(&dout_t, (size_t)nb_blocks * count_pad * 128 * 2));
+      TCK(hipMalloc(&dtmax, (size_t)count_pad * tmax_stride * 2));
+      int *sel_ref = (int*)dalloc((size_t)count * 512),
+          *sel_fast = (int*)dalloc((size_t)count * 512);
+      k_index_scores_wmma16<false><<<index_wmma16_grid(nb, count), 256>>>(dq, dk, dsc, nb, count, first);
+      if ((first + count) / 4 <= 8192)
+        k_index_select_rs<true, __half><<<count, 256>>>((const __half*)dsc, nb, sel_ref, first, nullptr);
+      else
+        k_index_select_2p<__half><<<count, 256>>>((const __half*)dsc, nb, sel_ref, first, ISEL_CAP, nullptr);
+      k_index_scores_wmma32<false><<<dim3(nb_blocks, count_pad / 32), 256>>>(
+          dq, dk, dout_t, dtmax, nb, count, first, count_pad, tmax_stride);
+      k_index_select_tmax<<<count, 256>>>(
+          dout_t, dtmax, nb, count_pad, tmax_stride, sel_fast, first);
+      std::vector<int> a((size_t)count * 512), b((size_t)count * 512);
+      TCK(hipMemcpy(a.data(), sel_ref, a.size() * 4, hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(b.data(), sel_fast, b.size() * 4, hipMemcpyDeviceToHost));
+      bool exact = memcmp(a.data(), b.data(), a.size() * 4) == 0;
+      printf("%-28s nb=%d cnt=%d first=%d ties=%d exact=%d  %s\n",
+             "index_wmma32_tmax", nb, count, first, (int)zero_ties, (int)exact,
+             exact ? "PASS" : "FAIL");
+      if (!exact) fails17++;
+      TCK(hipFree(dq));
+      TCK(hipFree(dk));
+      TCK(hipFree(dsc));
+      TCK(hipFree(dout_t));
+      TCK(hipFree(dtmax));
+      TCK(hipFree(sel_ref));
+      TCK(hipFree(sel_fast));
+    };
+    run_wmma32(525, 37, 2042, false);     // spans n<=512 and n>512 + ragged count
+    run_wmma32(4096, 67, 16000, false);   // <= 8192 select_rs parity
+    run_wmma32(16384, 65, 65000, false);  // > 8192 select_2p parity (64K ctx)
+    run_wmma32(16384, 35, 65000, true);   // heavy duplicate & zero ties fallback
     fails += fails17;
   }
 

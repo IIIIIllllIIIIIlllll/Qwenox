@@ -665,6 +665,9 @@ __host__ __device__ constexpr uint64_t q6g64_stride(uint64_t C) {
 #ifndef QSA_UCAP
 #define QSA_UCAP 2052
 #endif
+#ifndef QSA_UCAP8
+#define QSA_UCAP8 4104
+#endif
 // QSA 分段验证的段表（40_model.inc host 侧组装，22_kernels_prefill.inc kernel 按值接收）
 struct QsaVSeg {
   const int* ptab;
@@ -987,6 +990,16 @@ void qsa_wmma_u_st(bool paged, int kvt, const float* q, const void* kc,
                    const uint32_t* ublk, const uint16_t* umask, const int* ucount,
                    int cap, int g0, int kbase, const int* ptab, int dvb_P,
                    const int* dvb, int grid_x, int grid_y, hipStream_t st);
+void qsa_wmma_u8_st(bool paged, int kvt, const float* q, const void* kc,
+                    const uint16_t* vct, float* out, int dh, int hkv, int hq,
+                    const uint32_t* ublk, const uint32_t* umask, const int* ucount,
+                    int cap, int g0, int kbase, const int* ptab, int dvb_P,
+                    const int* dvb, int grid_x, int grid_y, hipStream_t st);
+void qsa_wmma_zone_st(bool paged, int kvt, const float* q_sparse, const void* kc,
+                      const uint16_t* vct, float* out_sparse, uint16_t* q16_ws,
+                      float2* ml_ws, int hkv, int hq, const int* sel_sparse,
+                      int first_abs, int nsparse, int nb_max, int b_zone,
+                      const int* ptab, hipStream_t st);
 void launch_k_convst_snap_vseg(int gx, int gy, int gz, int nb, int lds, const float* qkvb, GdnVSegs sg, int qkv, size_t snaptstride, hipStream_t st_);
 void launch_k_convst_update_v2(int gx, int gy, int gz, int nb, int lds, float* convst, const float* x, int P, int qkv, hipStream_t st_);
 void launch_k_convst_update_v1(int gx, int gy, int gz, int nb, int lds, float* convst, const uint16_t* x, int P, int qkv, hipStream_t st_);
@@ -1113,6 +1126,7 @@ void launch_k_qsa_qsplit_v1(int gx, int gy, int gz, int nb, int lds, const float
 void launch_k_qsa_qsplit_v3(int gx, int gy, int gz, int nb, int lds, const float* qg, const float* qnw, float* qs, float* gs, int dh, float eps, int rope_base, const float2* ropecs, hipStream_t st_);
 void launch_k_qsa_qsplit_v2(int gx, int gy, int gz, int nb, int lds, const uint16_t* qg, const float* qnw, float* qs, float* gs, int dh, float eps, int rope_base, const float2* ropecs, hipStream_t st_);
 void launch_k_qsa_union_merge(int gx, int gy, int gz, int nb, int lds, const int* sel, int g0, uint32_t* ublk, uint16_t* umask, int* ucount, int cap, int sbase, int dvb_P, const int* dvb, hipStream_t st_);
+void launch_k_qsa_union_merge8(int gx, int gy, int gz, int nb, int lds, const int* sel, int g0, uint32_t* ublk, uint32_t* umask, int* ucount, int cap, int sbase, int dvb_P, const int* dvb, hipStream_t st_);
 void launch_k_qsa_wmma6(int gx, int gy, int gz, int nb, int lds, const float* q, const uint16_t* kc, const uint16_t* vc, const uint16_t* vct, float* out, int P, int dh, int hkv, int hq, const int* selected, int first, int kbase, hipStream_t st_);
 void launch_k_qsa_wmma_vseg_v2(int gx, int gy, int gz, int nb, int lds, const float* q, const uint16_t* kc, const uint16_t* vc, const uint16_t* vct, float* out, int dh, int hkv, int hq, QsaVSegs sg, hipStream_t st_);
 void launch_k_qsa_wmma_vseg_v1(int gx, int gy, int gz, int nb, int lds, const float* q, const uint16_t* kc, const uint16_t* vc, const uint16_t* vct, float* out, int dh, int hkv, int hq, QsaVSegs sg, hipStream_t st_);
@@ -1336,6 +1350,8 @@ void launch_k_index_select_2p(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, co
 void launch_k_ik_gather(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* src, const int* ptab, float* dst, int nb);
 void launch_k_ik_gather16(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const uint16_t* src, const int* ptab, uint16_t* dst, int nb);
 void launch_k_index_scores_wmma16_false(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const uint16_t* q, const uint16_t* keys, uint16_t* out, int nb, int count, int first);
+void launch_k_index_scores_wmma32_false(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const uint16_t* q, const uint16_t* keys, uint16_t* out_tiled, uint16_t* tmax_row, int nb, int count, int first, int count_pad, int tmax_stride);
+void launch_k_index_select_tmax(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const uint16_t* out_tiled, const uint16_t* tmax_row, int nb, int count_pad, int tmax_stride, int* selected, int first);
 void launch_k_index_select_rs_true___half(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const __half* scores, int stride, int* selected, int first, const int* pos = nullptr);
 void launch_k_index_select_2p_half(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const __half* scores, int stride, int* selected, int first, int cap = ISEL_CAP, const int* pos = nullptr);
 void launch_k_index_scores_t64(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* q, const float* keys, float* out, int nb, int count, int first);

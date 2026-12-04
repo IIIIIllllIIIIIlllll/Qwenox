@@ -190,6 +190,7 @@ struct GpuModel {
   // old selector for n > 8192.
   bool index_score64 = !env_zero("QWENOX_INDEX_SCORE64");
   bool index_sel2p = !env_zero("QWENOX_INDEX_SEL2P");
+  bool index_fast = !env_zero("QWENOX_INDEX_FAST");
   static bool env_zero(const char* k) {
     const char* v = getenv(k);
     return v && v[0] == '0' && v[1] == 0;
@@ -541,7 +542,7 @@ struct GpuModel {
   __half* fp16_vc(size_t off = 0) const { return reinterpret_cast<__half*>(d_vcb) + off; }
   // WMMA prefill uses the cache's native 16-bit encoding (BF16 or FP16).
   // FP32 kernels stay the default for direct invocations without this flag.
-  bool qsa_wmma = true;
+  bool qsa_wmma = !env_zero("QWENOX_QSA_WMMA");
   // The transposed V twin holds the cache's native 16-bit encoding: bf16
   // bits for KvType::BF16, fp16 bits for KvType::F16 (readers are the
   // KVT-templated k_qsa_wmma<true> / k_qsa_wmma_u).
@@ -557,6 +558,8 @@ struct GpuModel {
   // membership depends on (base+P)&~3, i.e. on gamma, breaking row invariance
   // (γ=2 vs γ=3 near-tie flip at pos 8193; d2s1b_vgd_* probes pcL3).
   bool qsa_union = !env_zero("QWENOX_QSA_UNION") && g_index_budget == 512 && qsa_wmma_btv && (g_cfg.qsa_hq == 24 || g_cfg.qsa_hq == 16);
+  int qsa_union8 = getenv("QWENOX_QSA_UNION8") ? atoi(getenv("QWENOX_QSA_UNION8")) : 1;
+  int qsa_zone = getenv("QWENOX_QSA_ZONE") ? atoi(getenv("QWENOX_QSA_ZONE")) : 1;
   bool q8_prefill_expand = q8_prefill_expand_env();
   bool q8_prefill_union = q8_prefill_expand && g_index_budget == 512 && (g_cfg.qsa_hq == 24 || g_cfg.qsa_hq == 16);
   int q8_prefill_min = q8_prefill_min_env();
@@ -1648,10 +1651,12 @@ struct GpuModel {
       }
     }
     if (qsa_union || q8_prefill_union) {
-        // 并集工作区按单 chunk 的组数分配（maxbatch_cap/4 组，每组 ≤ 2052 块）
+        // 并集工作区按单 chunk 的组数分配（4-query 组或 hq/hkv==8 时的 8-query 组）
         const size_t ng = (size_t)maxbatch_cap / 4 + 1;
-        DALLOC(&d_ublk, ng * QSA_UCAP * 4);
-        DALLOC(&d_umask, ng * QSA_UCAP * 2);
+        const size_t ng8 = (size_t)maxbatch_cap / 8 + 1;
+        const bool u8 = (g_cfg.qsa_hq / g_cfg.qsa_hkv == 8);
+        DALLOC(&d_ublk, u8 ? std::max(ng * QSA_UCAP * 4, ng8 * QSA_UCAP8 * 4) : ng * QSA_UCAP * 4);
+        DALLOC(&d_umask, u8 ? std::max(ng * QSA_UCAP * 2, ng8 * QSA_UCAP8 * 4) : ng * QSA_UCAP * 2);
         DALLOC(&d_ucount, ng * 4);
     }
     if (kv_paged)  // A2: the guard page must read as finite data (zeros)
@@ -5615,11 +5620,11 @@ struct GpuModel {
       } else if (qsa_kv_fp16 && qsa_global_v)
         qsa_flash_st(true, false, false, qsa_kvt_id<KVT>(), q, kc, vc, out, P, 256, hkv, hq, sel, first, nullptr, nullptr, nullptr, base, ptab, dvb, n, hkv, g_str);
       else if (qsa_kv_fp16 && !qsa_wmma)
-        qsa_flash_st(true, true, false, qsa_kvt_id<KVT>(), q, kc, vc, out, P, 256, 2, 24, sel, first, nullptr, nullptr, nullptr, base, ptab, dvb, n, 2, g_str);
+        qsa_flash_st(true, true, false, qsa_kvt_id<KVT>(), q, kc, vc, out, P, 256, hkv, hq, sel, first, nullptr, nullptr, nullptr, base, ptab, dvb, n, hkv, g_str);
       else if (ptab)
-        qsa_wmma_st(false, true, false, qsa_kvt_id<KVT>(), q, kc, vc, nullptr, out, P, 256, 2, 24, sel, first, base, ptab, dvb, 0, n, 2, g_str);
+        qsa_wmma_st(false, true, false, qsa_kvt_id<KVT>(), q, kc, vc, nullptr, out, P, 256, hkv, hq, sel, first, base, ptab, dvb, 0, n, hkv, g_str);
       else
-        qsa_wmma_st(false, false, false, qsa_kvt_id<KVT>(), q, kc, vc, nullptr, out, P, 256, 2, 24, sel, first, base, nullptr, dvb, 0, n, 2, g_str);
+        qsa_wmma_st(false, false, false, qsa_kvt_id<KVT>(), q, kc, vc, nullptr, out, P, 256, hkv, hq, sel, first, base, nullptr, dvb, 0, n, hkv, g_str);
     }
   }
 
@@ -5691,21 +5696,6 @@ struct GpuModel {
       else if constexpr (sizeof(KVT) == 2) {
         if ((qsa_union || (expanded_q8 && q8_prefill_union)) && vc_transposed && !usnap &&
             !(spec_row_invariant && ngram_verify_active)) {
-          const int ga = (first_abs + 3) & ~3;
-          const int ge = (base + P) & ~3;
-          int ngroups = (ge - ga) >> 2;
-          if (dvb) {
-            ngroups = 0;
-            for (int r = 0; r < 4; r++)
-              ngroups = std::max(ngroups, (((r + P) & ~3) - ((r + 3) & ~3)) >> 2);
-          }
-          if (ngroups > 0) {
-            launch_k_qsa_union_merge(ngroups, 1, 1, 128, 0, iselb, ga, d_ublk, d_umask, d_ucount, QSA_UCAP, base, P, dvb, g_str);
-            if (ptab)
-              qsa_wmma_u_st(true, qsa_kvt_id<KVT>(), qsb, kc, vc_transposed, attnb, 256, hkv, hq, d_ublk, d_umask, d_ucount, QSA_UCAP, ga, base, ptab, P, dvb, ngroups, hkv, g_str);
-            else
-              qsa_wmma_u_st(false, qsa_kvt_id<KVT>(), qsb, kc, vc_transposed, attnb, 256, hkv, hq, d_ublk, d_umask, d_ucount, QSA_UCAP, ga, base, nullptr, P, dvb, ngroups, hkv, g_str);
-          }
           auto edge = [&](int f, int n) {
             const int* es = sel + (size_t)(f - first_abs) * g_index_budget;
             if (ptab)
@@ -5713,16 +5703,58 @@ struct GpuModel {
             else
               qsa_wmma_st(true, false, false, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, P, 256, hkv, hq, es, f, base, nullptr, nullptr, 0, n, hkv, g_str);
           };
-          if (dvb) {
-            for (int ek = 2; ek >= 1; ek--) {
-              if (ptab)
-                qsa_wmma_st(true, true, false, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, P, 256, hkv, hq, iselb, 0, 0, ptab, dvb, ek, 3, hkv, g_str);
-              else
-                qsa_wmma_st(true, false, false, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, P, 256, hkv, hq, iselb, 0, 0, nullptr, dvb, ek, 3, hkv, g_str);
+          const int nb_max = (base + P + 3) >> 2;
+          const int b_zone = qsa_zone >= 512 ? qsa_zone : 8192;
+          if (qsa_zone > 0 && !dvb && first_abs >= 2048 && nsparse >= 64 &&
+              hkv == 2 && (hq / hkv == 8 || hq / hkv == 12) && d_xbf16b &&
+              d_kbb && (qsa_zone == 2 || nb_max > b_zone)) {
+            const size_t sp_off = (size_t)(first_abs - base);
+            uint16_t* const q16_ws = d_xbf16b + (size_t)row0 * qq;
+            float2* const ml_ws =
+                reinterpret_cast<float2*>(d_kbb + (size_t)row0 * 512);
+            qsa_wmma_zone_st(ptab != nullptr, qsa_kvt_id<KVT>(),
+                             qsb + sp_off * qq, kc, vc_transposed,
+                             attnb + sp_off * qq, q16_ws, ml_ws, hkv, hq, sel,
+                             first_abs, nsparse, nb_max, b_zone, ptab, g_str);
+          } else if (qsa_union8 > 0 && hq / hkv == 8 && !dvb &&
+                     (qsa_union8 >= 2 || base + P > 65536)) {
+            const int ga = (first_abs + 7) & ~7;
+            const int ge = (base + P) & ~7;
+            const int ngroups = ge > ga ? ((ge - ga) >> 3) : 0;
+            if (ngroups > 0) {
+              uint32_t* const umask32 = reinterpret_cast<uint32_t*>(d_umask);
+              launch_k_qsa_union_merge8(ngroups, 1, 1, 128, 0, iselb, ga, d_ublk, umask32, d_ucount, QSA_UCAP8, base, P, nullptr, g_str);
+              qsa_wmma_u8_st(ptab != nullptr, qsa_kvt_id<KVT>(), qsb, kc, vc_transposed, attnb, 256, hkv, hq, d_ublk, umask32, d_ucount, QSA_UCAP8, ga, base, ptab, P, nullptr, ngroups, hkv, g_str);
             }
-          } else {
             if (ga > first_abs) edge(first_abs, std::min(ga, base + P) - first_abs);
             if (base + P > ge && ge >= ga) edge(ge, base + P - ge);
+          } else {
+            const int ga = (first_abs + 3) & ~3;
+            const int ge = (base + P) & ~3;
+            int ngroups = ge > ga ? ((ge - ga) >> 2) : 0;
+            if (dvb) {
+              ngroups = 0;
+              for (int r = 0; r < 4; r++)
+                ngroups = std::max(ngroups, (((r + P) & ~3) - ((r + 3) & ~3)) >> 2);
+            }
+            if (ngroups > 0) {
+              launch_k_qsa_union_merge(ngroups, 1, 1, 128, 0, iselb, ga, d_ublk, d_umask, d_ucount, QSA_UCAP, base, P, dvb, g_str);
+              if (ptab)
+                qsa_wmma_u_st(true, qsa_kvt_id<KVT>(), qsb, kc, vc_transposed, attnb, 256, hkv, hq, d_ublk, d_umask, d_ucount, QSA_UCAP, ga, base, ptab, P, dvb, ngroups, hkv, g_str);
+              else
+                qsa_wmma_u_st(false, qsa_kvt_id<KVT>(), qsb, kc, vc_transposed, attnb, 256, hkv, hq, d_ublk, d_umask, d_ucount, QSA_UCAP, ga, base, nullptr, P, dvb, ngroups, hkv, g_str);
+            }
+            if (dvb) {
+              for (int ek = 2; ek >= 1; ek--) {
+                if (ptab)
+                  qsa_wmma_st(true, true, false, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, P, 256, hkv, hq, iselb, 0, 0, ptab, dvb, ek, 3, hkv, g_str);
+                else
+                  qsa_wmma_st(true, false, false, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, P, 256, hkv, hq, iselb, 0, 0, nullptr, dvb, ek, 3, hkv, g_str);
+              }
+            } else {
+              if (ga > first_abs) edge(first_abs, std::min(ga, base + P) - first_abs);
+              if (base + P > ge && ge >= ga) edge(ge, base + P - ge);
+            }
           }
         }
         else if (qsa_wmma6 && vc_transposed) {
@@ -6093,6 +6125,37 @@ struct GpuModel {
   }
 #pragma clang diagnostic pop
 
+  bool run_index_wmma32_fast(const uint16_t* q16, const uint16_t* k16,
+                             int* sel_out, int nb, int a0, int total_count) {
+    if (!index_fused2 || !index_f16() || !index_fast || ws_lent_ ||
+        g_index_budget != 512 || getenv("QWENOX_INDEX_OLDSEL") != nullptr ||
+        total_count < 32 || nb <= 0)
+      return false;
+    const int nb_blocks = (nb + 127) / 128;
+    const int tmax_stride = nb_blocks * 8;
+    int ib = (12 * 1024 * 1024) / (std::max(1, nb_blocks) * 256) / 32 * 32;
+    ib = std::max(64, std::min(512, ib));
+    const size_t iscores_cap =
+        (size_t)std::min(maxctx, INDEX_BATCH) * 4 * index_blocks * 4;
+    const int max_cpad = std::min(ib, (total_count + 31) & ~31);
+    if ((size_t)nb_blocks * max_cpad * 136 * 2 > iscores_cap) return false;
+    uint16_t* const sc_buf = reinterpret_cast<uint16_t*>(d_iscores);
+    for (int off = 0; off < total_count; off += ib) {
+      const int cnt = std::min(ib, total_count - off);
+      const int cpad = (cnt + 31) & ~31;
+      uint16_t* const out_t = sc_buf;
+      uint16_t* const tmax_r = sc_buf + (size_t)nb_blocks * cpad * 128;
+      launch_k_index_scores_wmma32_false(
+          dim3((unsigned)nb_blocks, (unsigned)(cpad / 32)), 256, 0, g_str,
+          q16 + (size_t)off * 512, k16, out_t, tmax_r, nb, cnt, a0 + off, cpad,
+          tmax_stride);
+      launch_k_index_select_tmax(
+          dim3((unsigned)cnt), 256, 0, g_str, out_t, tmax_r, nb, cpad,
+          tmax_stride, sel_out + (size_t)off * 512, a0 + off);
+    }
+    return true;
+  }
+
   // QSA: projections batched. Flash path: qsplit/norm/rope batched, KV rows
   // bulk-copied to cache slots 0..P-1, one causal flash kernel over all
   // positions. QWENOX_QSA_LOOP=1 falls back to the per-token loop (debug).
@@ -6212,6 +6275,13 @@ struct GpuModel {
       // replays bitwise-identical scores and selections, so a continuation
       // prefill can only diverge inside the leading ragged chunk [a0, grid).
       const int a0 = std::max(g_index_first, base);
+      if (!verify &&
+          run_index_wmma32_fast(iqh + (size_t)(a0 - base) * 512, skeys16,
+                                iselb + (size_t)(a0 - base) * g_index_budget,
+                                nb, a0, base + P - a0)) {
+        KP_SUB_END();
+        return;
+      }
       const int grid =
           g_index_first + (a0 - g_index_first + INDEX_BATCH - 1) / INDEX_BATCH * INDEX_BATCH;
       for (int first = a0; first < base + P;) {
@@ -10218,6 +10288,14 @@ struct GpuModel {
       }
       const float one = 1.f, zero = 0.f;
       const int a0 = std::max(g_index_first, base);
+      static const bool mtp_sgemm_early = getenv("QWENOX_MTP_INDEX_SGEMM") != nullptr;
+      if (!kv_only && !mtp_sgemm_early &&
+          run_index_wmma32_fast(d_iqh + (size_t)(a0 - base) * 512, skeys16,
+                                d_iselected + (size_t)(a0 - base) * g_index_budget,
+                                nb, a0, base + P - a0)) {
+        KP_SUB_END();
+        return;
+      }
       const int grid =
           g_index_first + (a0 - g_index_first + INDEX_BATCH - 1) / INDEX_BATCH * INDEX_BATCH;
       for (int first = kv_only ? base + P : a0; first < base + P;) {

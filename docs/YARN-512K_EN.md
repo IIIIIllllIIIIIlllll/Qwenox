@@ -140,7 +140,7 @@ requests generated exactly their remaining context budgets.
 - The default YaRN attention factor is `1 + 0.1 * ln(factor)`; it is applied to main-attention Q/K, not the indexer's partial RoPE.
 - `QWENOX_ROPE_*` environment variables and `--rope-*` engine options are supported. Launchers pass the same settings to the engine and API.
 - The KV snapshot fingerprint includes all RoPE parameters, so switching YaRN cannot reuse SSD KV pages created with a different position encoding.
-- `QWENOX_QSA_UNION` is disabled automatically above 256K because its block IDs are `uint16_t`.
+- `QWENOX_QSA_UNION` uses 32-bit block IDs (`uint32_t`) and remains enabled by default across 256K and 512K+ contexts, paired above 32K context with `QWENOX_QSA_ZONE` (8192 blocks = 32 MiB per KV head by default) to keep each KV zone resident in MALL (`QWENOX_QSA_ZONE=0` falls back to the `QWENOX_QSA_UNION8` / `QWENOX_QSA_UNION` group-union path).
 
 ## Memory expectations
 
@@ -150,8 +150,8 @@ The tested BTV configuration additionally stores about 6 GiB of transposed V;
 indexer keys, guard pages, weights and workspaces are extra. At 1M, row-major
 BF16 K/V alone doubles to about 26 GiB (BTV adds about 12 GiB), so the 13/26 GiB
 figures must not be used as total device-memory budgets. BF16 pagination has
-WMMA constraints; production configuration keeps the WMMA sparse path with the
-transposed-V twin on by default, and should not enable `QWENOX_QSA_UNION`.
+WMMA constraints; production configuration keeps the WMMA sparse path,
+transposed-V twin, and `QWENOX_QSA_UNION` on by default.
 
 The 256K offline prefill benchmark measured 1374.4 tok/s with native RoPE and
 1370.3 tok/s with YaRN factor 2, about 0.3% difference at noise level; both

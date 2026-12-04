@@ -137,8 +137,10 @@ budget-1/25 请求精确生成了各自剩余的上下文预算。
   的设置传给引擎和 API。
 - KV 快照指纹包含全部 RoPE 参数，切换 YaRN 后不能复用另一种位置
   编码创建的 SSD KV 页。
-- `QWENOX_QSA_UNION` 在 256K 以上自动禁用，因为它的块 ID 是
-  `uint16_t`。
+- `QWENOX_QSA_UNION` 使用 32 位块号（`uint32_t`），在 256K 及 512K+ 上下文下
+  保持默认启用，并在 `> 32K` 上下文下默认配合 `QWENOX_QSA_ZONE`（默认每 KV 头 8192 块 =
+  32 MiB 分区）保持 KV 分区常驻 MALL（`QWENOX_QSA_ZONE=0` 回退至 `QWENOX_QSA_UNION8` /
+  `QWENOX_QSA_UNION` 并集路径）。
 
 ## 内存预期
 
@@ -147,7 +149,7 @@ budget-1/25 请求精确生成了各自剩余的上下文预算。
 转置 V；indexer keys、guard 页、权重与工作区另计。1M 时仅行主序
 BF16 K/V 就翻倍到约 26 GiB（BTV 再加约 12 GiB），所以 13/26 GiB 这些
 数字不能当作总显存预算。BF16 分页有 WMMA 约束；生产配置默认保持
-WMMA 稀疏路径加转置 V 孪生开启，不应启用 `QWENOX_QSA_UNION`。
+WMMA 稀疏路径、转置 V 孪生与 `QWENOX_QSA_UNION` 开启。
 
 256K 离线 prefill 基准：原生 RoPE 1374.4 tok/s，YaRN factor 2
 1370.3 tok/s，差约 0.3%，噪声级；两次运行生成的 token 相同。

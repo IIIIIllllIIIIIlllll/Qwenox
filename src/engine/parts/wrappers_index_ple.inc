@@ -95,6 +95,14 @@ QWENOX_TU_API void launch_k_index_scores_wmma16_false(dim3 g_, dim3 b_, size_t l
   k_index_scores_wmma16<false><<<g_, b_, lds_, st_>>>(q, keys, out, nb, count, first);
 }
 
+QWENOX_TU_API void launch_k_index_scores_wmma32_false(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const uint16_t* q, const uint16_t* keys, uint16_t* out_tiled, uint16_t* tmax_row, int nb, int count, int first, int count_pad, int tmax_stride) {
+  k_index_scores_wmma32<false><<<g_, b_, lds_, st_>>>(q, keys, out_tiled, tmax_row, nb, count, first, count_pad, tmax_stride);
+}
+
+QWENOX_TU_API void launch_k_index_select_tmax(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const uint16_t* out_tiled, const uint16_t* tmax_row, int nb, int count_pad, int tmax_stride, int* selected, int first) {
+  k_index_select_tmax<<<g_, b_, lds_, st_>>>(out_tiled, tmax_row, nb, count_pad, tmax_stride, selected, first);
+}
+
 QWENOX_TU_API void launch_k_index_select_rs_true___half(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const __half* scores, int stride, int* selected, int first, const int* pos QWENOX_DEF_ARG(nullptr)) {
   k_index_select_rs<true, __half><<<g_, b_, lds_, st_>>>(scores, stride, selected, first, pos);
 }

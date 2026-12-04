@@ -1225,3 +1225,449 @@ __global__ __launch_bounds__(256) void k_index_select_p1(
   }
   for (int i = tid; i < g_index_budget_d; i += 256) selected[i] = sel[i];
 }
+
+// ---------------------------------------------------------------------------
+// k_index_scores_wmma32<BF16> + k_index_select_tmax:
+//   - k_index_scores_wmma32 tiles [32 query tokens (128 head-rows) x 128 keys]
+//     with K=32 software-pipelined bank-conflict-free LDS (~20.5 KiB, 2 CTAs/WGP),
+//     writing tile-contiguous [nb_blocks][count_pad][128] scores plus coalesced
+//     16-key group maxima [count_pad][nb_blocks * 8] inside d_iscores.
+//   - Chunking query rows at IB (~96-512) keeps the tiled score buffer (~8-12 MiB)
+//     and 16 MiB key table resident in the 32 MiB Infinity Cache (MALL).
+//   - k_index_select_tmax finds the 512th-largest 16-key group max m_cut (exact
+//     pigeonhole lower bound on s*), prunes ~87% of key groups before touching
+//     individual scores, caches surviving candidates in LDS, and resolves exact
+//     ties in ascending block-id order (bitwise-identical to k_index_scores_wmma16
+//     + k_index_select_rs / k_index_select_2p_half).
+__device__ __forceinline__ void idx_lds_sync() {
+  __asm__ volatile(
+      "s_waitcnt lgkmcnt(0)\n\t"
+      "s_barrier" ::
+          : "memory");
+}
+
+template <bool BF16>
+__global__ void __launch_bounds__(256, 2)
+k_index_scores_wmma32(const uint16_t* __restrict__ q,
+                      const uint16_t* __restrict__ keys,
+                      uint16_t* __restrict__ out_tiled,
+                      uint16_t* __restrict__ tmax_row,
+                      int nb, int count, int first, int count_pad,
+                      int tmax_stride) {
+  const int bx = (int)blockIdx.x, by = (int)blockIdx.y;
+  const int q0 = by * 32, n0 = bx * 128;
+  const int q_end = min(q0 + 32, count);
+  if (q0 >= count || n0 >= min(nb, (first + q_end) / 4)) return;
+
+  constexpr int LSA = 32 + 8;        // 40 uint16
+  constexpr int BREG = 8 * LSA + 8;  // 328 uint16
+  __shared__ union {
+    struct {
+      __align__(16) uint16_t As[128 * LSA];
+      __align__(16) uint16_t Bs[16 * BREG];
+    } K;
+    struct {
+      __align__(16) uint16_t OutS[32][128];
+      __align__(16) uint16_t TmaxS[32][8];
+    } O;
+  } smem;
+
+  const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+  const int wm0 = (w >> 1) * 32, wp0 = (w & 1) * 64;
+  const int base_ = lane >> 1;
+  const int qrowA = (lane & 1) ? ((lane & 16) ? base_ : ((base_ + 4) & 7))
+                               : ((lane & 16) ? 8 + ((base_ + 4) & 7) : base_);
+  uint32_t aoff[2], boff[4];
+#pragma unroll
+  for (int i = 0; i < 2; i++) aoff[i] = ((wm0 + i * 16 + qrowA) * LSA) * 2;
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const int pl = wp0 + j * 16 + (lane & 15);
+    boff[j] = ((pl >> 3) * BREG + (pl & 7) * LSA) * 2;
+  }
+
+  isel_floatx8 acc[2][4];
+#pragma unroll
+  for (int i = 0; i < 2; i++)
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+#pragma unroll
+      for (int e = 0; e < 8; e++) acc[i][j][e] = 0.f;
+
+  auto stage_k32 = [&](uint4 pq0, uint4 pq1, uint4 pk0, uint4 pk1) {
+    const int row = tid >> 2, c8 = (tid & 3) * 8;
+    *(uint4*)&smem.K.As[row * LSA + c8] = pq0;
+    *(uint4*)&smem.K.As[(row + 64) * LSA + c8] = pq1;
+    *(uint4*)&smem.K.Bs[(row >> 3) * BREG + (row & 7) * LSA + c8] = pk0;
+    *(uint4*)&smem.K.Bs[((row + 64) >> 3) * BREG + ((row + 64) & 7) * LSA + c8] = pk1;
+  };
+  auto fetch_k32 = [&](int ks, uint4& pq0, uint4& pq1, uint4& pk0, uint4& pk1) {
+    const int row = tid >> 2, c8 = ks + (tid & 3) * 8;
+    pq0 = (q0 + (row >> 2) < count)
+              ? *(const uint4*)(q + (size_t)(q0 * 4 + row) * 128 + c8)
+              : make_uint4(0, 0, 0, 0);
+    pq1 = (q0 + ((row + 64) >> 2) < count)
+              ? *(const uint4*)(q + (size_t)(q0 * 4 + row + 64) * 128 + c8)
+              : make_uint4(0, 0, 0, 0);
+    pk0 = (n0 + row < nb)
+              ? *(const uint4*)(keys + (size_t)(n0 + row) * 128 + c8)
+              : make_uint4(0, 0, 0, 0);
+    pk1 = (n0 + row + 64 < nb)
+              ? *(const uint4*)(keys + (size_t)(n0 + row + 64) * 128 + c8)
+              : make_uint4(0, 0, 0, 0);
+  };
+
+  uint4 pq0, pq1, pk0, pk1;
+  fetch_k32(0, pq0, pq1, pk0, pk1);
+#pragma unroll
+  for (int s = 0; s < 4; s++) {
+    stage_k32(pq0, pq1, pk0, pk1);
+    idx_lds_sync();
+    if (s < 3) fetch_k32((s + 1) * 32, pq0, pq1, pk0, pk1);
+#pragma unroll
+    for (int kh = 0; kh < 2; kh++) {
+      isel_shortx16 af[2], bf[4];
+#pragma unroll
+      for (int i = 0; i < 2; i++)
+        af[i] = isel_ld16(
+            (const uint16_t*)((const char*)&smem.K.As[0] + aoff[i] + kh * 32));
+#pragma unroll
+      for (int j = 0; j < 4; j++)
+        bf[j] = isel_ld16(
+            (const uint16_t*)((const char*)&smem.K.Bs[0] + boff[j] + kh * 32));
+#pragma unroll
+      for (int i = 0; i < 2; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+          if constexpr (BF16)
+            acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                af[i], bf[j], acc[i][j]);
+          else
+            acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                af[i], bf[j], acc[i][j]);
+        }
+    }
+    if (s < 3) idx_lds_sync();
+  }
+
+  idx_lds_sync();
+  const int cl = lane & 15, hhalf = lane >> 4;
+#pragma unroll
+  for (int i = 0; i < 2; i++) {
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      float s0 = 0.f, s1 = 0.f;
+#pragma unroll
+      for (int e = 0; e < 4; e++) {
+        s0 += fmaxf(0.f, acc[i][j][e]);
+        s1 += fmaxf(0.f, acc[i][j][4 + e]);
+      }
+      const uint16_t h0 = BF16 ? isel_f2bf(s0 * 0.08838834764831845f)
+                               : isel_f2h(s0 * 0.08838834764831845f);
+      const uint16_t h1 = BF16 ? isel_f2bf(s1 * 0.08838834764831845f)
+                               : isel_f2h(s1 * 0.08838834764831845f);
+      const int tok0 = (wm0 >> 2) + i * 4 + hhalf * 2;
+      const int col = wp0 + j * 16 + cl;
+      smem.O.OutS[tok0][col] = h0;
+      smem.O.OutS[tok0 + 1][col] = h1;
+      const int g0_abs = q0 + tok0, g1_abs = g0_abs + 1;
+      const int lim0 = min(nb, (first + g0_abs + 1) / 4);
+      const int lim1 = min(nb, (first + g1_abs + 1) / 4);
+      unsigned m0 = (g0_abs < count && n0 + col < lim0) ? (unsigned)h0 : 0u;
+      unsigned m1 = (g1_abs < count && n0 + col < lim1) ? (unsigned)h1 : 0u;
+#pragma unroll
+      for (int o = 8; o > 0; o >>= 1) {
+        m0 = max(m0, __shfl_xor_sync(~0ull, m0, o));
+        m1 = max(m1, __shfl_xor_sync(~0ull, m1, o));
+      }
+      if (cl == 0) {
+        const int g_loc = (wp0 >> 4) + j;
+        smem.O.TmaxS[tok0][g_loc] = (uint16_t)m0;
+        smem.O.TmaxS[tok0 + 1][g_loc] = (uint16_t)m1;
+      }
+    }
+  }
+  idx_lds_sync();
+  uint16_t* dst_base = out_tiled + ((size_t)bx * count_pad + q0) * 128;
+  const uint4* src4 = reinterpret_cast<const uint4*>(&smem.O.OutS[0][0]);
+  uint4* dst4 = reinterpret_cast<uint4*>(dst_base);
+  dst4[tid] = src4[tid];
+  dst4[tid + 256] = src4[tid + 256];
+  if (tid < 32 && q0 + tid < count) {
+    *(uint4*)(tmax_row + (size_t)(q0 + tid) * tmax_stride + (bx << 3)) =
+        *(const uint4*)(&smem.O.TmaxS[tid][0]);
+  }
+}
+
+__global__ void __launch_bounds__(256, 2)
+k_index_select_tmax(const uint16_t* __restrict__ out_tiled,
+                    const uint16_t* __restrict__ tmax_row,
+                    int nb, int count_pad, int tmax_stride,
+                    int* __restrict__ selected, int first) {
+  constexpr int TCAP = 1536;
+  constexpr int CCAP = 2560;
+  __shared__ int tg_list[TCAP];
+  __shared__ int cand_id[CCAP];
+  __shared__ uint16_t cand_sc[CCAP];
+  __shared__ int sel[512];
+  __shared__ unsigned h256[256];
+  __shared__ unsigned wsum[8];
+  __shared__ int sh[2];
+  __shared__ int s_ntg, s_ncand, s_nsel;
+
+  const int q = (int)blockIdx.x;
+  const int n = min(nb, (first + q + 1) / 4);
+  const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+  if (n <= 512) {
+    for (int i = tid; i < 512; i += 256)
+      selected[(size_t)q * 512 + i] = i < n ? i : -1;
+    return;
+  }
+
+  const int ng_q = (n + 15) >> 4;
+  const uint16_t* trow = tmax_row + (size_t)q * tmax_stride;
+  unsigned m_cut = 0u;
+  int ntg = ng_q;
+  bool use_list = false;
+
+  if (ng_q <= 512) {
+    for (int tg = tid; tg < ng_q; tg += 256) tg_list[tg] = tg;
+    use_list = true;
+    __syncthreads();
+  } else {
+    h256[tid] = 0;
+    if (tid == 0) s_ntg = 0;
+    __syncthreads();
+    const int nv = ng_q >> 3;
+    const uint4* tv = reinterpret_cast<const uint4*>(trow);
+    for (int v = tid; v < nv; v += 256) {
+      const uint4 u = tv[v];
+      const uint16_t m[8] = {
+          (uint16_t)(u.x & 0xFFFFu), (uint16_t)(u.x >> 16),
+          (uint16_t)(u.y & 0xFFFFu), (uint16_t)(u.y >> 16),
+          (uint16_t)(u.z & 0xFFFFu), (uint16_t)(u.z >> 16),
+          (uint16_t)(u.w & 0xFFFFu), (uint16_t)(u.w >> 16)};
+#pragma unroll
+      for (int k = 0; k < 8; k++) atomicAdd(&h256[m[k] >> 8], 1u);
+    }
+    for (int tg = (nv << 3) + tid; tg < ng_q; tg += 256)
+      atomicAdd(&h256[trow[tg] >> 8], 1u);
+    __syncthreads();
+    isel_find_desc<1>(h256, 512, sh, wsum);
+    const int gt_mhi = sh[0];
+    const unsigned m_hi = (unsigned)sh[1];
+    h256[tid] = 0;
+    __syncthreads();
+    for (int v = tid; v < nv; v += 256) {
+      const uint4 u = tv[v];
+      const uint16_t m[8] = {
+          (uint16_t)(u.x & 0xFFFFu), (uint16_t)(u.x >> 16),
+          (uint16_t)(u.y & 0xFFFFu), (uint16_t)(u.y >> 16),
+          (uint16_t)(u.z & 0xFFFFu), (uint16_t)(u.z >> 16),
+          (uint16_t)(u.w & 0xFFFFu), (uint16_t)(u.w >> 16)};
+#pragma unroll
+      for (int k = 0; k < 8; k++)
+        if ((m[k] >> 8) == m_hi) atomicAdd(&h256[m[k] & 0xFFu], 1u);
+    }
+    for (int tg = (nv << 3) + tid; tg < ng_q; tg += 256) {
+      const unsigned mx = trow[tg];
+      if ((mx >> 8) == m_hi) atomicAdd(&h256[mx & 0xFFu], 1u);
+    }
+    __syncthreads();
+    isel_find_desc<1>(h256, 512 - gt_mhi, sh, wsum);
+    m_cut = (m_hi << 8) | (unsigned)sh[1];
+    __syncthreads();
+
+    for (int v = tid; v < nv; v += 256) {
+      const uint4 u = tv[v];
+      const uint16_t m[8] = {
+          (uint16_t)(u.x & 0xFFFFu), (uint16_t)(u.x >> 16),
+          (uint16_t)(u.y & 0xFFFFu), (uint16_t)(u.y >> 16),
+          (uint16_t)(u.z & 0xFFFFu), (uint16_t)(u.z >> 16),
+          (uint16_t)(u.w & 0xFFFFu), (uint16_t)(u.w >> 16)};
+#pragma unroll
+      for (int k = 0; k < 8; k++) {
+        if (m[k] >= m_cut) {
+          const int idx = atomicAdd(&s_ntg, 1);
+          if (idx < TCAP) tg_list[idx] = (v << 3) + k;
+        }
+      }
+    }
+    for (int tg = (nv << 3) + tid; tg < ng_q; tg += 256) {
+      if (trow[tg] >= m_cut) {
+        const int idx = atomicAdd(&s_ntg, 1);
+        if (idx < TCAP) tg_list[idx] = tg;
+      }
+    }
+    __syncthreads();
+    ntg = s_ntg;
+    use_list = (ntg <= TCAP);
+  }
+
+  const int sub = lane >> 4, cl = lane & 15;
+  h256[tid] = 0;
+  if (tid == 0) {
+    s_ncand = 0;
+    s_nsel = 0;
+  }
+  __syncthreads();
+
+  if (use_list) {
+    for (int base_g = 0; base_g < ntg; base_g += 16) {
+      const int idx = base_g + w * 2 + sub;
+      bool keep = false;
+      int b = 0;
+      unsigned hb = 0;
+      if (idx < ntg) {
+        const int tg = tg_list[idx];
+        b = (tg << 4) + cl;
+        if (b < n) {
+          hb = out_tiled[((size_t)(tg >> 3) * count_pad + q) * 128 +
+                         (tg & 7) * 16 + cl];
+          keep = (hb >= m_cut);
+        }
+      }
+      const unsigned mask = (unsigned)__ballot_sync(~0ull, keep);
+      if (mask) {
+        int base_c = 0;
+        if (lane == 0) base_c = atomicAdd(&s_ncand, __popc(mask));
+        base_c = __shfl_sync(~0ull, base_c, 0);
+        if (keep) {
+          atomicAdd(&h256[hb >> 8], 1u);
+          const int pos = base_c + __popc(mask & ((1u << lane) - 1u));
+          if (pos < CCAP) {
+            cand_sc[pos] = (uint16_t)hb;
+            cand_id[pos] = b;
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  const int nc = s_ncand;
+  if (use_list && nc <= CCAP) {
+    isel_find_desc<1>(h256, 512, sh, wsum);
+    const int gt_hi = sh[0];
+    const unsigned hi_s = (unsigned)sh[1];
+    h256[tid] = 0;
+    __syncthreads();
+    for (int i = tid; i < nc; i += 256) {
+      const unsigned hb = cand_sc[i];
+      if ((hb >> 8) == hi_s) atomicAdd(&h256[hb & 0xFFu], 1u);
+    }
+    __syncthreads();
+    isel_find_desc<1>(h256, 512 - gt_hi, sh, wsum);
+    const int cnt_gt = gt_hi + sh[0];
+    const unsigned lo_s = (unsigned)sh[1];
+    const unsigned sstar = (hi_s << 8) | lo_s;
+    const int need = 512 - cnt_gt;
+    const int eq_cnt = (int)h256[lo_s];
+    __syncthreads();
+
+    unsigned idk = 0u;
+    if (eq_cnt > need) {
+      int g;
+      idk = isel_kth(
+          nc, need,
+          [&](int i, unsigned& k) {
+            k = ~(unsigned)cand_id[i];
+            return cand_sc[i] == sstar;
+          },
+          h256, sh, wsum, g);
+    }
+    for (int i = tid; i < nc; i += 256) {
+      const unsigned hb = cand_sc[i];
+      if (hb > sstar ||
+          (hb == sstar && (eq_cnt <= need || ~(unsigned)cand_id[i] >= idk)))
+        sel[atomicAdd(&s_nsel, 1)] = cand_id[i];
+    }
+    __syncthreads();
+  } else {
+    const int total_g = use_list ? ntg : ng_q;
+    auto visit = [&](auto fn) {
+      for (int base_g = 0; base_g < total_g; base_g += 16) {
+        const int idx = base_g + w * 2 + sub;
+        if (idx < total_g) {
+          const int tg = use_list ? tg_list[idx] : idx;
+          const int b = (tg << 4) + cl;
+          if (b < n) {
+            const unsigned hb =
+                out_tiled[((size_t)(tg >> 3) * count_pad + q) * 128 +
+                          (tg & 7) * 16 + cl];
+            fn(b, hb);
+          }
+        }
+      }
+    };
+    if (!use_list) {
+      visit([&](int, unsigned hb) {
+        if (hb >= m_cut) atomicAdd(&h256[hb >> 8], 1u);
+      });
+      __syncthreads();
+    }
+    isel_find_desc<1>(h256, 512, sh, wsum);
+    const int gt_hi = sh[0];
+    const unsigned hi_s = (unsigned)sh[1];
+    h256[tid] = 0;
+    __syncthreads();
+    visit([&](int, unsigned hb) {
+      if (hb >= m_cut && (hb >> 8) == hi_s) atomicAdd(&h256[hb & 0xFFu], 1u);
+    });
+    __syncthreads();
+    isel_find_desc<1>(h256, 512 - gt_hi, sh, wsum);
+    const int cnt_gt = gt_hi + sh[0];
+    const unsigned lo_s = (unsigned)sh[1];
+    const unsigned sstar = (hi_s << 8) | lo_s;
+    const int need = 512 - cnt_gt;
+    const int eq_cnt = (int)h256[lo_s];
+    __syncthreads();
+
+    unsigned idk = 0u;
+    if (eq_cnt > need) {
+      int K_id = need;
+      unsigned prefix = 0u;
+#pragma unroll 1
+      for (int p = 0; p < 4; p++) {
+        const int shift = 24 - 8 * p;
+        h256[tid] = 0;
+        __syncthreads();
+        visit([&](int b, unsigned hb) {
+          if (hb == sstar) {
+            const unsigned key = ~(unsigned)b;
+            if (p == 0 || (key >> (shift + 8)) == prefix)
+              atomicAdd(&h256[(key >> shift) & 0xFFu], 1u);
+          }
+        });
+        __syncthreads();
+        isel_find_desc<1>(h256, K_id, sh, wsum);
+        K_id -= sh[0];
+        prefix = (prefix << 8) | (unsigned)sh[1];
+        __syncthreads();
+      }
+      idk = prefix;
+    }
+    visit([&](int b, unsigned hb) {
+      if (hb > sstar || (hb == sstar && (eq_cnt <= need || ~(unsigned)b >= idk)))
+        sel[atomicAdd(&s_nsel, 1)] = b;
+    });
+    __syncthreads();
+  }
+
+#pragma unroll 1
+  for (int k = 2; k <= 512; k <<= 1) {
+#pragma unroll 1
+    for (int j = k >> 1; j > 0; j >>= 1) {
+      for (int c = tid; c < 256; c += 256) {
+        const int i = (c / j) * 2 * j + (c % j), p = i + j;
+        const int a = sel[i], b = sel[p];
+        if ((a > b) == ((i & k) == 0)) {
+          sel[i] = b;
+          sel[p] = a;
+        }
+      }
+      __syncthreads();
+    }
+  }
+  for (int i = tid; i < 512; i += 256) selected[(size_t)q * 512 + i] = sel[i];
+}

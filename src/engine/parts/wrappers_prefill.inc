@@ -139,6 +139,80 @@ QWENOX_TU_API void qsa_wmma_u_st(bool paged, int kvt, const float* q, const void
 #undef QSAWU
 }
 
+QWENOX_TU_API void qsa_wmma_u8_st(bool paged, int kvt, const float* q, const void* kc,
+                                  const uint16_t* vct, float* out, int dh, int hkv, int hq,
+                                  const uint32_t* ublk, const uint32_t* umask,
+                                  const int* ucount, int cap, int g0, int kbase,
+                                  const int* ptab, int dvb_P, const int* dvb,
+                                  int grid_x, int grid_y, hipStream_t st) {
+  const dim3 grid((unsigned)grid_x, (unsigned)grid_y);
+#define QSAWU8(PG, KV)                                                                 \
+  k_qsa_wmma_u8<PG, KV><<<grid, 256, 0, st>>>(                                         \
+      q, (const KV*)kc, vct, out, dh, hkv, hq, ublk, umask, ucount, cap, g0, kbase,    \
+      ptab, dvb_P, dvb)
+#define QSAWU8_K(PG)             \
+  do {                           \
+    if (kvt == 2)                \
+      QSAWU8(PG, __half);        \
+    else                         \
+      QSAWU8(PG, uint16_t);      \
+  } while (0)
+  if (paged)
+    QSAWU8_K(true);
+  else
+    QSAWU8_K(false);
+#undef QSAWU8_K
+#undef QSAWU8
+}
+
+QWENOX_TU_API void qsa_wmma_zone_st(bool paged, int kvt, const float* q_sparse,
+                                    const void* kc, const uint16_t* vct,
+                                    float* out_sparse, uint16_t* q16_ws,
+                                    float2* ml_ws, int hkv, int hq,
+                                    const int* sel_sparse, int first_abs,
+                                    int nsparse, int nb_max, int b_zone,
+                                    const int* ptab, hipStream_t st) {
+  const size_t tot4 = (size_t)nsparse * hq * 64;
+  const unsigned pgrid = (unsigned)std::min<size_t>(1024, (tot4 + 255) / 256);
+  if (kvt == 2)
+    k_qsa_zone_pack_q<__half><<<pgrid, 256, 0, st>>>(q_sparse, q16_ws, ml_ws,
+                                                     nsparse, hkv, hq);
+  else
+    k_qsa_zone_pack_q<uint16_t><<<pgrid, 256, 0, st>>>(q_sparse, q16_ws, ml_ws,
+                                                       nsparse, hkv, hq);
+  const int nzones = (nb_max + b_zone - 1) / b_zone;
+#define QSAWZ_LAUNCH(PG, KV, HQK)                                              \
+  do {                                                                         \
+    for (int kvh = 0; kvh < hkv; ++kvh)                                        \
+      for (int z = 0; z < nzones; ++z)                                         \
+        k_qsa_wmma_zone<PG, KV, HQK><<<(unsigned)nsparse, 128, 0, st>>>(       \
+            q16_ws, (const KV*)kc, vct, out_sparse, ml_ws, sel_sparse,         \
+            first_abs, nsparse, hkv, hq, kvh, z * b_zone, (z + 1) * b_zone,    \
+            nb_max, ptab);                                                     \
+  } while (0)
+#define QSAWZ_HQ(PG, KV)              \
+  do {                                \
+    if (hq / hkv == 8)                \
+      QSAWZ_LAUNCH(PG, KV, 8);        \
+    else                              \
+      QSAWZ_LAUNCH(PG, KV, 12);       \
+  } while (0)
+#define QSAWZ_K(PG)                   \
+  do {                                \
+    if (kvt == 2)                     \
+      QSAWZ_HQ(PG, __half);           \
+    else                              \
+      QSAWZ_HQ(PG, uint16_t);         \
+  } while (0)
+  if (paged)
+    QSAWZ_K(true);
+  else
+    QSAWZ_K(false);
+#undef QSAWZ_K
+#undef QSAWZ_HQ
+#undef QSAWZ_LAUNCH
+}
+
 // bool combos at call sites: paged in {true, false}（TV/Dense 恒 false）
 QWENOX_TU_API void qsa_wmma_split_st(bool paged, int kvt, const float* q,
                                      const void* kc, const void* vc,

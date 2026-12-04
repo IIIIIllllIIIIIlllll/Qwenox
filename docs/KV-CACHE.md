@@ -16,13 +16,21 @@
   载荷都保留原始编码字节。快照格式标签与 schema 指纹隔离各编码
   （BF16 标签 2、FP16 标签 16、Q8 标签 8）：行大小相同不构成复用授权，
   不同编码的快照不能互相恢复。
-- 稀疏 indexer 与 GDN 状态保持各自的存储精度，与 KV 选择无关。
-- 只有 BF16 分配全上下文的转置 V 缓存（BTV）。FP16 与 Q8 只保留
-  行主序 K/V，因此 BTV、union 和 WMMA6 对它们不适用，多段验证按
-  每段一次 attention 启动。
+- 稀疏 indexer 与 GDN 状态保持各自的存储精度，与 KV 选择无关。默认启用 FP16
+  WMMA 分块评分与 16-key 组最大值剪枝 Top-512 选择（`QWENOX_INDEX_F16=0` 或
+  `QWENOX_INDEX_FAST=0` 可分别回退）。
+- BF16 与 FP16 分配全上下文的转置 V 缓存（BTV），默认开启 WMMA 稀疏 prefill：
+  单层 KV 在单个 32 MiB MALL 分区以内（默认 `<= 32K` token）时走 query 块并集
+  （`hq/hkv == 12` 为 4-query 并集，`hq/hkv == 8` 可由 `QWENOX_QSA_UNION8` 控制 8-query
+  并集）；超过单分区容量（默认 `> 32K` token，`b_zone = 8192` 块 = 32 MiB/KV 头）时默认走
+  `QWENOX_QSA_ZONE` 按 KV 分区逐趟归并并在 FP32 输出缓冲区上按 online softmax 原地合成
+  （保持各趟 KV 分区常驻 MALL；`QWENOX_QSA_WMMA=0`、`QWENOX_QSA_UNION=0`、`QWENOX_QSA_UNION8=0`、
+  `QWENOX_QSA_ZONE=0` 可分别关闭对应路径，`QWENOX_QSA_ZONE>=512` 指定分区块宽）。
+  Q8 不常驻全上下文转置孪生，普通大块 prefill 按单层工作区展开为 BF16 K 与转置 V 并复用同一路径。
 - 262144 池化 token、12 个主干层加 MTP（不含 guard 页与 indexer）的
-  缓存数组体积：BF16 + 转置 V ≈ 9.50 GiB；FP16 行主序 ≈ 6.50 GiB；
-  Q8 行主序 ≈ 3.45 GiB。这些是缓存体积，不是引擎总内存或性能的估计。
+  缓存数组体积：BF16 或 FP16 + 转置 V ≈ 9.50 GiB；纯行主序 ≈ 6.50 GiB；
+  Q8 行主序 ≈ 3.45 GiB（单层展开工作区约 0.50 GiB）。这些是缓存体积，
+  不是引擎总内存或性能的估计。
 
 ## BF16（默认）
 
@@ -46,8 +54,10 @@ K、V 按 32 个连续维度一组的对称 INT8 存储，每组一个独立 FP1
 一组占 34 字节；一个 512 元素行占 544 字节而非 1024。scale 不跨 token
 共享，因此追加和投机回滚不会对已接受的历史重新量化。
 
-prefill 与 verify 在行主序 WMMA attention 内部把片段展开到 BF16；
-decode 在 split attention 内核里把值展开到 FP32。
+普通大块 prefill（默认 `P >= 256`，`QWENOX_Q8_PREFILL_MIN` 可调）按层将历史
+K/V 展开至单层 BF16 K 与转置 V 工作区执行 WMMA 与块并集注意力；小块与
+verify 在行主序 WMMA attention 内部把片段展开到 BF16；decode 在 split
+attention 内核里把值展开到 FP32。
 
 ## 测试
 
