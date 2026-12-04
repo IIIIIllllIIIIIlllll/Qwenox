@@ -227,7 +227,7 @@ __device__ __forceinline__ void fwht128(float& v0, float& v1, float& v2, float& 
 
 namespace moegg {
 
-constexpr int kQ4K = 12, kQ5K = 13, kQ50 = 6, kQ51 = 7, kQ80 = 8;
+constexpr int kQ4K = 12, kQ5K = 13, kQ6K = 14, kQ50 = 6, kQ51 = 7, kQ80 = 8;
 constexpr int kIq4nl = 20, kIq3s = 21, kIq4xs = 23;
 constexpr int kIq2xxs = 16, kIq2xs = 17;
 constexpr int kIq3xxs = 18, kIq2s = 22;
@@ -252,6 +252,7 @@ template <int T>
 __host__ __device__ constexpr size_t row_bytes(size_t k) {
   return T == kQ4K    ? (k / 256) * 144
        : T == kQ5K    ? (k / 256) * 176
+       : T == kQ6K    ? (k / 256) * 210
        : T == kQ50    ? (k / 32) * 22
        : T == kQ51    ? (k / 32) * 24
        : T == kIq4nl  ? (k / 32) * 18
@@ -270,7 +271,8 @@ inline bool gemv_gu_ok(int t) {
          t == kIq2xxs || t == kIq2xs || t == kIq3xxs || t == kIq2s;
 }
 inline bool gemv_dn_ok(int t) {
-  return t == kQ50 || t == kQ51 || t == kQ80 || t == kIq4nl || t == kQ20;
+  return t == kQ4K || t == kQ5K || t == kQ6K || t == kQ50 || t == kQ51 || t == kQ80 ||
+         t == kIq4nl || t == kQ20;
 }
 
 }  // namespace moegg

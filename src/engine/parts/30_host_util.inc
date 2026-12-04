@@ -673,7 +673,10 @@ static void gguf_experts_open() {
         tg != gguf::IQ3_XXS && tg != gguf::IQ2_S)
       throw std::runtime_error(std::string("QWENOX_GGUF: gate/up type ") +
                                gguf::type_name(t[0]->type) + " unsupported");
-    if (td != gguf::Q5_0 && td != gguf::Q5_1 && td != gguf::Q8_0 && td != gguf::IQ4_NL && td != gguf::Q2_0)
+    const bool dn_k256 = (g_cfg.moe_mid % 256) == 0 &&
+                         (td == gguf::Q4_K || td == gguf::Q5_K || td == gguf::Q6_K);
+    if (!dn_k256 && td != gguf::Q5_0 && td != gguf::Q5_1 && td != gguf::Q8_0 &&
+        td != gguf::IQ4_NL && td != gguf::Q2_0)
       throw std::runtime_error(std::string("QWENOX_GGUF: down type ") +
                                gguf::type_name(t[2]->type) + " unsupported");
     for (auto* x : t) {
