@@ -113,10 +113,17 @@ QWENOX_TU_API void qsa_wmma_u_st(bool paged, int kvt, const float* q, const void
                                  const int* ptab, int dvb_P, const int* dvb,
                                  int grid_x, int grid_y, hipStream_t st) {
   const dim3 grid((unsigned)grid_x, (unsigned)grid_y);
-#define QSAWU(PG, KV)                                                                     \
-  k_qsa_wmma_u<PG, KV><<<grid, 256, 0, st>>>(                                             \
-      q, (const KV*)kc, vct, out, dh, hkv, hq, ublk, umask, ucount, cap, g0, kbase,       \
-      ptab, dvb_P, dvb)
+#define QSAWU(PG, KV)                                                                       \
+  do {                                                                                      \
+    if (hq / hkv == 8)                                                                      \
+      k_qsa_wmma_u<PG, KV, 2><<<grid, 256, 0, st>>>(                                        \
+          q, (const KV*)kc, vct, out, dh, hkv, hq, ublk, umask, ucount, cap, g0, kbase,     \
+          ptab, dvb_P, dvb);                                                                \
+    else                                                                                    \
+      k_qsa_wmma_u<PG, KV, 3><<<grid, 256, 0, st>>>(                                        \
+          q, (const KV*)kc, vct, out, dh, hkv, hq, ublk, umask, ucount, cap, g0, kbase,     \
+          ptab, dvb_P, dvb);                                                                \
+  } while (0)
 #define QSAWU_K(PG)             \
   do {                          \
     if (kvt == 2)               \

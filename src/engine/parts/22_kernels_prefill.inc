@@ -749,10 +749,10 @@ __global__ void __launch_bounds__(256) k_gr_scatter_norm_inj_bf16(
 }
 
 // Vectorized 2xBF16 (dword-coalesced) variant of k_gr_scatter_norm_inj_bf16 for
-// d == 2560, !Cvec: 5x uint32_t (2 BF16) loads/stores per thread (full 128B
-// cache-line coalescing per wave32), warp-shuffle RMS reduction (1 barrier vs
-// 8), and T=8 weight amortization. Opt-out: QWENOX_SCAT_VEC=0.
-template <int T, bool Write = true, class TY = float>
+// d == J*512 (J=5: 2560, J=4: 2048), !Cvec: Jx uint32_t (2 BF16) loads/stores
+// per thread (full 128B cache-line coalescing per wave32), warp-shuffle RMS
+// reduction (1 barrier vs 8), and T=8 weight amortization. Opt-out: QWENOX_SCAT_VEC=0.
+template <int T, bool Write = true, class TY = float, int J = 5>
 __global__ void __launch_bounds__(256) k_gr_scatter_norm_inj_bf16_v2(
     const float* __restrict__ pfull, const float* __restrict__ pin,
     uint16_t* __restrict__ R, const TY* __restrict__ y,
@@ -775,9 +775,9 @@ __global__ void __launch_bounds__(256) k_gr_scatter_norm_inj_bf16_v2(
     s_inj[lane] = v;
   }
   const float2* wg2 = reinterpret_cast<const float2*>(w + (size_t)b * d);
-  float wn[10], wr[4][10];
+  float wn[2 * J], wr[4][2 * J];
 #pragma unroll
-  for (int j = 0; j < 5; j++) {
+  for (int j = 0; j < J; j++) {
     const int p = lane + j * 256;
     const float2 wf = wg2[p];
     wn[2 * j] = 1.f + wf.x;
@@ -798,10 +798,10 @@ __global__ void __launch_bounds__(256) k_gr_scatter_norm_inj_bf16_v2(
     const TY* yg = Write ? y + (size_t)t * d : nullptr;
     uint32_t* og2 = Rhat ? reinterpret_cast<uint32_t*>(Rhat + ((size_t)t * 4 + b) * d) : nullptr;
     const float inject = Write ? s_inj[i] : 0.f;
-    float values[10];
+    float values[2 * J];
     float ss = 0.f;
 #pragma unroll
-    for (int j = 0; j < 5; j++) {
+    for (int j = 0; j < J; j++) {
       const int p = lane + j * 256;
       const uint32_t r32 = Rg2[p];
       uint16_t r0 = (uint16_t)(r32 & 0xffffu);
@@ -835,7 +835,7 @@ __global__ void __launch_bounds__(256) k_gr_scatter_norm_inj_bf16_v2(
     if (sc && lane == 0) sc[(size_t)t * 4 + b] = inv;
     float a[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-    for (int j = 0; j < 5; j++) {
+    for (int j = 0; j < J; j++) {
       const int p = lane + j * 256;
       const uint16_t o0 = f2bf(values[2 * j] * inv * wn[2 * j]);
       const uint16_t o1 = f2bf(values[2 * j + 1] * inv * wn[2 * j + 1]);
@@ -2431,7 +2431,7 @@ __device__ __forceinline__ void qsa_lds_sync() {
       "s_barrier" ::
           : "memory");
 }
-template <bool Paged = false, class KVT = uint16_t>
+template <bool Paged = false, class KVT = uint16_t, int NQ = 3>
 __global__ void __launch_bounds__(256)
     k_qsa_wmma_u(const float* __restrict__ q, const KVT* __restrict__ kc,
                  const uint16_t* __restrict__ vct, float* __restrict__ out,
@@ -2442,6 +2442,8 @@ __global__ void __launch_bounds__(256)
                  const int* __restrict__ ptab = nullptr, int dvb_P = 0,
                  const int* __restrict__ dvb = nullptr) {
   (void)ptab;
+  constexpr int HQK = NQ * 4;
+  constexpr int NROWS = NQ * 16;
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, r = lane & 15,
             hi = lane >> 4;
   const int g = blockIdx.x, kvh = blockIdx.y;
@@ -2450,23 +2452,23 @@ __global__ void __launch_bounds__(256)
   const int kb = dvb ? *dvb : kbase;
   const int g0_ = dvb ? ((max(kb, qsa_index_first()) + 3) & ~3) : g0;
   if (dvb && g0_ + 4 * g >= ((kb + dvb_P) & ~3)) return;
-  __shared__ float4 part[3][8][64];
-  __shared__ uint4 ptile[3][32];
-  __shared__ float alpha_s[48];
-  __shared__ float l_s[48];
+  __shared__ float4 part[NQ][8][64];
+  __shared__ uint4 ptile[NQ][32];
+  __shared__ float alpha_s[NROWS];
+  __shared__ float l_s[NROWS];
   const uint16_t* gblk = ublk + (size_t)g * cap;
   const uint16_t* gmsk = umask + (size_t)g * cap;
   const int nchunks = ucount[g] >> 2;
   const int own_blk = (g0_ >> 2) + g;
   const int tok0 = g0_ + 4 * g - kb;  // 组首 token 的 batch 行
-  const int hqk = hq / hkv;             // 12
+  const int hqk = hq / hkv;             // 12 (NQ=3) or 8 (NQ=2)
 
-  // Q stage：warp w 负责全部 48 行的 [32w,+32) 维切片（fp32 -> KVT RNE）
-  uint16_t* stage = reinterpret_cast<uint16_t*>(&part[0][0][0]) + w * (48 * 32);
+  // Q stage：warp w 负责全部 NROWS 行的 [32w,+32) 维切片（fp32 -> KVT RNE）
+  uint16_t* stage = reinterpret_cast<uint16_t*>(&part[0][0][0]) + w * (NROWS * 32);
 #pragma unroll
-  for (int c = 0; c < 12; ++c) {
+  for (int c = 0; c < HQK; ++c) {
     const int row = 4 * c + (lane >> 3), dq = 4 * (lane & 7);
-    const int qi = row / 12, h = row - 12 * qi;
+    const int qi = row / HQK, h = row - HQK * qi;
     const float4 v = *(const float4*)(q + ((size_t)(tok0 + qi) * hq +
                                            kvh * hqk + h) * dh + 32 * w + dq);
     uint2 pk;
@@ -2475,23 +2477,23 @@ __global__ void __launch_bounds__(256)
     *(uint2*)(stage + row * 32 + dq) = pk;
   }
   qsa_lds_sync();
-  qw_shortx16 qf[3][2];
+  qw_shortx16 qf[NQ][2];
 #pragma unroll
-  for (int i = 0; i < 3; ++i)
+  for (int i = 0; i < NQ; ++i)
 #pragma unroll
     for (int t = 0; t < 2; ++t)
       qf[i][t] = qw_ld16(stage + (16 * i + r) * 32 + 16 * t);
   qsa_lds_sync();
 
-  qw_floatx8 O[3][2];
+  qw_floatx8 O[NQ][2];
 #pragma unroll
-  for (int i = 0; i < 3; ++i)
+  for (int i = 0; i < NQ; ++i)
 #pragma unroll
     for (int t = 0; t < 2; ++t)
 #pragma unroll
       for (int e = 0; e < 8; ++e) O[i][t][e] = 0.f;
-  float m = -1e30f, l = 0.f;  // owner 状态（w<3）：行 16w+r
-  const int own_qi = (16 * w + r) / 12;
+  float m = -1e30f, l = 0.f;  // owner 状态（w<NQ）：行 16w+r
+  const int own_qi = (16 * w + r) / HQK;
 
   auto load_desc = [&](const int c, uint32_t& b01, uint32_t& b23, uint32_t& m01,
                        uint32_t& m23) {
@@ -2522,9 +2524,9 @@ __global__ void __launch_bounds__(256)
 
 #pragma unroll 1
   for (int c = 0; c < nchunks; ++c) {
-    qw_floatx8 sc[3];
+    qw_floatx8 sc[NQ];
 #pragma unroll
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < NQ; ++i) {
 #pragma unroll
       for (int e = 0; e < 8; ++e) sc[i][e] = 0.f;
 #pragma unroll
@@ -2570,14 +2572,14 @@ __global__ void __launch_bounds__(256)
       kfn[1] = kf[1];
     }
 #pragma unroll
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < NQ; ++i) {
       if (i != w) {
         part[i][w][lane * 2 + 0] = make_float4(sc[i][0], sc[i][1], sc[i][2], sc[i][3]);
         part[i][w][lane * 2 + 1] = make_float4(sc[i][4], sc[i][5], sc[i][6], sc[i][7]);
       }
     }
     qsa_lds_sync();
-    if (w < 3) {
+    if (w < NQ) {
       // owner：归约 8 个 warp 的 32 维 partial -> 全 256 维 Sᵀ，再 softmax
       float scf[8];
 #pragma unroll
@@ -2654,19 +2656,23 @@ __global__ void __launch_bounds__(256)
       }
     }
     qsa_lds_sync();
-    float al[3];
+    float al[NQ];
+    bool any_scale = false;
 #pragma unroll
-    for (int i = 0; i < 3; ++i) al[i] = alpha_s[16 * i + r];
-    if (__ballot_sync(~0ull, al[0] != 1.f || al[1] != 1.f || al[2] != 1.f)) {
+    for (int i = 0; i < NQ; ++i) {
+      al[i] = alpha_s[16 * i + r];
+      any_scale |= (al[i] != 1.f);
+    }
+    if (__ballot_sync(~0ull, any_scale)) {
 #pragma unroll
-      for (int i = 0; i < 3; ++i)
+      for (int i = 0; i < NQ; ++i)
 #pragma unroll
         for (int t = 0; t < 2; ++t)
 #pragma unroll
           for (int e = 0; e < 8; ++e) O[i][t][e] *= al[i];
     }
 #pragma unroll
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < NQ; ++i) {
       const qw_shortx16 pf = qw_ld16((const uint16_t*)&ptile[i][0] + r * 16);
 #pragma unroll
       for (int t = 0; t < 2; ++t)
@@ -2677,12 +2683,12 @@ __global__ void __launch_bounds__(256)
     b01 = nb01; b23 = nb23; m01 = nm01; m23 = nm23;
   }
 
-  if (w < 3 && hi == 0) l_s[16 * w + r] = l;
+  if (w < NQ && hi == 0) l_s[16 * w + r] = l;
   __syncthreads();
   // 输出：每 tile 先经 LDS 摆成 [16 行 x 32 维] fp32，再 float4 合并写全局
   float* ostage = reinterpret_cast<float*>(&part[0][0][0]) + w * (16 * 32);
 #pragma unroll
-  for (int i = 0; i < 3; ++i) {
+  for (int i = 0; i < NQ; ++i) {
     const float li = l_s[16 * i + r];
 #pragma unroll
     for (int t = 0; t < 2; ++t)
@@ -2693,7 +2699,7 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
       const int rr = 4 * c + (lane >> 3), dq = 4 * (lane & 7);
-      const int row = 16 * i + rr, qi = row / 12, h = row - 12 * qi;
+      const int row = 16 * i + rr, qi = row / HQK, h = row - HQK * qi;
       float* dst = out + ((size_t)(tok0 + qi) * hq + kvh * hqk + h) * dh +
                    32 * w + dq;
       *(float4*)dst = *(const float4*)(ostage + rr * 32 + dq);
@@ -3285,11 +3291,19 @@ QWENOX_TU_API void launch_k_gr_scatter_norm_inj_bf16_v5(int gx, int gy, int gz, 
 }
 QWENOX_TU_API void launch_k_gr_scatter_norm_inj_bf16_v2_v2(int gx, int gy, int gz, int nb, int lds, const float* pfull, const float* pin, uint16_t* R, const float* y, const float* w, uint16_t* Rhat, const uint16_t* winj, float* pout, int d, int P, float eps, float* sc,
                                hipStream_t st_) {
-  k_gr_scatter_norm_inj_bf16_v2<8, true, float><<<dim3(gx, gy, gz), nb, lds, st_>>>(pfull, pin, R, y, w, Rhat, winj, pout, d, P, eps, sc);
+  k_gr_scatter_norm_inj_bf16_v2<8, true, float, 5><<<dim3(gx, gy, gz), nb, lds, st_>>>(pfull, pin, R, y, w, Rhat, winj, pout, d, P, eps, sc);
 }
 QWENOX_TU_API void launch_k_gr_scatter_norm_inj_bf16_v2_v1(int gx, int gy, int gz, int nb, int lds, const float* pfull, const float* pin, uint16_t* R, const uint16_t* y, const float* w, uint16_t* Rhat, const uint16_t* winj, float* pout, int d, int P, float eps, float* sc,
                                hipStream_t st_) {
-  k_gr_scatter_norm_inj_bf16_v2<8, true, uint16_t><<<dim3(gx, gy, gz), nb, lds, st_>>>(pfull, pin, R, y, w, Rhat, winj, pout, d, P, eps, sc);
+  k_gr_scatter_norm_inj_bf16_v2<8, true, uint16_t, 5><<<dim3(gx, gy, gz), nb, lds, st_>>>(pfull, pin, R, y, w, Rhat, winj, pout, d, P, eps, sc);
+}
+QWENOX_TU_API void launch_k_gr_scatter_norm_inj_bf16_v2_d2048_v2(int gx, int gy, int gz, int nb, int lds, const float* pfull, const float* pin, uint16_t* R, const float* y, const float* w, uint16_t* Rhat, const uint16_t* winj, float* pout, int d, int P, float eps, float* sc,
+                               hipStream_t st_) {
+  k_gr_scatter_norm_inj_bf16_v2<8, true, float, 4><<<dim3(gx, gy, gz), nb, lds, st_>>>(pfull, pin, R, y, w, Rhat, winj, pout, d, P, eps, sc);
+}
+QWENOX_TU_API void launch_k_gr_scatter_norm_inj_bf16_v2_d2048_v1(int gx, int gy, int gz, int nb, int lds, const float* pfull, const float* pin, uint16_t* R, const uint16_t* y, const float* w, uint16_t* Rhat, const uint16_t* winj, float* pout, int d, int P, float eps, float* sc,
+                               hipStream_t st_) {
+  k_gr_scatter_norm_inj_bf16_v2<8, true, uint16_t, 4><<<dim3(gx, gy, gz), nb, lds, st_>>>(pfull, pin, R, y, w, Rhat, winj, pout, d, P, eps, sc);
 }
 QWENOX_TU_API void launch_k_gr_write_b(int gx, int gy, int gz, int nb, int lds, const float* w4, float* R, const float* y, int d, int branches, int P,
                                hipStream_t st_) {

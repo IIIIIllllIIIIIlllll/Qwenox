@@ -3564,7 +3564,8 @@ __global__ __launch_bounds__(256) void k_qsa_prep_p1(
   const int b = blockIdx.x, t = threadIdx.x;
   const int pos = *d_pos;
   const int rpos = d_rdelta ? pos + *d_rdelta : pos;
-  if (b < 24) {
+  const int hq = (int)gridDim.x - 2;
+  if (b < hq) {
     const int h = b;
     const float v = qg[h * 512 + t];
     sm[t] = v * v;
@@ -3592,7 +3593,7 @@ __global__ __launch_bounds__(256) void k_qsa_prep_p1(
     }
     return;
   }
-  const int kh = b - 24;
+  const int kh = b - hq;
   const int idx = kh * 256 + t;
   const float v = kb[idx];
   sm[t] = v * v;
