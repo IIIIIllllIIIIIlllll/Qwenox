@@ -926,12 +926,31 @@ bool q4cp_gemv_mr_st(int P, bool xbf16, const uint8_t* codes,
                                uint64_t cols, uint64_t scale_stride,
                                uint64_t xstride, int blocks, int threads,
                                hipStream_t st);
+// 多矩阵共享输入单 launch q8g32 GEMV 描述符（如 GDN qkv+z+a+b / QSA q+k+v）
+struct Q8Mat4 {
+  const int8_t* q[4];
+  const __half* s[4];
+  float* y[4];
+  uint64_t rows[4];
+  int n;
+};
+
 void q8g32_gemv_brow_r_st(int P, const int8_t* q, const __half* s,
                           const void* x, float* y, uint64_t rows,
                           uint64_t cols, uint64_t xstride, hipStream_t st);
 bool q8g32_gemv_brow_st(int P, const int8_t* q, const __half* s,
                         const void* x, float* y, uint64_t rows,
                         uint64_t cols, uint64_t xstride, hipStream_t st);
+bool q8g32_gemv_brow_silu_st(int P, bool use_brow_r, const int8_t* q,
+                             const __half* s, const void* x, float* y,
+                             uint64_t rows, uint64_t cols, uint64_t xstride,
+                             hipStream_t st);
+void q8g32_gemv_fused4_st(int P, bool xbf16, int lpr, Q8Mat4 m, const void* x,
+                          uint64_t cols, uint64_t xstride, hipStream_t st);
+void q8g32_hc_up_combine_st(int P, const int8_t* q, const __half* s,
+                            const float* t, const uint16_t* Rhat, float* x,
+                            uint16_t* xbf16, uint64_t d, uint64_t gr,
+                            hipStream_t st);
 void q8g32_gemv_multi_st(int P, bool xbf16, int lpr, const int8_t* q,
                          const __half* s, const void* x, float* y,
                          uint64_t rows, uint64_t cols, uint64_t xstride,

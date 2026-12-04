@@ -212,6 +212,113 @@ QWENOX_TU_API bool q8g32_gemv_brow_st(int P, const int8_t* q, const __half* s,
 #undef QWENOX_Q8B
 }
 
+QWENOX_TU_API bool q8g32_gemv_brow_silu_st(int P, bool use_brow_r, const int8_t* q,
+                                           const __half* s, const void* x, float* y,
+                                           uint64_t rows, uint64_t cols, uint64_t xstride,
+                                           hipStream_t st) {
+  if (use_brow_r) {
+    constexpr int RPB = 4;
+    const unsigned grid = (unsigned)((rows + RPB - 1) / RPB);
+#define QWENOX_Q8BSR(PP)                                                                   \
+  case PP:                                                                                 \
+    k_q8g32_gemv_brow_r<PP, 128, RPB, true><<<grid, 128, 0, st>>>(                         \
+        q, s, x, y, rows, cols, xstride);                                                  \
+    return true;
+    switch (P) {
+      QWENOX_Q8BSR(3)
+      QWENOX_Q8BSR(4)
+      QWENOX_Q8BSR(5)
+      default:
+        break;
+    }
+#undef QWENOX_Q8BSR
+  }
+#define QWENOX_Q8BS(PP)                                                                    \
+  case PP:                                                                                 \
+    k_q8g32_gemv_brow<PP, true, 128, true><<<(unsigned)rows, 128, 0, st>>>(                \
+        q, s, x, y, rows, cols, xstride);                                                  \
+    return true;
+  switch (P) {
+    QWENOX_Q8BS(1)
+    QWENOX_Q8BS(2)
+    QWENOX_Q8BS(3)
+    QWENOX_Q8BS(4)
+    QWENOX_Q8BS(5)
+    QWENOX_Q8BS(6)
+    QWENOX_Q8BS(7)
+    QWENOX_Q8BS(8)
+    default:
+      return false;
+  }
+#undef QWENOX_Q8BS
+}
+
+QWENOX_TU_API void q8g32_gemv_fused4_st(int P, bool xbf16, int lpr, Q8Mat4 m, const void* x,
+                                        uint64_t cols, uint64_t xstride, hipStream_t st) {
+  constexpr int TPB = 256;
+  uint64_t tot = 0;
+  for (int i = 0; i < m.n; i++) tot += m.rows[i];
+#define QWENOX_Q8F4(PP, XB, L)                                                             \
+  case PP: {                                                                               \
+    constexpr uint64_t rpb = (TPB / 32) * (32 / L);                                        \
+    k_q8g32_gemv_fused4<PP, XB, L><<<(unsigned)((tot + rpb - 1) / rpb), TPB, 0, st>>>(     \
+        m, x, cols, xstride);                                                              \
+    break;                                                                                 \
+  }
+#define QWENOX_Q8F4_S(XB, L) \
+  do {                       \
+    switch (P) {             \
+      QWENOX_Q8F4(1, XB, L)  \
+      QWENOX_Q8F4(2, XB, L)  \
+      QWENOX_Q8F4(3, XB, L)  \
+      QWENOX_Q8F4(4, XB, L)  \
+      QWENOX_Q8F4(5, XB, L)  \
+      QWENOX_Q8F4(6, XB, L)  \
+      QWENOX_Q8F4(7, XB, L)  \
+      QWENOX_Q8F4(8, XB, L)  \
+      default:               \
+        break;               \
+    }                        \
+  } while (0)
+  if (xbf16) {
+    if (lpr == 8) QWENOX_Q8F4_S(true, 8);
+    else if (lpr == 16) QWENOX_Q8F4_S(true, 16);
+    else QWENOX_Q8F4_S(true, 32);
+  } else {
+    if (lpr == 8) QWENOX_Q8F4_S(false, 8);
+    else if (lpr == 16) QWENOX_Q8F4_S(false, 16);
+    else QWENOX_Q8F4_S(false, 32);
+  }
+#undef QWENOX_Q8F4_S
+#undef QWENOX_Q8F4
+}
+
+QWENOX_TU_API void q8g32_hc_up_combine_st(int P, const int8_t* q, const __half* s,
+                                          const float* t, const uint16_t* Rhat, float* x,
+                                          uint16_t* xbf16, uint64_t d, uint64_t gr,
+                                          hipStream_t st) {
+  constexpr int TPB = 256;
+  constexpr uint64_t rpb = (TPB / 32) * 4;  // LPR=8 -> 4 cols/warp -> 32 cols/block
+  const unsigned grid = (unsigned)((d + rpb - 1) / rpb);
+#define QWENOX_Q8HCU(PP)                                                                   \
+  case PP:                                                                                 \
+    k_q8g32_hc_up_combine<PP><<<grid, TPB, 0, st>>>(q, s, t, Rhat, x, xbf16, d, gr);       \
+    break;
+  switch (P) {
+    QWENOX_Q8HCU(1)
+    QWENOX_Q8HCU(2)
+    QWENOX_Q8HCU(3)
+    QWENOX_Q8HCU(4)
+    QWENOX_Q8HCU(5)
+    QWENOX_Q8HCU(6)
+    QWENOX_Q8HCU(7)
+    QWENOX_Q8HCU(8)
+    default:
+      break;
+  }
+#undef QWENOX_Q8HCU
+}
+
 QWENOX_TU_API void q8g32_gemv_multi_st(int P, bool xbf16, int lpr, const int8_t* q,
                                        const __half* s, const void* x, float* y,
                                        uint64_t rows, uint64_t cols, uint64_t xstride,

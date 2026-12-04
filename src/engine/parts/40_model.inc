@@ -5070,7 +5070,32 @@ struct GpuModel {
                       .count();
     } else {
       if (vhc_try(prefix, P)) return;
-      const int gr = g_cfg.gr_rank;
+      const int gr = g_cfg.gr_rank, gd = g_cfg.d, rb = g_cfg.rb(), br = g_cfg.branches;
+      // q8g32 小 P (P<=8) 融合 HC：wdn+silu_scale (1 launch) + wup+sigmoid+combine (1 launch)，
+      // 省去 k_silu_scale、k_gr_combine_b_hc_bf16 与 d_Gb 全局内存写读。QWENOX_Q8_FUSE=0 可关。
+      static const bool q8_fuse = !env_zero("QWENOX_Q8_FUSE");
+      if (q8_fuse && prefill_fused && gr_bf16 && P >= 1 && P <= 8 && br == 4 &&
+          wdn.dtype == 8 && wdn.cols == (uint64_t)rb && wdn.rows == (uint64_t)gr &&
+          (gr % 32) == 0 && (rb % 32) == 0 &&
+          ((((uintptr_t)d_Rhatbf16 | (uintptr_t)d_t320b | (uintptr_t)d_xb | (uintptr_t)d_xbf16) & 15) == 0)) {
+        snprintf(buf, sizeof buf, "%s.input_mix_weight_up.weight", prefix.c_str());
+        const WView wup = wview(ckpt.at(buf));
+        if (wup.dtype == 8 && wup.rows == (uint64_t)rb && wup.cols == (uint64_t)gr) {
+          static const bool brow_r = !env_zero("QWENOX_BROW_R");
+          const bool use_br = brow_r && P >= 3 && P <= 5;
+          q8g32_gemv_brow_silu_st(P, use_br, (const int8_t*)wdn.data,
+                                  (const __half*)(wdn.data + wdn.rows * wdn.cols),
+                                  d_Rhatbf16, d_t320b, wdn.rows, wdn.cols, (uint64_t)rb, g_str);
+          q8g32_hc_up_combine_st(P, (const int8_t*)wup.data,
+                                 (const __half*)(wup.data + wup.rows * wup.cols),
+                                 d_t320b, d_Rhatbf16, d_xb, d_xbf16, (uint64_t)gd, (uint64_t)gr,
+                                 g_str);
+          xf16_src = d_xb;
+          xf16_xs = xf16_K = gd;
+          xf16_P = P;
+          return;
+        }
+      }
       if (prefill_fused && gr_bf16 && P >= 1024 && lt_bf16_on(1) &&
           !getenv("QWENOX_GEMM_RB") && !env_zero("QWENOX_HC_FUSE") &&
           wdn.rows == 256 && wdn.cols == 8192 && gr == 256) {
@@ -5357,7 +5382,56 @@ struct GpuModel {
     npu_z_nr = npu_z_submit(l, P, xb);  // 先提交，NPU 与下面三个 GEMM 重叠
 #endif
     snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_qkv.weight", l);
-    gemm(wview(ckpt.at(buf)), xb, qkvb, P, 0, nullptr, bf16_io ? (uint16_t*)qkvb : nullptr);
+    const WView wqkv = wview(ckpt.at(buf));
+    snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_z.weight", l);
+    const WView wz = wview(ckpt.at(buf));
+    static const bool q8_fuse = !env_zero("QWENOX_Q8_FUSE");
+    if (q8_fuse && !bf16_io && npu_z_nr == 0 && P >= 1 && P <= 8 &&
+        wqkv.dtype == 8 && wz.dtype == 8 && wqkv.cols == (uint64_t)g_cfg.d &&
+        wz.cols == (uint64_t)g_cfg.d && (g_cfg.d % 32) == 0 &&
+        ((((uintptr_t)xb | (uintptr_t)qkvb | (uintptr_t)zb) & 15) == 0)) {
+      Q8Mat4 m{};
+      m.q[0] = (const int8_t*)wqkv.data;
+      m.s[0] = (const __half*)(wqkv.data + wqkv.rows * wqkv.cols);
+      m.y[0] = qkvb;
+      m.rows[0] = wqkv.rows;
+      m.q[1] = (const int8_t*)wz.data;
+      m.s[1] = (const __half*)(wz.data + wz.rows * wz.cols);
+      m.y[1] = zb;
+      m.rows[1] = wz.rows;
+      m.n = 2;
+      bool ab_fused = skip_ab;
+      if (!skip_ab) {
+        snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_a.weight", l);
+        const WView wa = wview(ckpt.at(buf));
+        snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_b.weight", l);
+        const WView wb = wview(ckpt.at(buf));
+        if (wa.dtype == 8 && wb.dtype == 8 && wa.cols == (uint64_t)g_cfg.d &&
+            wb.cols == (uint64_t)g_cfg.d &&
+            ((((uintptr_t)g48b | (uintptr_t)beta48b) & 15) == 0)) {
+          m.q[2] = (const int8_t*)wa.data;
+          m.s[2] = (const __half*)(wa.data + wa.rows * wa.cols);
+          m.y[2] = g48b;
+          m.rows[2] = wa.rows;
+          m.q[3] = (const int8_t*)wb.data;
+          m.s[3] = (const __half*)(wb.data + wb.rows * wb.cols);
+          m.y[3] = beta48b;
+          m.rows[3] = wb.rows;
+          m.n = 4;
+          ab_fused = true;
+        }
+      }
+      if (ab_fused) {
+        const bool use_bf16 = (xf16_src == xb && xf16_P >= P && xf16_K == g_cfg.d &&
+                               xf16_xs == g_cfg.d && (((uintptr_t)d_xbf16 & 15) == 0));
+        const int lpr = (g_cfg.d >= 4096 || (g_cfg.d >= 2048 && g_cfg.d % 1024 == 0)) ? 32 : 16;
+        q8g32_gemv_fused4_st(P, use_bf16, lpr, m, use_bf16 ? (const void*)d_xbf16 : (const void*)xb,
+                             (uint64_t)g_cfg.d, (uint64_t)g_cfg.d, g_str);
+        KP_SUB_END();
+        return;
+      }
+    }
+    gemm(wqkv, xb, qkvb, P, 0, nullptr, bf16_io ? (uint16_t*)qkvb : nullptr);
     if (!skip_ab) {
       snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_a.weight", l);
       gemm(wview(ckpt.at(buf)), xb, g48b, P);
@@ -6572,19 +6646,59 @@ struct GpuModel {
     if (!state_only) {
     KP_SUB("qsa:proj");
     snprintf(buf, sizeof buf, "layers.%d.self_attn.q_proj.weight", l);
+    const WView wq = wview(ckpt.at(buf));
+    snprintf(buf, sizeof buf, "layers.%d.self_attn.k_proj.weight", l);
+    const WView wk = wview(ckpt.at(buf));
+    snprintf(buf, sizeof buf, "layers.%d.self_attn.v_proj.weight", l);
+    const WView wv = wview(ckpt.at(buf));
+    static const bool q8_fuse_qsa = !env_zero("QWENOX_Q8_FUSE");
+    bool qsa_fused = false;
+    if (q8_fuse_qsa && !qsa_q_bf16 && P >= 1 && P <= 8 &&
+        wq.dtype == 8 && wk.dtype == 8 && wv.dtype == 8 &&
+        wq.cols == (uint64_t)gd && wk.cols == (uint64_t)gd && wv.cols == (uint64_t)gd &&
+        (gd % 32) == 0 &&
+        ((((uintptr_t)xb | (uintptr_t)qgb | (uintptr_t)kbb | (uintptr_t)vbb) & 15) == 0)) {
+#ifdef QWENOX_NPU
+      const bool has_npu = npu_qg_pend_rows(l) > 0;
+#else
+      const bool has_npu = false;
+#endif
+      if (!has_npu) {
+        Q8Mat4 m{};
+        m.q[0] = (const int8_t*)wq.data;
+        m.s[0] = (const __half*)(wq.data + wq.rows * wq.cols);
+        m.y[0] = qgb;
+        m.rows[0] = wq.rows;
+        m.q[1] = (const int8_t*)wk.data;
+        m.s[1] = (const __half*)(wk.data + wk.rows * wk.cols);
+        m.y[1] = kbb;
+        m.rows[1] = wk.rows;
+        m.q[2] = (const int8_t*)wv.data;
+        m.s[2] = (const __half*)(wv.data + wv.rows * wv.cols);
+        m.y[2] = vbb;
+        m.rows[2] = wv.rows;
+        m.n = 3;
+        const bool use_bf16 = (xf16_src == xb && xf16_P >= P && xf16_K == gd &&
+                               xf16_xs == gd && (((uintptr_t)d_xbf16 & 15) == 0));
+        const int lpr = (gd >= 4096 || (gd >= 2048 && gd % 1024 == 0)) ? 32 : 16;
+        q8g32_gemv_fused4_st(P, use_bf16, lpr, m, use_bf16 ? (const void*)d_xbf16 : (const void*)xb,
+                             (uint64_t)gd, (uint64_t)gd, g_str);
+        qsa_fused = true;
+      }
+    }
+    if (!qsa_fused) {
 #ifdef QWENOX_NPU
     const int nqg = npu_qg_pend_rows(l);  // M4：NPU 已覆盖的行数
     if (nqg > 0) {
       if (P > nqg)  // 尾部行 GPU 补（GEMM 行独立），与 NPU 并行
-        gemm(wview(ckpt.at(buf)), xb + (size_t)nqg * 2560,
+        gemm(wq, xb + (size_t)nqg * 2560,
              qgb + (size_t)nqg * 12288, P - nqg);
     } else
 #endif
-    gemm(wview(ckpt.at(buf)), xb, qgb, P, 0, nullptr, qsa_q_bf16 ? (uint16_t*)qgb : nullptr);
-    snprintf(buf, sizeof buf, "layers.%d.self_attn.k_proj.weight", l);
-    gemm(wview(ckpt.at(buf)), xb, kbb, P);
-    snprintf(buf, sizeof buf, "layers.%d.self_attn.v_proj.weight", l);
-    gemm(wview(ckpt.at(buf)), xb, vbb, P);
+    gemm(wq, xb, qgb, P, 0, nullptr, qsa_q_bf16 ? (uint16_t*)qgb : nullptr);
+    gemm(wk, xb, kbb, P);
+    gemm(wv, xb, vbb, P);
+    }
     KP_SUB_END();
     }
     snprintf(buf, sizeof buf, "layers.%d.self_attn.q_norm.weight", l);

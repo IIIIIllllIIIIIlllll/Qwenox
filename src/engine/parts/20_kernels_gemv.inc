@@ -673,7 +673,7 @@ __global__ void k_q8g32_gemv_mlpr(const int8_t* __restrict__ q, const __half* __
 // Few long rows (HC down 320 x 10240): one TPB-thread block per row, block
 // reduce, so 320 rows still fill the GPU (the wave-per-row kernel gets only
 // 320 waves on 40 CUs and stays latency-bound).
-template <int P, bool XBF16, int TPB>
+template <int P, bool XBF16, int TPB, bool kSilu = false>
 __launch_bounds__(TPB) __global__
 void k_q8g32_gemv_brow(const int8_t* __restrict__ q, const __half* __restrict__ s,
                        const void* __restrict__ x, float* __restrict__ y, uint64_t rows,
@@ -731,6 +731,10 @@ void k_q8g32_gemv_brow(const int8_t* __restrict__ q, const __half* __restrict__ 
   if (threadIdx.x < P) {
     float t = 0.f;
     for (int i = 0; i < TPB / 32; i++) t += red[threadIdx.x][i];
+    if constexpr (kSilu) {
+      const float z = t * 0.25f;
+      t = z / (1.f + expf(-z));
+    }
     y[(size_t)threadIdx.x * rows + row] = t;
   }
 }
@@ -740,7 +744,7 @@ void k_q8g32_gemv_brow(const int8_t* __restrict__ q, const __half* __restrict__ 
 // 320 times = 26 MB of L2 traffic; RPB=4 cuts it to 6.5 MB). Per (row,p) the
 // group order, d expression, acc chain, warp tree and smem sum replicate
 // k_q8g32_gemv_brow exactly: bit-exact by construction.
-template <int P, int TPB, int RPB>
+template <int P, int TPB, int RPB, bool kSilu = false>
 __launch_bounds__(TPB) __global__
 void k_q8g32_gemv_brow_r(const int8_t* __restrict__ q, const __half* __restrict__ s,
                          const void* __restrict__ x, float* __restrict__ y, uint64_t rows,
@@ -804,7 +808,163 @@ void k_q8g32_gemv_brow_r(const int8_t* __restrict__ q, const __half* __restrict_
     if (row0 + r < rows) {
       float t = 0.f;
       for (int i = 0; i < TPB / 32; i++) t += red[r][p][i];
+      if constexpr (kSilu) {
+        const float z = t * 0.25f;
+        t = z / (1.f + expf(-z));
+      }
       y[(size_t)p * rows + row0 + r] = t;
+    }
+  }
+}
+
+// 多矩阵共享输入单 launch q8g32 GEMV（与 k_q8g32_gemv_mlpr 逐字同算术，bit-exact）
+template <int P, bool XBF16, int LPR>
+__global__ void k_q8g32_gemv_fused4(Q8Mat4 m, const void* __restrict__ x,
+                                    uint64_t cols, uint64_t xstride) {
+  constexpr int RPW = 32 / LPR;
+  const uint64_t gpr = cols / 32;
+  const int lane = threadIdx.x % warpSize, ll = lane % LPR;
+  uint64_t grow =
+      (blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize) * RPW + lane / LPR;
+  int mi = 0;
+  while (mi < m.n && grow >= m.rows[mi]) {
+    grow -= m.rows[mi];
+    ++mi;
+  }
+  const bool live = (mi < m.n);
+  const int8_t* qr = live ? (m.q[mi] + grow * cols) : m.q[0];
+  const __half* sr = live ? (m.s[mi] + grow * gpr) : m.s[0];
+  float acc[P];
+#pragma unroll
+  for (int p = 0; p < P; p++) acc[p] = 0.f;
+  for (uint64_t g = ll; g < gpr; g += LPR) {
+    const uint4* c = (const uint4*)(qr + g * 32);
+    const uint4 a0 = c[0], a1 = c[1];
+    const uint32_t w[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+    const float sc = __half2float(sr[g]);
+    float wf[32];
+#pragma unroll
+    for (int i = 0; i < 8; i++)
+#pragma unroll
+      for (int k = 0; k < 4; k++) wf[i * 4 + k] = q8_b(w[i], k);
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+      float d = 0.f;
+      if (XBF16) {
+        const uint16_t* xg = (const uint16_t*)x + (size_t)p * xstride + g * 32;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+          const uint4 t = *(const uint4*)(xg + i * 8);
+          const uint32_t tv[4] = {t.x, t.y, t.z, t.w};
+#pragma unroll
+          for (int j = 0; j < 4; j++) {
+            d += wf[i * 8 + 2 * j] * __uint_as_float(tv[j] << 16);
+            d += wf[i * 8 + 2 * j + 1] * __uint_as_float(tv[j] & 0xFFFF0000u);
+          }
+        }
+      } else {
+        const float* xg = (const float*)x + (size_t)p * xstride + g * 32;
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+          const float4 t = *(const float4*)(xg + i * 4);
+          d += wf[i * 4] * t.x + wf[i * 4 + 1] * t.y + wf[i * 4 + 2] * t.z + wf[i * 4 + 3] * t.w;
+        }
+      }
+      acc[p] += sc * d;
+    }
+  }
+#pragma unroll
+  for (int p = 0; p < P; p++) {
+#pragma unroll
+    for (int off = LPR / 2; off > 0; off >>= 1) acc[p] += __shfl_down_sync(~0ull, acc[p], off, LPR);
+    if (ll == 0 && live) m.y[mi][(size_t)p * m.rows[mi] + grow] = acc[p];
+  }
+}
+
+// 融合 HC up (q8g32 [4*d, gr]) + sigmoid + 4-branch combine (k_gr_combine_b_hc_bf16)：
+// 每个 8-lane 子组负责一个输出列 j ∈ [0, d)，一次读入 t[p, g*32..+31] 并复用于 4 个分支行
+// (j, j+d, j+2d, j+3d)，规约后直接做 sigmoid(g)*Rhat 求均值写出 x 和 xbf16，省去 d_Gb 写读。
+__device__ inline uint16_t f2bf_hc_rne(float f) {
+  uint32_t u = __float_as_uint(f);
+  if ((u & 0x7fffffffu) > 0x7f800000u) return 0x7fc0u;
+  return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+template <int P>
+__launch_bounds__(256) __global__
+void k_q8g32_hc_up_combine(const int8_t* __restrict__ q, const __half* __restrict__ s,
+                           const float* __restrict__ t, const uint16_t* __restrict__ Rhat,
+                           float* __restrict__ x, uint16_t* __restrict__ xbf16,
+                           uint64_t d, uint64_t gr) {
+  constexpr int LPR = 8;
+  constexpr int RPW = 32 / LPR;  // 4 output columns per warp
+  const uint64_t gpr = gr / 32;  // 8 for gr=256 (1 iter), 10 for gr=320
+  const int lane = threadIdx.x % warpSize, ll = lane % LPR;
+  const uint64_t j =
+      (blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize) * RPW + lane / LPR;
+  if (j >= d) return;
+
+  float acc[4][P];
+#pragma unroll
+  for (int b = 0; b < 4; b++)
+#pragma unroll
+    for (int p = 0; p < P; p++) acc[b][p] = 0.f;
+
+  for (uint64_t g = ll; g < gpr; g += LPR) {
+    // 读一次 t[p, g*32..+31]，复用于 4 个分支
+    float4 xv[P][8];
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+      const float* tg = t + (size_t)p * gr + g * 32;
+#pragma unroll
+      for (int i = 0; i < 8; i++) xv[p][i] = *(const float4*)(tg + i * 4);
+    }
+#pragma unroll
+    for (int b = 0; b < 4; b++) {
+      const uint64_t row = (uint64_t)b * d + j;
+      const uint4* c = (const uint4*)(q + row * gr + g * 32);
+      const uint4 a0 = c[0], a1 = c[1];
+      const uint32_t w[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+      const float sc = __half2float(s[row * gpr + g]);
+      float wf[32];
+#pragma unroll
+      for (int i = 0; i < 8; i++)
+#pragma unroll
+        for (int k = 0; k < 4; k++) wf[i * 4 + k] = q8_b(w[i], k);
+#pragma unroll
+      for (int p = 0; p < P; p++) {
+        float dp = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+          const float4 tv = xv[p][i];
+          dp += wf[i * 4] * tv.x + wf[i * 4 + 1] * tv.y + wf[i * 4 + 2] * tv.z + wf[i * 4 + 3] * tv.w;
+        }
+        acc[b][p] += sc * dp;
+      }
+    }
+  }
+#pragma unroll
+  for (int b = 0; b < 4; b++)
+#pragma unroll
+    for (int p = 0; p < P; p++)
+#pragma unroll
+      for (int off = LPR / 2; off > 0; off >>= 1)
+        acc[b][p] += __shfl_down_sync(~0ull, acc[b][p], off, LPR);
+
+  if (ll == 0) {
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+      float sum = 0.f;
+      const uint16_t* Rt = Rhat + (size_t)p * 4 * d;
+#pragma unroll
+      for (int b = 0; b < 4; b++) {
+        const float gate = 1.f / (1.f + expf(-acc[b][p]));
+        const float rh = __uint_as_float((uint32_t)Rt[(size_t)b * d + j] << 16);
+        sum += gate * rh;
+      }
+      const float val = sum * 0.25f;
+      x[(size_t)p * d + j] = val;
+      xbf16[(size_t)p * d + j] = f2bf_hc_rne(val);
     }
   }
 }
