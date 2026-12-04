@@ -3258,11 +3258,12 @@ struct GpuModel {
       }();
       const bool mt_ok = gg_mt_env && P > 1 && (int64_t)P * k >= 80 * E;
       auto gg_has_mt_up = [](int t) {
-        return ggx_is_lut(t) || t == moegg::kQ80 || t == moegg::kQ4K || t == moegg::kQ5K;
+        return ggx_is_lut(t) || t == moegg::kQ80 || t == moegg::kQ4K || t == moegg::kQ5K ||
+               t == moegg::kBf16;
       };
       auto gg_has_mt_dn = [](int t) {
         return ggx_is_lut(t) || t == moegg::kQ80 || t == moegg::kQ4K || t == moegg::kQ5K ||
-               t == moegg::kQ6K || t == moegg::kQ50 || t == moegg::kQ51;
+               t == moegg::kQ6K || t == moegg::kQ50 || t == moegg::kQ51 || t == moegg::kBf16;
       };
       mt_up = mt_ok && gg_has_mt_up(g.tgu);
       mt_dn = mt_ok && gg_has_mt_dn(g.tdn);

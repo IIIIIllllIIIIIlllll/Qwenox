@@ -555,7 +555,9 @@ inline size_t build(hgn::Checkpoint& ck, const gguf::File& g, const gguf::File* 
   }
   if (mtp && o.mtp) {
     const gguf::File& m = *mtp;
-    const int bl = (int)m.kv_i(m.arch() + ".block_count", D.layers + 1) - 1;
+    int bl = (int)D.layers;
+    if (!m.find("blk." + std::to_string(bl) + ".nextn.eh_proj.weight"))
+      bl = (int)m.kv_i(m.arch() + ".block_count", D.layers + 1) - 1;
     const std::string N = "blk." + std::to_string(bl) + ".nextn.";
     const gguf::Tensor& eh = m.at(N + "eh_proj.weight");
     need(eh.ne[0] == 2 * D.d && eh.ne[1] == D.d, "eh_proj shape");

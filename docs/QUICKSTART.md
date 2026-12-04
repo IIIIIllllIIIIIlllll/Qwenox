@@ -51,8 +51,8 @@ GGUF 主模型已包含词表，不需要 `models/tokenizer/`。主模型的所�
 聊天、Responses 和 Messages 端点直接执行 GGUF 内嵌的 `tokenizer.chat_template`，包括该权重定义的 system、thinking 和工具消息格式。该字段必须存在且非空；缺失时引擎和 API 日志会指出权重可能异常，这些端点返回 503，原始 `/v1/completions` 仍可运行。未通过 `--model` 显式覆盖时，`/v1/models` 与响应中的 `model` 字段自动使用 GGUF 元数据 `general.name`（例如 `Qwen4-35B-A3B`）。HGN 权重使用 API 内置模板与默认模型名 `qwen3.8-flash-next`。
 
 使用内嵌 i4r 的专用 GGUF 时，直接把它作为 `GGUF_FILE`，同时保持
-`GGUF_I4R_PATCH=""`；`GGUF_MTP_FILE` 按需指向独立的 MTP sidecar（如
-`mtp-*.gguf`），不用 MTP 时留空。这种文件只能由 Qwenox 的扩展加载器使用，
+`GGUF_I4R_PATCH=""`；`GGUF_MTP_FILE` 按需指向独立的外置 MTP sidecar（如
+`mtp-*.gguf`，指定后优先于主模型内置 MTP 头），留空时若 `MTP=1` 且主模型内嵌 MTP 头则自动启用内置 MTP，完全关闭 MTP 请设 `MTP=0`。这种文件只能由 Qwenox 的扩展加载器使用，
 不能替代通用 GGUF 分发。
 
 文件名或目录与默认配置不同时，可以直接在网页启动器中修改，也可以编辑 `service.conf`。

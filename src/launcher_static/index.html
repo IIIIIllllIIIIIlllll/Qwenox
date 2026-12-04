@@ -496,7 +496,7 @@ const FIELDS = [
   {k:"GGUF_FILE", tab:"w", wv:["gguf"], type:"file", ext:[".gguf"], req:1, nameZh:"主模型", nameEn:"Main model",
    helpZh:"填第 1 个分片（*-00001-of-0000N.gguf），其余分片须在同目录", helpEn:"First shard (*-00001-of-0000N.gguf); siblings in the same directory"},
   {k:"GGUF_MTP_FILE", tab:"w", wv:["gguf"], type:"file", opt:1, ext:[".gguf"], nameZh:"MTP 草稿", nameEn:"MTP draft",
-   helpZh:"推测解码草稿头；关闭后不做 MTP", helpEn:"Speculative-decoding draft head; off = no MTP"},
+   helpZh:"外置推测解码草稿头；关闭后若主模型内置 MTP 头且已启用 MTP，则自动使用内置 MTP", helpEn:"External speculative-decoding draft head; when off, uses the main model's embedded MTP head if present and MTP is enabled"},
   {k:"GGUF_VISION_FILE", tab:"w", wv:["gguf"], type:"file", opt:1, ext:[".gguf"], nameZh:"视觉塔（mmproj）", nameEn:"Vision (mmproj)",
    helpZh:"关闭后不支持图片输入", helpEn:"Off = no image input"},
   {k:"GGUF_PLE_FILE", tab:"w", wv:["gguf"], type:"file", opt:1, ext:[".gguf",".gguf_file"], nameZh:"PLE 表", nameEn:"PLE table",

@@ -37,7 +37,7 @@ fi
 MISSING_HINT='GGUF 权重下载 Unsloth 的 Qwen3.8-Flash-Next UD-Q4_K_XL（全部分片 + mtp-*.gguf + mmproj），放进 models/；可选 GGUF_I4R_PATCH 指向 tools/gguf/gguf_i4r_patch.py 生成的 .hgn；手上是 .hgn 请用 bash start_hgn.sh。'
 
 # 引擎看到 *.gguf 基座即为纯 GGUF 启动（自动 QWENOX_GGUF + QWENOX_GGUF_DENSE=1）；
-# MTP sidecar 总是显式传入（空串 = 不用），不让引擎去分片目录里猜。
+# MTP sidecar 总是显式传入（空串 = 不扫外置 sidecar，若 MTP=1 且主模型含内置 MTP 头则自动启用）。
 export QWENOX_GGUF_MTP="$GGUF_MTP_FILE"
 [[ -z "$GGUF_PLE_FILE" ]] || { export QWENOX_GGUF_PLE="$GGUF_PLE_FILE"; echo "PLE n-gram 表：$GGUF_PLE_FILE（外部 GGUF）"; }
 FORMAT=GGUF

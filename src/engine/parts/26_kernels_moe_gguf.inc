@@ -47,6 +47,7 @@ constexpr int kIq4nl = 20, kIq3s = 21, kIq4xs = 23;
 constexpr int kIq2xxs = 16, kIq2xs = 17;
 constexpr int kIq3xxs = 18, kIq2s = 22;
 constexpr int kQ20 = 42;  // GGML_TYPE_Q2_0: 18 B / 64, 2.25 bpw
+constexpr int kBf16 = 30;  // GGML_TYPE_BF16: 2 B / elem
 constexpr uint32_t kHalfMagic = 0x64646464U;              // 1024.0 high bytes
 
 typedef _Float16 v16h __attribute__((ext_vector_type(16)));
@@ -71,6 +72,7 @@ __host__ __device__ constexpr size_t row_bytes(size_t k) {
        : T == kIq3xxs ? (k / 256) * 98
        : T == kIq2s  ? (k / 256) * 82
        : T == kQ20  ? (k / 64) * 18
+       : T == kBf16 ? k * 2
                      : (k / 32) * 34;
 }
 #endif
@@ -115,7 +117,8 @@ __launch_bounds__(256) __global__
                   const MoeTile* __restrict__ tiles, const int* __restrict__ ntiles,
                   float* __restrict__ out, __half* __restrict__ out_half, int m, int k) {
   using namespace moegg;
-  constexpr int BM = 128, BK = 2;
+  constexpr bool kBf16t = kType == kBf16;
+  constexpr int BM = 128, BK = kBf16t ? 1 : 2;
   static_assert(BN % 16 == 0 && BN <= 128, "BN must match the MoeTile size (<= 128)");
   constexpr int kTokTiles = BN / 16;
   constexpr bool kQ50t = kType == kQ50;
@@ -124,9 +127,9 @@ __launch_bounds__(256) __global__
   constexpr bool kQ6Kt = kType == kQ6K;
   constexpr bool kQ8 = kType == kQ80;
   constexpr bool kByteStage = kQ8 || kQ6Kt;
-  static_assert(!kPair || kType == kQ4K || kType == kQ5K || kType == kQ80,
-                "pair = K-quant or Q8_0 gate/up");
-  constexpr int kChunks = kByteStage ? 2 * BK : BK;
+  static_assert(!kPair || kType == kQ4K || kType == kQ5K || kType == kQ80 || kType == kBf16,
+                "pair = K-quant, Q8_0 or BF16 gate/up");
+  constexpr int kChunks = kBf16t ? 4 : (kByteStage ? 2 * BK : BK);
   constexpr int kCodeBytes = BM * kChunks * 16;
   constexpr int kHighBytes = (kQ5 || kQ5Kt) ? BK * BM * 4 : 0;
   constexpr int kScaleBytes = BK * BM * 4;
@@ -230,6 +233,10 @@ __launch_bounds__(256) __global__
       }
       __builtin_memcpy(&f_codes, qbuf, 16);
       __builtin_memcpy(&f_codes_hi, qbuf + 16, 16);
+    } else if constexpr (kBf16t) {
+      const uint4* blk = reinterpret_cast<const uint4*>(f_ptr + (size_t)kb0 * 64) + 2 * f_c;
+      f_codes = f_live ? blk[0] : make_uint4(0u, 0u, 0u, 0u);
+      f_codes_hi = f_live ? blk[1] : make_uint4(0u, 0u, 0u, 0u);
     } else if constexpr (kQ8) {
       const uint8_t* blk = f_ptr + (kb0 + f_c) * 34;
       f_dm = *reinterpret_cast<const uint16_t*>(blk);
@@ -277,15 +284,15 @@ __launch_bounds__(256) __global__
   const auto commit_stage = [&]() {
     const int row = tid >> 1;
     uint32_t scale_bias = 0;
-    if constexpr (kByteStage) {
+    if constexpr (kByteStage || kBf16t) {
       s_codes[swizzle(row, 2 * f_c)] = f_codes;
       s_codes[swizzle(row, 2 * f_c + 1)] = f_codes_hi;
-      scale_bias = f_live ? f_dm : 0U;  // Q8_0: (d, 0); Q6_K: (d*sc0, d*sc1)
+      scale_bias = (kByteStage && f_live) ? f_dm : 0U;  // Q8_0: (d, 0); Q6_K: (d*sc0, d*sc1)
     } else {
       s_codes[swizzle(row, f_c)] = f_codes;
     }
     if constexpr (kQ5Kt || kQ5) s_high[f_c * BM + row] = f_high;
-    if constexpr (kByteStage) {
+    if constexpr (kByteStage || kBf16t) {
     } else if constexpr (kQ5) {
       const __half2 dm = __builtin_bit_cast(__half2, f_dm);
       const float d = f_live ? __low2float(dm) : 0.0f;
@@ -306,7 +313,7 @@ __launch_bounds__(256) __global__
       const float offset = f_live ? __high2float(dm) * (float)mn : 0.0f;
       scale_bias = __builtin_bit_cast(uint32_t, __floats2half2_rn(scale, -offset));
     }
-    s_scale[f_c * BM + row] = scale_bias;
+    if constexpr (!kBf16t) s_scale[f_c * BM + row] = scale_bias;
 #pragma unroll
     for (int i = 0; i < kActFetch; ++i)
       if (a_slot[i] >= 0) s_act[a_slot[i]] = a_data[i];
@@ -322,49 +329,62 @@ __launch_bounds__(256) __global__
   const auto compute_stage = [&]() {
     const int row = wave_id * 16 + sub_lane;
     uint4 raw[BK];
-    if constexpr (!kByteStage) {
+    if constexpr (!kByteStage && !kBf16t) {
 #pragma unroll
       for (int c = 0; c < BK; ++c) raw[c] = s_codes[swizzle(row, c)];
     }
 #pragma unroll
     for (int kb = 0; kb < BK; ++kb) {
-      const __half2 sb = __builtin_bit_cast(__half2, s_scale[kb * BM + row]);
-      const __half2 scale2 = __low2half2(sb);
-      const __half2 bias2 = __high2half2(sb);
-      uint32_t nib[8];
-      if constexpr (kByteStage) {
-        const uint4 c0 = s_codes[swizzle(row, 2 * kb)];
-        const uint4 c1 = s_codes[swizzle(row, 2 * kb + 1)];
-        const uint32_t words[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+      __half2 h[16];
+      if constexpr (kBf16t) {
+        const uint4 c0 = s_codes[swizzle(row, 0)];
+        const uint4 c1 = s_codes[swizzle(row, 1)];
+        const uint4 c2 = s_codes[swizzle(row, 2)];
+        const uint4 c3 = s_codes[swizzle(row, 3)];
+        const uint32_t words[16] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w,
+                                    c2.x, c2.y, c2.z, c2.w, c3.x, c3.y, c3.z, c3.w};
 #pragma unroll
-        for (int i = 0; i < 8; ++i) nib[i] = kQ8 ? (words[i] ^ 0x80808080U) : words[i];
-      } else if constexpr (kQ5) {
-        const uint4 r = raw[kb];
-        const uint32_t high = s_high[kb * BM + row];
-        const uint32_t words[4] = {r.x, r.y, r.z, r.w};
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          nib[i] = (words[i] & 0x0F0F0F0FU) | spread_high((high >> (4 * i)) & 0xFU);
-          nib[4 + i] = ((words[i] >> 4U) & 0x0F0F0F0FU) | spread_high((high >> (16 + 4 * i)) & 0xFU);
-        }
+        for (int i = 0; i < 16; ++i)
+          h[i] = __floats2half2_rn(__uint_as_float(words[i] << 16),
+                                   __uint_as_float(words[i] & 0xFFFF0000u));
       } else {
-        const unsigned shift = 4U * (unsigned)kb;
-        const uint32_t words[8] = {raw[0].x, raw[0].y, raw[0].z, raw[0].w,
-                                   raw[1].x, raw[1].y, raw[1].z, raw[1].w};
-        const uint32_t high = kQ5Kt ? s_high[kb * BM + row] : 0U;
+        const __half2 sb = __builtin_bit_cast(__half2, s_scale[kb * BM + row]);
+        const __half2 scale2 = __low2half2(sb);
+        const __half2 bias2 = __high2half2(sb);
+        uint32_t nib[8];
+        if constexpr (kByteStage) {
+          const uint4 c0 = s_codes[swizzle(row, 2 * kb)];
+          const uint4 c1 = s_codes[swizzle(row, 2 * kb + 1)];
+          const uint32_t words[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+#pragma unroll
+          for (int i = 0; i < 8; ++i) nib[i] = kQ8 ? (words[i] ^ 0x80808080U) : words[i];
+        } else if constexpr (kQ5) {
+          const uint4 r = raw[kb];
+          const uint32_t high = s_high[kb * BM + row];
+          const uint32_t words[4] = {r.x, r.y, r.z, r.w};
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            nib[i] = (words[i] & 0x0F0F0F0FU) | spread_high((high >> (4 * i)) & 0xFU);
+            nib[4 + i] = ((words[i] >> 4U) & 0x0F0F0F0FU) | spread_high((high >> (16 + 4 * i)) & 0xFU);
+          }
+        } else {
+          const unsigned shift = 4U * (unsigned)kb;
+          const uint32_t words[8] = {raw[0].x, raw[0].y, raw[0].z, raw[0].w,
+                                     raw[1].x, raw[1].y, raw[1].z, raw[1].w};
+          const uint32_t high = kQ5Kt ? s_high[kb * BM + row] : 0U;
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            nib[i] = (words[i] >> shift) & 0x0F0F0F0FU;
+            if constexpr (kQ5Kt) nib[i] |= spread_high((high >> (4 * i)) & 0xFU);
+          }
+        }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-          nib[i] = (words[i] >> shift) & 0x0F0F0F0FU;
-          if constexpr (kQ5Kt) nib[i] |= spread_high((high >> (4 * i)) & 0xFU);
+          if constexpr (kQ6Kt)
+            codes_to_halves(nib[i], magic, i < 4 ? scale2 : bias2, zero2, h[2 * i], h[2 * i + 1]);
+          else
+            codes_to_halves(nib[i], magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
         }
-      }
-      __half2 h[16];
-#pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        if constexpr (kQ6Kt)
-          codes_to_halves(nib[i], magic, i < 4 ? scale2 : bias2, zero2, h[2 * i], h[2 * i + 1]);
-        else
-          codes_to_halves(nib[i], magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
       }
       v16h a_lo, a_hi;
       __builtin_memcpy(&a_lo, &h[0], 32);
@@ -550,6 +570,7 @@ QWENOX_TU_API bool moe_gg_up(int type, const uint8_t* gate, const uint8_t* up, c
   if (type == moegg::kQ4K)       moe_gg_up_launch<moegg::kQ4K>(grid, mt, gate, up, x, tokidx, tiles, ntiles, hid, m, k, st);
   else if (type == moegg::kQ5K)  moe_gg_up_launch<moegg::kQ5K>(grid, mt, gate, up, x, tokidx, tiles, ntiles, hid, m, k, st);
   else if (type == moegg::kQ80)  moe_gg_up_launch<moegg::kQ80>(grid, mt, gate, up, x, tokidx, tiles, ntiles, hid, m, k, st);
+  else if (type == moegg::kBf16) moe_gg_up_launch<moegg::kBf16>(grid, mt, gate, up, x, tokidx, tiles, ntiles, hid, m, k, st);
   else return false;
   return true;
 }
@@ -581,6 +602,7 @@ QWENOX_TU_API bool moe_gg_down(int type, const uint8_t* dn, const __half* hid, c
   else if (type == moegg::kQ4K)  { if (k % 256) return false; moe_gg_down_launch<moegg::kQ4K>(grid, mt, f16, dn, hid, tiles, ntiles, pairs, hp, m, k, st); }
   else if (type == moegg::kQ5K)  { if (k % 256) return false; moe_gg_down_launch<moegg::kQ5K>(grid, mt, f16, dn, hid, tiles, ntiles, pairs, hp, m, k, st); }
   else if (type == moegg::kQ6K)  { if (k % 256) return false; moe_gg_down_launch<moegg::kQ6K>(grid, mt, f16, dn, hid, tiles, ntiles, pairs, hp, m, k, st); }
+  else if (type == moegg::kBf16) moe_gg_down_launch<moegg::kBf16>(grid, mt, f16, dn, hid, tiles, ntiles, pairs, hp, m, k, st);
   else return false;
   return true;
 }
@@ -827,6 +849,32 @@ template <> struct UnitW<kQ80> {  // 34-byte blocks are only 2-byte aligned
             (float)(int8_t)((w[i] >> 16) & 0xFF) * xv.z + (float)(int8_t)(w[i] >> 24) * xv.w;
     }
     return d * dq;
+  }
+};
+template <> struct UnitW<kBf16> {  // 32 BF16 elements = 64 B, 16-byte aligned
+  uint4 w[4];
+  int off;
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int u) {
+    const uint4* p = (const uint4*)(row + (size_t)u * 64);
+    w[0] = p[0]; w[1] = p[1]; w[2] = p[2]; w[3] = p[3];
+    off = u * 32;
+  }
+  __device__ __forceinline__ float dot(const float* __restrict__ x) const {
+    const float* x0 = x + off;
+    float acc = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      const uint32_t words[4] = {w[i].x, w[i].y, w[i].z, w[i].w};
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        const float w0 = __uint_as_float(words[j] << 16);
+        const float w1 = __uint_as_float(words[j] & 0xFFFF0000u);
+        const float2 xv = *(const float2*)(x0 + 8 * i + 2 * j);
+        acc = fmaf(w0, xv.x, acc);
+        acc = fmaf(w1, xv.y, acc);
+      }
+    }
+    return acc;
   }
 };
 
@@ -1404,11 +1452,11 @@ namespace moegg {
 #ifndef QWENOX_ENGINE_KERNELS_H
 inline bool gemv_gu_ok(int t) {
   return t == kQ4K || t == kQ5K || t == kQ80 || t == kIq4xs || t == kIq3s || t == kQ20 ||
-         t == kIq2xxs || t == kIq2xs || t == kIq3xxs || t == kIq2s;
+         t == kIq2xxs || t == kIq2xs || t == kIq3xxs || t == kIq2s || t == kBf16;
 }
 inline bool gemv_dn_ok(int t) {
   return t == kQ4K || t == kQ5K || t == kQ6K || t == kQ50 || t == kQ51 || t == kQ80 ||
-         t == kIq4nl || t == kQ20;
+         t == kIq4nl || t == kQ20 || t == kBf16;
 }
 #endif
 // f(std::integral_constant<int, T>) for the runtime type t (one of the gemv_*_ok sets)
@@ -1424,6 +1472,7 @@ inline void with_gu_type(int t, F&& f) {
     case kIq3xxs: f(std::integral_constant<int, kIq3xxs>{}); break;
     case kIq2s: f(std::integral_constant<int, kIq2s>{}); break;
     case kQ20: f(std::integral_constant<int, kQ20>{}); break;
+    case kBf16: f(std::integral_constant<int, kBf16>{}); break;
     default: f(std::integral_constant<int, kIq3s>{}); break;
   }
 }
@@ -1437,6 +1486,7 @@ inline void with_dn_type(int t, F&& f) {
     case kQ51: f(std::integral_constant<int, kQ51>{}); break;
     case kQ80: f(std::integral_constant<int, kQ80>{}); break;
     case kQ20: f(std::integral_constant<int, kQ20>{}); break;
+    case kBf16: f(std::integral_constant<int, kBf16>{}); break;
     default: f(std::integral_constant<int, kIq4nl>{}); break;
   }
 }

@@ -501,7 +501,8 @@ struct GgExperts {
   const gguf::Tensor* src[3] = {nullptr, nullptr, nullptr};
 };
 static gguf::File* g_gguf = nullptr;
-static gguf::File* g_gguf_mtp = nullptr;  // QWENOX_GGUF_MTP sidecar
+static gguf::File* g_gguf_mtp = nullptr;  // QWENOX_GGUF_MTP external sidecar
+static bool g_gguf_mtp_embedded = false;  // true: MTP loaded from main *g_gguf
 static gguf::File* g_gguf_ple = nullptr;  // QWENOX_GGUF_PLE=<path> external PLE table
 static std::vector<GgExperts> g_ggx;  // per trunk layer; empty = hgn experts
 static GgExperts g_ggx_mtp;           // gate == nullptr: MTP experts from hgn
@@ -632,11 +633,49 @@ static void gguf_mtp_sidecar_drop() {
           g_cfg.experts);
   delete g_gguf_mtp;
   g_gguf_mtp = nullptr;
+  g_gguf_mtp_embedded = false;
 #ifdef _WIN32
   _putenv_s("QWENOX_GGUF_MTP", "");
 #else
   unsetenv("QWENOX_GGUF_MTP");
 #endif
+}
+static bool gguf_nospec() {
+  const char* s = getenv("QWENOX_NOSPEC");
+  return s != nullptr && strcmp(s, "0") != 0;
+}
+static bool gguf_has_embedded_mtp(const gguf::File& f, int trunk_layers) {
+  const std::string pfx = "blk." + std::to_string(trunk_layers) + ".";
+  return f.find(pfx + "nextn.eh_proj.weight") != nullptr &&
+         f.find(pfx + "ffn_gate_exps.weight") != nullptr &&
+         f.find(pfx + "ffn_up_exps.weight") != nullptr &&
+         f.find(pfx + "ffn_down_exps.weight") != nullptr;
+}
+// Resolve which GGUF supplies MTP weights:
+//   1) QWENOX_NOSPEC set -> nullptr (MTP disabled, neither external nor embedded)
+//   2) QWENOX_GGUF_MTP=<path> -> external sidecar (overrides embedded MTP)
+//   3) no external sidecar -> main *g_gguf if it embeds blk.<layers>.nextn + experts
+static const gguf::File* gguf_mtp_source() {
+  if (gguf_nospec()) {
+    g_gguf_mtp_embedded = false;
+    return nullptr;
+  }
+  const char* mp = getenv("QWENOX_GGUF_MTP");
+  if (mp && *mp && strcmp(mp, "none") != 0 && strcmp(mp, "0") != 0) {
+    if (!g_gguf_mtp) g_gguf_mtp = new gguf::File(mp);
+    if (gguf_mtp_sidecar_ok(*g_gguf_mtp)) {
+      g_gguf_mtp_embedded = false;
+      return g_gguf_mtp;
+    }
+    gguf_mtp_sidecar_drop();
+    return nullptr;
+  }
+  if (g_gguf && gguf_has_embedded_mtp(*g_gguf, g_cfg.layers)) {
+    g_gguf_mtp_embedded = true;
+    return g_gguf;
+  }
+  g_gguf_mtp_embedded = false;
+  return nullptr;
 }
 static bool is_trunk_experts(const std::string& n) {
   return n.compare(0, 7, "layers.") == 0 && n.find(".mlp.experts.") != std::string::npos;
@@ -681,13 +720,13 @@ static void gguf_experts_open() {
     const uint32_t tg = t[0]->type, td = t[2]->type;
     if (tg != gguf::Q4_K && tg != gguf::Q5_K && tg != gguf::Q8_0 && tg != gguf::IQ4_XS &&
         tg != gguf::IQ3_S && tg != gguf::Q2_0 && tg != gguf::IQ2_XXS && tg != gguf::IQ2_XS &&
-        tg != gguf::IQ3_XXS && tg != gguf::IQ2_S)
+        tg != gguf::IQ3_XXS && tg != gguf::IQ2_S && tg != gguf::BF16)
       throw std::runtime_error(std::string("QWENOX_GGUF: gate/up type ") +
                                gguf::type_name(t[0]->type) + " unsupported");
     const bool dn_k256 = (g_cfg.moe_mid % 256) == 0 &&
                          (td == gguf::Q4_K || td == gguf::Q5_K || td == gguf::Q6_K);
     if (!dn_k256 && td != gguf::Q5_0 && td != gguf::Q5_1 && td != gguf::Q8_0 &&
-        td != gguf::IQ4_NL && td != gguf::Q2_0)
+        td != gguf::IQ4_NL && td != gguf::Q2_0 && td != gguf::BF16)
       throw std::runtime_error(std::string("QWENOX_GGUF: down type ") +
                                gguf::type_name(t[2]->type) + " unsupported");
     for (auto* x : t) {
@@ -709,15 +748,9 @@ static void gguf_experts_open() {
     }
   }
   GgExperts mtpx;
-  const char* mp = getenv("QWENOX_GGUF_MTP");
   const char* mx = getenv("QWENOX_GGUF_MTP_EXPERTS");
-  if (mp && *mp && !(mx && !strcmp(mx, "0"))) {
-    if (!g_gguf_mtp) g_gguf_mtp = new gguf::File(mp);
-    if (gguf_mtp_sidecar_ok(*g_gguf_mtp))
-      mtpx = take(*g_gguf_mtp, g_cfg.layers, true);  // the MTP block follows the trunk
-    else
-      gguf_mtp_sidecar_drop();
-  }
+  if (const gguf::File* mtp_src = gguf_mtp_source(); mtp_src && !(mx && !strcmp(mx, "0")))
+    mtpx = take(*mtp_src, g_cfg.layers, true);  // the MTP block follows the trunk
   std::sort(rs.begin(), rs.end(), [](const Range& x, const Range& y) { return x.a < y.a; });
   std::vector<Range> merged;
   for (const Range& r : rs) {
@@ -752,8 +785,9 @@ static void gguf_experts_open() {
     const char* tag = i4r_embedded ? "embedded i4r (Qwenox extension)"
                                    : "off (QWENOX_GGUF_EXPERTS=0), hgn experts";
     if (gg_mtp_on()) {
-      fprintf(stderr, "gguf experts: %s + MTP sidecar (%.2f GiB, %zu ranges %s, %.1f s; gate+up/down: %s/%s)\n",
-              tag, bytes / 1073741824.0, merged.size(), how, s,
+      fprintf(stderr, "gguf experts: %s + %s (%.2f GiB, %zu ranges %s, %.1f s; gate+up/down: %s/%s)\n",
+              tag, g_gguf_mtp_embedded ? "embedded MTP" : "MTP sidecar",
+              bytes / 1073741824.0, merged.size(), how, s,
               gguf::type_name(g_ggx_mtp.tgu), gguf::type_name(g_ggx_mtp.tdn));
     } else {
       fprintf(stderr, "gguf experts: %s\n", tag);
@@ -771,8 +805,11 @@ static void gguf_experts_open() {
     }
     for (auto& k : kinds) mix += (mix.empty() ? "" : ", ") + k.first + " x" + std::to_string(k.second);
   }
+  const std::string mtp_tag = !gg_mtp_on() ? ""
+      : std::string(g_gguf_mtp_embedded ? " + embedded MTP (" : " + MTP sidecar (") +
+        gguf::type_name(g_ggx_mtp.tgu) + "/" + gguf::type_name(g_ggx_mtp.tdn) + ")";
   fprintf(stderr, "gguf experts: %zu layers from %s%s (%.1f GiB, %zu ranges %s, %.1f s; gate+up/down: %s)\n",
-          g_ggx.size(), path, gg_mtp_on() ? " + MTP sidecar" : "", bytes / 1073741824.0,
+          g_ggx.size(), path, mtp_tag.c_str(), bytes / 1073741824.0,
           merged.size(), how, s, mix.c_str());
 }
 
@@ -822,9 +859,7 @@ static void gguf_dense_apply(Checkpoint& ck) {
   auto t0 = std::chrono::steady_clock::now();
   if (!g_gguf) g_gguf = new gguf::File(path);
   gguf_cfg_apply(*g_gguf);
-  const char* mp = getenv("QWENOX_GGUF_MTP");
-  if (mp && *mp && !g_gguf_mtp) g_gguf_mtp = new gguf::File(mp);
-  if (g_gguf_mtp && !gguf_mtp_sidecar_ok(*g_gguf_mtp)) gguf_mtp_sidecar_drop();
+  const gguf::File* mtp_src = gguf_mtp_source();
   // Debug bisect: QWENOX_GGUF_DENSE_FILTER=sub1,sub2,...  only hgn names
   // containing one of the substrings come from GGUF ("!" prefix = invert).
   if (const char* f = getenv("QWENOX_GGUF_DENSE_FILTER"); f && *f) {
@@ -871,7 +906,7 @@ static void gguf_dense_apply(Checkpoint& ck) {
   map_opts.dims.shexp_mid = g_cfg.shexp_mid;
   map_opts.dims.ple_row = g_cfg.ple_row;
   map_opts.dims.ple_layer = g_cfg.ple_layer;
-  size_t n = gguf_map::build(ck, *g_gguf, g_gguf_mtp, map_opts);
+  size_t n = gguf_map::build(ck, *g_gguf, mtp_src, map_opts);
   if (size_t ni = gguf_map::build_i4r(ck, *g_gguf))
     fprintf(stderr, "gguf i4r: embedded experts and rotation sidecars (%zu views)\n", ni);
   // PLE n-gram table: a hgn base keeps its fp8 table by default (KLD 0.0453
@@ -913,7 +948,8 @@ static void gguf_dense_apply(Checkpoint& ck) {
   fprintf(stderr,
           "gguf dense: %zu tensors from GGUF%s (%d q8g32, %d q6g64, %d native %.2f GiB, "
           "%.2f GiB synthetic, %.1f s)%s\n",
-          n, g_gguf_mtp ? " + MTP sidecar" : "", n8, n24, nn, nbytes / 1073741824.0,
+          n, mtp_src ? (g_gguf_mtp_embedded ? " + embedded MTP" : " + MTP sidecar") : "",
+          n8, n24, nn, nbytes / 1073741824.0,
           bytes / 1073741824.0, s,
           ple ? ple_tag : g_gguf_ple ? "; PLE table external" : "");
 }
@@ -1032,7 +1068,7 @@ static void load_arena(const Checkpoint& ck) {
     const uint8_t** ptrs[3] = {&g->gate, &g->up, &g->down};
     for (int i = 0; i < 3; i++) {
       const gguf::Tensor* t = g->src[i];
-      const gguf::File* f = (g == &g_ggx_mtp) ? g_gguf_mtp : g_gguf;
+      const gguf::File* f = (g == &g_ggx_mtp && g_gguf_mtp) ? g_gguf_mtp : g_gguf;
       Job j{t->name, t->data, arena + off, (size_t)t->nbytes};
       j.os_handle = f->mappings()[t->shard].os_handle;
       j.foff = t->file_off;

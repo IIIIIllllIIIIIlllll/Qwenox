@@ -232,6 +232,7 @@ constexpr int kIq4nl = 20, kIq3s = 21, kIq4xs = 23;
 constexpr int kIq2xxs = 16, kIq2xs = 17;
 constexpr int kIq3xxs = 18, kIq2s = 22;
 constexpr int kQ20 = 42;
+constexpr int kBf16 = 30;
 constexpr uint32_t kHalfMagic = 0x64646464U;
 
 constexpr int kUqMaxP = 48, kUqNM = kUqMaxP * 10, kUqChunk = 8;
@@ -263,16 +264,17 @@ __host__ __device__ constexpr size_t row_bytes(size_t k) {
        : T == kIq3xxs ? (k / 256) * 98
        : T == kIq2s   ? (k / 256) * 82
        : T == kQ20    ? (k / 64) * 18
+       : T == kBf16   ? k * 2
                       : (k / 32) * 34;
 }
 
 inline bool gemv_gu_ok(int t) {
   return t == kQ4K || t == kQ5K || t == kQ80 || t == kIq4xs || t == kIq3s || t == kQ20 ||
-         t == kIq2xxs || t == kIq2xs || t == kIq3xxs || t == kIq2s;
+         t == kIq2xxs || t == kIq2xs || t == kIq3xxs || t == kIq2s || t == kBf16;
 }
 inline bool gemv_dn_ok(int t) {
   return t == kQ4K || t == kQ5K || t == kQ6K || t == kQ50 || t == kQ51 || t == kQ80 ||
-         t == kIq4nl || t == kQ20;
+         t == kIq4nl || t == kQ20 || t == kBf16;
 }
 
 }  // namespace moegg

@@ -10,9 +10,9 @@
 
 | 条目 | 默认 | 说明 |
 |---|---|---|
-| `MTP` | 1 | 总开关。设为 0 时启动器导出 `QWENOX_NOSPEC=1`，引擎完全不跑 MTP，退回纯串行解码。这是唯一"不做 MTP"的方式（v2 的草稿头内嵌在主模型里，置空 `MTP_FILE` 并不会关闭 MTP） |
+| `MTP` | 1 | 总开关。设为 0 时启动器导出 `QWENOX_NOSPEC=1`，引擎完全不加载也不运行 MTP（无论外置 sidecar 还是主模型内置 MTP 头），退回纯串行解码。这是唯一"不做 MTP"的方式（v2 与含内置 MTP 头的 GGUF 置空 `MTP_FILE`/`GGUF_MTP_FILE` 并不会关闭 MTP） |
 | `MTP_FILE` | `./models/qwen38-flash-next-mtp.hgn` | 独立 8-bit MTP 草稿权重，**只对 v1/w4b 有意义**：默认 sidecar 把草稿头升到 8-bit；设 `MTP_FILE=""` 用基座内置的 4-bit 草稿头。v2 主模型已内嵌同样的 8-bit 草稿头，此文件不适用（网页启动器在 v2 下保存时固定写空） |
-| `GGUF_MTP_FILE` | `./models/mtp-...-Q8_0.gguf` | GGUF 部署（`start_gguf.sh`）对应的 MTP sidecar；不用 MTP 可设空 |
+| `GGUF_MTP_FILE` | `./models/mtp-...-Q8_0.gguf` | GGUF 部署（`start_gguf.sh`）的外置 MTP sidecar。`MTP=1` 且指定了该文件时优先使用外置 sidecar、忽略主模型内置 MTP 头；置空时若主模型内嵌 MTP 头（如 `blk.<layers>.nextn.*` + BF16/量化专家）则自动启用内置 MTP 头，否则不做 MTP；完全关闭 MTP 请设 `MTP=0` |
 | `NGRAM` | 0 | n-gram 草稿轮开关。0（默认）时启动器导出 `QWENOX_DRAFTER=mtp`，只跑纯 MTP；1 时 drafter 为 chain（ngram 轮优先、MTP 轮兜底）。n-gram 轮只在高度重复的内容（日志、样板代码）上偶有收益，多数场景下接受率低、反而拖慢，故默认关闭 |
 
 drafter 也可以用 `QWENOX_DRAFTER` 环境变量直接指定（启动器不覆盖已 export 的值）：`mtp`（纯 MTP）、`chain`（ngram 优先 + MTP 兜底，采样时 ngram 轮按 llama.cpp 语义从目标分布重采样、按 token id 比对接受，MTP 轮维持精确拒绝采样，输出分布仍与串行采样一致）、`ngram`（纯 n-gram）、`serial`（串行基线，不投机）。

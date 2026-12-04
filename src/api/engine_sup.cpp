@@ -563,7 +563,8 @@ bool start(const std::string& root, const svcconf::Conf& conf, std::string* err)
     env_toggle("QWENOX_DRAFTER", "mtp", ngram_off, &s_drafter_by_us);
     // GGUF：MTP sidecar 不是位置参数而是 QWENOX_GGUF_MTP。conf 里没有
     // GGUF_MTP_FILE 键 = 不设（引擎在分片目录自动找唯一的 mtp-*.gguf）；键显式
-    // 置空或 MTP 开关关闭 = "none"（引擎不投机；Windows 环境变量无法可靠地传空串）。
+    // 置空 = "none"（不扫外置 sidecar；若 MTP=1 且主模型含内置 MTP 头则自动启用）；
+    // MTP 开关关闭 = 同时设 QWENOX_NOSPEC=1，外置与内置 MTP 均不启用。
     const bool mtp_key = getenv("GGUF_MTP_FILE") || conf.count("GGUF_MTP_FILE");
     SetEnvironmentVariableA("QWENOX_GGUF_MTP",
                             !gguf ? nullptr

@@ -13,9 +13,18 @@ static void gguf_base_setup(const std::string& base) {
   setenv("QWENOX_GGUF", base.c_str(), 1);
   setenv("QWENOX_GGUF_DENSE", "1", 1);
 #endif
-  // QWENOX_GGUF_MTP=none|0: no MTP sidecar and no auto-detect (the Windows
-  // launcher uses this: an empty variable cannot be passed reliably there).
-  if (const char* m = getenv("QWENOX_GGUF_MTP"); m && (!strcmp(m, "none") || !strcmp(m, "0"))) {
+  // QWENOX_NOSPEC: MTP completely disabled (neither external sidecar nor embedded).
+  // QWENOX_GGUF_MTP=none|0: no external MTP sidecar and no directory auto-detect
+  // (falls back to embedded MTP in the main GGUF if present and MTP is enabled).
+  const char* ns = getenv("QWENOX_NOSPEC");
+  const bool nospec = ns && strcmp(ns, "0") != 0;
+  if (nospec) {
+#ifdef _WIN32
+    _putenv_s("QWENOX_GGUF_MTP", "");
+#else
+    unsetenv("QWENOX_GGUF_MTP");
+#endif
+  } else if (const char* m = getenv("QWENOX_GGUF_MTP"); m && (!strcmp(m, "none") || !strcmp(m, "0"))) {
 #ifdef _WIN32
     _putenv_s("QWENOX_GGUF_MTP", "");  // CRT: an empty value removes the variable
 #else
@@ -56,8 +65,10 @@ static void gguf_base_setup(const std::string& base) {
               n ? "several" : "no", dir.c_str());
     }
   }
+  const char* mp_now = getenv("QWENOX_GGUF_MTP");
   fprintf(stderr, "gguf: pure GGUF start from %s (MTP %s)\n", base.c_str(),
-          getenv("QWENOX_GGUF_MTP") && *getenv("QWENOX_GGUF_MTP") ? getenv("QWENOX_GGUF_MTP") : "none");
+          nospec ? "disabled (QWENOX_NOSPEC)"
+                 : (mp_now && *mp_now ? mp_now : "auto/embedded"));
 }
 // Base checkpoint: the .hgn file, or empty when the base is a GGUF (tensors
 // come from gguf_dense_apply).

@@ -51,8 +51,8 @@ The GGUF main model embeds the tokenizer, so `models/tokenizer/` is not needed. 
 Chat, Responses, and Messages endpoints execute the GGUF's embedded `tokenizer.chat_template` directly, including its system, thinking, and tool-message formats. This field must be present and non-empty. If it is missing, the engine and API logs report that the weight may be abnormal and these endpoints return 503; raw `/v1/completions` remains available. Unless overridden via `--model`, `/v1/models` and response `model` fields automatically use the GGUF `general.name` metadata (for example `Qwen4-35B-A3B`). HGN weights use the API's internal template and the default model name `qwen3.8-flash-next`.
 
 For a Qwenox-specific GGUF with embedded i4r, select it directly as `GGUF_FILE`
-and keep `GGUF_I4R_PATCH=""`; point `GGUF_MTP_FILE` to a standalone MTP sidecar
-(such as `mtp-*.gguf`) if you want MTP speculation, or leave it empty otherwise.
+and keep `GGUF_I4R_PATCH=""`; point `GGUF_MTP_FILE` to a standalone external MTP sidecar
+(such as `mtp-*.gguf`, which overrides any embedded MTP head) if desired, or leave it empty to use an embedded MTP head when `MTP=1` (set `MTP=0` to disable MTP completely).
 It requires Qwenox's extended loader and is not a general-purpose GGUF
 distribution format.
 
