@@ -157,7 +157,7 @@
     <div class="grid" id="reqs-grid"></div>
     <div id="reqs-acc" style="margin-top:10px"></div>
     <table class="ovr" style="margin-top:12px">
-      <thead><tr><th>时间</th><th>结束原因</th><th>起草</th><th>prompt(命中)</th><th>prefill</th><th>输出</th><th>TTFT</th><th>decode</th><th>接受率 MTP / ngram</th></tr></thead>
+      <thead><tr><th>时间</th><th>结束原因</th><th>起草</th><th>prompt(命中)</th><th>prefill</th><th>输出</th><th>TTFT</th><th>decode</th><th>接受率 MTP / ngram</th><th>并发</th></tr></thead>
       <tbody id="reqs-body"></tbody>
     </table>
     <div class="errmsg" id="reqs-err"></div>
@@ -797,7 +797,7 @@ function renderReqTable(j) {
   tb.innerHTML = "";
   const recs = (j.records || []).slice().reverse();  // 最新在上
   if (!recs.length) {
-    tb.innerHTML = '<tr><td colspan="9" class="note">还没有请求记录</td></tr>';
+    tb.innerHTML = '<tr><td colspan="10" class="note">还没有请求记录</td></tr>';
     return;
   }
   const p = v => String(v).padStart(2, "0");
@@ -809,6 +809,11 @@ function renderReqTable(j) {
       : r.prefill_ms > 0
         ? (proc / (r.prefill_ms / 1000)).toFixed(1) + " tok/s（" + fmtMs(r.prefill_ms) + "）"
         : "-";
+    // 并发：生成开始→峰值→结束时的在途请求数（含自身），三者相同只显示一个数；旧记录无此字段
+    const conc = r.conc_peak == null ? "-"
+      : r.conc_start === r.conc_peak && r.conc_peak === r.conc_end
+        ? String(r.conc_peak)
+        : r.conc_start + "→" + r.conc_peak + "→" + r.conc_end;
     const cells = [
       p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds()),
       finZh(r.finish) + (r.vision ? "（图）" : ""),
@@ -821,6 +826,7 @@ function renderReqTable(j) {
         ? (r.output_tokens / (r.decode_ms / 1000)).toFixed(1) + " tok/s（" + fmtMs(r.decode_ms) + "）"
         : fmtMs(r.decode_ms),
       accSplit(r),
+      conc,
     ];
     const tr = document.createElement("tr");
     for (const x of cells) {

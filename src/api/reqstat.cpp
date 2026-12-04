@@ -88,6 +88,9 @@ class Recorder {
     put32(r + 56, e.ng_rounds);
     put32(r + 60, e.ng_proposed);
     put32(r + 64, e.ng_accepted);
+    const auto c8 = [](uint32_t v) { return v > 255 ? 255u : v; };
+    put32(r + 68, c8(e.conc_start) | (c8(e.conc_peak) << 8) |
+                      (c8(e.conc_end) << 16));
     put16(r + kCrcBytes, crc16(r, kCrcBytes));
   }
 

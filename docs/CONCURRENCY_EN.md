@@ -288,6 +288,33 @@ request`, `serve: req N failed:`, `[radix] hit:` / `[radix] evict_state` /
 `[vr] batches=` (rendezvous statistics: multi/solo/timeouts/fallbacks and a
 histogram of segments per batch).
 
+## Observing per-request concurrency
+
+The API's request statistics (reqstat, `data/reqstat.bin`; format documented
+in the header comment of `src/api/reqstat.h`) record three concurrency
+numbers per generation request: `conc_start` / `conc_peak` / `conc_end` —
+the in-flight generation count at generation start, its peak while
+generating, and the count at record time, each including the request itself.
+`1/1/1` means it ran alone; `conc_peak > 1` means it overlapped with other
+requests. Time spent queued for a slot is outside the window, matching the
+prefill/decode/TTFT timing scope. Records written before this field existed
+carry no concurrency data (`null` in JSON).
+
+Where to read it:
+
+- The "Conc." column of the console Requests page and of the dashboard's
+  recent-requests table (a single number when all three agree, otherwise
+  `start→peak→end`).
+- The `conc_start` / `conc_peak` / `conc_end` JSON fields of `/reqstat/tail`
+  and `/reqstat/page`.
+- `tools/reqstat_dump.py` (standard library only, reads the statistics files
+  directly, no running server needed):
+  `python3 tools/reqstat_dump.py tail 20 [--dir data]` shows per-record
+  `conc=start/peak/end`; `python3 tools/reqstat_dump.py summary
+  [--from YYYY-MM-DD] [--to YYYY-MM-DD]` aggregates the share of requests
+  with peak concurrency >1 and the highest peak.
+- The API stderr `REQ <id> end ...` line carries `conc=<peak>`.
+
 ## Validation
 
 Throughput behavior is measured with `tools/bench/conc_bench.py` (OpenAI

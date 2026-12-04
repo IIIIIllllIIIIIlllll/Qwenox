@@ -66,6 +66,8 @@ const I18N = {
     "req.from": "起", "req.to": "止", "req.size": "每页", "req.clear": "清除筛选",
     "req.time": "时间", "req.input": "输入", "req.prefill_cache": "prefill / 缓存",
     "req.cache": "缓存", "req.uncached": "新增", "req.accept": "接受率 MTP / ngram",
+    "req.conc": "并发",
+    "req.conc_title": "生成开始→峰值→结束时的在途请求数（含自身）；旧记录无此字段",
     "req.avg": "均值",
     "req.accept_all": "合计", "req.accept_rounds": "轮",
     "req.prev_page": "上一页", "req.next_page": "下一页",
@@ -198,6 +200,8 @@ const I18N = {
     "req.from": "From", "req.to": "To", "req.size": "Per page", "req.clear": "Clear filters",
     "req.time": "Time", "req.input": "Input", "req.prefill_cache": "prefill / cache",
     "req.cache": "Cache", "req.uncached": "Uncached", "req.accept": "Acceptance MTP / ngram",
+    "req.conc": "Conc.",
+    "req.conc_title": "In-flight requests (self included) at generation start→peak→end; old records have no such field",
     "req.avg": "avg",
     "req.accept_all": "all", "req.accept_rounds": "rounds",
     "req.prev_page": "Prev", "req.next_page": "Next",
@@ -1537,6 +1541,13 @@ function acceptTitle(r) {
   return parts.join(" · ");
 }
 
+// 并发：生成开始→峰值→结束时的在途请求数（含自身），三者相同只显示一个数。
+function concCell(r) {
+  if (r.conc_peak == null) return "—";
+  if (r.conc_start === r.conc_peak && r.conc_peak === r.conc_end) return String(r.conc_peak);
+  return r.conc_start + "→" + r.conc_peak + "→" + r.conc_end;
+}
+
 function fillRequestRows(rows) {
   const tbody = document.querySelector("#req-table tbody");
   tbody.textContent = "";
@@ -1550,7 +1561,7 @@ function fillRequestRows(rows) {
       tokPerS(r.uncached_tokens, r.prefill_ms),
       tokPerS(r.output_tokens, r.decode_ms),
       r.drafter, r.finish,
-      acceptCell(r),
+      acceptCell(r), concCell(r),
     ];
     cells.forEach((v, i) => {
       const td = document.createElement("td");
@@ -1558,7 +1569,8 @@ function fillRequestRows(rows) {
       td.textContent = String(v);
       if (i === 2) td.title = t("req.uncached") + " " + fmtInt(r.uncached_tokens) +
                               "\n" + t("req.cache") + " " + fmtInt(r.cached_tokens);
-      if (i === cells.length - 1) td.title = acceptTitle(r);
+      if (i === 11) td.title = acceptTitle(r);
+      if (i === 12 && r.conc_peak != null) td.title = t("req.conc_title");
       tr.appendChild(td);
     });
     tbody.appendChild(tr);

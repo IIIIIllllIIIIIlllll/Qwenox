@@ -97,6 +97,10 @@ bool unpack(const uint8_t* r, uint32_t recsz, QEntry* e) {
     e->ng_rounds = get32(r + 56);
     e->ng_proposed = get32(r + 60);
     e->ng_accepted = get32(r + 64);
+    const uint32_t conc = get32(r + 68);  // 0 on records predating the field
+    e->conc_start = conc & 0xFF;
+    e->conc_peak = (conc >> 8) & 0xFF;
+    e->conc_end = (conc >> 16) & 0xFF;
   }
   e->ts_ms = get64(r + 0);
   e->req_seq = get64(r + 8);

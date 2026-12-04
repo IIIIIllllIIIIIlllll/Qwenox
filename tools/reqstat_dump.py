@@ -16,7 +16,8 @@ import sys
 MAGIC = 0x47525153  # "GRQS"
 HSZ = 256
 # 记录版本：1 = 64B（crc 覆盖 0..55）；2 = 80B，多 ng_rounds/ng_proposed/ng_accepted
-# （ngram 轮在 proposed / commit-rounds 里的份额，crc 覆盖 0..71）。
+# （ngram 轮在 proposed / commit-rounds 里的份额，crc 覆盖 0..71）。v2 偏移 68 的
+# u32 打包三个 u8：生成开始 / 峰值 / 记录时刻的在途生成数（含自身），全 0 = 未记录。
 REC_V = {
     1: (64, 56, struct.Struct("<QQ10IHHI")),
     2: (80, 72, struct.Struct("<QQ10I3IIHHI")),
@@ -68,9 +69,13 @@ class StatFile:
             "prefill_us": f[8], "decode_us": f[9], "ttft_us": f[10],
             "flags": f[11], "split": self.ver >= 2,
             "ng_rounds": 0, "ng_proposed": 0, "ng_accepted": 0,
+            "conc": None,  # (开始, 峰值, 结束)；None = 旧记录没有该字段
         }
         if self.ver >= 2:
             r["ng_rounds"], r["ng_proposed"], r["ng_accepted"] = f[12], f[13], f[14]
+            c = f[15]
+            if c & 0xFF:
+                r["conc"] = (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF)
         return r
 
     def lower_bound(self, ts_ms):
@@ -159,6 +164,15 @@ def summarize(recs, label):
         by_fin[FINISH.get(r["flags"] & 0xF, "?")] = by_fin.get(
             FINISH.get(r["flags"] & 0xF, "?"), 0) + 1
     print(f"  finish: {by_fin}")
+    # 并发：conc = 生成开始 / 峰值 / 记录时刻的在途生成数（含自身），旧记录为 None
+    known = [r for r in recs if r["conc"]]
+    if known:
+        par = [r for r in known if r["conc"][1] > 1]
+        top = max(r["conc"][1] for r in known)
+        line = f"  并发：{len(par)}/{len(known)} 条请求峰值并发 >1（峰值最高 {top} 路）"
+        if len(known) < n:
+            line += f"；{n - len(known)} 条旧记录无并发数据"
+        print(line)
     # 各草稿器的接受率
     for dval, dname in sorted(DRAFTER.items()):
         sub = [r for r in recs if (r["flags"] >> 4 & 0xF) == dval and r["proposed"] > 0]
@@ -217,11 +231,12 @@ def main():
                 acc += f" mtp={100.0 * ma / mp:.0f}%" if mp else " mtp=-"
                 acc += (f" ngram={100.0 * r['ng_accepted'] / r['ng_proposed']:.0f}%"
                         f"({r['ng_accepted']}/{r['ng_proposed']})" if r["ng_proposed"] else "")
+            conc = f" conc={r['conc'][0]}/{r['conc'][1]}/{r['conc'][2]}" if r["conc"] else ""
             print(
                 f"{t:%Y-%m-%d %H:%M:%S} req={r['seq']} {fin:6s} {dr:6s} "
                 f"prompt={r['prompt']}(命中{r['cached']}) gen={r['gen']} "
                 f"ttft={r['ttft_us'] / 1000:.0f}ms prefill={r['prefill_us'] / 1000:.0f}ms "
-                f"decode={r['decode_us'] / 1000:.0f}ms{acc}"
+                f"decode={r['decode_us'] / 1000:.0f}ms{conc}{acc}"
             )
         return
 

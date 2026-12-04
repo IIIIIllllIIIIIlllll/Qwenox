@@ -161,6 +161,46 @@ const char* kEngineAborted =
     "the engine aborted this request: concurrent requests filled the shared "
     "context (earlier requests keep it). Retry when the server is less busy.";
 
+// -------------------------------------------------- concurrency watch -----
+
+// One generation run's view of slot concurrency, sampled into the reqstat
+// record: start = in-flight generations (this run included) when the watch
+// began, peak = the highest in-flight while the watch lived. The registry is
+// guarded by g_slot_mtx; SlotGuard bumps every live watch's peak on each
+// acquire, so a run also sees concurrency raised by other threads.
+struct ConcWatchState {
+    int start = 0;
+    int peak = 0;
+};
+std::vector<ConcWatchState*> g_conc_watches;  // under g_slot_mtx
+
+class ConcWatch {
+  public:
+    ConcWatch() {
+        std::lock_guard<std::mutex> lk(g_slot_mtx);
+        s_.start = s_.peak = g_in_flight;
+        g_conc_watches.push_back(&s_);
+    }
+    ~ConcWatch() {
+        std::lock_guard<std::mutex> lk(g_slot_mtx);
+        std::vector<ConcWatchState*>& v = g_conc_watches;
+        v.erase(std::remove(v.begin(), v.end(), &s_), v.end());
+    }
+    // end = current in-flight; call while the slot is still held so the
+    // caller itself is counted.
+    void sample(int* start, int* peak, int* end) const {
+        std::lock_guard<std::mutex> lk(g_slot_mtx);
+        *start = s_.start;
+        *peak = s_.peak;
+        *end = g_in_flight;
+    }
+    ConcWatch(const ConcWatch&) = delete;
+    ConcWatch& operator=(const ConcWatch&) = delete;
+
+  private:
+    ConcWatchState s_;
+};
+
 // ------------------------------------------------------------- slot guard --
 
 class SlotGuard {
@@ -191,6 +231,8 @@ class SlotGuard {
         eng_ = g_pool_free.back();  // g_in_flight < g_slots: one is free
         g_pool_free.pop_back();
         acquired_ = true;
+        for (ConcWatchState* w : g_conc_watches)
+            if (w->peak < g_in_flight) w->peak = g_in_flight;
     }
     ~SlotGuard() {
         if (!acquired_) return;
@@ -783,6 +825,7 @@ GenOutcome run_generation(GenSpec& spec,
         out.client_gone = true;
         return out;
     }
+    const ConcWatch conc;  // reqstat: this run's slot-concurrency sample
     qwenox::EngineClient& eng = slot->engine();
     std::string err;
     bool repeat_supported = false;
@@ -949,11 +992,13 @@ GenOutcome run_generation(GenSpec& spec,
     else if (r.reason == "length") out.reason = "length";
     else out.reason = "stop";  // "cancel": client gone, or stopped by us
 
+    int conc_start = 0, conc_peak = 0, conc_end = 0;
+    conc.sample(&conc_start, &conc_peak, &conc_end);
     fprintf(stderr,
             "REQ %lld end finish=%s prompt=%lld gen=%lld ttft=%.0fms prefill=%.0fms "
-            "decode=%.0fms cached=%d%s\n",
+            "decode=%.0fms cached=%d conc=%d%s\n",
             req_id, out.reason.c_str(), out.n_prompt, out.n_gen, out.ttft_ms,
-            out.prefill_ms, out.decode_ms, out.n_cached,
+            out.prefill_ms, out.decode_ms, out.n_cached, conc_peak,
             out.hit_stop ? " (stop)" : (out.client_gone ? " (client gone)" : ""));
     if (out.rounds > 0) {
         // all = every drafter; mtp = the draft head alone (n-gram rounds out)
@@ -991,6 +1036,9 @@ GenOutcome run_generation(GenSpec& spec,
         e.prefill_us = us(out.prefill_ms);
         e.decode_us = us(out.decode_ms);
         e.ttft_us = us(out.ttft_ms);
+        e.conc_start = (uint32_t)conc_start;
+        e.conc_peak = (uint32_t)conc_peak;
+        e.conc_end = (uint32_t)conc_end;
         const uint32_t finish = out.client_gone || r.reason == "cancel" ? 3u
                                 : out.reason == "length"               ? 2u
                                                                        : 1u;
@@ -2910,6 +2958,13 @@ json reqstat_record_json(const reqstat::QEntry& e) {
     o["ttft_ms"] = e.ttft_us / 1000.0;
     o["prefill_ms"] = e.prefill_us / 1000.0;
     o["decode_ms"] = e.decode_us / 1000.0;
+    // Slot concurrency (self included) at generation start / peak / record
+    // time; null on records written before the field existed.
+    const bool conc_known = e.conc_start > 0;
+    const auto concf = [&](uint32_t v) { return conc_known ? json(v) : json(nullptr); };
+    o["conc_start"] = concf(e.conc_start);
+    o["conc_peak"] = concf(e.conc_peak);
+    o["conc_end"] = concf(e.conc_end);
     o["proposed"] = e.proposed;
     o["commit"] = e.commit;
     o["rounds"] = e.rounds;

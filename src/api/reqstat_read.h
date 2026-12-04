@@ -33,6 +33,12 @@ struct QEntry {
   uint32_t ng_rounds = 0;
   uint32_t ng_proposed = 0;
   uint32_t ng_accepted = 0;
+  // In-flight generation count (self included) at generation start, its peak
+  // while generating, and at record time. All zero = not recorded (v1 files
+  // and v2 files written before the field was defined).
+  uint32_t conc_start = 0;
+  uint32_t conc_peak = 0;
+  uint32_t conc_end = 0;
 };
 
 struct ScanInfo {

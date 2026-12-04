@@ -1,5 +1,5 @@
 // reqstat_read_test — recorder + reader self-test (no tokenizer/server
-// needed; safe to run anywhere). Also used by tools/reqstat_api_verify.sh:
+// needed; safe to run anywhere):
 //
 //   reqstat_read_test                 run the full assertion suite (PASS/FAIL)
 //   reqstat_read_test --fixtures DIR  only write the 200-record fixture chain
@@ -12,6 +12,7 @@
 //            commit=25 -> acceptance (25-10)/40 = 0.375; of it n-gram
 //            ng_rounds=2, ng_proposed=16, ng_accepted=3)
 //   finish = 1+(i%3)   prefill 2s, decode 5s, ttft 500ms (i%10==0 -> 0)
+//   conc_start = 1+(i%3), conc_peak = conc_start+(i%2), conc_end = 1
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -72,6 +73,9 @@ reqstat::Entry fixture_entry(int i) {
   e.decode_us = 5000000;
   e.ttft_us = i % 10 == 0 ? 0 : 500000;
   e.flags |= (uint32_t)(1 + i % 3);
+  e.conc_start = (uint32_t)(1 + i % 3);
+  e.conc_peak = e.conc_start + (uint32_t)(i % 2);
+  e.conc_end = 1;
   return e;
 }
 
@@ -139,6 +143,7 @@ struct Agg {
   uint64_t n = 0, tp = 0, tc = 0, tg = 0, dec_us = 0, ttft_n = 0;
   uint64_t chain_n = 0, chain_prop = 0, chain_acc = 0;
   uint64_t split_n = 0, ng_rounds = 0, ng_prop = 0, ng_acc = 0;
+  uint64_t conc_n = 0, conc_start = 0, conc_peak = 0, conc_end = 0;
 };
 
 Agg aggregate(uint64_t t0, uint64_t t1, reqstat::ScanInfo* info) {
@@ -163,6 +168,12 @@ Agg aggregate(uint64_t t0, uint64_t t1, reqstat::ScanInfo* info) {
             a.ng_prop += e.ng_proposed;
             a.ng_acc += e.ng_accepted;
           }
+        }
+        if (e.conc_start > 0) {
+          a.conc_n++;
+          a.conc_start += e.conc_start;
+          a.conc_peak += e.conc_peak;
+          a.conc_end += e.conc_end;
         }
         return true;
       },
@@ -204,12 +215,16 @@ int v1_upgrade(const std::string& dir) {
   check(ok && out.size() == 13 && info.files_total == 2, "chain = 10 v1 + 3 v2 records");
   bool order = out.size() == 13;
   for (size_t i = 0; order && i < out.size(); i++)
-    order = i < 10 ? out[i].req_seq == 9000 + i && !out[i].split && out[i].proposed == 40
-                   : out[i].req_seq == i - 8 && out[i].split && out[i].ng_proposed == 16;
-  check(order, "v1 records read (no split), then v2 records (split)");
+    order = i < 10 ? out[i].req_seq == 9000 + i && !out[i].split &&
+                         out[i].proposed == 40 && out[i].conc_start == 0
+                   : out[i].req_seq == i - 8 && out[i].split &&
+                         out[i].ng_proposed == 16 && out[i].conc_start > 0;
+  check(order, "v1 records read (no split, no conc), then v2 records (split, conc)");
   Agg a = aggregate(0, ~(uint64_t)0, &info);
   check(a.n == 13 && a.chain_prop == 13 * 40 && a.split_n == 3 && info.bad_crc == 0,
         "scan spans both record versions");
+  check(a.conc_n == 3 && a.conc_start == 6 && a.conc_peak == 8 && a.conc_end == 3,
+        "conc fields read as 0 on v1 records, values on v2 records");
   fs::remove_all(dir, ec);
   return failures;
 }
@@ -260,6 +275,9 @@ int main(int argc, char** argv) {
           "chain acceptance sums (0.375)");
     check(a.split_n == 160 && a.ng_rounds == 320 && a.ng_prop == 2560 && a.ng_acc == 480,
           "n-gram share round-trips (v2 records)");
+    check(a.conc_n == 200 && a.conc_start == 399 && a.conc_peak == 499 &&
+              a.conc_end == 200,
+          "concurrency sample round-trips (v2 records)");
     check(info.bad_crc == 0, "no bad crc yet");
   }
 
@@ -327,7 +345,14 @@ int main(int argc, char** argv) {
   // Version 1 -> 2 upgrade, in a child process (fresh recorder).
   {
     const std::string vdir = (fs::temp_directory_path() / "reqstat_read_test_v1").string();
+#ifdef _WIN32
+    // cmd /c strips the outer quotes of a fully quoted string, which would
+    // unbalance the inner quoting; wrap the whole command in another pair.
+    const std::string cmd = "\"\"" + std::string(argv[0]) + "\" --v1-upgrade \"" +
+                            vdir + "\"\"";
+#else
     const std::string cmd = "\"" + std::string(argv[0]) + "\" --v1-upgrade \"" + vdir + "\"";
+#endif
     check(std::system(cmd.c_str()) == 0, "v1 upgrade (child process)");
   }
   if (failures) {

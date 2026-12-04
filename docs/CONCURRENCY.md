@@ -205,6 +205,27 @@ request`、`serve: req N failed:`、`[radix] hit:` / `[radix] evict_state` /
 `[kvpage] radix evicted leaf`、`[conc] prefill lends GPU`、`fork:`、`[vr] batches=`
 （会合统计：multi/solo/timeouts/fallbacks 与每批段数直方图）。
 
+## 观测：每条请求的并发数
+
+API 的请求统计（reqstat，`data/reqstat.bin`，格式见 `src/api/reqstat.h` 头注释）
+为每条生成请求记录三个并发数：`conc_start` / `conc_peak` / `conc_end` —— 该请求
+生成开始、生成期间峰值、记录时刻的在途生成数，均含请求自身。`1/1/1` 表示全程单路；
+`conc_peak > 1` 表示生成期间与其他请求并发。排队等槽的时间不在统计窗口内，与
+prefill/decode/TTFT 的计时口径一致。字段写入前产生的旧记录没有并发数据
+（JSON 中为 `null`）。
+
+查看入口：
+
+- 控制台「请求」页与 dashboard 最近请求表的「并发」列（三者相同只显示一个数，
+  不同则显示 `开始→峰值→结束`）。
+- `/reqstat/tail` 与 `/reqstat/page` 的 JSON 字段 `conc_start` / `conc_peak` /
+  `conc_end`。
+- `tools/reqstat_dump.py`（纯标准库，直接读统计文件，无需服务在线）：
+  `python3 tools/reqstat_dump.py tail 20 [--dir data]` 逐条显示 `conc=开始/峰值/结束`；
+  `python3 tools/reqstat_dump.py summary [--from YYYY-MM-DD] [--to YYYY-MM-DD]`
+  汇总峰值并发 >1 的请求占比与最高并发路数。
+- API  stderr 的 `REQ <id> end ...` 行带 `conc=<峰值>`。
+
 ## 验证
 
 吞吐行为用 `tools/bench/conc_bench.py`（OpenAI 接口，1/2/4/8 并发档，报聚合 tok/s、
