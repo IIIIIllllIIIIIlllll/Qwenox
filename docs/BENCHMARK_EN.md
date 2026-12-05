@@ -55,13 +55,16 @@ met:
    times chained incremental prefill calls (101/301/501/1001/2501 tokens by
    default) so the depth grows like an agent-style conversation. Disable with
    `BENCH_INCREMENT=0`.
-4. **TG / MTP decode** — loads the tokenizer configured by `TOKENIZER_DIR`
-   and runs three fixed English workloads: Python code generation, creative
-   writing, and common-sense question answering. Decoding is greedy MTP with
-   gamma from `MTP_GAMMA` (clamped to 1–8). Each row reports decode
-   tokens/second and the MTP draft acceptance rate. If no usable MTP weights
-   are loaded or the tokenizer fails to load, this stage is skipped and the
-   benchmark exits with code 1.
+4. **TG / MTP decode** — in GGUF mode, loads the tokenizer embedded in the
+   selected GGUF file (`tokenizer.ggml.*`) first, falling back to
+   `TOKENIZER_DIR` and then the bundled `data/tokenizer` if needed; in HGN
+   mode, loads `TOKENIZER_DIR` (directory or `.gguf` file) and falls back to
+   `data/tokenizer` if unavailable. Runs three fixed English workloads: Python
+   code generation, creative writing, and common-sense question answering.
+   Decoding is greedy MTP with gamma from `MTP_GAMMA` (clamped to 1–8). Each
+   row reports decode tokens/second and the MTP draft acceptance rate. If no
+   usable MTP weights are loaded or the tokenizer fails to load, this stage is
+   skipped and the benchmark exits with code 1.
 
 ## Optional environment overrides
 

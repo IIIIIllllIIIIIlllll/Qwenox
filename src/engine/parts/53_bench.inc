@@ -658,19 +658,72 @@ static std::vector<int> encode_case(const qwenox::Tokenizer& tokenizer, const ch
   return tokenizer.encode(formatted);
 }
 
-static int run_decode(GpuModel& model, const BenchConfig& config, int maxctx,
-                      BenchSummary& summary) {
+static bool is_gguf_path(const std::filesystem::path& path) {
+  std::string ext = path.extension().string();
+  for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+  return ext == ".gguf";
+}
+
+static bool load_tokenizer_path(const std::filesystem::path& path,
+                                qwenox::Tokenizer& tokenizer, std::string* err) {
+  return is_gguf_path(path) ? tokenizer.load_gguf(path.string(), err)
+                            : tokenizer.load(path.string(), err);
+}
+
+static bool load_bench_tokenizer(const BenchConfig& config, const ModelPaths& paths,
+                                 qwenox::Tokenizer& tokenizer, std::string& error) {
+  std::string primary_src;
+  std::string primary_err;
+  const std::filesystem::path tokenizer_dir =
+      rooted_path(config, config_value(config, "TOKENIZER_DIR"));
+  const std::filesystem::path bundled_dir = config.root / "data" / "tokenizer";
+
+  // GGUF embeds its own tokenizer (tokenizer.ggml.*); prefer it over external
+  // TOKENIZER_DIR so GGUF benchmarks do not require a separate tokenizer.json.
+  if (paths.format == "gguf") {
+    primary_src = paths.base.string();
+    if (tokenizer.load_gguf(primary_src, &primary_err)) return true;
+    std::string fb_err;
+    if (!tokenizer_dir.empty() && load_tokenizer_path(tokenizer_dir, tokenizer, &fb_err)) {
+      fprintf(stderr, "bench: GGUF embedded tokenizer unavailable (%s); using %s\n",
+              primary_err.c_str(), tokenizer_dir.string().c_str());
+      return true;
+    }
+    if (tokenizer.load(bundled_dir.string(), &fb_err)) {
+      fprintf(stderr, "bench: GGUF embedded tokenizer unavailable (%s); using bundled %s\n",
+              primary_err.c_str(), bundled_dir.string().c_str());
+      return true;
+    }
+    error = "GGUF " + primary_src + " (" + primary_err + ")";
+    return false;
+  }
+
+  primary_src = tokenizer_dir.string();
+  if (!tokenizer_dir.empty() && load_tokenizer_path(tokenizer_dir, tokenizer, &primary_err))
+    return true;
+  if (tokenizer_dir.empty()) primary_err = "TOKENIZER_DIR is empty";
+  std::string fb_err;
+  if (tokenizer.load(bundled_dir.string(), &fb_err)) {
+    fprintf(stderr, "bench: tokenizer %s unavailable (%s); using bundled %s\n",
+            primary_src.empty() ? "<unset>" : primary_src.c_str(),
+            primary_err.c_str(), bundled_dir.string().c_str());
+    return true;
+  }
+  error = (primary_src.empty() ? std::string("<unset>") : primary_src) + ": " + primary_err;
+  return false;
+}
+
+static int run_decode(GpuModel& model, const BenchConfig& config, const ModelPaths& paths,
+                      int maxctx, BenchSummary& summary) {
   if (!model.mtp_avail) {
     fprintf(stderr, "MTP decode benchmark skipped: no usable MTP weights are loaded.\n");
     return 1;
   }
-  const std::filesystem::path tokenizer_dir =
-      rooted_path(config, config_value(config, "TOKENIZER_DIR"));
   qwenox::Tokenizer tokenizer;
   std::string tokenizer_error;
-  if (tokenizer_dir.empty() || !tokenizer.load(tokenizer_dir.string(), &tokenizer_error)) {
-    fprintf(stderr, "MTP decode benchmark skipped: cannot load tokenizer from %s: %s\n",
-            tokenizer_dir.string().c_str(), tokenizer_error.c_str());
+  if (!load_bench_tokenizer(config, paths, tokenizer, tokenizer_error)) {
+    fprintf(stderr, "MTP decode benchmark skipped: cannot load tokenizer from %s\n",
+            tokenizer_error.c_str());
     return 1;
   }
   const DecodeCase cases[] = {
@@ -837,7 +890,7 @@ int run(const char* argv0, int argc, char** argv) {
       run_prefill(model, config, maxctx, summary);
       run_increment(model, config, maxctx, summary);
     }
-    const int decode_result = run_decode(model, config, maxctx, summary);
+    const int decode_result = run_decode(model, config, paths, maxctx, summary);
     print_summary(summary);
     if (decode_result != 0) return decode_result;
     printf("\nBenchmark complete: PASS\n");

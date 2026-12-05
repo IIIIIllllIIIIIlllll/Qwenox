@@ -50,11 +50,13 @@ build/qwenox-engine-win.exe --bench
    基座（默认 32768 token，不计时），然后链式地追加测量若干小批量
    增量（默认 101/301/501/1001/2501 token），深度随阶梯递增，模拟
    agent 式多轮对话的增量 prefill 路径。可用 `BENCH_INCREMENT=0` 关闭。
-4. **TG / MTP 解码性能**：加载 `TOKENIZER_DIR` 配置的 tokenizer，使用三类
-   固定的英语测试场景：Python 代码生成、创意写作、常识问答。贪心 MTP 解码，
-   gamma 取 `MTP_GAMMA`（钳制在 1–8）。每个场景输出 TG 速度和 MTP 草稿
-   token 接受率。没有可用的 MTP 权重或 tokenizer 加载失败时该段整体
-   跳过，且本次 bench 以退出码 1 结束。
+4. **TG / MTP 解码性能**：GGUF 模式优先直接读取当前模型内嵌词表
+   （`tokenizer.ggml.*`），缺失时再依次回退到 `TOKENIZER_DIR` 和仓库内置的
+   `data/tokenizer`；HGN 模式读取 `TOKENIZER_DIR`（支持目录或 `.gguf` 文件），
+   不可用时回退到 `data/tokenizer`。使用三类固定的英语测试场景：Python 代码生成、
+   创意写作、常识问答。贪心 MTP 解码，gamma 取 `MTP_GAMMA`（钳制在 1–8）。
+   每个场景输出 TG 速度和 MTP 草稿 token 接受率。没有可用的 MTP 权重或 tokenizer
+   加载失败时该段整体跳过，且本次 bench 以退出码 1 结束。
 
 ## 配置覆盖
 
