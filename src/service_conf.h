@@ -227,6 +227,17 @@ inline std::string read_model_marker(const std::string& path) {
     return normalize_model(conf_marker(path, kModelMarker));
 }
 
+// 有效权重类型：qwen4-35b 锁定为 gguf；否则优先取 "# start_win: weights=" 标记，
+// 缺省按 NGRAM_FILE 是否等于 MODEL_FILE 推断 v1/v2。
+inline std::string effective_weights_ver(const std::string& path, const Conf& conf) {
+    if (read_model_marker(path) == "qwen4-35b") return "gguf";
+    const std::string marker = conf_marker(path, "# start_win: weights=");
+    if (marker == "v1" || marker == "v2" || marker == "gguf") return marker;
+    const std::string model = cfg(conf, "MODEL_FILE", "");
+    const std::string ngram = cfg(conf, "NGRAM_FILE", "");
+    return (ngram.empty() || ngram == model) ? "v1" : "v2";
+}
+
 // 写 "# <prefix><value>" 注释标记行：已有该前缀行则整行改写，否则追加到文件末尾。
 // 只动这一行注释，不触碰任何键值、其它注释，也不生成 .bak——供 UI 状态（如界面语言
 // lang 标记）即时落盘；与 save_conf 的 marker 参数同语义，之后的 save_conf 重写会

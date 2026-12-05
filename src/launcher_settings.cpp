@@ -233,13 +233,8 @@ std::string current_model() {
 }
 
 std::string weights_ver() {
-    if (current_model() == "qwen4-35b") return "gguf";
-    const std::string marker = svcconf::conf_marker(g_conf_path, kWeightsMarker);
-    if (marker == "v1" || marker == "v2" || marker == "gguf") return marker;
     std::lock_guard<std::mutex> lk(g_conf_mtx);
-    const std::string model = svcconf::cfg(g_conf, "MODEL_FILE", "");
-    const std::string ngram = svcconf::cfg(g_conf, "NGRAM_FILE", "");
-    return (ngram.empty() || ngram == model) ? "v1" : "v2";
+    return svcconf::effective_weights_ver(g_conf_path, g_conf);
 }
 
 std::string current_lang() {

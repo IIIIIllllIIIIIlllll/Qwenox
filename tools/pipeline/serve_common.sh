@@ -276,7 +276,9 @@ serve_run() {
     sleep 1
   done
   kill -0 "$engine_pid" 2>/dev/null || fail '引擎已退出'
-  "$ROOT/build/qwenox-api" --tokenizer "$TOKENIZER_DIR" \
+  local api_tokenizer="$TOKENIZER_DIR"
+  [[ "$FORMAT" != GGUF ]] || api_tokenizer="$MAIN_MODEL"
+  "$ROOT/build/qwenox-api" --tokenizer "$api_tokenizer" \
     --engine "$engine_connect_host:$ENGINE_PORT" --host "$API_HOST" \
     --port "$API_PORT" --context "$MAX_CONTEXT" >"$API_LOG" 2>&1 9>&- 8>&- &
   api_pid=$!

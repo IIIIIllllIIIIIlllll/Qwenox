@@ -106,7 +106,8 @@ std::mutex g_svc_conf_mtx;    // /admin/config 写与引擎 start 读之间互�
 std::string g_conf_path;      // 实际使用的 conf 路径
 std::string g_conf_root = ".";  // conf 所在目录（引擎 exe/logs 的基准）
 qwenox::Tokenizer g_tok;
-bool g_tok_ready = false;  // 词表缺失降级：控制台/配置/引擎管理可用，推理 503
+std::atomic<bool> g_tok_ready{false};  // 词表缺失降级：控制台/配置/引擎管理可用，推理 503
+std::mutex g_tok_load_mtx;
 std::mutex g_conn_mtx;  // serialize (re)connects
 std::mutex g_chat_template_mtx;
 std::atomic<bool> g_chat_template_ready{false};
@@ -1919,6 +1920,131 @@ void handle_presets_apply(const http::Request& q, http::Response* r, http::Strea
 
 const char* kWeightsMarker = "# start_win: weights=";
 
+bool is_gguf_file_path(const std::string& p) {
+    if (p.size() <= 5) return false;
+    std::string ext = p.substr(p.size() - 5);
+    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return ext == ".gguf";
+}
+
+std::string resolve_from_conf_root(const std::string& p) {
+    if (p.empty()) return p;
+    const std::filesystem::path fp(p);
+    return fp.is_absolute() ? p : (std::filesystem::path(g_conf_root) / fp).string();
+}
+
+bool try_load_configured_tokenizer(bool arg_tokenizer, std::string* primary_err_out = nullptr) {
+    std::lock_guard<std::mutex> load_lk(g_tok_load_mtx);
+    if (g_tok_ready.load(std::memory_order_acquire)) return true;
+
+    svcconf::Conf conf_copy;
+    {
+        std::lock_guard<std::mutex> lk(g_svc_conf_mtx);
+        conf_copy = g_svc_conf;
+    }
+    const bool gguf_mode = svcconf::effective_weights_ver(g_conf_path, conf_copy) == "gguf";
+    const std::string gf = resolve_from_conf_root(svcconf::cfg(conf_copy, "GGUF_FILE", ""));
+    const std::string conf_td =
+        resolve_from_conf_root(svcconf::cfg(conf_copy, "TOKENIZER_DIR", "./models/tokenizer"));
+
+    std::string err;
+    bool ok = false;
+
+    if (arg_tokenizer) {
+        const std::string td = g_cfg.tokenizer_dir;
+        const bool td_gguf = is_gguf_file_path(td);
+        ok = td_gguf ? g_tok.load_gguf(td, &err) : g_tok.load(td, &err);
+        if (ok && td_gguf) {
+            fprintf(stderr, "qwenox-api: tokenizer: loaded from GGUF metadata (%s)\n",
+                    td.c_str());
+        }
+        // GGUF 模式兜底：显式给了目录但目录不可用时仍尝试从 GGUF_FILE 读内嵌词表；
+        // 显式给了 .gguf（如 start_gguf.sh）但该文件缺内嵌词表时依次回退 TOKENIZER_DIR 与内置词表。
+        if (!ok && gguf_mode && !gf.empty() && gf != td) {
+            std::string err_gf;
+            if (g_tok.load_gguf(gf, &err_gf)) {
+                fprintf(stderr, "qwenox-api: tokenizer: loaded from GGUF metadata (%s)\n",
+                        gf.c_str());
+                g_cfg.tokenizer_dir = gf;
+                ok = true;
+            } else {
+                fprintf(stderr, "qwenox-api: tokenizer: GGUF metadata load failed: %s\n",
+                        err_gf.c_str());
+            }
+        }
+        if (!ok && td_gguf) {
+            std::string err_td;
+            const bool ctd_gguf = is_gguf_file_path(conf_td);
+            if (!conf_td.empty() && conf_td != td &&
+                (ctd_gguf ? g_tok.load_gguf(conf_td, &err_td) : g_tok.load(conf_td, &err_td))) {
+                fprintf(stderr, "qwenox-api: tokenizer: %s unavailable (%s); using %s\n",
+                        td.c_str(), err.c_str(), conf_td.c_str());
+                g_cfg.tokenizer_dir = conf_td;
+                ok = true;
+            }
+            if (!ok) {
+                const std::string fb = g_conf_root + "/data/tokenizer";
+                std::string err_fb;
+                if (g_tok.load(fb, &err_fb)) {
+                    fprintf(stderr,
+                            "qwenox-api: tokenizer: %s unavailable (%s); using bundled %s\n",
+                            td.c_str(), err.c_str(), fb.c_str());
+                    g_cfg.tokenizer_dir = fb;
+                    ok = true;
+                }
+            }
+        }
+    } else {
+        // 未传 --tokenizer（自举读取 service.conf）：GGUF 模式优先直接读主模型内嵌词表，
+        // 缺失时再依次回退 TOKENIZER_DIR 与内置 data/tokenizer。
+        if (gguf_mode && !gf.empty()) {
+            if (g_tok.load_gguf(gf, &err)) {
+                fprintf(stderr, "qwenox-api: tokenizer: loaded from GGUF metadata (%s)\n",
+                        gf.c_str());
+                g_cfg.tokenizer_dir = gf;
+                ok = true;
+            } else {
+                fprintf(stderr, "qwenox-api: tokenizer: GGUF metadata load failed: %s\n",
+                        err.c_str());
+                g_cfg.tokenizer_dir = gf;
+            }
+        }
+        if (!ok) {
+            std::string err_td;
+            std::string* ep = err.empty() ? &err : &err_td;
+            const bool ctd_gguf = is_gguf_file_path(conf_td);
+            if (!conf_td.empty() &&
+                (ctd_gguf ? g_tok.load_gguf(conf_td, ep) : g_tok.load(conf_td, ep))) {
+                if (gguf_mode && !gf.empty()) {
+                    fprintf(stderr, "qwenox-api: tokenizer: %s unavailable (%s); using %s\n",
+                            gf.c_str(), err.c_str(), conf_td.c_str());
+                }
+                g_cfg.tokenizer_dir = conf_td;
+                ok = true;
+            }
+        }
+        if (!ok) {
+            const std::string fb = g_conf_root + "/data/tokenizer";
+            std::string err_fb;
+            if (g_tok.load(fb, &err_fb)) {
+                fprintf(stderr,
+                        "qwenox-api: tokenizer: %s unavailable (%s); using bundled %s\n",
+                        g_cfg.tokenizer_dir.c_str(), err.c_str(), fb.c_str());
+                g_cfg.tokenizer_dir = fb;
+                ok = true;
+            }
+        }
+    }
+
+    if (ok) {
+        g_ckpt_ids = default_ckpt_tokens();
+        g_tok_ready.store(true, std::memory_order_release);
+    } else if (primary_err_out) {
+        *primary_err_out = std::move(err);
+    }
+    return ok;
+}
+
 // 从磁盘重读 service.conf 刷新内存有效值（调用方须持 g_svc_conf_mtx）。
 // 设置面板（settings_win.exe）是独立进程、直接改文件，不经过 /admin/config
 // 保存后的那次刷新；引擎启动路径在复制 g_svc_conf 前调用本函数，保证托盘
@@ -1988,17 +2114,12 @@ void handle_config_get(const http::Request&, http::Response* r, http::Stream*) {
     j["values"] = vals;
     j["env_overridden"] = env_ovr;
     {
-        std::string model, ngram;
+        svcconf::Conf conf_copy;
         {
             std::lock_guard<std::mutex> lk(g_svc_conf_mtx);
-            model = svcconf::cfg(g_svc_conf, "MODEL_FILE", "");
-            ngram = svcconf::cfg(g_svc_conf, "NGRAM_FILE", "");
+            conf_copy = g_svc_conf;
         }
-        const std::string marker = svcconf::conf_marker(g_conf_path, kWeightsMarker);
-        if (marker == "v1" || marker == "v2" || marker == "gguf")
-            j["weights_ver"] = marker;
-        else
-            j["weights_ver"] = (ngram.empty() || ngram == model) ? "v1" : "v2";
+        j["weights_ver"] = svcconf::effective_weights_ver(g_conf_path, conf_copy);
     }
     j["engine"] = engine_status_json();
     r->set("Cache-Control", "no-store");
@@ -2202,10 +2323,11 @@ void handle_engine_start(const http::Request& q, http::Response* r, http::Stream
         reload_svc_conf_from_disk();  // 拾起设置面板等外部改动（不重启本进程）
         conf = g_svc_conf;
     }
-    conf[enginesup::kWeightsVerKey] = svcconf::conf_marker(g_conf_path, kWeightsMarker);
+    conf[enginesup::kWeightsVerKey] = svcconf::effective_weights_ver(g_conf_path, conf);
     std::string err;
     if (!svcconf::validate_conf(conf, &err, svcconf::read_model_marker(g_conf_path)))
         http::fail(400, err);
+    if (!g_tok_ready.load(std::memory_order_acquire)) try_load_configured_tokenizer(false);
     if (!enginesup::start(g_conf_root, conf, &err)) http::fail(400, err);
     fprintf(stderr, "qwenox-api: engine start requested by %s\n", q.remote.c_str());
     r->body = json_py::dumps(engine_status_json(), /*spaced=*/false);
@@ -3260,7 +3382,7 @@ void handle_health(const http::Request&, http::Response* r, http::Stream*) {
     j["version"] = QWENOX_VERSION;
     j["build"] = QWENOX_GIT;
     j["model"] = effective_model();
-    j["tokenizer"] = g_tok_ready;  // false = 词表缺失，推理端点 503
+    j["tokenizer"] = g_tok_ready.load();  // false = 词表缺失，推理端点 503
     j["endpoints"] = json::array(
         {"/v1/chat/completions", "/v1/completions", "/v1/models", "/v1/responses",
          "/v1/messages", "/v1/messages/count_tokens", "/v1/tokenize", "/v1/detokenize", "/dashboard", "/reqstat/summary", "/reqstat/usage", "/reqstat/tail", "/reqstat/page"});
@@ -6035,53 +6157,16 @@ int main(int argc, char** argv) {
     load_overrides();
     load_presets();
 
-    std::string err;
     // 词表缺失不再是致命错误：独立运行时控制台、配置与引擎管理照常可用，
-    // 仅推理端点返回 503。TOKENIZER_DIR 指向的目录不可用时回退到仓库内置的
-    // data/tokenizer（随项目分发的兜底词表）；显式 --tokenizer 失败则不回退。
-    // TOKENIZER_DIR 也可以直接指向一个 .gguf 文件：词表从 GGUF 元数据读。
-    {
-        const std::string& td = g_cfg.tokenizer_dir;
-        const bool is_gguf = td.size() > 5 && td.compare(td.size() - 5, 5, ".gguf") == 0;
-        g_tok_ready = is_gguf ? g_tok.load_gguf(td, &err) : g_tok.load(td, &err);
-    }
-    // GGUF 权重：词表内嵌在 GGUF 元数据（tokenizer.ggml.*）里，词表目录不可用时
-    // 直接从 GGUF_FILE 读（模型自带的词表永远比兜底词表更匹配）。即使显式给了
-    // --tokenizer 也兜底——加载失败时从模型权重读比直接 503 好。
-    if (!g_tok_ready &&
-        svcconf::conf_marker(g_conf_path, kWeightsMarker) == "gguf") {
-        const std::string gf = svcconf::cfg(g_svc_conf, "GGUF_FILE", "");
-        if (!gf.empty()) {
-            std::string err3;
-            if (g_tok.load_gguf(gf, &err3)) {
-                fprintf(stderr,
-                        "qwenox-api: tokenizer: loaded from GGUF metadata (%s)\n",
-                        gf.c_str());
-                g_tok_ready = true;
-            } else {
-                fprintf(stderr,
-                        "qwenox-api: tokenizer: GGUF metadata load failed: %s\n",
-                        err3.c_str());
-            }
-        }
-    }
-    if (!g_tok_ready && !arg_tokenizer) {
-        const std::string fb = g_conf_root + "/data/tokenizer";
-        std::string err2;
-        if (g_tok.load(fb, &err2)) {
-            fprintf(stderr,
-                    "qwenox-api: tokenizer: %s unavailable (%s); using bundled %s\n",
-                    g_cfg.tokenizer_dir.c_str(), err.c_str(), fb.c_str());
-            g_tok_ready = true;
-        }
-    }
-    if (!g_tok_ready)
+    // 仅推理端点返回 503。GGUF 模式优先直接读取 GGUF_FILE 内嵌词表（tokenizer.ggml.*），
+    // 缺失时再回退 TOKENIZER_DIR 与仓库内置 data/tokenizer；显式传非 .gguf 目录失败时不回退内置词表。
+    std::string err;
+    if (!try_load_configured_tokenizer(arg_tokenizer, &err))
         fprintf(stderr,
                 "qwenox-api: WARNING: tokenizer not loaded: %s\n"
                 "qwenox-api: console/config/engine endpoints work; inference returns 503\n",
                 err.c_str());
     g_tcache.load_file();
-    g_ckpt_ids = default_ckpt_tokens();
     if (!probe_engine()) std::thread(reprobe_engine_loop).detach();
 
     http::Server srv;
@@ -6161,7 +6246,7 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lk(g_svc_conf_mtx);
             reload_svc_conf_from_disk();  // 拾起设置面板等外部改动（不重启本进程）
             svcconf::Conf c = g_svc_conf;
-            c[enginesup::kWeightsVerKey] = svcconf::conf_marker(g_conf_path, kWeightsMarker);
+            c[enginesup::kWeightsVerKey] = svcconf::effective_weights_ver(g_conf_path, c);
             return c;
         };
         hooks.engine_endpoint = [] {
