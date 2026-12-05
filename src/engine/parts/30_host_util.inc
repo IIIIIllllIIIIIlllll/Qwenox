@@ -609,6 +609,11 @@ static void gguf_cfg_apply(const gguf::File& f) {
   g_cfg.ple_row = ple_row;
   g_cfg.ple_layer = ple_layer;
   g_cfg.context_length = ctx;
+  // GGUF context_length is the model's native context: adopt it as the rope
+  // original when the latter is still the compile-time default (not overridden
+  // via QWENOX_ROPE_ORIGINAL_CTX/--rope-original-ctx).
+  if (g_cfg.rope.original_max_position_embeddings == 262144 && ctx != 262144)
+    g_cfg.rope.original_max_position_embeddings = ctx;
   g_cfg.rope_theta = rtheta;
   g_cfg.norm_eps = neps;
   g_cfg.vocab = vocab;

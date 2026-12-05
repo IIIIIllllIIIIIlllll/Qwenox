@@ -116,13 +116,23 @@ serve_init() {
   [[ "$ROPE_ATTN_SCALE" =~ ^[0-9]+([.][0-9]+)?$ ]] || fail 'ROPE_ATTN_SCALE 必须为非负小数'
   awk "BEGIN { exit !($ROPE_FACTOR >= 1 && $ROPE_BETA_FAST > 0 && $ROPE_BETA_SLOW > 0 && $ROPE_ATTN_SCALE >= 0) }" || \
     fail 'ROPE_FACTOR 必须 >=1，beta 必须 >0，ROPE_ATTN_SCALE 必须 >=0'
+  # GGUF 模型的原生上下文以权重文件元数据为准（与引擎 gguf_cfg_apply 一致）：
+  # ROPE_ORIGINAL_CTX 仍是默认值 262144 时，按 GGUF context_length 做下面两项检查，
+  # 避免原生 1M 的 Qwen4-35B 被误判为超出 262144。
+  local rope_original_ctx_eff="$ROPE_ORIGINAL_CTX"
+  if [[ "$LAUNCHER" == start_gguf.sh && "$ROPE_ORIGINAL_CTX" == 262144 && -n "${GGUF_FILE:-}" && -r "$GGUF_FILE" ]] && \
+     command -v python3 >/dev/null 2>&1; then
+    local gguf_ctx
+    gguf_ctx=$(python3 "$ROOT/tools/pipeline/gguf_native_ctx.py" "$GGUF_FILE" 2>/dev/null || true)
+    [[ "$gguf_ctx" =~ ^[1-9][0-9]*$ && "$gguf_ctx" != 262144 ]] && rope_original_ctx_eff="$gguf_ctx"
+  fi
   # 单条上限不得超出位置编码范围（与引擎 52_main.inc 的校验一致）：YaRN 开启时
   # MAX_CONTEXT 上限 = ROPE_FACTOR × ROPE_ORIGINAL_CTX；想给并发备更多 KV，
   # 用 KV_POOL_TOKENS 扩大共享池，不要拉伸 MAX_CONTEXT。
-  awk "BEGIN { exit !($ROPE_FACTOR <= 1 || $MAX_CONTEXT <= $ROPE_FACTOR * $ROPE_ORIGINAL_CTX) }" || \
+  awk "BEGIN { exit !($ROPE_FACTOR <= 1 || $MAX_CONTEXT <= $ROPE_FACTOR * $rope_original_ctx_eff) }" || \
     fail "MAX_CONTEXT=$MAX_CONTEXT 超出 YaRN 上限 ROPE_FACTOR×ROPE_ORIGINAL_CTX；调小 MAX_CONTEXT 或调大 ROPE_FACTOR（并发容量用 KV_POOL_TOKENS 扩）"
-  awk "BEGIN { exit !($ROPE_FACTOR > 1 || $MAX_CONTEXT <= $ROPE_ORIGINAL_CTX) }" || \
-    echo "警告：ROPE_FACTOR=1 且 MAX_CONTEXT=$MAX_CONTEXT 超过原生 $ROPE_ORIGINAL_CTX，超出部分的位置编码未验证（需要时请设 ROPE_FACTOR）" >&2
+  awk "BEGIN { exit !($ROPE_FACTOR > 1 || $MAX_CONTEXT <= $rope_original_ctx_eff) }" || \
+    echo "警告：ROPE_FACTOR=1 且 MAX_CONTEXT=$MAX_CONTEXT 超过原生 $rope_original_ctx_eff，超出部分的位置编码未验证（需要时请设 ROPE_FACTOR）" >&2
   (( PARALLEL == 1 || KV_PAGED )) || fail 'PARALLEL>1 需要 KV_PAGED=1'
   (( ENGINE_PORT <= 65535 && API_PORT <= 65535 && ENGINE_PORT != API_PORT )) || fail '端口必须为不同的 1–65535 整数'
   (( MTP_GAMMA <= 8 )) || fail 'MTP_GAMMA 范围为 0–8（0=引擎按模式自选：greedy 4；采样由置信门规划）'

@@ -137,6 +137,10 @@ budget-1/25 请求精确生成了各自剩余的上下文预算。
   的设置传给引擎和 API。
 - KV 快照指纹包含全部 RoPE 参数，切换 YaRN 后不能复用另一种位置
   编码创建的 SSD KV 页。
+- GGUF 权重按文件内 `context_length` 元数据认定原生上下文：未显式设置
+  `ROPE_ORIGINAL_CTX` 或 `--rope-original-ctx` 时，引擎采用该值作为
+  rope original（例如 Qwen4-35B-A3B 为 1048576），启动脚本的 YaRN 校验
+  也按该值计算，无需手动设置。
 - `QWENOX_QSA_UNION` 使用 32 位块号（`uint32_t`），在 256K 及 512K+ 上下文下
   保持默认启用，并在 `> 32K` 上下文下默认配合 `QWENOX_QSA_ZONE`（默认每 KV 头 8192 块 =
   32 MiB 分区）保持 KV 分区常驻 MALL（`QWENOX_QSA_ZONE=0` 回退至 `QWENOX_QSA_UNION8` /

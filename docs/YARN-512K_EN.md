@@ -140,6 +140,7 @@ requests generated exactly their remaining context budgets.
 - The default YaRN attention factor is `1 + 0.1 * ln(factor)`; it is applied to main-attention Q/K, not the indexer's partial RoPE.
 - `QWENOX_ROPE_*` environment variables and `--rope-*` engine options are supported. Launchers pass the same settings to the engine and API.
 - The KV snapshot fingerprint includes all RoPE parameters, so switching YaRN cannot reuse SSD KV pages created with a different position encoding.
+- GGUF weights take their native context from the file's `context_length` metadata: unless `ROPE_ORIGINAL_CTX` or `--rope-original-ctx` is set explicitly, the engine adopts that value as the rope original (e.g. 1048576 for Qwen4-35B-A3B), and the launch script's YaRN checks use the same value, so no manual setting is needed.
 - `QWENOX_QSA_UNION` uses 32-bit block IDs (`uint32_t`) and remains enabled by default across 256K and 512K+ contexts, paired above 32K context with `QWENOX_QSA_ZONE` (8192 blocks = 32 MiB per KV head by default) to keep each KV zone resident in MALL (`QWENOX_QSA_ZONE=0` falls back to the `QWENOX_QSA_UNION8` / `QWENOX_QSA_UNION` group-union path).
 
 ## Memory expectations
