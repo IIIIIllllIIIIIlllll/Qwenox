@@ -683,7 +683,6 @@ struct QsaVSegs {
   signed char rowbx[64];
 };
 // QSA KVT 存储类型的运行时选择器（dispatch wrapper 内部分支实例化）
-constexpr int kGdnRowF = 8288;
 #define QSA_VFY_NSPLIT 16
 static inline int mrope_slot_row(int i) {
   if (i % 3 == 1 && i < 33) return 1;

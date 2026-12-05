@@ -2718,9 +2718,10 @@ __global__ __launch_bounds__(256) void k_gdnf_bf16_verify_pre_b(
     g48b[(size_t)t * hv + h] = gv;
     beta48b[(size_t)t * hv + h] = bval;
     if (grow) {
+      const int off_g = nqkv - 2048;
       float* gr = grow + (size_t)t * grow_rs;
-      gr[8192 + h] = gv;
-      gr[8240 + h] = bval;
+      gr[off_g + h] = gv;
+      gr[off_g + hv + h] = bval;
     }
   }
 }

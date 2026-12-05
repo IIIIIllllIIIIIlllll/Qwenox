@@ -397,7 +397,7 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
     add(512 * 4);                                   // mring_ckpt
     // kVSnapRows = vsnap_rows_cfg()：多槽 48（D2 会合），单槽 9（γ+1 ≤ 9）
     const size_t vr = (size_t)vsnap_rows_cfg();
-    add(vr * ngdn * grf * 4);                       // grow (kGdnRowF)
+    add(vr * ngdn * grf * 4);                       // grow (gdn_row_f)
     add(vr * ngdn * 3 * nqkv * 4);                  // csnap
     add(nqsa * vr * 128 * 4);                       // iproj_snap
     // 10-13 会合 verify 行窗口每槽备份（GpuModel::vr_save_，9 行，d_Rb 按 fp32 上界）

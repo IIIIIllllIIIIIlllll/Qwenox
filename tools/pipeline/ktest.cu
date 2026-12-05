@@ -4756,6 +4756,201 @@ int main() {
     fails += !ok;
   }
 
+  // GDN dynamic row width (gdn_row_f) regression: k_gdn_rowsave,
+  // k_gdnf_bf16_verify_pre_b, k_gdn_commit and k_gdn_commit_bf16 across
+  // hv = 32 (Qwen4), 48 (Qwen3.8), and 64 (future >48 heads).
+  {
+    auto run_gdn_grow_case = [&](int hv) {
+      const int ngdn = 2, P = 4, n = 3, cols = 256;
+      const int nqkv = 4096 + hv * 128;
+      const size_t row_f = (size_t)(2048 + hv * 128 + 2 * hv);
+      const size_t grow_rs = (size_t)ngdn * row_f;
+      const size_t s_elems = (size_t)ngdn * hv * 128 * 128;
+      const size_t kCanary = 256;
+      const float kCanaryVal = 12345.5f;
+
+      std::vector<float> h_S0(s_elems);
+      for (float& v : h_S0) v = frand() * 0.1f;
+
+      float *d_grow = nullptr, *d_S_ref = nullptr, *d_S_com = nullptr, *d_out = nullptr;
+      uint16_t* d_S_bf16 = nullptr;
+      TCK(hipMalloc(&d_grow, ((size_t)P * grow_rs + kCanary) * sizeof(float)));
+      TCK(hipMalloc(&d_S_ref, s_elems * sizeof(float)));
+      TCK(hipMalloc(&d_S_com, s_elems * sizeof(float)));
+      TCK(hipMalloc(&d_S_bf16, s_elems * sizeof(uint16_t)));
+      TCK(hipMalloc(&d_out, (size_t)P * nqkv * sizeof(float)));
+
+      auto reset_grow = [&]() {
+        std::vector<float> init((size_t)P * grow_rs + kCanary, kCanaryVal);
+        TCK(hipMemcpy(d_grow, init.data(), init.size() * sizeof(float), hipMemcpyHostToDevice));
+      };
+      auto check_canary = [&]() -> bool {
+        std::vector<float> tail(kCanary);
+        TCK(hipMemcpy(tail.data(), d_grow + (size_t)P * grow_rs, kCanary * sizeof(float),
+                      hipMemcpyDeviceToHost));
+        for (float v : tail)
+          if (v != kCanaryVal) return false;
+        return true;
+      };
+
+      // Path A: k_gdn_rowsave -> k_gdn_commit & k_gdn_commit_bf16 vs k_gdn_verify
+      {
+        reset_grow();
+        TCK(hipMemcpy(d_S_ref, h_S0.data(), s_elems * sizeof(float), hipMemcpyHostToDevice));
+        TCK(hipMemcpy(d_S_com, h_S0.data(), s_elems * sizeof(float), hipMemcpyHostToDevice));
+        std::vector<uint16_t> h_S0_bf16(s_elems);
+        for (size_t i = 0; i < s_elems; i++) h_S0_bf16[i] = bf16_bits(h_S0[i]);
+        TCK(hipMemcpy(d_S_bf16, h_S0_bf16.data(), s_elems * sizeof(uint16_t),
+                      hipMemcpyHostToDevice));
+
+        float *d_convb = nullptr, *d_g = nullptr, *d_b = nullptr;
+        TCK(hipMalloc(&d_convb, (size_t)P * nqkv * sizeof(float)));
+        TCK(hipMalloc(&d_g, (size_t)P * hv * sizeof(float)));
+        TCK(hipMalloc(&d_b, (size_t)P * hv * sizeof(float)));
+
+        for (int gi = 0; gi < ngdn; gi++) {
+          std::vector<float> h_convb((size_t)P * nqkv), h_g((size_t)P * hv), h_b((size_t)P * hv);
+          for (float& v : h_convb) v = frand() * 0.2f;
+          for (float& v : h_g) v = -0.05f - 0.3f * fabsf(frand());
+          for (float& v : h_b) v = 0.05f + 0.4f * fabsf(frand());
+          TCK(hipMemcpy(d_convb, h_convb.data(), h_convb.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
+          TCK(hipMemcpy(d_g, h_g.data(), h_g.size() * sizeof(float), hipMemcpyHostToDevice));
+          TCK(hipMemcpy(d_b, h_b.data(), h_b.size() * sizeof(float), hipMemcpyHostToDevice));
+
+          launch_k_gdn_rowsave(P, 1, 1, 256, 0, d_convb, d_g, d_b,
+                               d_grow + (size_t)gi * row_f, grow_rs, P, 0, hv);
+          launch_k_gdn_verify(hv, 1, 1, 512, 0, d_convb, d_g, d_b,
+                              d_S_ref + (size_t)gi * hv * 128 * 128, d_out, n, nqkv, 0);
+        }
+        launch_k_gdn_commit(hv, (unsigned)ngdn, 1, 512, 0, d_grow, grow_rs, d_S_com, n, 0);
+        launch_k_gdn_commit_bf16(hv, (unsigned)ngdn, 1, 512, 0, d_grow, grow_rs, d_S_bf16, n, 0);
+        TCK(hipDeviceSynchronize());
+
+        std::vector<float> ref(s_elems), com(s_elems);
+        std::vector<uint16_t> com_bf16(s_elems);
+        TCK(hipMemcpy(ref.data(), d_S_ref, s_elems * sizeof(float), hipMemcpyDeviceToHost));
+        TCK(hipMemcpy(com.data(), d_S_com, s_elems * sizeof(float), hipMemcpyDeviceToHost));
+        TCK(hipMemcpy(com_bf16.data(), d_S_bf16, s_elems * sizeof(uint16_t),
+                      hipMemcpyDeviceToHost));
+
+        double maxdiff = 0.0, maxdiff_bf16 = 0.0;
+        for (size_t i = 0; i < s_elems; i++) {
+          maxdiff = std::max(maxdiff, fabs((double)com[i] - (double)ref[i]));
+          uint32_t u = (uint32_t)com_bf16[i] << 16;
+          float bf = 0.f;
+          memcpy(&bf, &u, 4);
+          maxdiff_bf16 = std::max(maxdiff_bf16, fabs((double)bf - (double)ref[i]));
+        }
+        bool canary_ok = check_canary();
+        char nm[64];
+        snprintf(nm, sizeof nm, "gdn_rowsave_commit_hv%d", hv);
+        check(nm, canary_ok ? maxdiff : 1.0, 0.0);
+        snprintf(nm, sizeof nm, "gdn_commit_bf16_hv%d", hv);
+        check(nm, canary_ok ? maxdiff_bf16 : 1.0, 2e-2);
+
+        TCK(hipFree(d_convb));
+        TCK(hipFree(d_g));
+        TCK(hipFree(d_b));
+      }
+
+      // Path B: k_gdnf_bf16_verify_pre_b -> k_gdn_commit vs k_gdn_verify
+      {
+        reset_grow();
+        TCK(hipMemcpy(d_S_ref, h_S0.data(), s_elems * sizeof(float), hipMemcpyHostToDevice));
+        TCK(hipMemcpy(d_S_com, h_S0.data(), s_elems * sizeof(float), hipMemcpyHostToDevice));
+
+        float *d_qkvb = nullptr, *d_cw = nullptr, *d_convst = nullptr, *d_convb = nullptr;
+        float *d_csnap = nullptr, *d_xb = nullptr, *d_g = nullptr, *d_b = nullptr;
+        float *d_Alog = nullptr, *d_dtb = nullptr;
+        uint16_t *d_aw = nullptr, *d_bw = nullptr;
+        const size_t csnap_rs = (size_t)ngdn * 3 * nqkv;
+        TCK(hipMalloc(&d_qkvb, (size_t)P * nqkv * sizeof(float)));
+        TCK(hipMalloc(&d_cw, (size_t)nqkv * 4 * sizeof(float)));
+        TCK(hipMalloc(&d_convst, (size_t)3 * nqkv * sizeof(float)));
+        TCK(hipMalloc(&d_convb, (size_t)P * nqkv * sizeof(float)));
+        TCK(hipMalloc(&d_csnap, (size_t)P * csnap_rs * sizeof(float)));
+        TCK(hipMalloc(&d_xb, (size_t)P * cols * sizeof(float)));
+        TCK(hipMalloc(&d_g, (size_t)P * hv * sizeof(float)));
+        TCK(hipMalloc(&d_b, (size_t)P * hv * sizeof(float)));
+        TCK(hipMalloc(&d_Alog, (size_t)hv * sizeof(float)));
+        TCK(hipMalloc(&d_dtb, (size_t)hv * sizeof(float)));
+        TCK(hipMalloc(&d_aw, (size_t)hv * cols * sizeof(uint16_t)));
+        TCK(hipMalloc(&d_bw, (size_t)hv * cols * sizeof(uint16_t)));
+
+        for (int gi = 0; gi < ngdn; gi++) {
+          std::vector<float> h_qkvb((size_t)P * nqkv), h_cw((size_t)nqkv * 4),
+              h_convst((size_t)3 * nqkv), h_xb((size_t)P * cols), h_Alog((size_t)hv),
+              h_dtb((size_t)hv);
+          std::vector<uint16_t> h_aw((size_t)hv * cols), h_bw((size_t)hv * cols);
+          for (float& v : h_qkvb) v = frand() * 0.2f;
+          for (float& v : h_cw) v = frand() * 0.2f;
+          for (float& v : h_convst) v = frand() * 0.2f;
+          for (float& v : h_xb) v = frand() * 0.1f;
+          for (float& v : h_Alog) v = -1.f + 0.5f * frand();
+          for (float& v : h_dtb) v = frand() * 0.2f;
+          for (uint16_t& v : h_aw) v = bf16_bits(frand() * 0.1f);
+          for (uint16_t& v : h_bw) v = bf16_bits(frand() * 0.1f);
+
+          TCK(hipMemcpy(d_qkvb, h_qkvb.data(), h_qkvb.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
+          TCK(hipMemcpy(d_cw, h_cw.data(), h_cw.size() * sizeof(float), hipMemcpyHostToDevice));
+          TCK(hipMemcpy(d_convst, h_convst.data(), h_convst.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
+          TCK(hipMemcpy(d_xb, h_xb.data(), h_xb.size() * sizeof(float), hipMemcpyHostToDevice));
+          TCK(hipMemcpy(d_Alog, h_Alog.data(), h_Alog.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
+          TCK(hipMemcpy(d_dtb, h_dtb.data(), h_dtb.size() * sizeof(float), hipMemcpyHostToDevice));
+          TCK(hipMemcpy(d_aw, h_aw.data(), h_aw.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+          TCK(hipMemcpy(d_bw, h_bw.data(), h_bw.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+
+          launch_k_gdnf_bf16_verify_pre_b(
+              P, nqkv, hv, d_qkvb, d_cw, d_convst, d_convb,
+              d_csnap + (size_t)gi * 3 * nqkv, csnap_rs,
+              d_grow + (size_t)gi * row_f, grow_rs, 1.f / sqrtf(128.f),
+              d_aw, d_bw, d_xb, cols, d_g, d_b, d_Alog, d_dtb, 0);
+          launch_k_gdn_verify(hv, 1, 1, 512, 0, d_convb, d_g, d_b,
+                              d_S_ref + (size_t)gi * hv * 128 * 128, d_out, n, nqkv, 0);
+        }
+        launch_k_gdn_commit(hv, (unsigned)ngdn, 1, 512, 0, d_grow, grow_rs, d_S_com, n, 0);
+        TCK(hipDeviceSynchronize());
+
+        std::vector<float> ref(s_elems), com(s_elems);
+        TCK(hipMemcpy(ref.data(), d_S_ref, s_elems * sizeof(float), hipMemcpyDeviceToHost));
+        TCK(hipMemcpy(com.data(), d_S_com, s_elems * sizeof(float), hipMemcpyDeviceToHost));
+        double maxdiff = 0.0;
+        for (size_t i = 0; i < s_elems; i++)
+          maxdiff = std::max(maxdiff, fabs((double)com[i] - (double)ref[i]));
+        bool canary_ok = check_canary();
+        char nm[64];
+        snprintf(nm, sizeof nm, "gdnf_bf16_vpre_commit_hv%d", hv);
+        check(nm, canary_ok ? maxdiff : 1.0, 0.0);
+
+        TCK(hipFree(d_qkvb));
+        TCK(hipFree(d_cw));
+        TCK(hipFree(d_convst));
+        TCK(hipFree(d_convb));
+        TCK(hipFree(d_csnap));
+        TCK(hipFree(d_xb));
+        TCK(hipFree(d_g));
+        TCK(hipFree(d_b));
+        TCK(hipFree(d_Alog));
+        TCK(hipFree(d_dtb));
+        TCK(hipFree(d_aw));
+        TCK(hipFree(d_bw));
+      }
+
+      TCK(hipFree(d_grow));
+      TCK(hipFree(d_S_ref));
+      TCK(hipFree(d_S_com));
+      TCK(hipFree(d_S_bf16));
+      TCK(hipFree(d_out));
+    };
+    run_gdn_grow_case(32);
+    run_gdn_grow_case(48);
+    run_gdn_grow_case(64);
+  }
+
   printf(fails ? "== %d FAILURES ==\n" : "== ALL PASS ==\n", fails);
   return fails ? 1 : 0;
 }

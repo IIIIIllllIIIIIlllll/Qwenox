@@ -1185,7 +1185,7 @@ struct GpuModel {
   // single sequence paid ~4.4 GiB of arena for rows it never used.
   const int kVSnapRows = vsnap_rows_cfg();
   // GDN replay inputs per verify row (k_gdn_rowsave): [kVSnapRows][ngdn]
-  // [kGdnRowF]; replaced the per-row S snapshots [kVSnapRows][ngdn][3.1 MB].
+  // [g_cfg.gdn_row_f()]; replaced the per-row S snapshots [kVSnapRows][ngdn][3.1 MB].
   float* d_grow = nullptr;
   float* d_csnap = nullptr;    // [kVSnapRows][ngdn][3*10240]
   float* d_iproj_snap = nullptr;  // [nqsa][kVSnapRows][128]
@@ -2002,7 +2002,7 @@ struct GpuModel {
           // captured during a spec verify chunk, indexed by accepted depth.
           // Spec chunks are gamma+1 <= 9 rows (gamma <= 8), not maxbatch;
           // kVSnapRows rows are allocated for the multi-slot rendezvous (D2).
-          DALLOC(&d_grow, (size_t)kVSnapRows * ngdn * kGdnRowF * 4);
+          DALLOC(&d_grow, (size_t)kVSnapRows * ngdn * g_cfg.gdn_row_f() * 4);
           DALLOC(&d_csnap, (size_t)kVSnapRows * ngdn * 3 * g_cfg.gdn_nqkv() * 4);
           DALLOC(&d_iproj_snap, (size_t)(g_cfg.layers / 4) * kVSnapRows * 128 * 4);
         }
@@ -2032,7 +2032,7 @@ struct GpuModel {
     // accepts through gdn_commit() and the same snapshot buffers.
     if (!mtp_avail && getenv("QWENOX_DFLASH2")) {
       int ngdn = g_cfg.layers - g_cfg.layers / 4;
-      DALLOC(&d_grow, (size_t)kVSnapRows * ngdn * kGdnRowF * 4);
+      DALLOC(&d_grow, (size_t)kVSnapRows * ngdn * g_cfg.gdn_row_f() * 4);
       DALLOC(&d_csnap, (size_t)kVSnapRows * ngdn * 3 * g_cfg.gdn_nqkv() * 4);
       DALLOC(&d_iproj_snap, (size_t)(g_cfg.layers / 4) * kVSnapRows * 128 * 4);
     }
@@ -5616,6 +5616,7 @@ struct GpuModel {
       for (int r = 0; r < Ps[s]; r++) sg.rowseg[voffs[s] + r] = (signed char)s;
     }
     const int hv = g_cfg.gdn_hv, nqkv = g_cfg.gdn_nqkv(), gv = g_cfg.gdn_v();
+    const size_t grow_f = (size_t)g_cfg.gdn_row_f();
     const int nqkv_blk = (nqkv + 1023) / 1024;
     const float* cw = d_convw + (size_t)gi * nqkv * 4;
     const float* Alog = d_Alog + (size_t)gi * hv;
@@ -5628,7 +5629,7 @@ struct GpuModel {
       snprintf(ba, sizeof ba, "layers.%d.linear_attn.in_proj_a.weight", l);
       snprintf(bb, sizeof bb, "layers.%d.linear_attn.in_proj_b.weight", l);
       const WView aw = wview(ckpt.at(ba)), bw = wview(ckpt.at(bb));
-      launch_k_gdnf_vseg_pre((unsigned)(nseg * 40 + R * 3), 1, 1, 256, 0, d_qkvb, cw, d_convb, sg, (size_t)ngdn * 3 * nqkv, d_grow + (size_t)gi * kGdnRowF, (size_t)ngdn * kGdnRowF, qscale, aw.data + 64, aw.data + 64 + aw.rows * aw.cols / 2, (const float*)aw.data, aw.scale_stride, bw.data + 64, bw.data + 64 + bw.rows * bw.cols / 2, (const float*)bw.data, bw.scale_stride, d_xb, (int)aw.cols, d_g48b, d_beta48b, Alog, dtb, R, g_str);
+      launch_k_gdnf_vseg_pre((unsigned)(nseg * 40 + R * 3), 1, 1, 256, 0, d_qkvb, cw, d_convb, sg, (size_t)ngdn * 3 * nqkv, d_grow + (size_t)gi * grow_f, (size_t)ngdn * grow_f, qscale, aw.data + 64, aw.data + 64 + aw.rows * aw.cols / 2, (const float*)aw.data, aw.scale_stride, bw.data + 64, bw.data + 64 + bw.rows * bw.cols / 2, (const float*)bw.data, bw.scale_stride, d_xb, (int)aw.cols, d_g48b, d_beta48b, Alog, dtb, R, g_str);
       KP_SUB_END();
     } else {
       launch_k_gdn_conv_l2n_vseg(nqkv_blk, (unsigned)R, 1, 256, 0, d_qkvb, cw, d_convb, sg, nqkv, 16, qscale, g_str);
@@ -5638,7 +5639,7 @@ struct GpuModel {
       KP_SUB_END();
       // replay inputs of every row (batch row r -> d_grow row r: segment s's
       // vsnap_row0_ == its batch offset), then the read-only verify
-      launch_k_gdn_rowsave((unsigned)R, 1, 1, 256, 0, d_convb, d_g48b, d_beta48b, d_grow + (size_t)gi * kGdnRowF, (size_t)ngdn * kGdnRowF, R, g_str, hv);
+      launch_k_gdn_rowsave((unsigned)R, 1, 1, 256, 0, d_convb, d_g48b, d_beta48b, d_grow + (size_t)gi * grow_f, (size_t)ngdn * grow_f, R, g_str, hv);
     }
     KP_SUB("gdn:scan");
     launch_k_gdn_verify_vseg(hv, (unsigned)nseg, 1, 512, 0, d_convb, d_g48b, d_beta48b, sg, nqkv, g_str);
@@ -5692,6 +5693,7 @@ struct GpuModel {
     if (!gdn_loop) {
       KP_SUB("gdn:conv");
       const int ngdn = g_cfg.layers - g_cfg.layers / 4;
+      const size_t grow_f = (size_t)g_cfg.gdn_row_f();
       if (vpre) {
         char ba[128], bb[128];
         snprintf(ba, sizeof ba, "layers.%d.linear_attn.in_proj_a.weight", l);
@@ -5701,11 +5703,11 @@ struct GpuModel {
           launch_k_gdnf_bf16_verify_pre_b(
               P, nqkv, hv, qkvb, cw, convst, convb,
               d_csnap + ((size_t)vrow0 * ngdn + gi) * 3 * nqkv, (size_t)ngdn * 3 * nqkv,
-              d_grow + ((size_t)vrow0 * ngdn + gi) * kGdnRowF, (size_t)ngdn * kGdnRowF, qscale,
+              d_grow + ((size_t)vrow0 * ngdn + gi) * grow_f, (size_t)ngdn * grow_f, qscale,
               (const uint16_t*)aw.data, (const uint16_t*)bw.data, xb, (int)aw.cols, g48b, beta48b,
               Alog, dtb, g_str);
         } else {
-          launch_k_gdnf_verify_pre_b((unsigned)(40 + P * 3), 1, 1, 256, 0, qkvb, cw, convst, convb, d_csnap + ((size_t)vrow0 * ngdn + gi) * 3 * nqkv, (size_t)ngdn * 3 * nqkv, d_grow + ((size_t)vrow0 * ngdn + gi) * kGdnRowF, (size_t)ngdn * kGdnRowF, qscale, aw.data + 64, aw.data + 64 + aw.rows * aw.cols / 2, (const float*)aw.data, aw.scale_stride, bw.data + 64, bw.data + 64 + bw.rows * bw.cols / 2, (const float*)bw.data, bw.scale_stride, xb, (int)aw.cols, g48b, beta48b, Alog, dtb, P, g_str);
+          launch_k_gdnf_verify_pre_b((unsigned)(40 + P * 3), 1, 1, 256, 0, qkvb, cw, convst, convb, d_csnap + ((size_t)vrow0 * ngdn + gi) * 3 * nqkv, (size_t)ngdn * 3 * nqkv, d_grow + ((size_t)vrow0 * ngdn + gi) * grow_f, (size_t)ngdn * grow_f, qscale, aw.data + 64, aw.data + 64 + aw.rows * aw.cols / 2, (const float*)aw.data, aw.scale_stride, bw.data + 64, bw.data + 64 + bw.rows * bw.cols / 2, (const float*)bw.data, bw.scale_stride, xb, (int)aw.cols, g48b, beta48b, Alog, dtb, P, g_str);
         }
         KP_SUB_END();
       } else {
@@ -5750,7 +5752,7 @@ struct GpuModel {
       if (usnap && P <= 65) {
         const int ngdn = g_cfg.layers - g_cfg.layers / 4;
         if (!vpre)
-          launch_k_gdn_rowsave(P, 1, 1, 256, 0, convb, g48b, beta48b, d_grow + ((size_t)vrow0 * ngdn + gi) * kGdnRowF, (size_t)ngdn * kGdnRowF, P, g_str, hv);
+          launch_k_gdn_rowsave(P, 1, 1, 256, 0, convb, g48b, beta48b, d_grow + ((size_t)vrow0 * ngdn + gi) * grow_f, (size_t)ngdn * grow_f, P, g_str, hv);
         if (d_S_bf16 && gdn_state_bf16_on() && bs == bound_) {
           if (!vg_capturing_ && !s_bf16_valid) gdn_s_to_bf16(g_str);
           launch_k_gdn_verify_ro_bf16(hv, 1, 1, 512, 0, convb, g48b, beta48b, d_S_bf16 + (size_t)gi * hv * 128 * 128, convb, P, nqkv, g_str);
@@ -9750,10 +9752,11 @@ struct GpuModel {
     const size_t ngdn = (size_t)(g_cfg.layers - g_cfg.layers / 4),
                  nqsa = (size_t)(g_cfg.layers / 4);
     const size_t esz = gr_bf16 ? 2 : 4;
-    const size_t rb = (size_t)g_cfg.rb(), nqkv = (size_t)g_cfg.gdn_nqkv();
+    const size_t rb = (size_t)g_cfg.rb(), nqkv = (size_t)g_cfg.gdn_nqkv(),
+                 grow_f = (size_t)g_cfg.gdn_row_f();
     f(0, (char*)d_Rb + (size_t)row0 * rb * esz, (size_t)P * rb * esz);
     if (d_grow)
-      f(1, (char*)(d_grow + (size_t)row0 * ngdn * kGdnRowF), (size_t)P * ngdn * kGdnRowF * 4);
+      f(1, (char*)(d_grow + (size_t)row0 * ngdn * grow_f), (size_t)P * ngdn * grow_f * 4);
     if (d_csnap)
       f(2, (char*)(d_csnap + (size_t)row0 * ngdn * 3 * nqkv), (size_t)P * ngdn * 3 * nqkv * 4);
     if (d_iproj_snap)
@@ -11516,10 +11519,11 @@ struct GpuModel {
     if (n < 1) return;
     const int ngdn = g_cfg.layers - g_cfg.layers / 4;
     const int hv = g_cfg.gdn_hv;
+    const size_t grow_f = (size_t)g_cfg.gdn_row_f();
     if (d_S_bf16 && gdn_state_bf16_on() && s_bf16_valid) {
-      launch_k_gdn_commit_bf16(hv, (unsigned)ngdn, 1, 512, 0, d_grow + (size_t)vsnap_row0_ * ngdn * kGdnRowF, (size_t)ngdn * kGdnRowF, d_S_bf16, n, g_str);
+      launch_k_gdn_commit_bf16(hv, (unsigned)ngdn, 1, 512, 0, d_grow + (size_t)vsnap_row0_ * ngdn * grow_f, (size_t)ngdn * grow_f, d_S_bf16, n, g_str);
     } else {
-      launch_k_gdn_commit(hv, (unsigned)ngdn, 1, 512, 0, d_grow + (size_t)vsnap_row0_ * ngdn * kGdnRowF, (size_t)ngdn * kGdnRowF, d_S, n, g_str);
+      launch_k_gdn_commit(hv, (unsigned)ngdn, 1, 512, 0, d_grow + (size_t)vsnap_row0_ * ngdn * grow_f, (size_t)ngdn * grow_f, d_S, n, g_str);
     }
   }
 

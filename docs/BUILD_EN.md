@@ -114,7 +114,9 @@ wrapper pointing to `build.sh api`.
 ends with `ALL PASS`. The same target runs the host-side GGUF i4r embed/loader
 round-trip (`tools/gguf/gguf_i4r_embed_test.py`), whose expected output ends with
 `GGUF I4R EMBED TEST: PASS`. The router Q8 cases cover 256/512-expert shapes and
-validate quantization and GEMM numerics at `P=2` and `P=16`. These tests do not
+validate quantization and GEMM numerics at `P=2` and `P=16`; the GDN verify replay
+cases cover `hv=32/48/64` dynamic row widths (`gdn_row_f`) across `rowsave`,
+`bf16_verify_pre_b`, and `commit` (FP32/BF16 with out-of-bounds canary checks). These tests do not
 replace full-model numerical and performance regression (for the full regression
 see the "Reproduction" section of NGRAM_EN.md).
 

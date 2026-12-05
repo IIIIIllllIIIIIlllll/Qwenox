@@ -1819,39 +1819,45 @@ __global__ void k_gdn_verify_ro_bf16(const float* qkv, const float* g48, const f
   gdn_verify_body<true, false, uint16_t>(blockIdx.x, qkv, g48, b48, S, out, P, stride);
 }
 // Per-row replay inputs of a spec verify round, layout per (row, GDN layer):
-// [k 2048 | v 6144 | g 48 | beta 48] floats (post conv/l2norm, post gates).
-#ifndef QWENOX_ENGINE_KERNELS_H
-constexpr int kGdnRowF = 8288;
-#endif
+// [k 2048 | v hv*128 | g hv | beta hv] floats (post conv/l2norm, post gates),
+// total row_f = 2048 + hv*128 + 2*hv = g_cfg.gdn_row_f().
 __global__ void k_gdn_rowsave(const float* __restrict__ convb, const float* __restrict__ g48,
                               const float* __restrict__ b48, float* __restrict__ dst,
                               size_t rs, int P, int hv = 48) {
   const int t = blockIdx.x;
   if (t >= P) return;
   const int nqkv = 4096 + hv * 128;
-  const int kv4 = (2048 + hv * 128) / 4;
+  const int off_g = 2048 + hv * 128;
+  const int kv4 = off_g / 4;
   const float* src = convb + (size_t)t * nqkv + 2048;
   float* d = dst + (size_t)t * rs;
   for (int c = threadIdx.x; c < kv4; c += blockDim.x)  // k|v as float4
     *(float4*)(d + c * 4) = *(const float4*)(src + c * 4);
   if (threadIdx.x < hv) {
-    d[8192 + threadIdx.x] = g48[t * hv + threadIdx.x];
-    d[8240 + threadIdx.x] = b48[t * hv + threadIdx.x];
+    d[off_g + threadIdx.x] = g48[t * hv + threadIdx.x];
+    d[off_g + hv + threadIdx.x] = b48[t * hv + threadIdx.x];
   }
 }
 // Install the state after the first n committed rows: grid (hv, ngdn), rows
-// at rows + t*rs + gi*kGdnRowF, S layer gi at S + gi*hv*128*128.
+// at rows + t*rs + gi*row_f, S layer gi at S + gi*hv*128*128.
 __global__ void k_gdn_commit(const float* __restrict__ rows, size_t rs, float* S, int n) {
   const int gi = blockIdx.y;
-  const float* r = rows + (size_t)gi * kGdnRowF;
-  gdn_rec_body<false, true>(blockIdx.x, nullptr, r, r + 2048, rs, r + 8192, r + 8240, (int)rs,
-                            S + (size_t)gi * gridDim.x * 128 * 128, nullptr, n);
+  const int hv = gridDim.x;
+  const int off_g = 2048 + hv * 128;
+  const size_t row_f = (size_t)off_g + (size_t)2 * hv;
+  const float* r = rows + (size_t)gi * row_f;
+  gdn_rec_body<false, true>(blockIdx.x, nullptr, r, r + 2048, rs, r + off_g, r + off_g + hv, (int)rs,
+                            S + (size_t)gi * hv * 128 * 128, nullptr, n);
 }
 __global__ void k_gdn_commit_bf16(const float* __restrict__ rows, size_t rs, uint16_t* S, int n) {
   const int gi = blockIdx.y;
-  const float* r = rows + (size_t)gi * kGdnRowF;
-  gdn_rec_body<false, true, uint16_t>(blockIdx.x, nullptr, r, r + 2048, rs, r + 8192, r + 8240,
-                                      (int)rs, S + (size_t)gi * gridDim.x * 128 * 128, nullptr, n);
+  const int hv = gridDim.x;
+  const int off_g = 2048 + hv * 128;
+  const size_t row_f = (size_t)off_g + (size_t)2 * hv;
+  const float* r = rows + (size_t)gi * row_f;
+  gdn_rec_body<false, true, uint16_t>(blockIdx.x, nullptr, r, r + 2048, rs, r + off_g,
+                                      r + off_g + hv, (int)rs, S + (size_t)gi * hv * 128 * 128,
+                                      nullptr, n);
 }
 
 // --- indexer proj snapshot: keep every verify row's raw ring value (the
