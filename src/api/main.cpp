@@ -114,7 +114,7 @@ std::atomic<bool> g_chat_template_ready{false};
 bool g_chat_template_gguf = false;
 std::string g_chat_template_source;
 std::string g_chat_template_error;
-std::string g_detected_model;  // INFO META 返回的 GGUF general.name（g_chat_template_mtx 保护）
+std::string g_detected_model;  // INFO META 返回的 GGUF general.name，空格已归一为连字符（g_chat_template_mtx 保护）
 
 std::string effective_model() {
     if (g_cfg.model_explicit) return g_cfg.model;
@@ -295,7 +295,10 @@ void apply_chat_template_metadata(const std::string& line) {
         if (weights != "gguf") throw std::runtime_error("unknown weights kind '" + weights + "'");
         g_chat_template_gguf = true;
         g_chat_template_source = meta.value("chat_template", "");
-        const std::string model = svcconf::trim(meta.value("model", ""));
+        // GGUF general.name 常带空格（如 "Qwen4 35B A3B"）；对外模型 id 统一
+        // 用连字符形式（"Qwen4-35B-A3B"）。
+        std::string model = svcconf::trim(meta.value("model", ""));
+        std::replace(model.begin(), model.end(), ' ', '-');
         if (!model.empty()) g_detected_model = model;
         if (g_chat_template_source.empty()) {
             g_chat_template_error =
