@@ -83,7 +83,7 @@ http://127.0.0.1:8729
 
 在页面中先选择模型（**Qwen3.8-Flash-Next** 或 **Qwen4-35B-A3B**），再确认权重类型、模型路径和部署参数，点击“保存并启动”，等待页面显示服务就绪。网页启动器按所选模型自动隐藏无效参数并联动校验：
 
-- **Qwen3.8-Flash-Next**：支持 V1 / V2 / GGUF，原生上下文 256K（超过 256K 自动开启 YaRN），`MOE_A4` 仅在 V2 下显示，支持控制向量（`CVEC*`）。
+- **Qwen3.8-Flash-Next**：支持 V1 / V2 / GGUF，原生上下文 256K（超过 256K 自动开启 YaRN），`MOE_A4` 在 V2 / GGUF 下显示（对 hgn v2 与 i4r 转换的 GGUF 生效），支持控制向量（`CVEC*`）。
 - **Qwen4-35B-A3B**：锁定 GGUF 格式（隐藏 V1 / V2、词表目录、控制向量与 `MOE_A4`），原生支持 1M 上下文（保存时固定 `ROPE_FACTOR=1`、`ROPE_ORIGINAL_CTX=1048576`，不启用 YaRN）。
 
 选择 GGUF 主模型文件时，启动器会读取 GGUF 头部元数据；若文件所属模型与当前所选模型不符，会在路径下方提示并提供一键切换。模型选择通过 `# start_win: model=` 写入 `service.conf`，并随左侧方案一并保存与切换。

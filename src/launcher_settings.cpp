@@ -1881,8 +1881,8 @@ void handle_config_post(const http::Request& q, http::Response* r, http::Stream*
         // v2 主模型内嵌 8-bit MTP 草稿头：独立 MTP_FILE 只对 v1 有意义，v2 保存固定写空
         // （与 OVERLAY_FILE 同理）；是否做 MTP 由 MTP 开关决定。
         if (wv == "v2") vals["MTP_FILE"] = "";
-        // MOE_A4 仅在 HGN v2 下有效（未对外暴露 GGUF_I4R_PATCH）
-        if (wv != "v2") vals["MOE_A4"] = "0";
+        // MOE_A4 对 hgn v2 与带 i4r 专家的 GGUF（外挂补丁或内嵌）有效；v1 无此路径
+        if (wv == "v1") vals["MOE_A4"] = "0";
     }
     if (is_qwen4_35b && saving_cfg) {
         // 未对外暴露 GGUF_I4R_PATCH，Qwen4-35B 仅走标准 GGUF，MOE_A4 无效；

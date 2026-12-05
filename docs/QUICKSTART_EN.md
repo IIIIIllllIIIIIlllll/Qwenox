@@ -84,7 +84,7 @@ http://127.0.0.1:8729
 
 Select the model (**Qwen3.8-Flash-Next** or **Qwen4-35B-A3B**), check the weight type, model paths, and deployment settings, then click **Save & start** and wait until the page reports that the service is ready. The web launcher hides inapplicable options and adjusts validation for the selected model:
 
-- **Qwen3.8-Flash-Next**: supports V1 / V2 / GGUF, 256K native context (YaRN turns on automatically above 256K), `MOE_A4` shown only for V2, supports control vectors (`CVEC*`).
+- **Qwen3.8-Flash-Next**: supports V1 / V2 / GGUF, 256K native context (YaRN turns on automatically above 256K), `MOE_A4` shown for V2 and GGUF (applies to hgn v2 and i4r-converted GGUF), supports control vectors (`CVEC*`).
 - **Qwen4-35B-A3B**: locks weight format to GGUF (hides V1 / V2, tokenizer directory, control vectors, and `MOE_A4`), 1M native context (saves `ROPE_FACTOR=1` and `ROPE_ORIGINAL_CTX=1048576` without YaRN).
 
 When a GGUF main model file is selected, the launcher inspects its GGUF header metadata and shows a one-click switch warning if the file does not match the selected model. The model choice is stored via `# start_win: model=` in `service.conf` and saved with each launcher profile.
