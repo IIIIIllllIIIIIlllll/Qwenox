@@ -255,6 +255,8 @@ build_engine() {
     echo "[Compiling] $out"
     local dbg=()
     (( PDB_ON )) && dbg=(-Xarch_host -g -Xarch_host -gcodeview)
+    local tok_cxx="$TR/lib/llvm/bin/clang++.exe"
+    [[ -x "$tok_cxx" ]] || { echo "TheRock clang++ not found: $tok_cxx" >&2; return 1; }
     local pdbl=()
     mapfile -t pdbl < <(pdb_link "${out%.exe}.pdb")
     mkres "$(basename "$out")" "Qwenox Inference Engine" Qwenox.Engine 0
