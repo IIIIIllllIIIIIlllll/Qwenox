@@ -1240,6 +1240,7 @@ void k_moe_gg_gemv_gu(const uint8_t* __restrict__ wg, const uint8_t* __restrict_
   const int lane = threadIdx.x % warpSize, half = lane >> 4, l16 = lane & 15;
   const int r = gw % m, slot = gw / m, tok = slot / kpt, s = slot - tok * kpt;
   const int e = ids[tok * id_stride + s];
+  if (e < 0) return;
   const size_t rb = moegg::row_bytes<T>((size_t)k);
   const uint8_t* w = (half ? wu : wg) + ((size_t)e * m + r) * rb;
   const float* xt = x + (size_t)tok * k;
@@ -1271,6 +1272,7 @@ void k_moe_gg_gemv_dn(const uint8_t* __restrict__ wd, const float* __restrict__ 
   for (int s = 0; s < KPT; s++) {
     acc[s] = 0.f;
     const int e = ids[tok * id_stride + s];
+    if (e < 0) continue;
     const uint8_t* w = wd + ((size_t)e * m + (live ? r : 0)) * rb;
     const float* xs = hid + ((size_t)tok * KPT + s) * k;
     for (int u = ll; u < nu; u += LPR) acc[s] += moegg::unit_dot<T>(w, u, xs);
@@ -1304,6 +1306,138 @@ constexpr int kUqInts = 1 + 2 * kUqNM + kUqMaxP * kUqNM;
 #endif
 }  // namespace moegg
 __launch_bounds__(512) __global__
+void k_moe_gg_prune(int* __restrict__ ids, float* __restrict__ ws, int P, int kpt,
+                    int id_stride, int min_k, int max_k, float drop_ratio,
+                    float drop_mass, float sing_ratio, int max_uniq) {
+  constexpr int NM = moegg::kUqNM;
+  __shared__ int se[NM];
+  __shared__ float sw[NM];
+  const int n = P * kpt;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    const int tok = i / kpt, s = i % kpt;
+    se[i] = ids[tok * id_stride + s];
+    sw[i] = ws[tok * id_stride + s];
+  }
+  __syncthreads();
+  // Step 1: per-token dynamic top-k / weight-ratio / cumulative-mass pruning.
+  if (threadIdx.x < (unsigned)P) {
+    const int tok = (int)threadIdx.x;
+    const int base = tok * kpt;
+    const float w0 = sw[base];
+    const int lim = (max_k > 0 && max_k < kpt) ? max_k : kpt;
+    float cum = 0.f;
+    bool stop = false;
+    for (int s = 0; s < kpt; s++) {
+      const float w = sw[base + s];
+      bool keep = true;
+      if (s >= lim) keep = false;
+      if (keep && s >= min_k) {
+        if (drop_ratio > 0.f && w < drop_ratio * w0) keep = false;
+        if (drop_mass > 0.f && stop) keep = false;
+      }
+      if (keep) {
+        cum += w;
+        if (drop_mass > 0.f && cum >= drop_mass) stop = true;
+      } else {
+        se[base + s] = -1;
+        sw[base + s] = 0.f;
+      }
+    }
+  }
+  __syncthreads();
+  // Step 2: verify-batch singleton cold-expert pruning (P >= 2).
+  if (P >= 2 && sing_ratio > 0.f) {
+    __shared__ uint8_t drop[NM];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+      const int e = se[i];
+      const int tok = i / kpt, s = i % kpt;
+      uint8_t d = 0;
+      if (e >= 0 && s >= min_k) {
+        const float w0 = sw[tok * kpt];
+        if (sw[i] < sing_ratio * w0) {
+          int hits = 0;
+          for (int j = 0; j < n; j++)
+            if (se[j] == e) hits++;
+          if (hits == 1) d = 1;
+        }
+      }
+      drop[i] = d;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+      if (drop[i]) {
+        se[i] = -1;
+        sw[i] = 0.f;
+      }
+    }
+    __syncthreads();
+  }
+  // Step 2b: Strata batch-level unique expert budget (P >= 2, max_uniq > 0).
+  // Ranks unique experts by total router weight across the batch (shared hot
+  // experts naturally score higher); keeps top max_uniq experts plus each
+  // token's guaranteed min_k slots.
+  if (P >= 2 && max_uniq > 0) {
+    __shared__ float escore[NM];
+    __shared__ uint8_t keep_u[NM];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+      const int e = se[i];
+      float sc = -1.f;
+      if (e >= 0) {
+        bool first = true;
+        for (int j = 0; j < i; j++)
+          if (se[j] == e) { first = false; break; }
+        if (first) {
+          sc = 0.f;
+          for (int j = i; j < n; j++)
+            if (se[j] == e) sc += sw[j];
+        }
+      }
+      escore[i] = sc;
+      keep_u[i] = 0;
+    }
+    __syncthreads();
+    // Each unique leader checks its rank among all leaders (n <= 480, fast).
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+      const float sc = escore[i];
+      if (sc < 0.f) continue;
+      int better = 0;
+      for (int j = 0; j < n; j++) {
+        const float sj = escore[j];
+        if (sj > sc || (sj == sc && j < i)) better++;
+      }
+      if (better < max_uniq) keep_u[i] = 1;
+    }
+    __syncthreads();
+    // Drop non-min_k slots whose expert is outside the top max_uniq set.
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+      const int e = se[i], s = i % kpt;
+      if (e >= 0 && s >= min_k) {
+        bool kept = false;
+        for (int j = 0; j < n; j++)
+          if (se[j] == e && keep_u[j]) { kept = true; break; }
+        if (!kept) {
+          se[i] = -1;
+          sw[i] = 0.f;
+        }
+      }
+    }
+    __syncthreads();
+  }
+  // Step 3: renormalize surviving weights per token and write back.
+  if (threadIdx.x < (unsigned)P) {
+    const int tok = (int)threadIdx.x;
+    const int base = tok * kpt;
+    float sum = 0.f;
+    for (int s = 0; s < kpt; s++) sum += sw[base + s];
+    const float inv = sum > 0.f ? (1.f / sum) : 0.f;
+    for (int s = 0; s < kpt; s++) {
+      ids[tok * id_stride + s] = se[base + s];
+      ws[tok * id_stride + s] = sw[base + s] * inv;
+    }
+  }
+}
+
+__launch_bounds__(512) __global__
 void k_moe_gg_uniq(const int* __restrict__ ids, int* __restrict__ meta, int P, int kpt,
                    int id_stride) {
   constexpr int NM = moegg::kUqNM;
@@ -1312,6 +1446,7 @@ void k_moe_gg_uniq(const int* __restrict__ ids, int* __restrict__ meta, int P, i
   for (int i = threadIdx.x; i < n; i += blockDim.x) e[i] = ids[(i / kpt) * id_stride + i % kpt];
   __syncthreads();
   for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    if (e[i] < 0) { lead[i] = 0; continue; }
     int l = 1;
     for (int j = 0; j < i; j++)
       if (e[j] == e[i]) { l = 0; break; }
@@ -1437,7 +1572,10 @@ __global__ void k_moe_gg_pairs_sum(const float* __restrict__ pairs, const float*
   if (r >= m) return;
   float y = 0.f;
 #pragma unroll
-  for (int s = 0; s < KPT; s++) y += ws[tok * id_stride + s] * pairs[((size_t)tok * KPT + s) * m + r];
+  for (int s = 0; s < KPT; s++) {
+    const float w = ws[tok * id_stride + s];
+    if (w != 0.f) y += w * pairs[((size_t)tok * KPT + s) * m + r];
+  }
   if (ey && sg) y += (1.f / (1.f + expf(-sg[tok]))) * ey[(size_t)tok * m + r];
   out[(size_t)tok * m + r] = y;
 }
@@ -1539,6 +1677,14 @@ QWENOX_TU_API bool moe_gg_gemv(int tgu, int tdn, const uint8_t* gate, const uint
   if (topk == 10) return run_kpt(std::integral_constant<int, 10>{});
   if (topk == 8) return run_kpt(std::integral_constant<int, 8>{});
   return false;
+}
+
+QWENOX_TU_API void launch_moe_gg_prune(int* ids, float* ws, int P, int kpt, int id_stride,
+                                       int min_k, int max_k, float drop_ratio,
+                                       float drop_mass, float sing_ratio, int max_uniq,
+                                       hipStream_t st) {
+  k_moe_gg_prune<<<1, 512, 0, st>>>(ids, ws, P, kpt, id_stride, min_k, max_k, drop_ratio,
+                                    drop_mass, sing_ratio, max_uniq);
 }
 
 QWENOX_TU_API void launch_moe_gg_route1(const int* topids, const float* topw, int P, int k,

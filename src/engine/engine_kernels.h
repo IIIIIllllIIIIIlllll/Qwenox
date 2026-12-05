@@ -774,6 +774,9 @@ bool moe_gg_gemv(int tgu, int tdn, const uint8_t* gate, const uint8_t* up,
                  hipStream_t st, int* uq_meta = nullptr, float* uq_pairs = nullptr,
                  int topk = 10, const float* ey = nullptr, const float* sg = nullptr,
                  hipEvent_t se_wait = nullptr);
+void launch_moe_gg_prune(int* ids, float* ws, int P, int kpt, int id_stride,
+                         int min_k, int max_k, float drop_ratio, float drop_mass,
+                         float sing_ratio, int max_uniq, hipStream_t st_);
 void launch_moe_gg_route1(const int* topids, const float* topw, int P, int k, int id_stride,
                           int* tokidx, float* pw, int* pairids, MoeTile* tiles, int* ntiles,
                           hipStream_t st_);

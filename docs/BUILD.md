@@ -222,3 +222,10 @@ g++ -O3 -Werror -std=c++17 -o build/hgn_dump src/hgn_dump.cpp
 - 找不到 `png.h`、`jpeglib.h`、`webp/decode.h`：安装上方图像开发包。
 - 出现 `no kernel image` 或架构错误：核对显卡与 `--offload-arch`，不要只删除参数掩盖问题。
 - `-Werror` 失败：保留诊断并修正对应兼容性问题，不建议直接关闭。
+
+## 开发者实验开关（不对外暴露）
+
+GGUF MoE 小批次（`P <= 48`，主干层）提供一组仅限开发者通过环境变量手动开启的冷门专家裁剪开关，默认关闭（零开销、不进入 `service.conf` / 启动器 / API）：
+
+- `QWENOX_MOE_MIN_K`（默认 `2`）、`QWENOX_MOE_MAX_K`、`QWENOX_MOE_DROP_RATIO`、`QWENOX_MOE_DROP_MASS`、`QWENOX_MOE_SING_RATIO`、`QWENOX_MOE_MAX_UNIQ`、`QWENOX_MOE_PROTECT_ENDS`。
+- 开启裁剪属于有损近似，会显著增大 KLD/PPL，仅用于内部速度与精度边界实验。

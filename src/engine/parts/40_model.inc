@@ -3250,7 +3250,8 @@ struct GpuModel {
   // still add them (small-P GEMV path).
   bool moe_gguf(const GgExperts& g, const float* x, const int* topids, const float* topw,
                 float* acc, int P, const float* ey = nullptr, const float* sg = nullptr,
-                hipEvent_t se_wait = nullptr, bool ey_bf16 = false, bool out_bf16 = false) {
+                hipEvent_t se_wait = nullptr, bool ey_bf16 = false, bool out_bf16 = false,
+                int layer_idx = -1) {
     const int k = g_cfg.topk, E = g_cfg.experts, d = g_cfg.d, mid = g_cfg.moe_mid;
     // Small P (decode, spec verify): raw-block GEMVs, FP32 hid, weighted sum in
     // expert-rank order written straight to acc (26_kernels_moe_gguf.inc).
@@ -3271,12 +3272,45 @@ struct GpuModel {
       return !(s && *s == '0');
     }();
     const bool uq = uq_on && P >= 2;
-    if (P <= gemv_max && P <= maxbatch_cap &&
-        moe_gg_gemv(g.tgu, g.tdn, g.gate, g.up, g.down, x, topids, topw,
-                    P == 1 ? d_hid : d_hidb, acc, P, d, mid, 16, g_str,
-                    uq ? d_gg_uq : nullptr, uq ? d_guvb : nullptr, k,
-                    uq ? ey : nullptr, uq ? sg : nullptr, uq ? se_wait : nullptr))
-      return uq && ey && sg;  // dedup path consumes ey/sg directly into acc
+    if (P <= gemv_max && P <= maxbatch_cap) {
+      // Strata-style dynamic cold-expert pruning (decode P=1 and verify P<=48;
+      // trunk layers only, never MTP). Default off (bit-identical when unset).
+      static const struct MoePruneCfg {
+        int min_k, max_k, max_uniq, protect_ends;
+        float drop_ratio, drop_mass, sing_ratio;
+        bool on;
+        MoePruneCfg() {
+          auto ei = [](const char* n, int d) { const char* s = getenv(n); return s && *s ? atoi(s) : d; };
+          auto ef = [](const char* n, float d) { const char* s = getenv(n); return s && *s ? (float)atof(s) : d; };
+          min_k = std::max(1, ei("QWENOX_MOE_MIN_K", 2));
+          max_k = ei("QWENOX_MOE_MAX_K", 0);
+          max_uniq = ei("QWENOX_MOE_MAX_UNIQ", 0);
+          protect_ends = std::max(0, ei("QWENOX_MOE_PROTECT_ENDS", 0));
+          drop_ratio = ef("QWENOX_MOE_DROP_RATIO", 0.f);
+          drop_mass = ef("QWENOX_MOE_DROP_MASS", 0.f);
+          sing_ratio = ef("QWENOX_MOE_SING_RATIO", 0.f);
+          on = (max_k > 0) || (max_uniq > 0) || (drop_ratio > 0.f) || (drop_mass > 0.f) || (sing_ratio > 0.f);
+          if (on)
+            fprintf(stderr,
+                    "moe prune: on (min_k=%d max_k=%d max_uniq=%d protect_ends=%d "
+                    "drop_ratio=%.2f drop_mass=%.2f sing_ratio=%.2f)\n",
+                    min_k, max_k, max_uniq, protect_ends, drop_ratio, drop_mass, sing_ratio);
+        }
+      } mp_cfg;
+      const bool layer_ok = layer_idx < 0 || mp_cfg.protect_ends == 0 ||
+                            (layer_idx >= mp_cfg.protect_ends &&
+                             layer_idx < g_cfg.layers - mp_cfg.protect_ends);
+      if (mp_cfg.on && &g != &g_ggx_mtp && layer_ok) {
+        launch_moe_gg_prune(const_cast<int*>(topids), const_cast<float*>(topw), P, k, 16,
+                            mp_cfg.min_k, mp_cfg.max_k, mp_cfg.drop_ratio, mp_cfg.drop_mass,
+                            mp_cfg.sing_ratio, mp_cfg.max_uniq, g_str);
+      }
+      if (moe_gg_gemv(g.tgu, g.tdn, g.gate, g.up, g.down, x, topids, topw,
+                      P == 1 ? d_hid : d_hidb, acc, P, d, mid, 16, g_str,
+                      uq ? d_gg_uq : nullptr, uq ? d_guvb : nullptr, k,
+                      uq ? ey : nullptr, uq ? sg : nullptr, uq ? se_wait : nullptr))
+        return uq && ey && sg;  // dedup path consumes ey/sg directly into acc
+    }
     if (se_wait) CK(hipStreamWaitEvent(g_str, se_wait, 0));
     int *tokidx, *pairids, *ntiles;
     float *pw, *pairs;
@@ -3704,7 +3738,7 @@ struct GpuModel {
     }
 
     if (gg_on()) {
-      moe_gguf(g_ggx.at(l), x, d_topids, d_topw, d_moeacc, 1);
+      moe_gguf(g_ggx.at(l), x, d_topids, d_topw, d_moeacc, 1, nullptr, nullptr, nullptr, false, false, l);
     } else {
       snprintf(buf, sizeof buf, "layers.%d.mlp.experts.gate_up_proj.weight", l);
       WView gu = wview(ckpt.at(buf));
@@ -7227,13 +7261,13 @@ struct GpuModel {
         const bool se_ey16 = ey_bf16_;
         ey_bf16_ = false;
         if (!moe_gguf(g_ggx.at(l), d_xb, d_topidsb, d_topwb, d_yb, P, d_eyb, d_sgb,
-                      nullptr, se_ey16, gg_bf16_io)) {
+                      nullptr, se_ey16, gg_bf16_io, l)) {
           // Non-dedup GEMV path (P=1): shared add runs separately on d_yb.
           launch_k_axpy_sg((P * g_cfg.d + 255) / 256, 1, 1, 256, 0, d_yb,
                            d_eyb, d_sgb, g_cfg.d, P * g_cfg.d, g_str);
         }
       } else {
-        moe_gguf(g_ggx.at(l), d_xb, d_topidsb, d_topwb, acc, P);
+        moe_gguf(g_ggx.at(l), d_xb, d_topidsb, d_topwb, acc, P, nullptr, nullptr, nullptr, false, false, l);
         moe_b_shared(l, P, acc, direct_output);
       }
       return false;

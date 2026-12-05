@@ -255,3 +255,10 @@ Getting `no kernel image` / architecture errors: verify the graphics card
 against `--offload-arch`; do not just remove the flag to mask the problem.
 `-Werror` failures: keep the diagnostics and fix the corresponding
 compatibility issues; disabling it outright is not recommended.
+
+## Developer-only experimental switches (not externally exposed)
+
+GGUF MoE small-batch (`P <= 48`, trunk layers) includes developer-only cold-expert pruning switches controlled strictly via environment variables (disabled by default with zero overhead; not exposed in `service.conf`, launcher, or API):
+
+- `QWENOX_MOE_MIN_K` (default `2`), `QWENOX_MOE_MAX_K`, `QWENOX_MOE_DROP_RATIO`, `QWENOX_MOE_DROP_MASS`, `QWENOX_MOE_SING_RATIO`, `QWENOX_MOE_MAX_UNIQ`, `QWENOX_MOE_PROTECT_ENDS`.
+- Enabling pruning is a lossy approximation that noticeably increases KLD/PPL and is intended only for internal speed-vs-quality experiments.
