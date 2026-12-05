@@ -894,17 +894,17 @@ void launch_df2_conv_add(const float* in, const float* dyn, const float* base, f
 void launch_df2_qk_norm_rope(float* q, float* k, const float* qw, const float* kw, int P,
                              int base, float eps, int rs, int NH, int NKV, hipStream_t st_);
 void launch_df2_attn(const float* q, const float* kb, const float* vb, int rs,
-                     const float* kctx, const float* vctx, float* out, int P, int base,
+                     const uint16_t* kctx, const uint16_t* vctx, float* out, int P, int base,
                      int tap_hi, int window, int NH, int NKV, bool causal, hipStream_t st_);
 void launch_df2_attn_part(const float* q, const float* kb, const float* vb, int rs,
-                          const float* kctx, const float* vctx, float* part, int P, int base,
-                          int tap_hi, int window, int ns, int NH, int NKV, bool causal,
-                          hipStream_t st_);
+                          const uint16_t* kctx, const uint16_t* vctx, float* part, int P,
+                          int base, int tap_hi, int window, int ns, int NH, int NKV,
+                          bool causal, hipStream_t st_);
 void launch_df2_attn_combine(const float* part, float* out, int nsplit, int P, int NH,
                              hipStream_t st_);
 void launch_df2_silu_mul(const float* gu, float* out, int P, int FF, hipStream_t st_);
-void launch_df2_inject_kv(const float* kn, const float* vn, const float* kw, float* kctx,
-                          float* vctx, int P, int base, float eps, int rs, int NKV,
+void launch_df2_inject_kv(const float* kn, const float* vn, const float* kw, uint16_t* kctx,
+                          uint16_t* vctx, int P, int base, float eps, int rs, int NKV,
                           hipStream_t st_);
 void launch_df2_embed_bf16(const uint16_t* et, const int* tok, float* out, int P, int H,
                            hipStream_t st_);

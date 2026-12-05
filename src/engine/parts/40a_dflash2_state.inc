@@ -89,9 +89,9 @@ struct Df2State {
   float* d_tap = nullptr;
   // Verify scratch taps: [row][layer][c] (row < gamma+1).
   float* d_vtap = nullptr;
-  // Draft context K/V rings, per block: [layer][pos % 2048][kv head][HD].
-  float* d_kctx = nullptr;
-  float* d_vctx = nullptr;
+  // Draft context K/V rings (FP16), per block: [layer][pos % 2048][kv head][HD].
+  uint16_t* d_kctx = nullptr;
+  uint16_t* d_vctx = nullptr;
 
   // Injection scratch (<= kDf2InjRows rows).
   float* d_feat = nullptr;  // [rows][12800] gathered tap rows

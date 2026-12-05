@@ -113,5 +113,7 @@ In addition to embedded/external MTP, the engine supports DFlash2 block-diffusio
   - `Qwen4-35B-A3B`: `H=2048`, `16q/2kv`, `FF=6144`, `rope_theta=10000000`, block-causal attention (`dflash.attention.causal=true`), HC mixed attention input (`hc_mixed`) at layers `[20,24,28,32,36]`.
 - **Key environment variables**:
   - `QWENOX_DF2_CONF` (default `0.5`): cumulative selector-probability threshold for truncating the verified prefix (`0` always verifies the full block `gamma=7`).
+  - `QWENOX_DF2_DV=0`: disable the draft shortlist `lm_head` for DFlash2 (by default reuses `w_dv` when a QDV1 shortlist is built; set `0` to score the full vocabulary).
   - `QWENOX_DF2_PROF=1`: prints per-round draft stage timings (`inject` / `blocks` / `lm_head+topk` / `select` / `verify`).
+- **Memory layout**: draft context KV rings are stored in FP16 (2048-token window, 5 layers).
 - **Current limitations**: applies only to single-slot (`nslots=1`) requests without prefix continuation or checkpoint restore; other requests fall back automatically.

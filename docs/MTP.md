@@ -113,5 +113,7 @@ bash tools/mtp/tg_verify.sh
   - `Qwen4-35B-A3B`：`H=2048`、`16q/2kv`、`FF=6144`、`rope_theta=10000000`、块内因果注意力（`dflash.attention.causal=true`）、目标特征为第 `[20,24,28,32,36]` 层注意力入口的 HC 混合读（`hc_mixed`）。
 - **常用开关**：
   - `QWENOX_DF2_CONF`（默认 `0.5`）：按选择器累积概率截断送入验证的前缀长度（`0` 表示始终验证满块 `gamma=7`）。
+  - `QWENOX_DF2_DV=0`：禁用 DFlash2 草稿 `lm_head` 的高频子词表（默认在已构建 QDV1 子词表时复用 `w_dv`；设为 `0` 回退完整词表）。
   - `QWENOX_DF2_PROF=1`：输出每轮草稿各阶段耗时（`inject` / `blocks` / `lm_head+topk` / `select` / `verify`）。
+- **显存布局**：草稿上下文 KV Ring 以 FP16 存储（2048 窗口，5 层）。
 - **当前限制**：仅用于单槽（`nslots=1`）、无前缀续算/检查点恢复的请求；不满足条件时自动回退。

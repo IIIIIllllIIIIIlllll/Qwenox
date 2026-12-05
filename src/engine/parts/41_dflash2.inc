@@ -675,8 +675,8 @@ __global__ void k_df2_qk_norm_rope(float* __restrict__ q, float* __restrict__ k,
 // !causal, or 0..r when causal). 128 threads = 4 wave32s.
 __global__ void __launch_bounds__(128)
 k_df2_attn(const float* __restrict__ q, const float* __restrict__ kb,
-           const float* __restrict__ vb, int rs, const float* __restrict__ kctx,
-           const float* __restrict__ vctx, float* __restrict__ out, int P,
+           const float* __restrict__ vb, int rs, const uint16_t* __restrict__ kctx,
+           const uint16_t* __restrict__ vctx, float* __restrict__ out, int P,
            int base, int tap_hi, int window, int NH, int NKV, bool causal) {
   constexpr int G = 4;  // query heads per block (NH % 4 == 0, (NH/NKV) % 4 == 0)
   constexpr int NMAX = kDf2Window + kDf2Block + 8;
@@ -704,11 +704,18 @@ k_df2_attn(const float* __restrict__ q, const float* __restrict__ kb,
     qv[g][2] = q4.z * scale;
     qv[g][3] = q4.w * scale;
   }
+  const __half* kc16 = (const __half*)kctx;
+  const __half* vc16 = (const __half*)vctx;
   for (int idx = wv; idx < n; idx += 4) {
-    const float* kp =
-        idx < nctx ? kctx + ((size_t)((lo + idx) % kDf2Window) * NKV + kvh) * kDf2HD
-                   : kb + (size_t)(idx - nctx) * rs + (size_t)kvh * kDf2HD;
-    const float4 k4 = *(const float4*)(kp + lane * 4);
+    float4 k4;
+    if (idx < nctx) {
+      const __half2* kp2 = (const __half2*)(kc16 + ((size_t)((lo + idx) % kDf2Window) * NKV + kvh) * kDf2HD + lane * 4);
+      const float2 a = __half22float2(kp2[0]);
+      const float2 b = __half22float2(kp2[1]);
+      k4 = make_float4(a.x, a.y, b.x, b.y);
+    } else {
+      k4 = *(const float4*)(kb + (size_t)(idx - nctx) * rs + (size_t)kvh * kDf2HD + lane * 4);
+    }
     float d[G];
 #pragma unroll
     for (int g = 0; g < G; g++)
@@ -766,10 +773,9 @@ k_df2_attn(const float* __restrict__ q, const float* __restrict__ kb,
 #pragma unroll
   for (int g = 0; g < G; g++) acc[g] = 0.f;
   for (int idx = 0; idx < n; idx++) {
-    const float* vp =
-        idx < nctx ? vctx + ((size_t)((lo + idx) % kDf2Window) * NKV + kvh) * kDf2HD
-                   : vb + (size_t)(idx - nctx) * rs + (size_t)kvh * kDf2HD;
-    const float vv = vp[t];
+    const float vv =
+        idx < nctx ? __half2float(vc16[((size_t)((lo + idx) % kDf2Window) * NKV + kvh) * kDf2HD + t])
+                   : vb[(size_t)(idx - nctx) * rs + (size_t)kvh * kDf2HD + t];
 #pragma unroll
     for (int g = 0; g < G; g++) acc[g] += sc[g][idx] * vv;
   }
@@ -791,7 +797,7 @@ constexpr int kDf2AttnMaxSplit = (kDf2Window + kDf2Block + kDf2AttnS - 1) / kDf2
 __global__ void __launch_bounds__(256)
 k_df2_attn_part(const float* __restrict__ q, const float* __restrict__ kb,
                 const float* __restrict__ vb, int rs,
-                const float* __restrict__ kctx, const float* __restrict__ vctx,
+                const uint16_t* __restrict__ kctx, const uint16_t* __restrict__ vctx,
                 float* __restrict__ part, int P, int base, int tap_hi,
                 int window, int NH, int NKV, bool causal) {
   constexpr int G = kDf2AttnG;
@@ -820,9 +826,11 @@ k_df2_attn_part(const float* __restrict__ q, const float* __restrict__ kb,
     const int r = qi / G, g = qi - r * G;
     qs[qi][d] = qi < nq ? q[(size_t)r * rs + (size_t)(q0 + g) * kDf2HD + d] * scale : 0.f;
   }
-  auto kptr = [&](int idx, const float* ctx, const float* blk) -> const float* {
-    return idx < nctx ? ctx + ((size_t)((lo + idx) % kDf2Window) * NKV + kvh) * kDf2HD
-                      : blk + (size_t)(idx - nctx) * rs + (size_t)kvh * kDf2HD;
+  const __half* kc16 = (const __half*)kctx;
+  const __half* vc16 = (const __half*)vctx;
+  auto load_kv = [&](int idx, int d, const __half* ctx16, const float* blk) -> float {
+    return idx < nctx ? __half2float(ctx16[((size_t)((lo + idx) % kDf2Window) * NKV + kvh) * kDf2HD + d])
+                      : blk[(size_t)(idx - nctx) * rs + (size_t)kvh * kDf2HD + d];
   };
   const int kn = min(S, n - k0);
   const int qi = t >> 3, kk = t & 7;
@@ -830,7 +838,7 @@ k_df2_attn_part(const float* __restrict__ q, const float* __restrict__ kb,
     __syncthreads();
     for (int i = t; i < T * kDf2HD; i += 256) {
       const int j = i / kDf2HD, d = i - j * kDf2HD;
-      ks[j][d] = tb + j < kn ? kptr(k0 + tb + j, kctx, kb)[d] : 0.f;
+      ks[j][d] = tb + j < kn ? load_kv(k0 + tb + j, d, kc16, kb) : 0.f;
     }
     __syncthreads();
 #pragma unroll
@@ -876,7 +884,7 @@ k_df2_attn_part(const float* __restrict__ q, const float* __restrict__ kb,
     __syncthreads();
     for (int i = t; i < T * kDf2HD; i += 256) {
       const int j = i / kDf2HD, d = i - j * kDf2HD;
-      ks[j][d] = tb + j < kn ? kptr(k0 + tb + j, vctx, vb)[d] : 0.f;
+      ks[j][d] = tb + j < kn ? load_kv(k0 + tb + j, d, vc16, vb) : 0.f;
     }
     __syncthreads();
     const int jn = min(T, kn - tb);
@@ -921,13 +929,13 @@ __global__ void k_df2_silu_mul(const float* __restrict__ gu,
 }
 
 // Context injection for one draft layer: per-head k RMSNorm + RoPE at the
-// absolute position, then K/V into the ring. kn/vn: rows of the fused
+// absolute position, then K/V into the FP16 ring. kn/vn: rows of the fused
 // all-layer K|V projection (row stride rs).
 __global__ void k_df2_inject_kv(const float* __restrict__ kn,
                                 const float* __restrict__ vn,
                                 const float* __restrict__ kw,
-                                float* __restrict__ kctx,
-                                float* __restrict__ vctx, int P, int base,
+                                uint16_t* __restrict__ kctx,
+                                uint16_t* __restrict__ vctx, int P, int base,
                                 float eps, int rs, int NKV) {
   const int h = blockIdx.x;
   const int r = blockIdx.y;
@@ -954,8 +962,9 @@ __global__ void k_df2_inject_kv(const float* __restrict__ kn,
   }
   __syncthreads();
   const size_t slot = (size_t)((base + r) % kDf2Window);
-  kctx[(slot * NKV + h) * kDf2HD + t] = yn[t];
-  vctx[(slot * NKV + h) * kDf2HD + t] = vn[(size_t)r * rs + (size_t)h * kDf2HD + t];
+  ((__half*)kctx)[(slot * NKV + h) * kDf2HD + t] = __float2half(yn[t]);
+  ((__half*)vctx)[(slot * NKV + h) * kDf2HD + t] =
+      __float2half(vn[(size_t)r * rs + (size_t)h * kDf2HD + t]);
 }
 
 // BF16 embedding gather (dtype 0 trunks / QWENOX_DF2_EMB_BF16); dtype 5/8
@@ -1161,14 +1170,14 @@ QWENOX_TU_API void launch_df2_qk_norm_rope(float* q, float* k, const float* qw,
                                                            eps, rs, NH, NKV);
 }
 QWENOX_TU_API void launch_df2_attn(const float* q, const float* kb, const float* vb, int rs,
-                                   const float* kctx, const float* vctx, float* out, int P,
-                                   int base, int tap_hi, int window, int NH, int NKV,
+                                   const uint16_t* kctx, const uint16_t* vctx, float* out,
+                                   int P, int base, int tap_hi, int window, int NH, int NKV,
                                    bool causal, hipStream_t st) {
   k_df2_attn<<<dim3(NH / kDf2AttnG, P), 128, 0, st>>>(q, kb, vb, rs, kctx, vctx, out, P,
                                                       base, tap_hi, window, NH, NKV, causal);
 }
 QWENOX_TU_API void launch_df2_attn_part(const float* q, const float* kb, const float* vb,
-                                        int rs, const float* kctx, const float* vctx,
+                                        int rs, const uint16_t* kctx, const uint16_t* vctx,
                                         float* part, int P, int base, int tap_hi,
                                         int window, int ns, int NH, int NKV, bool causal,
                                         hipStream_t st) {
@@ -1186,7 +1195,7 @@ QWENOX_TU_API void launch_df2_silu_mul(const float* gu, float* out, int P, int F
   k_df2_silu_mul<<<(unsigned)(((size_t)P * FF + 255) / 256), 256, 0, st>>>(gu, out, P, FF);
 }
 QWENOX_TU_API void launch_df2_inject_kv(const float* kn, const float* vn, const float* kw,
-                                        float* kctx, float* vctx, int P, int base,
+                                        uint16_t* kctx, uint16_t* vctx, int P, int base,
                                         float eps, int rs, int NKV, hipStream_t st) {
   k_df2_inject_kv<<<dim3(NKV, P), kDf2HD, 0, st>>>(kn, vn, kw, kctx, vctx, P, base, eps,
                                                    rs, NKV);
@@ -1348,7 +1357,7 @@ bool GpuModel::df2_init() {
 
   const size_t tap_bytes = (size_t)kDf2TapRows * kDf2Layers * H * 4;
   const size_t vtap_bytes = (size_t)kDf2VerifyRows * kDf2Layers * H * 4;
-  const size_t kv_bytes = (size_t)kDf2Layers * kDf2Window * NKV * kDf2HD * 4;
+  const size_t kv_bytes = (size_t)kDf2Layers * kDf2Window * NKV * kDf2HD * 2;
   const size_t inj = kDf2InjRows;
   const size_t B = kDf2Block;
   DALLOC(&df2.d_tap, tap_bytes);
@@ -1702,8 +1711,8 @@ void GpuModel::df2_propose(int anchor, int g, int* drafts, bool select) {
     launch_df2_qk_norm_rope(dq, dk, w.d_q_norm, w.d_k_norm, B, base, df2.norm_eps,
                             qkv, NH, NKV, g_str);
     if (skip != 3) {
-      const float* kc = df2.d_kctx + (size_t)l * kDf2Window * NKV * kDf2HD;
-      const float* vc = df2.d_vctx + (size_t)l * kDf2Window * NKV * kDf2HD;
+      const uint16_t* kc = df2.d_kctx + (size_t)l * kDf2Window * NKV * kDf2HD;
+      const uint16_t* vc = df2.d_vctx + (size_t)l * kDf2Window * NKV * kDf2HD;
       if (nkeys > df2.attn_split_min) {
         const int ns = (nkeys + kDf2AttnS - 1) / kDf2AttnS;
         launch_df2_attn_part(dq, dk, dv, qkv, kc, vc, df2.d_apart, B, base,
@@ -1734,17 +1743,30 @@ void GpuModel::df2_propose(int anchor, int g, int* drafts, bool select) {
   }
   const int npos = g;
   gemm(df2.sel_hidden, df2.d_out + H, df2.d_selh, npos, H);
+  // Use the compact draft shortlist lm_head (w_dv, e.g. 151K IQ4_NL = 166 MiB
+  // vs 540 MiB full q8g32) when available; QWENOX_DF2_DV=0 forces full vocab.
+  static const bool df2_dv_on = !env_zero("QWENOX_DF2_DV");
+  const bool use_dv = df2_dv_on && !df2.lm_bf16_on && n_dv > 0;
   const WView lm = df2.lm_bf16_on ? df2.lm_bf16
+                   : use_dv       ? w_dv
                    : dlm_on       ? w_dlm
                                   : wview(ckpt.at("lm_head.weight"));
+  const int lm_v = use_dv ? n_dv : g_cfg.vocab;
   gemm(lm, df2.d_out + H, d_logits_b, npos, H);
-  launch_df2_topk_part(d_logits_b, g_cfg.vocab, df2.d_topk_part, npos, g_str);
+  launch_df2_topk_part(d_logits_b, lm_v, df2.d_topk_part, npos, g_str);
   launch_df2_topk_merge(df2.d_topk_part, df2.d_topk, npos, g_str);
   CK(hipMemcpyAsync(df2.h_topk, df2.d_topk, (size_t)npos * kDf2TopkRow * 4,
                     hipMemcpyDeviceToHost, g_str));
   CK(hipMemcpyAsync(df2.h_selh, df2.d_selh, (size_t)npos * kDf2Rank * 4,
                     hipMemcpyDeviceToHost, g_str));
   CK(hipStreamSynchronize(g_str));
+  if (use_dv) {
+    for (int j = 0; j < npos; j++) {
+      int* ids = (int*)(df2.h_topk + (size_t)j * kDf2TopkRow) + kDf2TopK;
+      for (int k = 0; k < kDf2TopK; k++)
+        if (ids[k] >= 0 && ids[k] < n_dv) ids[k] = h_dv_ids[(size_t)ids[k]];
+    }
+  }
   if (prof) {
     auto t = tnow();
     df2.prof_ms[2] += tms(pt0, t);
@@ -1820,7 +1842,7 @@ static void df2_ring_dump(const Df2State& s, int pos, const char* tag) {
   const char* dir = getenv("QWENOX_DF2_RINGDUMP");
   if (!dir || !*dir) return;
   const size_t n = (size_t)kDf2Layers * kDf2Window * s.NKV * kDf2HD;
-  std::vector<float> h(n);
+  std::vector<uint16_t> h(n);
   char p[512];
   snprintf(p, sizeof p, "%s/%s_%d.ring", dir, tag, pos);
   FILE* f = fopen(p, "wb");
@@ -1828,10 +1850,10 @@ static void df2_ring_dump(const Df2State& s, int pos, const char* tag) {
   CK(hipStreamSynchronize(g_str));
   int hdr[2] = {pos, s.tap_hi};
   fwrite(hdr, sizeof hdr, 1, f);
-  CK(hipMemcpy(h.data(), s.d_kctx, n * 4, hipMemcpyDeviceToHost));
-  fwrite(h.data(), 4, n, f);
-  CK(hipMemcpy(h.data(), s.d_vctx, n * 4, hipMemcpyDeviceToHost));
-  fwrite(h.data(), 4, n, f);
+  CK(hipMemcpy(h.data(), s.d_kctx, n * 2, hipMemcpyDeviceToHost));
+  fwrite(h.data(), 2, n, f);
+  CK(hipMemcpy(h.data(), s.d_vctx, n * 2, hipMemcpyDeviceToHost));
+  fwrite(h.data(), 2, n, f);
   fclose(f);
   fprintf(stderr, "dflash2: ring dump %s\n", p);
 }
