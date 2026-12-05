@@ -4031,17 +4031,20 @@ struct GpuModel {
   // + combine, i.e. the default dense-WMMA HC config.
   bool vhc_on_ = false;
   bool vhc_fused_on_ = false;
+  int vhc_dtype_ = 0;  // 24 (q6g64) or 8 (q8g32)
   float* vhc_part_ = nullptr;
   int* vhc_cnt_ = nullptr;
   uint64_t* vhc_bar_ = nullptr;
-  bool vhc_wq_ok(const char* prefix) {
+  bool vhc_wq_ok(const char* prefix, int& dtype_out) {
     char b[160];
     const char* sfx[2] = {"input_mix_weight_down", "input_mix_weight_up"};
     const uint64_t rr[2] = {320, 10240}, cc[2] = {10240, 320};
     for (int k = 0; k < 2; k++) {
       snprintf(b, sizeof b, "%s.%s.weight", prefix, sfx[k]);
       const Tensor* t = ckpt.find(b);
-      if (!t || t->dtype != 24) return false;
+      if (!t || (t->dtype != 24 && t->dtype != 8)) return false;
+      if (dtype_out == 0) dtype_out = t->dtype;
+      else if (t->dtype != dtype_out) return false;
       const WView w = wview(*t);
       if (w.rows != rr[k] || w.cols != cc[k]) return false;
     }
@@ -4051,15 +4054,28 @@ struct GpuModel {
     if (g_cfg.d != 2560 || g_cfg.branches != 4) return;
     if (env_zero("QWENOX_VHC")) return;
     char p[128];
-    bool ok = vhc_wq_ok("hyper_connection_mixer");
+    int dt = 0;
+    bool ok = vhc_wq_ok("hyper_connection_mixer", dt);
     for (int l = 0; ok && l < g_cfg.layers; l++) {
       snprintf(p, sizeof p, "layers.%d.attn_hyper_connection", l);
-      ok = vhc_wq_ok(p);
+      ok = vhc_wq_ok(p, dt);
       snprintf(p, sizeof p, "layers.%d.mlp_hyper_connection", l);
-      ok = ok && vhc_wq_ok(p);
+      ok = ok && vhc_wq_ok(p, dt);
     }
     if (!ok) {
-      fprintf(stderr, "verify HC fusion: weights not q6g64 320x10240/10240x320 -> off\n");
+      fprintf(stderr, "verify HC fusion: weights not q6g64/q8g32 320x10240/10240x320 -> off\n");
+      return;
+    }
+    if (dt == 8) {
+      if (!getenv("QWENOX_NO_GEMVMR")) {
+        DALLOC(&vhc_part_, (size_t)4 * 48 * 320 * 4);
+        DALLOC(&vhc_cnt_, 64 * 4);
+        CK(hipMemset(vhc_cnt_, 0, 64 * 4));
+        vhc_on_ = true;
+        vhc_dtype_ = 8;
+        fprintf(stderr, "verify HC fusion: on (q8g32, P<=%d, 2 launches)\n",
+                std::min(48, gemvmr_maxp()));
+      }
       return;
     }
     if (dense_wmma_hc_on() && !getenv("QWENOX_Q6W_SK") &&
@@ -4070,6 +4086,7 @@ struct GpuModel {
       DALLOC(&vhc_bar_, 64);
       CK(hipMemset(vhc_bar_, 0, 64));
       vhc_on_ = true;
+      vhc_dtype_ = 24;
       int cu_cnt = 0, ma_s4 = 0, ma_s0 = 0, ma_n4 = 0, ma_n0 = 0;
       CK(hipDeviceGetAttribute(&cu_cnt, hipDeviceAttributeMultiprocessorCount, 0));
       ma_s4 = vhc_fused_occupancy(4, true);
@@ -4105,12 +4122,23 @@ struct GpuModel {
     const Tensor* td = ckpt.find(b_dn);
     snprintf(b_up, sizeof b_up, "%s.input_mix_weight_up.weight", prefix.c_str());
     const Tensor* tu = ckpt.find(b_up);
-    if (!td || !tu || td->dtype != 24 || tu->dtype != 24) return false;
+    if (!td || !tu || td->dtype != vhc_dtype_ || tu->dtype != vhc_dtype_) return false;
     const WView dn = wview(*td), up = wview(*tu);
     if (dn.rows != 320 || dn.cols != 10240 || up.rows != 10240 || up.cols != 320) return false;
-    // q6g64_wmma's config for these shapes at defaults: down ns 3 x gps 54, up 4x2 no split
-    const int R = 320, C = 10240, gps = 54, ns = 3, dd = 2560;
+    const int R = 320, C = 10240, dd = 2560;
     const uint16_t* xr = d_Rhatbf16;
+    if (vhc_dtype_ == 8) {
+      vhc_dn_q8_wmma_st(dn.data, xr, (uint64_t)C, vhc_part_, R, C, 107, P, d_t320b, vhc_cnt_,
+                        g_str);
+      vhc_up_q8_wmma_st(up.data, d_t320b, (uint64_t)320, (int)up.rows, 320, 10, P, xr, dd, d_xb,
+                        d_xbf16, g_str);
+      xf16_src = d_xb;
+      xf16_xs = xf16_K = g_cfg.d;
+      xf16_P = P;
+      return true;
+    }
+    // q6g64_wmma's config for these shapes at defaults: down ns 3 x gps 54, up 4x2 no split
+    const int gps = 54, ns = 3;
     if (hc_q4_on()) {
       const auto q4d = ensure_hc_q4(b_dn, dn);
       const auto q4u = ensure_hc_q4(b_up, up);

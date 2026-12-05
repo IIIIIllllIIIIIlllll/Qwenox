@@ -2534,7 +2534,7 @@ static bool gemv_multi_q4cp(const WView& w, const void* x, float* y, int P,
   if (w.dtype == 24 && dense_wmma_hc_on() &&
       q6g64_wmma(w, x, xbf16, xstride, y, w.rows, P, 0, w.rows))
     return true;
-  if (w.dtype == 8 && dense_wmma_q8_on() &&
+  if (w.dtype == 8 && (P > 8 || vseg_multi()) && dense_wmma_q8_on() &&
       q8g32_wmma(w, x, xbf16, xstride, y, w.rows, P, 0, w.rows))
     return true;
   // GGUF native dense: P >= 2 -> k_ggd_wmma (one weight pass, row-invariant
@@ -2543,9 +2543,12 @@ static bool gemv_multi_q4cp(const WView& w, const void* x, float* y, int P,
   // reachable only when the WMMA config refuses the shape outright (a
   // shape-static decision, so the per-shape family choice stays consistent).
   if (ggd_dtype(w.dtype)) {
-    // IQ4_NL P <= 8: single-launch v_perm k_ggd_gemv avoids WMMA's 16-row tile
-    // waste and split-K reduce launch overhead (~10% faster MTP verify).
-    const int wmma_min_p = (w.dtype == ggd::kDtypeBase + ggd::kIQ4NL) ? 9 : 2;
+    // IQ4_NL P <= 8 and single-slot Q6_K P <= 5: single-launch k_ggd_gemv
+    // avoids WMMA's 16-row tile waste and split-K reduce launch overhead.
+    const int wmma_min_p =
+        (w.dtype == ggd::kDtypeBase + ggd::kIQ4NL) ? 9
+        : (!vseg_multi() && w.dtype == ggd::kDtypeBase + ggd::kQ6K) ? 6
+        : 2;
     if (P >= wmma_min_p && dense_wmma_gg_on() &&
         ggd_wmma(w, x, xbf16, xstride, y, w.rows, P, 0, w.rows))
       return true;

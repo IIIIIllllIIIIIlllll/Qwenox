@@ -2316,6 +2316,208 @@ __global__ __launch_bounds__(256) void k_vhc_wmma(const uint8_t* __restrict__ wq
   }
 }
 
+// Native q8g32 (dtype 8) 2-launch verify HC fusion: replays k_q8g32_wmma's
+// per-wave math with the same fused epilogues as k_vhc_wmma (MODE 1: down
+// 320x10240 split-K ns=3 + silu(0.25*v); MODE 2: up 10240x320 + sigmoid
+// combine, keeping G in LDS). Zero requantization, zero KLD vs unfused q8g32.
+template <int NPT, int RW, int KW, typename TX, int MODE, int XP, int U = 4>
+__global__ __launch_bounds__(256) void k_vhc_q8_wmma(const uint8_t* __restrict__ wq,
+                                                     const TX* __restrict__ x, uint64_t xs,
+                                                     float* __restrict__ out, int R, int C,
+                                                     int gps, int P, float* __restrict__ tout,
+                                                     int* __restrict__ cnt,
+                                                     const uint16_t* __restrict__ rhat, int dd,
+                                                     float* __restrict__ xo,
+                                                     uint16_t* __restrict__ xo16) {
+  static_assert(RW * KW == 8, "8 waves");
+  constexpr int XLMAXG = MODE == 2 ? 10 : 107;  // 32-col groups per slice (C=320 / gps=107)
+  constexpr int XLST = XLMAXG * 4 + 1;          // uint4 per staged x row (+16 B pad)
+  constexpr int XLN = XP > 0 ? XP * XLST : 1;
+  constexpr int REDN = 8 * 16 * NPT * 16;
+  constexpr int UN = XP > 0 ? (XLN * 4 > REDN ? XLN * 4 : REDN) : REDN;
+  __shared__ __attribute__((aligned(16))) float lds_u[UN];  // staged x, then red
+  float(*red)[16 * NPT][16] = (float(*)[16 * NPT][16])lds_u;
+  uint4* xl = (uint4*)lds_u;
+  const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+  const int rw = w / KW, kw = w % KW;
+  const int s = blockIdx.y;
+  const int ng = C >> 5;
+  const int g0 = s * gps, g1 = min(ng, g0 + gps), nsl = g1 - g0;
+  const int n = lane & 15, h = lane >> 4;
+  const int r0 = MODE == 2 ? rw * dd + blockIdx.x * 16 : (blockIdx.x * RW + rw) * 16;
+  const int8_t* row = (const int8_t*)wq + (size_t)(r0 + n) * C + 16 * h;
+  const __half* srow = (const __half*)(wq + (size_t)R * C) + (size_t)(r0 + n) * ng;
+  uint16_t rh4[4] = {0, 0, 0, 0};
+  if constexpr (MODE == 2 && XP > 0) {
+    if (tid < P * 16) {
+      const uint16_t* Rt = rhat + (size_t)(tid >> 4) * 4 * dd + blockIdx.x * 16 + (tid & 15);
+#pragma unroll
+      for (int b = 0; b < 4; b++) rh4[b] = Rt[b * dd];
+    }
+  }
+  if constexpr (XP > 0) {
+    for (int i = tid; i < P * nsl * 4; i += 256) {
+      const int sub = i & 3, pg = i >> 2, p = pg / nsl, gl = pg - p * nsl;
+      float xv[8];
+      hv2::ldx8(x + (size_t)p * xs + (size_t)(g0 + gl) * 32 + sub * 8, xv);
+      uint32_t hv[4];
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        const __half2 v2 = __floats2half2_rn(xv[2 * j], xv[2 * j + 1]);
+        hv[j] = *(const uint32_t*)&v2;
+      }
+      xl[(size_t)p * XLST + gl * 4 + sub] = make_uint4(hv[0], hv[1], hv[2], hv[3]);
+    }
+    __syncthreads();
+  }
+  const int b_ = lane >> 1;
+  const int qrowA = (lane & 1) ? ((lane & 16) ? b_ : ((b_ + 4) & 7))
+                               : ((lane & 16) ? 8 + ((b_ + 4) & 7) : b_);
+  htw_v8f acc[NPT];
+#pragma unroll
+  for (int i = 0; i < NPT; i++)
+#pragma unroll
+    for (int e = 0; e < 8; e++) acc[i][e] = 0.f;
+  const int gs = g0 + kw;
+  const int ni = gs < g1 ? (g1 - gs + KW - 1) / KW : 0;
+  uint4 cw[U], nw[U];
+  __half cs[U], nsc[U];
+  const auto load = [&](int i0, uint4* wv, __half* sv) {
+#pragma unroll
+    for (int u = 0; u < U; u++) {
+      const int i = i0 + u;
+      if (i < ni) {
+        const int g = gs + KW * i;
+        wv[u] = *(const uint4*)(row + (size_t)g * 32);
+        sv[u] = srow[g];
+      }
+    }
+  };
+  load(0, cw, cs);
+  for (int i0 = 0; i0 < ni; i0 += U) {
+    if (i0 + U < ni) load(i0 + U, nw, nsc);
+#pragma unroll
+    for (int u = 0; u < U; u++) {
+      if (i0 + u >= ni) break;
+      const int g = gs + KW * (i0 + u);
+      const uint32_t ww[4] = {cw[u].x, cw[u].y, cw[u].z, cw[u].w};
+      const float scale = __half2float(cs[u]);
+      uint32_t own[8], oth[8];
+#pragma unroll
+      for (int i = 0; i < 4; i++) q8w::dec4(ww[i], own[2 * i], own[2 * i + 1]);
+#pragma unroll
+      for (int j = 0; j < 8; j++)
+        oth[j] = (uint32_t)__builtin_amdgcn_permlanex16((int)own[j], (int)own[j], 0x76543210,
+                                                        (int)0xfedcba98, false, false);
+      htw_v8f d[NPT];
+#pragma unroll
+      for (int i = 0; i < NPT; i++)
+#pragma unroll
+        for (int e = 0; e < 8; e++) d[i][e] = 0.f;
+#pragma unroll
+      for (int ks = 0; ks < 2; ks++) {
+        uint32_t bw[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) bw[j] = (h == ks) ? own[j] : oth[j];
+        htw_v16h bf;
+        memcpy(&bf, bw, 32);
+#pragma unroll
+        for (int pt = 0; pt < NPT; pt++) {
+          const int p = pt * 16 + qrowA;
+          uint32_t aw[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+          if constexpr (XP > 0) {
+            if (p < P) {
+              const uint4* qx = xl + (size_t)p * XLST + (g - g0) * 4 + ks * 2;
+              const uint4 a0 = qx[0], a1 = qx[1];
+              aw[0] = a0.x; aw[1] = a0.y; aw[2] = a0.z; aw[3] = a0.w;
+              aw[4] = a1.x; aw[5] = a1.y; aw[6] = a1.z; aw[7] = a1.w;
+            }
+          } else if (p < P) {
+            const TX* xp = x + (size_t)p * xs + (size_t)g * 32 + ks * 16;
+            float xv[16];
+            hv2::ldx8(xp, xv);
+            hv2::ldx8(xp + 8, xv + 8);
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+              const __half2 hv = __floats2half2_rn(xv[2 * j], xv[2 * j + 1]);
+              aw[j] = *(const uint32_t*)&hv;
+            }
+          }
+          htw_v16h af;
+          memcpy(&af, aw, 32);
+          d[pt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, d[pt]);
+        }
+      }
+#pragma unroll
+      for (int pt = 0; pt < NPT; pt++)
+#pragma unroll
+        for (int e = 0; e < 8; e++) acc[pt][e] = fmaf(scale, d[pt][e], acc[pt][e]);
+    }
+#pragma unroll
+    for (int u = 0; u < U; u++) {
+      cw[u] = nw[u];
+      cs[u] = nsc[u];
+    }
+  }
+  if constexpr (XP > 0) __syncthreads();  // red aliases the staged x
+#pragma unroll
+  for (int pt = 0; pt < NPT; pt++)
+#pragma unroll
+    for (int e = 0; e < 8; e++) red[w][pt * 16 + h * 8 + e][n] = acc[pt][e];
+  __syncthreads();
+  if constexpr (MODE == 1) {
+    for (int i = tid; i < RW * P * 16; i += 256) {
+      const int nn = i & 15, rest = i >> 4, p = rest % P, rwi = rest / P;
+      float v = red[rwi * KW][p][nn];
+#pragma unroll
+      for (int k = 1; k < KW; k++) v += red[rwi * KW + k][p][nn];
+      const int r = (blockIdx.x * RW + rwi) * 16 + nn;
+      out[((size_t)s * P + p) * R + r] = v;
+    }
+    __shared__ int s_last;
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) s_last = atomicAdd(cnt + blockIdx.x, 1) == (int)gridDim.y - 1;
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+    const int ns = (int)gridDim.y;
+    for (int i = tid; i < RW * P * 16; i += 256) {
+      const int nn = i & 15, rest = i >> 4, p = rest % P, rwi = rest / P;
+      const int r = (blockIdx.x * RW + rwi) * 16 + nn;
+      float v = __builtin_nontemporal_load(out + (size_t)p * R + r);
+      for (int k = 1; k < ns; k++)
+        v += __builtin_nontemporal_load(out + ((size_t)k * P + p) * R + r);
+      const float xx = v * 0.25f;
+      tout[(size_t)p * R + r] = xx / (1.f + expf(-xx));
+    }
+    if (tid == 0) atomicExch(cnt + blockIdx.x, 0);
+  } else {
+    for (int i = tid; i < RW * P * 16; i += 256) {
+      const int nn = i & 15, rest = i >> 4, p = rest % P, rwi = rest / P;
+      float v = red[rwi * KW][p][nn];
+#pragma unroll
+      for (int k = 1; k < KW; k++) v += red[rwi * KW + k][p][nn];
+      red[rwi * KW][p][nn] = v;  // G in place (one owner per element)
+    }
+    __syncthreads();
+    for (int i = tid; i < P * 16; i += 256) {
+      const int nn = i & 15, p = i >> 4;
+      const int c = blockIdx.x * 16 + nn;
+      const uint16_t* Rt = rhat + (size_t)p * 4 * dd;
+      float a = 0.f;
+#pragma unroll
+      for (int b = 0; b < 4; b++) {
+        float gate = 1.f / (1.f + expf(-red[b * KW][p][nn]));
+        a += gate * bf2f(XP > 0 ? rh4[b] : Rt[b * dd + c]);
+      }
+      const float value = a / 4;
+      xo[(size_t)p * dd + c] = value;
+      xo16[(size_t)p * dd + c] = f2bf(value);
+    }
+  }
+}
+
 // Monotonic grid-wide barrier (graph-safe, zero reset race). Caller must ensure
 // gridDim.x <= maxActiveBlocksPerMultiprocessor * numCU.
 __device__ __forceinline__ void vhc_grid_barrier(uint64_t* bar, int nblocks) {
@@ -4326,6 +4528,31 @@ QWENOX_TU_API void vhc_up_wmma_st(bool q4, const uint8_t* w, const float* x, uin
     else QWENOX_VUP(k_vhc_wmma, 3, 0);
   }
 #undef QWENOX_VUP
+}
+QWENOX_TU_API void vhc_dn_q8_wmma_st(const uint8_t* w, const uint16_t* x, uint64_t xs,
+                                     float* part, int R, int C, int gps, int P, float* tout,
+                                     int* cnt, hipStream_t st_) {
+  const dim3 grid((unsigned)(R / 16), 3);
+#define QWENOX_VDN_Q8(NPT, XP)                                                                  \
+  k_vhc_q8_wmma<NPT, 1, 8, uint16_t, 1, XP><<<grid, 256, 0, st_>>>(                             \
+      w, x, xs, part, R, C, gps, P, tout, cnt, nullptr, 0, nullptr, nullptr)
+  if (P <= 4) QWENOX_VDN_Q8(1, 4);
+  else if (P <= 16) QWENOX_VDN_Q8(1, 0);
+  else if (P <= 32) QWENOX_VDN_Q8(2, 0);
+  else QWENOX_VDN_Q8(3, 0);
+#undef QWENOX_VDN_Q8
+}
+QWENOX_TU_API void vhc_up_q8_wmma_st(const uint8_t* w, const float* x, uint64_t xs, int R,
+                                     int C, int gps, int P, const uint16_t* rhat, int dd,
+                                     float* xo, uint16_t* xo16, hipStream_t st_) {
+  const dim3 grid((unsigned)(dd / 16), 1);
+#define QWENOX_VUP_Q8(NPT, XP)                                                                  \
+  k_vhc_q8_wmma<NPT, 4, 2, float, 2, XP><<<grid, 256, 0, st_>>>(                                \
+      w, x, xs, nullptr, R, C, gps, P, nullptr, nullptr, rhat, dd, xo, xo16)
+  if (P <= 16) QWENOX_VUP_Q8(1, 16);
+  else if (P <= 32) QWENOX_VUP_Q8(2, 0);
+  else QWENOX_VUP_Q8(3, 0);
+#undef QWENOX_VUP_Q8
 }
 QWENOX_TU_API int vhc_fused_occupancy(int xp_dn, bool do_scat) {
   int n = 0;

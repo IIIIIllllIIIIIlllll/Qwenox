@@ -759,6 +759,13 @@ void vhc_dn_wmma_st(bool q4, const uint8_t* w, const uint16_t* x, uint64_t xs, f
 void vhc_up_wmma_st(bool q4, const uint8_t* w, const float* x, uint64_t xs, int R, int C,
                     int st, int gps, int P, const uint16_t* rhat, int dd, float* xo,
                     uint16_t* xo16, hipStream_t st_);
+// 原生 q8g32 (dtype 8) 2-launch verify HC fusion（GGUF Q8_0 HC 权重默认走此路径）。
+void vhc_dn_q8_wmma_st(const uint8_t* w, const uint16_t* x, uint64_t xs, float* part,
+                       int R, int C, int gps, int P, float* tout, int* cnt,
+                       hipStream_t st_);
+void vhc_up_q8_wmma_st(const uint8_t* w, const float* x, uint64_t xs, int R, int C,
+                       int gps, int P, const uint16_t* rhat, int dd, float* xo,
+                       uint16_t* xo16, hipStream_t st_);
 // hipOccupancyMaxActiveBlocksPerMultiprocessor for k_vhc_fused<XP_DN, DO_SCAT>.
 int vhc_fused_occupancy(int xp_dn, bool do_scat);
 // tu_moe_gguf.hip
