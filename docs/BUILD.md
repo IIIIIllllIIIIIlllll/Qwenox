@@ -74,7 +74,7 @@ QWENOX_TIMEOUT_SCALE=6 bash build.sh engine
 
 ## 编译选项（供参考）
 
-引擎使用 `-O3 -Werror --offload-arch=gfx1151`，链接 rocBLAS 和 hipBLASLt。默认拆分多个 GPU translation unit 并行编译，并单独编译、链接 `src/api/tokenizer.cpp`；`QWENOX_SPLIT_TU=0` 可退回单 TU。不要自行添加 `-ffast-math`，它会改变数值行为。
+引擎使用 `-O3 -Werror --offload-arch=gfx1151`，链接 rocBLAS 和 hipBLASLt。默认拆分多个 GPU translation unit 并行编译，并单独编译、链接主机侧的 `tokenizer` / `chat_template` / Jinja 模板对象（供内置 `--bench` 使用）；`QWENOX_SPLIT_TU=0` 可退回单 TU。不要自行添加 `-ffast-math`，它会改变数值行为。
 
 API 使用 C++17、`-O2 -Wall -Wextra -Wpedantic -Werror`，链接 `-lpng -ljpeg -lwebp -lpthread`。GGUF 模板由 `third_party/llama/` 中的 llama.cpp Jinja 引擎执行，其 MIT 许可证随源码和发行包提供。`tools/pipeline/build_api.sh` 只是 `build.sh api` 的兼容包装。
 

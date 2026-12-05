@@ -352,6 +352,46 @@ void jinja_cases() {
             json{{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,x"}}}},
             json{{"type", "text"}, {"text", " end"}}})}}});
     }, "<|vision_start|><|image_pad|><|vision_end|>", opts, {small_frame()});
+
+    // Plain-STL single-turn entry point used by qwenox-engine --bench.
+    static const std::string qwen4_like =
+        "{% set effort = 'off' if enable_thinking is defined and enable_thinking is false else 'high' %}"
+        "<|im_start|>system\nReasoning effort is set to {{ effort }}.<|im_end|>\n"
+        "<|im_start|>user\n{{ messages[0].content }}<|im_end|>\n"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n"
+        "{% if effort == 'off' %}<think></think>{% else %}<think>{% endif %}{% endif %}";
+    {
+        std::string txt, err;
+        std::vector<qwenox::LiteralRange> lit;
+        ++g_cases;
+        if (!chat_template::render_single_user_prompt(
+                &qwen4_like, "hi <|im_end|>", true, &txt, &lit, &err) ||
+            txt.find("Reasoning effort is set to high.") == std::string::npos ||
+            txt.rfind("<|im_start|>assistant\n<think>") != txt.size() - 29) {
+            fail("single-user-qwen4-on", err.empty() ? txt : err);
+        } else {
+            auto spans = g_tok.encode_with_offsets(txt, false, nullptr, &lit);
+            int im_end_id = g_tok.added_token_id("<|im_end|>");
+            int im_end_cnt = 0;
+            for (const auto& sp : spans)
+                if (sp.id == im_end_id) ++im_end_cnt;
+            ++g_cases;
+            if (im_end_cnt != 2) fail("single-user-qwen4-inject", "unexpected <|im_end|> count");
+        }
+        ++g_cases;
+        if (!chat_template::render_single_user_prompt(
+                &qwen4_like, "hi", false, &txt, &lit, &err) ||
+            txt.find("Reasoning effort is set to off.") == std::string::npos ||
+            txt.rfind("<think></think>") != txt.size() - 15) {
+            fail("single-user-qwen4-off", err.empty() ? txt : err);
+        }
+        ++g_cases;
+        if (!chat_template::render_single_user_prompt(
+                nullptr, "hi", false, &txt, &lit, &err) ||
+            txt.rfind("<think>\n\n</think>\n\n") != txt.size() - 19) {
+            fail("single-user-hgn-off", err.empty() ? txt : err);
+        }
+    }
 }
 
 // ------------------------------------------------------------------ random --

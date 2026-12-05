@@ -4,10 +4,17 @@
 // 行为与旧程序一致：读 <root>/service.conf，跑 prefill/increment/decode 三段。
 
 #include "../../api/tokenizer.h"
-// tokenizer.cpp 是纯 host 代码，单独编译成对象后链接（build.sh / build_win.sh）。
-// 不要把它 include 进 hipcc 的 TU：clang 23 + libstdc++ 在 host/device 两个
-// pass 解析 nlohmann 3.12 的 get<int>() 时都会在 operator value_t() 上报
+// tokenizer.cpp / chat_template.cpp / jinja_template.cpp 是纯 host 代码，单独编译
+// 成对象后链接（build.sh / build_win.sh）。不要把它们或含 nlohmann/json.hpp 的头
+// include 进 hipcc 的 TU：clang 23 + libstdc++ 在 host/device 两个 pass 解析
+// nlohmann 3.12 的 get<int>() 时都会在 operator value_t() 上报
 // "cannot convert basic_json to value_t"。
+namespace chat_template {
+bool render_single_user_prompt(const std::string* jinja_source, const std::string& prompt,
+                               bool enable_thinking, std::string* text_out,
+                               std::vector<qwenox::LiteralRange>* literal_out,
+                               std::string* error_out);
+}  // namespace chat_template
 
 #include <cctype>
 #include <cerrno>
@@ -652,10 +659,22 @@ struct DecodeCase {
   const char* prompt;
 };
 
-static std::vector<int> encode_case(const qwenox::Tokenizer& tokenizer, const char* prompt) {
-  const std::string formatted = std::string("<|im_start|>user\n") + prompt +
-                                "<|im_end|>\n<|im_start|>assistant\n";
-  return tokenizer.encode(formatted);
+static std::vector<int> encode_case(const qwenox::Tokenizer& tokenizer,
+                                    const std::string* jinja_source,
+                                    bool enable_thinking, const char* prompt) {
+  std::string formatted;
+  std::vector<qwenox::LiteralRange> literal;
+  std::string err;
+  if (!chat_template::render_single_user_prompt(jinja_source, prompt, enable_thinking,
+                                                &formatted, &literal, &err)) {
+    throw std::runtime_error("chat template render failed: " + err);
+  }
+  const std::vector<qwenox::TokenSpan> spans =
+      tokenizer.encode_with_offsets(formatted, false, nullptr, &literal);
+  std::vector<int> ids;
+  ids.reserve(spans.size());
+  for (const auto& span : spans) ids.push_back(span.id);
+  return ids;
 }
 
 static bool is_gguf_path(const std::filesystem::path& path) {
@@ -726,6 +745,19 @@ static int run_decode(GpuModel& model, const BenchConfig& config, const ModelPat
             tokenizer_error.c_str());
     return 1;
   }
+  std::string gguf_chat_template;
+  const std::string* jinja_source = nullptr;
+  if (paths.format == "gguf") {
+    if (g_gguf) gguf_chat_template = g_gguf->kv_s("tokenizer.chat_template");
+    if (gguf_chat_template.empty()) {
+      fprintf(stderr,
+              "MTP decode benchmark skipped: GGUF tokenizer.chat_template is missing or empty (%s)\n",
+              paths.base.string().c_str());
+      return 1;
+    }
+    jinja_source = &gguf_chat_template;
+  }
+  const bool enable_thinking = config_int(config, "BENCH_THINKING", 1) != 0;
   const DecodeCase cases[] = {
       {"python-code", "Write a correct Python function that parses a CSV file, validates "
                        "an integer column, and returns the rows sorted by that column. "
@@ -786,8 +818,8 @@ static int run_decode(GpuModel& model, const BenchConfig& config, const ModelPat
   summary.decode_gamma = gamma;
   summary.decode_generated = generated;
   summary.decode_repeats = repeats;
-  printf("\nTG / MTP decode benchmark (greedy, gamma=%d, %d generated tokens)\n", gamma,
-         generated);
+  printf("\nTG / MTP decode benchmark (greedy, gamma=%d, thinking=%s, %d generated tokens)\n",
+         gamma, enable_thinking ? "on" : "off", generated);
   printf("  %-18s %7s %10s %12s %14s\n", "scenario", "prompt", "decode", "MTP accept", "samples");
   double total_tokens = 0, total_seconds = 0, total_proposed = 0, total_accepted = 0;
   std::vector<DecodeCase> todo(cases, cases + 3);
@@ -796,7 +828,8 @@ static int run_decode(GpuModel& model, const BenchConfig& config, const ModelPat
     for (const auto& c : zh_cases) todo.push_back(c);
   }
   for (const auto& test : todo) {
-    const std::vector<int> prompt = encode_case(tokenizer, test.prompt);
+    const std::vector<int> prompt =
+        encode_case(tokenizer, jinja_source, enable_thinking, test.prompt);
     if ((int)prompt.size() + generated > maxctx)
       throw std::runtime_error(std::string("decode case exceeds MAX_CONTEXT: ") + test.name);
     double elapsed = 0, accepted = 0, proposed = 0, decoded = 0;
@@ -832,7 +865,8 @@ static int run_decode(GpuModel& model, const BenchConfig& config, const ModelPat
   // BENCH_SERIAL=1: 纯串行 AR 解码（无投机），配合 QWENOX_PERF=1 输出
   // embed/ple/attn/moe/head 五段 ms/token，用于屋顶分析。
   if (config_int(config, "BENCH_SERIAL", 0)) {
-    const std::vector<int> prompt = encode_case(tokenizer, cases[0].prompt);
+    const std::vector<int> prompt =
+        encode_case(tokenizer, jinja_source, enable_thinking, cases[0].prompt);
     model.mtp_tap_capture = false;
     model.reset_state();
     int cur = model.prefill_batch(prompt, 0, true, /*quiet=*/true);

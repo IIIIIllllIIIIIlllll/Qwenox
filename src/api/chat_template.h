@@ -106,4 +106,14 @@ struct RenderResult {
 // (template-undefined); an empty array raises "No messages provided.".
 RenderResult render_chat_template(const json* messages, const Options& opts);
 
+// Plain-STL helper for callers (such as the engine's built-in --bench) whose
+// translation unit must not include <nlohmann/json.hpp>. Renders a single
+// {"role":"user","content":prompt} turn with add_generation_prompt=true;
+// enable_thinking=false passes enable_thinking=false, while true leaves
+// enable_thinking undefined so the template's native default applies.
+bool render_single_user_prompt(const std::string* jinja_source, const std::string& prompt,
+                               bool enable_thinking, std::string* text_out,
+                               std::vector<qwenox::LiteralRange>* literal_out,
+                               std::string* error_out);
+
 }  // namespace chat_template

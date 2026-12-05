@@ -53,10 +53,13 @@ build/qwenox-engine-win.exe --bench
 4. **TG / MTP 解码性能**：GGUF 模式优先直接读取当前模型内嵌词表
    （`tokenizer.ggml.*`），缺失时再依次回退到 `TOKENIZER_DIR` 和仓库内置的
    `data/tokenizer`；HGN 模式读取 `TOKENIZER_DIR`（支持目录或 `.gguf` 文件），
-   不可用时回退到 `data/tokenizer`。使用三类固定的英语测试场景：Python 代码生成、
-   创意写作、常识问答。贪心 MTP 解码，gamma 取 `MTP_GAMMA`（钳制在 1–8）。
-   每个场景输出 TG 速度和 MTP 草稿 token 接受率。没有可用的 MTP 权重或 tokenizer
-   加载失败时该段整体跳过，且本次 bench 以退出码 1 结束。
+   不可用时回退到 `data/tokenizer`。对话模板与 API 服务一致：GGUF 模式执行权重
+   内嵌的 `tokenizer.chat_template`，HGN 模式使用内置 HGN 聊天模板，并按
+   `LiteralRange` 隔离提示词正文中的字面量控制符。使用三类固定的英语测试场景：
+   Python 代码生成、创意写作、常识问答。贪心 MTP 解码，gamma 取 `MTP_GAMMA`
+   （钳制在 1–8）。每个场景输出 TG 速度和 MTP 草稿 token 接受率。没有可用的
+   MTP 权重、tokenizer 加载失败或 GGUF 缺少内嵌 `tokenizer.chat_template` 时
+   该段整体跳过，且本次 bench 以退出码 1 结束。
 
 ## 配置覆盖
 
@@ -73,6 +76,7 @@ build/qwenox-engine-win.exe --bench
 | `BENCH_INCREMENT_SIZES` | `101,301,501,1001,2501` | 增量批量大小阶梯（逗号分隔） |
 | `BENCH_DECODE_REPEATS` | `2` | 每个解码场景的采样次数 |
 | `BENCH_DECODE_TOKENS` | `128` | 每次解码生成的 token 数 |
+| `BENCH_THINKING` | `1` | 解码场景模板是否启用思考模式（`1` 使用模板默认思考配置，`0` 传入 `enable_thinking=false` 直接生成正文） |
 | `BENCH_CHAIN` | `0` | `1` 时走 serve 同款的链式投机解码（n-gram + MTP 联合起草），并追加英文「复述编辑」和三个中文对照场景 |
 | `BENCH_SERIAL` | `0` | `1` 时追加一段纯串行 AR 解码（无投机）作对照，配合 `QWENOX_PERF=1` 输出分段耗时 |
 | `MTP_GAMMA` | `4` | MTP 投机步数，钳制在 1–8 |

@@ -294,15 +294,53 @@ LTO_PARTITIONS="${QWENOX_LTO_PARTITIONS:-$DEFAULT_LTO_PARTITIONS}"
 }
 HIP_LTO_FLAGS=(-Xoffload-linker "--lto-partitions=$LTO_PARTITIONS")
 
-build_engine() {
-  # tokenizer.cpp 是纯 host 代码，单独用 $CXX 编译成对象再链接（--bench 的
-  # decode 基准用），避免 hipcc 的 host/device 双 pass 解析 nlohmann
-  # （clang 23 + libstdc++ 在 get<int>() 的 value_t 转换上报错）。
+JINJA_SRCS=(src/api/jinja_template.cpp third_party/llama/common/unicode.cpp
+            third_party/llama/common/jinja/lexer.cpp third_party/llama/common/jinja/parser.cpp
+            third_party/llama/common/jinja/runtime.cpp third_party/llama/common/jinja/string.cpp
+            third_party/llama/common/jinja/value.cpp)
+ENGINE_HOST_SRCS=(src/api/tokenizer.cpp src/api/chat_template.cpp src/api/json_py.cpp
+                  "${JINJA_SRCS[@]}")
+ENGINE_HOST_OBJS=()
+ENGINE_HOST_XLINK=()
+
+# tokenizer / chat_template / jinja 是纯 host 代码，单独用 $CXX 编译成对象再链接
+# （--bench 的 decode 基准用），避免 hipcc 的 host/device 双 pass 解析 nlohmann
+# （clang 23 + libstdc++ 在 get<int>() 的 value_t 转换上报错）。
+compile_engine_host_objs() {
   local objdir=build/.engine-obj
   mkdir -p "$objdir"
-  "$CXX" -O2 -std=c++17 -D_CRT_SECURE_NO_WARNINGS -D_CRT_NONSTDC_NO_DEPRECATE \
-    -Isrc/api -Ithird_party -Ithird_party/miniz \
-    -c src/api/tokenizer.cpp -o "$objdir/tokenizer.o" || return 1
+  ENGINE_HOST_OBJS=()
+  ENGINE_HOST_XLINK=()
+  local pids=() srcs=() s obj
+  for s in "${ENGINE_HOST_SRCS[@]}"; do
+    obj="$objdir/host_${s//\//_}.o"
+    ENGINE_HOST_OBJS+=("$obj")
+    ENGINE_HOST_XLINK+=(-Xlinker "$obj")
+    if [[ -f "$obj" && ! "$s" -nt "$obj" \
+          && ! src/api/tokenizer.h -nt "$obj" \
+          && ! src/api/chat_template.h -nt "$obj" \
+          && ! src/api/jinja_template.h -nt "$obj" \
+          && ! src/api/json_py.h -nt "$obj" ]]; then
+      continue
+    fi
+    "$CXX" -O2 -std=c++17 -D_CRT_SECURE_NO_WARNINGS -D_CRT_NONSTDC_NO_DEPRECATE \
+      -Wall -Wextra -Wpedantic -Werror \
+      -Isrc/api -Ithird_party -Ithird_party/miniz -Ithird_party/llama/common \
+      -c "$s" -o "$obj.tmp" && mv -f "$obj.tmp" "$obj" &
+    pids+=($!)
+    srcs+=("$s")
+  done
+  local i fail=0
+  for i in "${!pids[@]}"; do
+    wait "${pids[$i]}" || { echo "  [Failed] ${srcs[$i]}" >&2; fail=1; }
+  done
+  [[ $fail == 0 ]]
+}
+
+build_engine() {
+  local objdir=build/.engine-obj
+  mkdir -p "$objdir"
+  compile_engine_host_objs || return 1
   if [[ "${QWENOX_SPLIT_TU:-1}" == 1 ]]; then
     # 多 TU 并行编译：GPU kernel 拆成独立 .hip TU（无 -fgpu-rdc，
     # 各 TU 独立做设备 Full LTO），与 qwenox.cpp 主机主干并行编译后链接。
@@ -414,22 +452,18 @@ build_engine() {
     for name in "${names[@]}"; do objs+=("$objdir/$name.o"); done
     compile "build/$ENGINE_NAME" 8 600 "$HIPCC" -O3 "${VER_FLAGS[@]}" \
       --offload-arch="$GPU_ARCH" \
-      "${objs[@]}" "$objdir/tokenizer.o" \
+      "${objs[@]}" "${ENGINE_HOST_OBJS[@]}" \
       -lrocblas -lhipblaslt "${NPU_LINK[@]}" "${BUNDLE_RPATH[@]}"
   else
     compile "build/$ENGINE_NAME" 8 600 "$HIPCC" -O3 -Werror "${VER_FLAGS[@]}" "${HOST_DEBUG[@]}" \
       --offload-arch="$GPU_ARCH" "${HIP_LTO_FLAGS[@]}" "${NPU_FLAGS[@]}" src/engine/qwenox.cpp \
-      -Xlinker "$objdir/tokenizer.o" -lrocblas -lhipblaslt \
+      "${ENGINE_HOST_XLINK[@]}" -lrocblas -lhipblaslt \
       "${NPU_LINK[@]}" "${BUNDLE_RPATH[@]}"
   fi
 }
 
 API_FLAGS=(-O2 -std=c++17 "${VER_FLAGS[@]}" -Isrc/api -Ithird_party -Ithird_party/miniz
            -Ithird_party/llama/common -Wall -Wextra -Wpedantic -Werror "${BUNDLE_RPATH[@]}")
-JINJA_SRCS=(src/api/jinja_template.cpp third_party/llama/common/unicode.cpp
-            third_party/llama/common/jinja/lexer.cpp third_party/llama/common/jinja/parser.cpp
-            third_party/llama/common/jinja/runtime.cpp third_party/llama/common/jinja/string.cpp
-            third_party/llama/common/jinja/value.cpp)
 # 静态页嵌入:编译生成器并重新生成 src/api/static_gen.inc。生成器输出是确定性的,
 # 内容未变不会重写文件;static_gen.inc 是生成物,不入库(.gitignore),此处按需重新生成。
 # api 与 launcher 目标并行时会同时需要生成器:编译走 tmp+mv,避免并发写坏。
@@ -524,15 +558,11 @@ build_test() {
   run 8 180 python3 tools/gguf/gguf_i4r_embed_test.py --cxx "$CXX" || return 1
   run 8 180 python3 tools/kv/kv_admission_test.py --cxx "$CXX" || return 1
   run 8 180 python3 tools/kv/kv_page_test.py --cxx "$CXX" || return 1
-  # ktest.cu 内嵌 qwenox.cpp（含 qxbench），需要 tokenizer 符号；与
-  # build_engine 同规则编译 tokenizer.o 后一并链接。
-  local objdir=build/.engine-obj
-  mkdir -p "$objdir"
-  "$CXX" -O2 -std=c++17 -D_CRT_SECURE_NO_WARNINGS -D_CRT_NONSTDC_NO_DEPRECATE \
-    -Isrc/api -Ithird_party -Ithird_party/miniz \
-    -c src/api/tokenizer.cpp -o "$objdir/tokenizer.o" || return 1
+  # ktest.cu 内嵌 qwenox.cpp（含 qxbench），需要 tokenizer / chat_template 符号；
+  # 与 build_engine 同规则编译主机对象后一并链接。
+  compile_engine_host_objs || return 1
   compile build/ktest 8 600 "$HIPCC" -O3 -Werror --offload-arch="$GPU_ARCH" \
-    "${NPU_FLAGS[@]}" -I src/engine tools/pipeline/ktest.cu -Xlinker "$objdir/tokenizer.o" \
+    "${NPU_FLAGS[@]}" -I src/engine tools/pipeline/ktest.cu "${ENGINE_HOST_XLINK[@]}" \
     -lrocblas -lhipblaslt "${NPU_LINK[@]}" "${BUNDLE_RPATH[@]}" || return 1
 }
 

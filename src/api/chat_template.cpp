@@ -892,4 +892,25 @@ RenderResult render_chat_template(const json* messages, const Options& opts) {
     return result;
 }
 
+bool render_single_user_prompt(const std::string* jinja_source, const std::string& prompt,
+                               bool enable_thinking, std::string* text_out,
+                               std::vector<qwenox::LiteralRange>* literal_out,
+                               std::string* error_out) {
+    const json messages = json::array({json::object({{"role", "user"}, {"content", prompt}})});
+    const json add_gen = true;
+    const json thinking_off = false;
+    Options opts;
+    opts.jinja_source = jinja_source;
+    opts.add_generation_prompt = &add_gen;
+    if (!enable_thinking) opts.enable_thinking = &thinking_off;
+    RenderResult r = render_chat_template(&messages, opts);
+    if (!r.ok) {
+        if (error_out) *error_out = std::move(r.error);
+        return false;
+    }
+    if (text_out) *text_out = std::move(r.text);
+    if (literal_out) *literal_out = std::move(r.literal);
+    return true;
+}
+
 }  // namespace chat_template

@@ -59,12 +59,16 @@ met:
    selected GGUF file (`tokenizer.ggml.*`) first, falling back to
    `TOKENIZER_DIR` and then the bundled `data/tokenizer` if needed; in HGN
    mode, loads `TOKENIZER_DIR` (directory or `.gguf` file) and falls back to
-   `data/tokenizer` if unavailable. Runs three fixed English workloads: Python
-   code generation, creative writing, and common-sense question answering.
-   Decoding is greedy MTP with gamma from `MTP_GAMMA` (clamped to 1–8). Each
-   row reports decode tokens/second and the MTP draft acceptance rate. If no
-   usable MTP weights are loaded or the tokenizer fails to load, this stage is
-   skipped and the benchmark exits with code 1.
+   `data/tokenizer` if unavailable. Prompt rendering matches the API server:
+   GGUF mode executes the embedded `tokenizer.chat_template`, HGN mode uses the
+   built-in HGN chat template, and both encode with `LiteralRange` control-token
+   isolation. Runs three fixed English workloads: Python code generation,
+   creative writing, and common-sense question answering. Decoding is greedy MTP
+   with gamma from `MTP_GAMMA` (clamped to 1–8). Each row reports decode
+   tokens/second and the MTP draft acceptance rate. If no usable MTP weights are
+   loaded, the tokenizer fails to load, or a GGUF file lacks an embedded
+   `tokenizer.chat_template`, this stage is skipped and the benchmark exits with
+   code 1.
 
 ## Optional environment overrides
 
@@ -82,6 +86,7 @@ always governed by `service.conf`:
 | `BENCH_INCREMENT_SIZES` | `101,301,501,1001,2501` | Comma-separated increment batch sizes |
 | `BENCH_DECODE_REPEATS` | `2` | Samples per decode workload |
 | `BENCH_DECODE_TOKENS` | `128` | Generated tokens per decode sample |
+| `BENCH_THINKING` | `1` | Enable thinking in the decode prompt template (`1` uses the template default; `0` passes `enable_thinking=false` for direct non-thinking output) |
 | `BENCH_CHAIN` | `0` | `1` uses the chained speculative decoding path (n-gram + MTP joint drafting), and adds an English "repeat-edit" case plus three Chinese workloads |
 | `BENCH_SERIAL` | `0` | `1` appends a plain serial AR decode pass (no speculation); combine with `QWENOX_PERF=1` for per-stage timings |
 | `MTP_GAMMA` | `4` | MTP speculation depth, clamped to 1–8 |

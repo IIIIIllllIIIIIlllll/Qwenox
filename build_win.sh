@@ -211,6 +211,45 @@ pdb_link() {  # $1 = pdb 路径；输出链接器参数（逐行）
     printf '%s\n' -Xlinker -DEBUG -Xlinker "-PDB:$1" -Xlinker -OPT:REF -Xlinker -OPT:ICF
 }
 
+# tokenizer / chat_template / jinja 是纯 host 代码，单独用 clang++ 编译成对象
+# （--bench 的 decode 基准用）；不要放进 hipcc 的 TU（Linux 上 clang 23 + libstdc++
+# 会在 nlohmann get<int>() 报错）。
+ENGINE_HOST_SRCS=(src/api/tokenizer.cpp src/api/chat_template.cpp src/api/json_py.cpp
+                  src/api/jinja_template.cpp third_party/llama/common/unicode.cpp
+                  third_party/llama/common/jinja/lexer.cpp third_party/llama/common/jinja/parser.cpp
+                  third_party/llama/common/jinja/runtime.cpp third_party/llama/common/jinja/string.cpp
+                  third_party/llama/common/jinja/value.cpp)
+ENGINE_HOST_XLINK=()
+
+compile_engine_host_objs() {
+    local tok_cxx="$TR/lib/llvm/bin/clang++.exe"
+    [[ -x "$tok_cxx" ]] || { echo "TheRock clang++ not found: $tok_cxx" >&2; return 1; }
+    mkdir -p build/.engine-obj
+    ENGINE_HOST_XLINK=()
+    local pids=() srcs=() s obj
+    for s in "${ENGINE_HOST_SRCS[@]}"; do
+      obj="build/.engine-obj/host_${s//\//_}.o"
+      ENGINE_HOST_XLINK+=(-Xlinker "$obj")
+      if [[ -f "$obj" && ! "$s" -nt "$obj" \
+            && ! src/api/tokenizer.h -nt "$obj" \
+            && ! src/api/chat_template.h -nt "$obj" \
+            && ! src/api/jinja_template.h -nt "$obj" \
+            && ! src/api/json_py.h -nt "$obj" ]]; then
+        continue
+      fi
+      "$tok_cxx" -O2 -std=c++17 -D_CRT_SECURE_NO_WARNINGS -D_CRT_NONSTDC_NO_DEPRECATE \
+        -Isrc/api -Ithird_party -Ithird_party/miniz -Ithird_party/llama/common \
+        -c "$s" -o "$obj.tmp" && mv -f "$obj.tmp" "$obj" &
+      pids+=($!)
+      srcs+=("$s")
+    done
+    local i fail=0
+    for i in "${!pids[@]}"; do
+      wait "${pids[$i]}" || { echo "  [Failed] ${srcs[$i]}" >&2; fail=1; }
+    done
+    [[ $fail == 0 ]]
+}
+
 build_engine() {
     local out="${QWENOX_ENGINE_OUT:-build/qwenox-engine-win.exe}"
     echo "[Compiling] $out"
@@ -221,15 +260,7 @@ build_engine() {
     mkres "$(basename "$out")" "Qwenox Inference Engine" Qwenox.Engine 0
     local resx=()
     [[ ${#RES[@]} -gt 0 ]] && resx=(-Xlinker "${RES[0]}")
-    # tokenizer.cpp 是纯 host 代码，单独用 clang++ 编译成对象（--bench 的 decode
-    # 基准用）；不要放进 hipcc 的 TU（Linux 上 clang 23 + libstdc++ 会在
-    # nlohmann get<int>() 报错）。
-    local tok_cxx="$TR/lib/llvm/bin/clang++.exe"
-    [[ -x "$tok_cxx" ]] || { echo "TheRock clang++ not found: $tok_cxx" >&2; return 1; }
-    mkdir -p build/.engine-obj
-    "$tok_cxx" -O2 -std=c++17 -D_CRT_SECURE_NO_WARNINGS -D_CRT_NONSTDC_NO_DEPRECATE \
-      -Isrc/api -Ithird_party -Ithird_party/miniz \
-      -c src/api/tokenizer.cpp -o build/.engine-obj/tokenizer.o || return 1
+    compile_engine_host_objs || return 1
     if [[ "${QWENOX_SPLIT_TU:-1}" == 1 ]]; then
       # 多 TU 并行编译：GPU kernel 拆成独立 .hip TU（无 -fgpu-rdc，
       # 各 TU 独立做设备 Full LTO），与 qwenox.cpp 主机主干并行编译后链接。
@@ -337,14 +368,14 @@ build_engine() {
       for name in "${names[@]}"; do objs+=("build/.engine-obj/$name.o"); done
       "$HIPCC" -O3 -std=c++17 --offload-arch="$GPU_ARCH" -Lbuild/winlibs -lrocblas -lhipblaslt \
         "${objs[@]}" \
-        -Xlinker build/.engine-obj/tokenizer.o \
+        "${ENGINE_HOST_XLINK[@]}" \
         ${NPU_LINK[@]+"${NPU_LINK[@]}"} ${pdbl[@]+"${pdbl[@]}"} ${resx[@]+"${resx[@]}"} \
         -o "$out.tmp" && mv -f "$out.tmp" "$out"
     else
       # 单 TU 回退（QWENOX_SPLIT_TU=0）：先编到临时文件再原子替换，编译失败
       # 保留上次成功的二进制（对齐 Linux build.sh）
       "$HIPCC" "${FLAGS[@]}" ${dbg[@]+"${dbg[@]}"} ${NPU_FLAGS[@]+"${NPU_FLAGS[@]}"} src/engine/qwenox.cpp \
-        -o "$out.tmp" -Xlinker build/.engine-obj/tokenizer.o \
+        -o "$out.tmp" "${ENGINE_HOST_XLINK[@]}" \
         ${NPU_LINK[@]+"${NPU_LINK[@]}"} ${pdbl[@]+"${pdbl[@]}"} ${resx[@]+"${resx[@]}"} \
         && mv -f "$out.tmp" "$out"
     fi
@@ -706,16 +737,11 @@ build_test() {
     python tools/kv/kv_admission_test.py --cxx "$TR/lib/llvm/bin/clang++.exe"
     python tools/kv/kv_page_test.py --cxx "$TR/lib/llvm/bin/clang++.exe"
     echo "[Compiling] build/ktest-win.exe"
-    # ktest.cu 内嵌 qwenox.cpp（含 qxbench），需要 tokenizer 符号；与
-    # build_engine 同规则编译 tokenizer.o 后一并链接。
-    local tok_cxx="$TR/lib/llvm/bin/clang++.exe"
-    [[ -x "$tok_cxx" ]] || { echo "TheRock clang++ not found: $tok_cxx" >&2; exit 1; }
-    mkdir -p build/.engine-obj
-    "$tok_cxx" -O2 -std=c++17 -D_CRT_SECURE_NO_WARNINGS -D_CRT_NONSTDC_NO_DEPRECATE \
-      -Isrc/api -Ithird_party -Ithird_party/miniz \
-      -c src/api/tokenizer.cpp -o build/.engine-obj/tokenizer.o || exit 1
+    # ktest.cu 内嵌 qwenox.cpp（含 qxbench），需要 tokenizer / chat_template 符号；
+    # 与 build_engine 同规则编译主机对象后一并链接。
+    compile_engine_host_objs || exit 1
     "$HIPCC" "${FLAGS[@]}" ${NPU_FLAGS[@]+"${NPU_FLAGS[@]}"} -I src/engine tools/pipeline/ktest.cu \
-      -o build/ktest-win.exe -Xlinker build/.engine-obj/tokenizer.o ${NPU_LINK[@]+"${NPU_LINK[@]}"}
+      -o build/ktest-win.exe "${ENGINE_HOST_XLINK[@]}" ${NPU_LINK[@]+"${NPU_LINK[@]}"}
     echo "[Running] ktest-win (expect ALL PASS at the end)"
     # 行不变性用例覆盖 P=1..48；未设置时生产默认上限是 24，会让 P25..48 全部被拒绝。
     (cd build && HIP_PATH="$TR_WIN" ROCM_PATH="$TR_WIN" QWENOX_GEMVMR_MAXP=48 ./ktest-win.exe)

@@ -86,7 +86,11 @@ HIPCC="$HOME/therock/bin/hipcc" GPU_ARCH=gfx1151 bash build.sh
 
 ## Compile options (for reference)
 
-Engine:
+Engine uses `-O3 -Werror --offload-arch=gfx1151` and links rocBLAS and
+hipBLASLt. By default, GPU translation units are compiled in parallel and linked
+with separately compiled host objects for the tokenizer, chat template, and
+Jinja engine (used by built-in `--bench`); set `QWENOX_SPLIT_TU=0` to fall back
+to a single GPU translation unit:
 
 ```bash
 hipcc -O3 -Werror --offload-arch=gfx1151 \
