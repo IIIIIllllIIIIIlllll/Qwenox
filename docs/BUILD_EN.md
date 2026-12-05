@@ -113,9 +113,10 @@ wrapper pointing to `build.sh api`.
 `bash build.sh test` compiles and runs `tools/pipeline/ktest.cu`; the expected output
 ends with `ALL PASS`. The same target runs the host-side GGUF i4r embed/loader
 round-trip (`tools/gguf/gguf_i4r_embed_test.py`), whose expected output ends with
-`GGUF I4R EMBED TEST: PASS`. These tests do not replace full-model numerical and
-performance regression (for the full regression see the "Reproduction" section of
-NGRAM_EN.md).
+`GGUF I4R EMBED TEST: PASS`. The router Q8 cases cover 256/512-expert shapes and
+validate quantization and GEMM numerics at `P=2` and `P=16`. These tests do not
+replace full-model numerical and performance regression (for the full regression
+see the "Reproduction" section of NGRAM_EN.md).
 
 ## GGUF chat-template regression
 

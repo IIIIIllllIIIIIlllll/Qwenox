@@ -2073,6 +2073,49 @@ int main() {
     TCK(hipFree(dws));
   }
 
+  // ---- 2b. Per-row Q8 router GEMM for 256/512 experts and both small-P kernels ----
+  for (int rows : {256, 512}) {
+    const int cols = 2048;
+    std::vector<uint16_t> w((size_t)rows * cols);
+    for (auto& v : w) v = bf16_bits(frand());
+    std::vector<float> x((size_t)16 * cols);
+    for (auto& v : x) v = frand();
+    uint16_t* dw = dup(w);
+    float* dx = dup(x);
+    int8_t* dq;
+    float* dsc;
+    float* dy = dalloc((size_t)16 * rows);
+    TCK(hipMalloc(&dq, w.size()));
+    TCK(hipMalloc(&dsc, (size_t)rows * sizeof(float)));
+    launch_k_quant_bf16_to_q8row(rows, 1, 1, 256, 0, dw, dq, dsc, rows, cols, 0);
+    std::vector<int8_t> q(w.size());
+    std::vector<float> sc(rows);
+    TCK(hipMemcpy(q.data(), dq, q.size(), hipMemcpyDeviceToHost));
+    TCK(hipMemcpy(sc.data(), dsc, sc.size() * sizeof(float), hipMemcpyDeviceToHost));
+    for (int P : {2, 16}) {
+      if (P <= 8)
+        launch_k_router_q8_gemm_b_v1(rows / 4, 1, 1, 128, 0, dq, dsc, dx, dy, cols, P, 0);
+      else
+        launch_k_router_q8_gemm_b_v2(rows / 4, 1, 1, 128, 0, dq, dsc, dx, dy, cols, P, 0);
+      std::vector<float> y = dget(dy, (size_t)P * rows);
+      std::vector<double> ref(y.size());
+      for (int p = 0; p < P; p++)
+        for (int r = 0; r < rows; r++) {
+          double sum = 0;
+          for (int c = 0; c < cols; c++)
+            sum += (double)q[(size_t)r * cols + c] * x[(size_t)p * cols + c];
+          ref[(size_t)p * rows + r] = sum * sc[r];
+        }
+      std::string name = "router_q8_" + std::to_string(rows) + "_p" + std::to_string(P);
+      check_close(name.c_str(), y, ref);
+    }
+    TCK(hipFree(dw));
+    TCK(hipFree(dx));
+    TCK(hipFree(dq));
+    TCK(hipFree(dsc));
+    TCK(hipFree(dy));
+  }
+
   // ---- 3. k_q4cp_gemv_gg batched (slot -> tok/split decode) ----
   {
     const int E = 4, RP = 6, C = 64, P = 3, K = 2;  // experts, rows_per, cols

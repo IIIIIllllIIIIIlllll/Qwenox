@@ -2845,8 +2845,8 @@ __global__ __launch_bounds__(256) void k_vhc_q4_wmma(const uint8_t* __restrict__
 }
 
 // Per-row INT8 router GEMM for verify P <= MP (QWENOX_ROUTER_Q8=1):
-// 128 blocks x 128 threads (512 warps, 1 warp/row), reads 1.31 MB Q8 weights
-// once coalesced across K and reuses across all P tokens (xb in L2).
+// rows / 4 blocks x 128 threads (one warp/row), reads Q8 weights once
+// coalesced across K and reuses across all P tokens (xb in L2).
 template <int MP>
 __global__ __launch_bounds__(128) void k_router_q8_gemm_b(
     const int8_t* __restrict__ wq, const float* __restrict__ wsc,

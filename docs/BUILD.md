@@ -94,7 +94,7 @@ bash build.sh test
 2. 运行服务进程识别、CVEC 启动配置、GGUF i4r 嵌入/加载、KV 准入和 KV 页记账回归。
 3. 编译并运行 `tools/pipeline/ktest.cu` 中的 GPU kernel 单测，预期末尾为 `== ALL PASS ==`。
 
-这些测试不加载模型权重；CVEC、KV 等主机侧测试不需要 GPU，但 `ktest` 需要可用的 `gfx1151` GPU。kernel 单测不能代替完整模型的数值和性能回归，完整回归见 [NGRAM.md](NGRAM.md) 的“复现”一节。
+这些测试不加载模型权重；CVEC、KV 等主机侧测试不需要 GPU，但 `ktest` 需要可用的 `gfx1151` GPU。router Q8 用例覆盖 256/512 专家形状以及 `P=2`、`P=16` 的量化与 GEMM 数值校验。kernel 单测不能代替完整模型的数值和性能回归，完整回归见 [NGRAM.md](NGRAM.md) 的“复现”一节。
 
 ### 单独编译和运行组件测试
 

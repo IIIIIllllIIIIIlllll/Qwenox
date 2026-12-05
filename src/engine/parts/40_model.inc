@@ -1136,7 +1136,7 @@ struct GpuModel {
   int* d_pipe_out_flag_ = nullptr;
   uint16_t* d_samp_hist = nullptr;   // vocab count array for GPU-side penalties
   std::vector<int> sms_ord_;       // reused sort index scratch for samp_wait_draw
-  // Direction 2A/2B optional decode weight mirrors (opt-in, default off):
+  // Direction 2A/2B optional decode weight mirrors (Windows default on, Linux opt-in):
   struct RouterQ8Entry { int8_t* q = nullptr; float* sc = nullptr; };
   std::vector<RouterQ8Entry> rt_q8_;
   struct HcQ4Entry { uint8_t* data = nullptr; int st4 = 0; };
@@ -1152,7 +1152,7 @@ struct GpuModel {
   RouterQ8Entry ensure_router_q8(int l, const WView& rtw) {
     if ((int)rt_q8_.size() < g_cfg.layers) rt_q8_.resize((size_t)g_cfg.layers);
     auto& e = rt_q8_[(size_t)l];
-    if (!e.q && rtw.dtype == 0 && rtw.rows == 512) {
+    if (!e.q && rtw.dtype == 0 && (rtw.rows == 512 || rtw.rows == 256)) {
       DALLOC(&e.q, (size_t)rtw.rows * rtw.cols);
       DALLOC(&e.sc, (size_t)rtw.rows * 4);
       launch_k_quant_bf16_to_q8row((unsigned)rtw.rows, 1, 1, 256, 0, (const uint16_t*)rtw.data, e.q, e.sc, (int)rtw.rows, (int)rtw.cols, g_str);
@@ -13831,13 +13831,15 @@ struct GpuModel {
     }
     ensure_hcnorm("hyper_connection_mixer");
     if (router_q8_on()) {
+      int quantized = 0;
       for (int l = 0; l < g_cfg.layers; l++) {
         char p[128];
         snprintf(p, sizeof p, "layers.%d.mlp.gate.weight", l);
-        ensure_router_q8(l, wview(ckpt.at(p)));
+        const auto rq = ensure_router_q8(l, wview(ckpt.at(p)));
+        if (rq.q && rq.sc) quantized++;
       }
       CK(hipDeviceSynchronize());
-      fprintf(stderr, "router q8: 48 layers quantized to per-row int8 (QWENOX_ROUTER_Q8=1)\n");
+      fprintf(stderr, "router q8: %d layers quantized to per-row int8 (QWENOX_ROUTER_Q8=1)\n", quantized);
     }
     if (hc_q4_on() && (hcf_active() || vhc_on_)) {
       auto prep_hc = [&](const char* pfx) {
