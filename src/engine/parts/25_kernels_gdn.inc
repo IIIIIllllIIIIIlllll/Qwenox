@@ -2189,9 +2189,10 @@ __global__ __launch_bounds__(512) void k_gdnf_pre(
 __device__ __forceinline__ void gdnf_conv_seg_body(
     int b, int P, const float* __restrict__ qkvb, const float* __restrict__ cw,
     float* __restrict__ convst, float* __restrict__ convb, float* __restrict__ csnap,
-    size_t csnap_rs, float* __restrict__ grow, size_t grow_rs, float qscale) {
+    size_t csnap_rs, float* __restrict__ grow, size_t grow_rs, float qscale,
+    int nqkv = 10240) {
   const int t = threadIdx.x;
-  constexpr int NQKV = 10240;
+  const int NQKV = nqkv;
   if (b < 16) {
     __shared__ float sm[128];
     const int qch = b * 128 + t;
@@ -2473,6 +2474,292 @@ QWENOX_TU_API void launch_k_gdnf_pre(int gx, int gy, int gz, int nb, int lds, fl
 QWENOX_TU_API void launch_k_gdnf_verify_pre_b(int gx, int gy, int gz, int nb, int lds, const float* qkvb, const float* cw, float* convst, float* convb, float* csnap, size_t csnap_rs, float* grow, size_t grow_rs, float qscale, const uint8_t* ac, const uint8_t* as_, const float* acb, uint64_t a_ss, const uint8_t* bc, const uint8_t* bs, const float* bcb, uint64_t b_ss, const float* xb, int cols, float* g48b, float* beta48b, const float* A_log, const float* dt_bias, int P,
                                hipStream_t st_) {
   k_gdnf_verify_pre_b<<<dim3(gx, gy, gz), nb, lds, st_>>>(qkvb, cw, convst, convb, csnap, csnap_rs, grow, grow_rs, qscale, ac, as_, acb, a_ss, bc, bs, bcb, b_ss, xb, cols, g48b, beta48b, A_log, dt_bias, P);
+}
+
+// Generalized BF16 in_proj_a/b GDN front fusion (P=1 decode, any nqkv/hv/cols):
+// blocks 0..15 = Q/K conv+l2norm, 16..nb_conv-1 = V conv, nb_conv..nb_conv+hv-1 =
+// one 256-thread block per v-head computing aw[h].x and bw[h].x (k_bf16_gemv_row
+// reduction order) + softplus/sigmoid gates directly, with zero atomics.
+__global__ __launch_bounds__(256) void k_gdnf_bf16_pre(
+    int nqkv, int hv, float* __restrict__ qkv, const float* __restrict__ cw,
+    float* __restrict__ convst, float qscale, const uint16_t* __restrict__ aw,
+    const uint16_t* __restrict__ bw, const float* __restrict__ x, int cols,
+    float* __restrict__ ga, float* __restrict__ gb, const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias) {
+  const int bid = blockIdx.x, t = threadIdx.x;
+  const int nb_conv = 16 + (nqkv - 4096) / 256;
+  if (bid < 16) {
+    __shared__ float sm[128];
+    const int h = bid;
+    float v = 0.f, kv = 0.f;
+    if (t < 128) {
+      v = gdnf_conv(qkv, cw, convst, nqkv, h * 128 + t);
+      kv = gdnf_conv(qkv, cw, convst, nqkv, 2048 + h * 128 + t);
+      sm[t] = v * v;
+    }
+    __syncthreads();
+    for (int off = 64; off > 0; off >>= 1) {
+      if (t < off) sm[t] += sm[t + off];
+      __syncthreads();
+    }
+    const float iq = rsqrtf(sm[0] + 1e-6f);
+    __syncthreads();
+    if (t < 128) sm[t] = kv * kv;
+    __syncthreads();
+    for (int off = 64; off > 0; off >>= 1) {
+      if (t < off) sm[t] += sm[t + off];
+      __syncthreads();
+    }
+    const float ik = rsqrtf(sm[0] + 1e-6f);
+    if (t < 128) {
+      qkv[h * 128 + t] = v * iq * qscale;
+      qkv[2048 + h * 128 + t] = kv * ik;
+    }
+    return;
+  }
+  if (bid < nb_conv) {
+    const int ch = 4096 + (bid - 16) * 256 + t;
+    if (ch < nqkv) qkv[ch] = gdnf_conv(qkv, cw, convst, nqkv, ch);
+    return;
+  }
+  const int h = bid - nb_conv;
+  if (h >= hv) return;
+  const uint16_t* rwa = aw + (uint64_t)h * cols;
+  const uint16_t* rwb = bw + (uint64_t)h * cols;
+  float acc_a = 0.f, acc_b = 0.f;
+  for (uint64_t c = (uint64_t)t * 8; c < (uint64_t)cols; c += 256 * 8) {
+    const uint4 pka = *(const uint4*)(rwa + c);
+    const uint4 pkb = *(const uint4*)(rwb + c);
+    const float4 xa = *(const float4*)(x + c);
+    const float4 xb = *(const float4*)(x + c + 4);
+    const uint32_t pwa[4] = {pka.x, pka.y, pka.z, pka.w};
+    const uint32_t pwb[4] = {pkb.x, pkb.y, pkb.z, pkb.w};
+    const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      acc_a += __uint_as_float(pwa[j] << 16) * xv[2 * j];
+      acc_a += __uint_as_float(pwa[j] & 0xFFFF0000u) * xv[2 * j + 1];
+      acc_b += __uint_as_float(pwb[j] << 16) * xv[2 * j];
+      acc_b += __uint_as_float(pwb[j] & 0xFFFF0000u) * xv[2 * j + 1];
+    }
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    acc_a += __shfl_down_sync(~0ull, acc_a, off);
+    acc_b += __shfl_down_sync(~0ull, acc_b, off);
+  }
+  __shared__ float reda[8], redb[8];
+  const int lane = t & 31, wid = t >> 5;
+  if (lane == 0) {
+    reda[wid] = acc_a;
+    redb[wid] = acc_b;
+  }
+  __syncthreads();
+  if (t == 0) {
+    float av = 0.f, bv = 0.f;
+    for (int i = 0; i < 8; i++) {
+      av += reda[i];
+      bv += redb[i];
+    }
+    float sp = av + dt_bias[h];
+    sp = sp > 20.f ? sp : log1pf(expf(sp));
+    ga[h] = -expf(A_log[h]) * sp;
+    gb[h] = 1.f / (1.f + expf(-bv));
+  }
+}
+
+// Generalized BF16 in_proj_a/b batched GDN verify front fusion (P = 1..8):
+// blocks 0..nb_conv-1 run wave32 float4 conv+silu+l2norm+snap+update+rowsave
+// (bit-identical to k_gdn_conv_l2n_b + k_convst_snap + k_convst_update +
+// k_gdn_rowsave); blocks nb_conv..nb_conv+hv-1 run k_bf16_gemv_row_mp<P, false>
+// on aw[h] & bw[h] + gates + grow (g, beta).
+template <int P>
+__global__ __launch_bounds__(256) void k_gdnf_bf16_verify_pre_b(
+    int nqkv, int hv, const float* __restrict__ qkvb, const float* __restrict__ cw,
+    float* __restrict__ convst, float* __restrict__ convb, float* __restrict__ csnap,
+    size_t csnap_rs, float* __restrict__ grow, size_t grow_rs, float qscale,
+    const uint16_t* __restrict__ aw, const uint16_t* __restrict__ bw,
+    const float* __restrict__ xb, int cols, float* __restrict__ g48b,
+    float* __restrict__ beta48b, const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias) {
+  const int bid = blockIdx.x, t = threadIdx.x;
+  const int nb_conv = (nqkv + 1023) / 1024;
+  if (bid < nb_conv) {
+    const int lane = t & 31;
+    const int slice = bid * 8 + (t >> 5);
+    if (slice * 128 >= nqkv) return;
+    const int ch = slice * 128 + lane * 4;
+    float4 st0 = *reinterpret_cast<const float4*>(convst + ch);
+    float4 st1 = *reinterpret_cast<const float4*>(convst + nqkv + ch);
+    float4 st2 = *reinterpret_cast<const float4*>(convst + 2 * nqkv + ch);
+    const float c0x = cw[(ch + 0) * 4 + 0], c1x = cw[(ch + 0) * 4 + 1], c2x = cw[(ch + 0) * 4 + 2], c3x = cw[(ch + 0) * 4 + 3];
+    const float c0y = cw[(ch + 1) * 4 + 0], c1y = cw[(ch + 1) * 4 + 1], c2y = cw[(ch + 1) * 4 + 2], c3y = cw[(ch + 1) * 4 + 3];
+    const float c0z = cw[(ch + 2) * 4 + 0], c1z = cw[(ch + 2) * 4 + 1], c2z = cw[(ch + 2) * 4 + 2], c3z = cw[(ch + 2) * 4 + 3];
+    const float c0w = cw[(ch + 3) * 4 + 0], c1w = cw[(ch + 3) * 4 + 1], c2w = cw[(ch + 3) * 4 + 2], c3w = cw[(ch + 3) * 4 + 3];
+    for (int p = 0; p < P; p++) {
+      const float4 xv = *reinterpret_cast<const float4*>(qkvb + (size_t)p * nqkv + ch);
+      float4 a;
+      a.x = c3x * xv.x;
+      a.y = c3y * xv.y;
+      a.z = c3z * xv.z;
+      a.w = c3w * xv.w;
+      asm volatile("" : "+v"(a.x), "+v"(a.y), "+v"(a.z), "+v"(a.w));
+      a.x = fmaf(c2x, st2.x, fmaf(c1x, st1.x, fmaf(c0x, st0.x, a.x)));
+      a.y = fmaf(c2y, st2.y, fmaf(c1y, st1.y, fmaf(c0y, st0.y, a.y)));
+      a.z = fmaf(c2z, st2.z, fmaf(c1z, st1.z, fmaf(c0z, st0.z, a.z)));
+      a.w = fmaf(c2w, st2.w, fmaf(c1w, st1.w, fmaf(c0w, st0.w, a.w)));
+      float4 o;
+      o.x = a.x / (1.f + expf(-a.x));
+      o.y = a.y / (1.f + expf(-a.y));
+      o.z = a.z / (1.f + expf(-a.z));
+      o.w = a.w / (1.f + expf(-a.w));
+      if (slice < 32) {
+#pragma clang fp contract(off)
+        float s0 = o.x * o.x, s1 = o.y * o.y;
+        float s2 = o.z * o.z, s3 = o.w * o.w;
+#pragma unroll
+        for (int d = 16; d >= 1; d >>= 1) {
+          s0 = s0 + __shfl_down(s0, d, 32);
+          s1 = s1 + __shfl_down(s1, d, 32);
+          s2 = s2 + __shfl_down(s2, d, 32);
+          s3 = s3 + __shfl_down(s3, d, 32);
+        }
+        float tot = (s0 + s2) + (s1 + s3);
+        tot = __shfl(tot, 0, 32);
+        const float inv = rsqrtf(tot + 1e-6f);
+        if (slice < 16) {
+          o.x = o.x * inv * qscale;
+          o.y = o.y * inv * qscale;
+          o.z = o.z * inv * qscale;
+          o.w = o.w * inv * qscale;
+        } else {
+          o.x = o.x * inv;
+          o.y = o.y * inv;
+          o.z = o.z * inv;
+          o.w = o.w * inv;
+        }
+      }
+      *reinterpret_cast<float4*>(convb + (size_t)p * nqkv + ch) = o;
+      if (grow && slice >= 16)
+        *reinterpret_cast<float4*>(grow + (size_t)p * grow_rs + (ch - 2048)) = o;
+      st0 = st1;
+      st1 = st2;
+      st2 = xv;
+      if (csnap) {
+        float* cs = csnap + (size_t)p * csnap_rs;
+        *reinterpret_cast<float4*>(cs + ch) = st0;
+        *reinterpret_cast<float4*>(cs + nqkv + ch) = st1;
+        *reinterpret_cast<float4*>(cs + 2 * nqkv + ch) = st2;
+      }
+    }
+    *reinterpret_cast<float4*>(convst + ch) = st0;
+    *reinterpret_cast<float4*>(convst + nqkv + ch) = st1;
+    *reinterpret_cast<float4*>(convst + 2 * nqkv + ch) = st2;
+    return;
+  }
+  const int h = bid - nb_conv;
+  if (h >= hv) return;
+  const uint16_t* rwa = aw + (uint64_t)h * cols;
+  const uint16_t* rwb = bw + (uint64_t)h * cols;
+  float acc_a[P], acc_b[P];
+#pragma unroll
+  for (int p = 0; p < P; p++) {
+    acc_a[p] = 0.f;
+    acc_b[p] = 0.f;
+  }
+  for (uint64_t c = (uint64_t)t * 8; c < (uint64_t)cols; c += 256 * 8) {
+    const uint4 pka = *(const uint4*)(rwa + c);
+    const uint4 pkb = *(const uint4*)(rwb + c);
+    const uint32_t pwa[4] = {pka.x, pka.y, pka.z, pka.w};
+    const uint32_t pwb[4] = {pkb.x, pkb.y, pkb.z, pkb.w};
+    float wva[8], wvb[8];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      wva[2 * j] = __uint_as_float(pwa[j] << 16);
+      wva[2 * j + 1] = __uint_as_float(pwa[j] & 0xFFFF0000u);
+      wvb[2 * j] = __uint_as_float(pwb[j] << 16);
+      wvb[2 * j + 1] = __uint_as_float(pwb[j] & 0xFFFF0000u);
+    }
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+      const float* xp = xb + (uint64_t)p * cols + c;
+      const float4 xa = *(const float4*)xp, xbb = *(const float4*)(xp + 4);
+      const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xbb.x, xbb.y, xbb.z, xbb.w};
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        acc_a[p] += wva[j] * xv[j];
+        acc_b[p] += wvb[j] * xv[j];
+      }
+    }
+  }
+  __shared__ float reda[P][8], redb[P][8];
+  const int lane = t & 31, wid = t >> 5;
+#pragma unroll
+  for (int p = 0; p < P; p++) {
+    for (int off = 16; off > 0; off >>= 1) {
+      acc_a[p] += __shfl_down_sync(~0ull, acc_a[p], off);
+      acc_b[p] += __shfl_down_sync(~0ull, acc_b[p], off);
+    }
+    if (lane == 0) {
+      reda[p][wid] = acc_a[p];
+      redb[p][wid] = acc_b[p];
+    }
+  }
+  __syncthreads();
+  if (t < P) {
+    float av = 0.f, bv = 0.f;
+    for (int i = 0; i < 8; i++) {
+      av += reda[t][i];
+      bv += redb[t][i];
+    }
+    float sp = av + dt_bias[h];
+    sp = sp > 20.f ? sp : log1pf(expf(sp));
+    const float gv = -expf(A_log[h]) * sp;
+    const float bval = 1.f / (1.f + expf(-bv));
+    g48b[(size_t)t * hv + h] = gv;
+    beta48b[(size_t)t * hv + h] = bval;
+    if (grow) {
+      float* gr = grow + (size_t)t * grow_rs;
+      gr[8192 + h] = gv;
+      gr[8240 + h] = bval;
+    }
+  }
+}
+
+QWENOX_TU_API void launch_k_gdnf_bf16_pre(int nqkv, int hv, float* qkv, const float* cw,
+                                          float* convst, float qscale, const uint16_t* aw,
+                                          const uint16_t* bw, const float* x, int cols,
+                                          float* ga, float* gb, const float* A_log,
+                                          const float* dt_bias, hipStream_t st_) {
+  const unsigned gx = (unsigned)(16 + (nqkv - 4096) / 256 + hv);
+  k_gdnf_bf16_pre<<<gx, 256, 0, st_>>>(nqkv, hv, qkv, cw, convst, qscale, aw, bw, x, cols, ga, gb,
+                                       A_log, dt_bias);
+}
+
+QWENOX_TU_API void launch_k_gdnf_bf16_verify_pre_b(
+    int P, int nqkv, int hv, const float* qkvb, const float* cw, float* convst, float* convb,
+    float* csnap, size_t csnap_rs, float* grow, size_t grow_rs, float qscale, const uint16_t* aw,
+    const uint16_t* bw, const float* xb, int cols, float* g48b, float* beta48b,
+    const float* A_log, const float* dt_bias, hipStream_t st_) {
+  const unsigned gx = (unsigned)((nqkv + 1023) / 1024 + hv);
+#define QWENOX_GDNF_BF16(PP)                                                                   \
+  case PP:                                                                                     \
+    k_gdnf_bf16_verify_pre_b<PP><<<gx, 256, 0, st_>>>(                                         \
+        nqkv, hv, qkvb, cw, convst, convb, csnap, csnap_rs, grow, grow_rs, qscale, aw, bw, xb, \
+        cols, g48b, beta48b, A_log, dt_bias);                                                  \
+    break;
+  switch (P) {
+    QWENOX_GDNF_BF16(1)
+    QWENOX_GDNF_BF16(2)
+    QWENOX_GDNF_BF16(3)
+    QWENOX_GDNF_BF16(4)
+    QWENOX_GDNF_BF16(5)
+    QWENOX_GDNF_BF16(6)
+    QWENOX_GDNF_BF16(7)
+    QWENOX_GDNF_BF16(8)
+    default:
+      break;
+  }
+#undef QWENOX_GDNF_BF16
 }
 QWENOX_TU_API void launch_k_gdnf_vseg_pre(int gx, int gy, int gz, int nb, int lds, const float* qkvb, const float* cw, float* convb, GdnVSegs sg, size_t csnap_rs, float* grow, size_t grow_rs, float qscale, const uint8_t* ac, const uint8_t* as_, const float* acb, uint64_t a_ss, const uint8_t* bc, const uint8_t* bs, const float* bcb, uint64_t b_ss, const float* xb, int cols, float* g48b, float* beta48b, const float* A_log, const float* dt_bias, int R,
                                hipStream_t st_) {

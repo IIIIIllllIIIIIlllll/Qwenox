@@ -319,6 +319,26 @@ QWENOX_TU_API void q8g32_hc_up_combine_st(int P, const int8_t* q, const __half* 
 #undef QWENOX_Q8HCU
 }
 
+QWENOX_TU_API void q8g32_hc_up_combine_f32_st(const int8_t* q, const __half* s, const float* t,
+                                              const float* Rhat, float* x, uint64_t d,
+                                              uint64_t gr, hipStream_t st) {
+  constexpr int TPB = 256;
+  constexpr uint64_t rpb = (TPB / 32) * 4;
+  const unsigned grid = (unsigned)((d + rpb - 1) / rpb);
+  k_q8g32_hc_up_combine<1, float><<<grid, TPB, 0, st>>>(q, s, t, Rhat, x, nullptr, d, gr);
+}
+
+QWENOX_TU_API void launch_k_hcf_wn_bf16(bool norm, const uint16_t* winj, int cols,
+                                        const float* rh_old, float* R, const float* y,
+                                        const float* nw, float* rh_new, float* w4, int d,
+                                        float eps, hipStream_t st_) {
+  if (norm)
+    k_hcf_wn_bf16<true><<<4, 1024, 0, st_>>>(winj, cols, rh_old, R, y, nw, rh_new, w4, d, eps);
+  else
+    k_hcf_wn_bf16<false><<<4, 1024, 0, st_>>>(winj, cols, rh_old, R, y, nullptr, nullptr, w4, d,
+                                              eps);
+}
+
 QWENOX_TU_API void q8g32_gemv_multi_st(int P, bool xbf16, int lpr, const int8_t* q,
                                        const __half* s, const void* x, float* y,
                                        uint64_t rows, uint64_t cols, uint64_t xstride,

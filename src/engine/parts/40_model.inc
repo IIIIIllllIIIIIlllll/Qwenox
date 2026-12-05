@@ -2183,13 +2183,21 @@ struct GpuModel {
     snprintf(buf, sizeof buf, "%s.input_mix_weight_down.weight", prefix.c_str());
     gemv_silu(wview(ckpt.at(buf)), d_Rhat, d_t320);  // D3: silu*0.25 epilogue
     snprintf(buf, sizeof buf, "%s.input_mix_weight_up.weight", prefix.c_str());
-    gemv(wview(ckpt.at(buf)), d_t320, d_G);
+    const WView up = wview(ckpt.at(buf));
     // D1: fold k_sigmoid_inplace into k_gr_combine (same expression). d_G is
     // not read after this point. QWENOX_GR_COMBINE_SIG=0 restores the launch.
     static const bool gr_sig = !env_zero("QWENOX_GR_COMBINE_SIG");
-    if (gr_sig) {
+    static const bool hc_upc_q8 = !env_zero("QWENOX_HC_FUSE");
+    if (gr_sig && hc_upc_q8 && up.dtype == 8 && g_cfg.branches == 4 &&
+        up.rows == (uint64_t)4 * g_cfg.d && (up.cols % 32) == 0 && up.cols < 1024) {
+      q8g32_hc_up_combine_f32_st((const int8_t*)up.data,
+                                 (const __half*)(up.data + up.rows * up.cols), d_t320, d_Rhat,
+                                 x_out, (uint64_t)g_cfg.d, up.cols, g_str);
+    } else if (gr_sig) {
+      gemv(up, d_t320, d_G);
       launch_k_gr_combine_v1((g_cfg.d + 255) / 256, 1, 1, 256, 0, d_G, d_Rhat, x_out, g_cfg.d, g_cfg.branches, g_str);
     } else {
+      gemv(up, d_t320, d_G);
       const int rb = g_cfg.rb();
       launch_k_sigmoid_inplace((rb + 255) / 256, 1, 1, 256, 0, d_G, rb, g_str);
       launch_k_gr_combine_v2((g_cfg.d + 255) / 256, 1, 1, 256, 0, d_G, d_Rhat, x_out, g_cfg.d, g_cfg.branches, g_str);
@@ -2329,7 +2337,12 @@ struct GpuModel {
     };
 
     std::vector<uint8_t> keep(nv, 0);
-    const size_t prefix = std::min<size_t>(32768, nv);
+    size_t req_prefix = 98304;
+    if (const char* ep = getenv("QWENOX_DRAFT_VOCAB_PREFIX"); ep && *ep) {
+      const long v = strtol(ep, nullptr, 10);
+      if (v >= 0) req_prefix = (size_t)v;
+    }
+    const size_t prefix = std::min<size_t>(req_prefix, nv);
     for (size_t i = 0; i < prefix; i++) keep[i] = 1;
     const bool has_tt = tt && tt->is_array && tt->ai.size() >= nv;
     for (size_t i = prefix; i < nv; i++) {
@@ -2341,8 +2354,9 @@ struct GpuModel {
     }
     size_t cnt = 0;
     for (size_t i = 0; i < nv; i++) cnt += keep[i];
-    // 补齐到 4 的倍数，供采样图路径 k_f32_copy_vec4_hdr 使用
-    for (size_t i = prefix; (cnt & 3) != 0 && i < nv; i++) {
+    // 补齐到 128（若超出词表则退化为 4）的倍数，兼顾 k_f32_copy_vec4_hdr 与 k_ggd_wmma
+    const size_t align_mask = ((cnt + 127) & ~(size_t)127) < nv ? 127 : 3;
+    for (size_t i = prefix; (cnt & align_mask) != 0 && i < nv; i++) {
       if (!keep[i]) { keep[i] = 1; cnt++; }
     }
     if (cnt == 0 || cnt >= nv) return false;
@@ -2485,6 +2499,7 @@ struct GpuModel {
     CK(hipMalloc(&d_dv_ids, (size_t)n * 4));
     CK(hipMemcpy(d_dv_ids, h_dv_ids.data(), (size_t)n * 4, hipMemcpyHostToDevice));
     const char* tname = "gguf-native";
+    int out_dtype = lm.dtype;
     if (ggd_dtype(lm.dtype) || lm.dtype == 0 || lm.dtype == 24) {
       const uint64_t rb =
           ggd_dtype(lm.dtype) ? ggd::row_bytes(lm.dtype - ggd::kDtypeBase, K)
@@ -2499,21 +2514,34 @@ struct GpuModel {
       DALLOC(&p, tbl);
       launch_rows_gather32(wlm.data, rb, d_dv_ids, p, n, rb / 4, g_str);
       tname = ggd_dtype(lm.dtype) ? "gguf-native" : (lm.dtype == 24 ? "q6g64" : "bf16");
-    } else if (lm.dtype == 8) {  // q8g32：codes 平面 + scales 平面各收一次
-      const uint64_t sb = K / 32 * 2;
-      tbl = (size_t)n * (K + sb);
-      DALLOC(&p, tbl);
-      launch_rows_gather32(wlm.data, K, d_dv_ids, p, n, K / 4, g_str);
-      launch_rows_gather32(wlm.data + wlm.rows * K, sb, d_dv_ids, p + (size_t)n * K, n, sb / 4,
-                           g_str);
-      tname = "q8g32";
+    } else if (lm.dtype == 8) {
+      const char* q8_env = getenv("QWENOX_DRAFT_LM_Q8");
+      const bool keep_q8 = (q8_env && strcmp(q8_env, "0") != 0) || env_zero("QWENOX_DRAFT_LM_IQ4");
+      if (!keep_q8 && (K % 64) == 0) {
+        const uint64_t rb = K / 32 * 18;
+        tbl = (size_t)n * rb;
+        DALLOC(&p, tbl);
+        launch_q8g32_gather_iq4nl((const int8_t*)wlm.data,
+                                  (const __half*)(wlm.data + wlm.rows * K), wlm.rows, K,
+                                  d_dv_ids, p, (uint64_t)n, g_str);
+        out_dtype = ggd::kDtypeBase + ggd::kIQ4NL;
+        tname = "iq4_nl";
+      } else {
+        const uint64_t sb = K / 32 * 2;
+        tbl = (size_t)n * (K + sb);
+        DALLOC(&p, tbl);
+        launch_rows_gather32(wlm.data, K, d_dv_ids, p, n, K / 4, g_str);
+        launch_rows_gather32(wlm.data + wlm.rows * K, sb, d_dv_ids, p + (size_t)n * K, n, sb / 4,
+                             g_str);
+        tname = "q8g32";
+      }
     } else {
       fprintf(stderr, "draft vocab: lm_head dtype %d has no gather path; off\n",
               (int)lm.dtype);
       goto off;
     }
     CK(hipGetLastError());
-    w_dv.dtype = lm.dtype;
+    w_dv.dtype = out_dtype;
     w_dv.data = p;
     w_dv.rows = n;
     w_dv.cols = K;
@@ -2902,6 +2930,13 @@ struct GpuModel {
     return gdnf_on_ && a.dtype == 5 && b.dtype == 5 && a.rows == 48 && b.rows == 48 &&
            a.cols == b.cols && a.cols % 32 == 0;
   }
+  bool gdnf_bf16_ok(const WView& a, const WView& b) const {
+    const int nqkv = g_cfg.gdn_nqkv(), hv = g_cfg.gdn_hv;
+    return gdnf_on_ && g_dense_rowfast && a.dtype == 0 && b.dtype == 0 &&
+           a.rows == (uint64_t)hv && b.rows == (uint64_t)hv && a.cols == b.cols &&
+           a.cols >= 2048 && (a.cols % 8) == 0 && nqkv > 4096 && ((nqkv - 4096) % 256) == 0 &&
+           hv > 0 && hv <= 64;
+  }
   void gdnf_init() {
     DALLOC(&gdn_step_cnt_, 64 * sizeof(int));
     CK(hipMemset(gdn_step_cnt_, 0, 64 * sizeof(int)));
@@ -2938,6 +2973,11 @@ struct GpuModel {
     if (gdnf_ok(aw, bw)) {
       // conv + l2norm + a/b + gates in one launch (bit-identical, see k_gdnf_pre)
       launch_k_gdnf_pre(32, 1, 1, 512, 0, d_qkv, cw, convst, 1.f / sqrtf(128.f), aw.data + 64, aw.data + 64 + aw.rows * aw.cols / 2, (const float*)aw.data, aw.scale_stride, bw.data + 64, bw.data + 64 + bw.rows * bw.cols / 2, (const float*)bw.data, bw.scale_stride, x, (int)aw.cols, d_g48, d_beta48, d_Alog + (size_t)gi * hv, d_dtbias + (size_t)gi * hv, gdnf_cnt_, g_str);
+    } else if (gdnf_bf16_ok(aw, bw)) {
+      launch_k_gdnf_bf16_pre(nqkv, hv, d_qkv, cw, convst, 1.f / sqrtf(128.f),
+                             (const uint16_t*)aw.data, (const uint16_t*)bw.data, x, (int)aw.cols,
+                             d_g48, d_beta48, d_Alog + (size_t)gi * hv,
+                             d_dtbias + (size_t)gi * hv, g_str);
     } else {
     launch_k_gdn_conv((nqkv + 255) / 256, 1, 1, 256, 0, d_qkv, cw, convst, d_qkv, nqkv, g_str);
     // note: in-place (cur==out) is safe: read cur[ch] before write out[ch]
@@ -3030,10 +3070,12 @@ struct GpuModel {
         index_select(d_iscores, index_blocks, d_iselected, 0, 1, d_pos);
       }
     }
-    gemv(qw, x, d_qg);
-    if (!gemv2(kw, vw, x, d_kb, d_vb)) {  // D4: k/v share the dtype in GGUF
-      gemv(kw, x, d_kb);
-      gemv(vw, x, d_vb);
+    if (!gemv3(qw, kw, vw, x, d_qg, d_kb, d_vb)) {
+      gemv(qw, x, d_qg);
+      if (!gemv2(kw, vw, x, d_kb, d_vb)) {  // D4: k/v share the dtype in GGUF
+        gemv(kw, x, d_kb);
+        gemv(vw, x, d_vb);
+      }
     }
     snprintf(buf, sizeof buf, "layers.%d.self_attn.q_norm.weight", l);
     float* qnw = ensure_norm256(buf);
@@ -4073,6 +4115,7 @@ struct GpuModel {
   // (PLE after layer 0, cvec -> fusion off). Rhat ping-pongs between d_Rhat
   // (A) and d_RhatB (B); every step ends on A (the mixer read) as before.
   bool hcf_on_ = false;
+  bool hcf_q8_on_ = false;
   float* d_RhatB = nullptr;
   float* hcf_part_ = nullptr;
   int* hcf_cnt_ = nullptr;
@@ -4091,12 +4134,51 @@ struct GpuModel {
     }
     return true;
   }
+  bool hcf_check_q8(const char* prefix, bool need_inj) {
+    char b[160];
+    const uint64_t rb = (uint64_t)g_cfg.rb(), gr = (uint64_t)g_cfg.gr_rank;
+    if (need_inj) {
+      snprintf(b, sizeof b, "%s.block_inject_weight.weight", prefix);
+      const Tensor* ti = ckpt.find(b);
+      if (!ti || ti->dtype != 0) return false;
+      const WView wi = wview(*ti);
+      if (wi.rows != 4 || wi.cols != rb) return false;
+    }
+    snprintf(b, sizeof b, "%s.input_mix_weight_down.weight", prefix);
+    const Tensor* td = ckpt.find(b);
+    if (!td || td->dtype != 8) return false;
+    const WView wd = wview(*td);
+    if (wd.rows != gr || wd.cols != rb) return false;
+    snprintf(b, sizeof b, "%s.input_mix_weight_up.weight", prefix);
+    const Tensor* tu = ckpt.find(b);
+    if (!tu || tu->dtype != 8) return false;
+    const WView wu = wview(*tu);
+    return wu.rows == rb && wu.cols == gr && (gr % 32) == 0 && gr < 1024;
+  }
   void hcf_init() {
     if (env_zero("QWENOX_HC_FUSE")) return;
-    if (g_cfg.d != 2560 || g_cfg.branches != 4) return;
+    if (g_cfg.branches != 4) return;
+    char p[128];
+    if (g_cfg.d <= 4096 && g_dense_rowfast && (g_cfg.rb() % 8) == 0 && g_cfg.rb() >= 2048 &&
+        !env_zero("QWENOX_GR_COMBINE_SIG")) {
+      bool q8_ok = hcf_check_q8("hyper_connection_mixer", false);
+      for (int l = 0; q8_ok && l < g_cfg.layers; l++) {
+        snprintf(p, sizeof p, "layers.%d.attn_hyper_connection", l);
+        q8_ok = q8_ok && hcf_check_q8(p, true);
+        snprintf(p, sizeof p, "layers.%d.mlp_hyper_connection", l);
+        q8_ok = q8_ok && hcf_check_q8(p, true);
+      }
+      if (q8_ok) {
+        DALLOC(&d_RhatB, (size_t)g_cfg.rb() * 4);
+        hcf_rh_ = d_Rhat;
+        hcf_q8_on_ = true;
+        fprintf(stderr, "HC fusion: on (P=1 decode q8g32+bf16, 3 launches per HC)\n");
+        return;
+      }
+    }
+    if (g_cfg.d != 2560) return;
     if (dense_wmma_hc_on() && dense_wmma_p1_on()) return;  // P=1 HC on WMMA: not this math
     if (const char* e = getenv("QWENOX_Q6G_SPLITK")) if (e[0] == '0' && e[1] == 0) return;
-    char p[128];
     for (int l = 0; l < g_cfg.layers; l++) {
       snprintf(p, sizeof p, "layers.%d.attn_hyper_connection", l);
       if (!hcf_check(p)) return;
@@ -4118,11 +4200,11 @@ struct GpuModel {
     hcf_on_ = true;
     fprintf(stderr, "HC fusion: on (P=1 decode, 3 launches per HC)\n");
   }
-  bool hcf_active() const { return hcf_on_ && !cvec_.on(); }
+  bool hcf_active() const { return (hcf_on_ || hcf_q8_on_) && !cvec_.on() && !dbg; }
   // standalone grouped norm of R into A (same launch as gr_read's first kernel)
   void hcf_norm(const char* prefix) {
     float* hw = ensure_hcnorm(prefix);
-    launch_k_rmsnorm_zc_grouped_v1(4, 1, 1, 1024, 0, d_R, hw, d_Rhat, 2560, g_cfg.norm_eps, 4, nullptr, g_str);
+    launch_k_rmsnorm_zc_grouped_v1(4, 1, 1, 1024, 0, d_R, hw, d_Rhat, g_cfg.d, g_cfg.norm_eps, 4, nullptr, g_str);
     hcf_rh_ = d_Rhat;
     hcf_ready_ = true;
   }
@@ -4133,6 +4215,14 @@ struct GpuModel {
     const WView dn = wview(ckpt.at(b_dn));
     snprintf(b_up, sizeof b_up, "%s.input_mix_weight_up.weight", prefix);
     const WView up = wview(ckpt.at(b_up));
+    if (hcf_q8_on_) {
+      gemv_silu(dn, hcf_rh_, d_t320);
+      q8g32_hc_up_combine_f32_st((const int8_t*)up.data,
+                                 (const __half*)(up.data + up.rows * up.cols), d_t320, hcf_rh_,
+                                 x_out, (uint64_t)g_cfg.d, up.cols, g_str);
+      hcf_ready_ = false;
+      return;
+    }
     static const bool hcf_fast = !env_zero("QWENOX_HCF_FAST");
     static const bool hcf_down_nsk =
         getenv("QWENOX_HCF_DOWN_NSK") != nullptr && !env_zero("QWENOX_HCF_DOWN_NSK");
@@ -4168,8 +4258,21 @@ struct GpuModel {
     char b[160];
     snprintf(b, sizeof b, "%s.block_inject_weight.weight", prefix);
     const WView inj = wview(ckpt.at(b));
-    const int gps = 32, ns = (int)((inj.cols / 64 + gps - 1) / gps);
     float* out = hcf_rh_ == d_Rhat ? d_RhatB : d_Rhat;
+    if (hcf_q8_on_) {
+      float* hw = next_prefix ? ensure_hcnorm(next_prefix) : nullptr;
+      launch_k_hcf_wn_bf16(next_prefix != nullptr, (const uint16_t*)inj.data, (int)inj.cols,
+                           hcf_rh_, d_R, y, hw, next_prefix ? out : nullptr, d_w4, g_cfg.d,
+                           g_cfg.norm_eps, g_str);
+      if (next_prefix) {
+        hcf_rh_ = out;
+        hcf_ready_ = true;
+      } else {
+        hcf_ready_ = false;
+      }
+      return;
+    }
+    const int gps = 32, ns = (int)((inj.cols / 64 + gps - 1) / gps);
     if (next_prefix) {
       float* hw = ensure_hcnorm(next_prefix);
       launch_k_hcf_wn_v1(4, 1, 1, 1024, 0, inj.data, (int)inj.cols, (int)inj.scale_stride, gps, ns, hcf_rh_, d_R, y, hw, out, d_w4, 2560, g_cfg.norm_eps, g_str);
@@ -5404,11 +5507,12 @@ struct GpuModel {
       m.rows[1] = wz.rows;
       m.n = 2;
       bool ab_fused = skip_ab;
+      WView wa{}, wb{};
       if (!skip_ab) {
         snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_a.weight", l);
-        const WView wa = wview(ckpt.at(buf));
+        wa = wview(ckpt.at(buf));
         snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_b.weight", l);
-        const WView wb = wview(ckpt.at(buf));
+        wb = wview(ckpt.at(buf));
         if (wa.dtype == 8 && wb.dtype == 8 && wa.cols == (uint64_t)g_cfg.d &&
             wb.cols == (uint64_t)g_cfg.d &&
             ((((uintptr_t)g48b | (uintptr_t)beta48b) & 15) == 0)) {
@@ -5424,12 +5528,14 @@ struct GpuModel {
           ab_fused = true;
         }
       }
-      if (ab_fused) {
-        const bool use_bf16 = (xf16_src == xb && xf16_P >= P && xf16_K == g_cfg.d &&
-                               xf16_xs == g_cfg.d && (((uintptr_t)d_xbf16 & 15) == 0));
+      if (!dense_wmma_q8_on() || (g_cfg.d >= 256 && (g_cfg.d & (g_cfg.d - 1)) == 0)) {
         const int lpr = (g_cfg.d >= 4096 || (g_cfg.d >= 2048 && g_cfg.d % 1024 == 0)) ? 32 : 16;
-        q8g32_gemv_fused4_st(P, use_bf16, lpr, m, use_bf16 ? (const void*)d_xbf16 : (const void*)xb,
-                             (uint64_t)g_cfg.d, (uint64_t)g_cfg.d, g_str);
+        q8g32_gemv_fused4_st(P, false, lpr, m, (const void*)xb, (uint64_t)g_cfg.d,
+                             (uint64_t)g_cfg.d, g_str);
+        if (!ab_fused) {
+          gemm(wa, xb, g48b, P);
+          gemm(wb, xb, beta48b, P);
+        }
         KP_SUB_END();
         return;
       }
@@ -5472,7 +5578,7 @@ struct GpuModel {
   // segment; bodies shared with the per-segment kernels -> bit-identical).
   // Returns false (caller runs the per-segment loop) unless every segment is
   // on that path. Projections are the caller's (gdn_proj_in_b/out_b).
-  bool gdn_vpre_ok(int l, int P) const {
+  bool gdn_vpre_ok(int l, int P, bool vseg = false) const {
     static const bool on = !env_zero("QWENOX_GDN_VPRE");
     if (!on || !gdnf_on_ || gdn_loop || P < 1 || P > 64) return false;
     char ba[128], bb[128];
@@ -5481,7 +5587,8 @@ struct GpuModel {
     const Tensor *ta = ckpt.find(ba), *tb = ckpt.find(bb);
     if (!ta || !tb) return false;
     const WView aw = wview(*ta), bw = wview(*tb);
-    return gdnf_ok(aw, bw) && aw.cols == 2560;
+    if (gdnf_ok(aw, bw) && aw.cols == 2560) return true;
+    return !vseg && P <= 8 && gdnf_bf16_ok(aw, bw);
   }
   bool gdn_state_vseg(int l, int gi, const int* Ps, const int* sl,
                       const int* voffs, int nseg, int R, bool fused_ab = false) {
@@ -5590,7 +5697,16 @@ struct GpuModel {
         snprintf(ba, sizeof ba, "layers.%d.linear_attn.in_proj_a.weight", l);
         snprintf(bb, sizeof bb, "layers.%d.linear_attn.in_proj_b.weight", l);
         const WView aw = wview(ckpt.at(ba)), bw = wview(ckpt.at(bb));
-        launch_k_gdnf_verify_pre_b((unsigned)(40 + P * 3), 1, 1, 256, 0, qkvb, cw, convst, convb, d_csnap + ((size_t)vrow0 * ngdn + gi) * 3 * nqkv, (size_t)ngdn * 3 * nqkv, d_grow + ((size_t)vrow0 * ngdn + gi) * kGdnRowF, (size_t)ngdn * kGdnRowF, qscale, aw.data + 64, aw.data + 64 + aw.rows * aw.cols / 2, (const float*)aw.data, aw.scale_stride, bw.data + 64, bw.data + 64 + bw.rows * bw.cols / 2, (const float*)bw.data, bw.scale_stride, xb, (int)aw.cols, g48b, beta48b, Alog, dtb, P, g_str);
+        if (aw.dtype == 0) {
+          launch_k_gdnf_bf16_verify_pre_b(
+              P, nqkv, hv, qkvb, cw, convst, convb,
+              d_csnap + ((size_t)vrow0 * ngdn + gi) * 3 * nqkv, (size_t)ngdn * 3 * nqkv,
+              d_grow + ((size_t)vrow0 * ngdn + gi) * kGdnRowF, (size_t)ngdn * kGdnRowF, qscale,
+              (const uint16_t*)aw.data, (const uint16_t*)bw.data, xb, (int)aw.cols, g48b, beta48b,
+              Alog, dtb, g_str);
+        } else {
+          launch_k_gdnf_verify_pre_b((unsigned)(40 + P * 3), 1, 1, 256, 0, qkvb, cw, convst, convb, d_csnap + ((size_t)vrow0 * ngdn + gi) * 3 * nqkv, (size_t)ngdn * 3 * nqkv, d_grow + ((size_t)vrow0 * ngdn + gi) * kGdnRowF, (size_t)ngdn * kGdnRowF, qscale, aw.data + 64, aw.data + 64 + aw.rows * aw.cols / 2, (const float*)aw.data, aw.scale_stride, bw.data + 64, bw.data + 64 + bw.rows * bw.cols / 2, (const float*)bw.data, bw.scale_stride, xb, (int)aw.cols, g48b, beta48b, Alog, dtb, P, g_str);
+        }
         KP_SUB_END();
       } else {
       // conv+silu and the q/k l2norm in one pass (k_gdn_conv_l2n_b, bit-exact
@@ -7925,6 +8041,26 @@ struct GpuModel {
         ht_wmma_pair(g, u, x, false, g.cols, yg, yu, g.rows, P))
       return;
     if (one_row && gemv2(g, u, x, yg, yu)) return;  // D4: same dtype/cols
+    static const bool q8_fuse_se = !env_zero("QWENOX_Q8_FUSE");
+    if (!one_row && !no_mr && q8_fuse_se && P >= 1 && P <= 8 && g.dtype == 8 && u.dtype == 8 &&
+        g.cols == u.cols && g.rows > 0 && u.rows > 0 && (g.cols % 32) == 0 &&
+        (!dense_wmma_q8_on() || (g.cols >= 256 && (g.cols & (g.cols - 1)) == 0)) &&
+        ((((uintptr_t)x | (uintptr_t)yg | (uintptr_t)yu) & 15) == 0)) {
+      Q8Mat4 m{};
+      m.q[0] = (const int8_t*)g.data;
+      m.s[0] = (const __half*)(g.data + g.rows * g.cols);
+      m.y[0] = yg;
+      m.rows[0] = g.rows;
+      m.q[1] = (const int8_t*)u.data;
+      m.s[1] = (const __half*)(u.data + u.rows * u.cols);
+      m.y[1] = yu;
+      m.rows[1] = u.rows;
+      m.n = 2;
+      const int lpr = g.cols < 1024 ? 8
+                    : (g.cols >= 4096 || (g.cols >= 2048 && g.cols % 1024 == 0)) ? 32 : 16;
+      q8g32_gemv_fused4_st(P, false, lpr, m, (const void*)x, g.cols, g.cols, g_str);
+      return;
+    }
     if (one_row) {
       gemv(g, x, yg);
       gemv(u, x, yu);
@@ -8639,7 +8775,7 @@ struct GpuModel {
         static const bool vseg_batch_on = !env_zero("QWENOX_VSEG_GDN_BATCH");
         static const bool convl2_on = !env_zero("QWENOX_GDN_CONVL2");
         bool vseg_ok = vseg_batch_on && convl2_on && !ngram_legacy_gdn && nseg >= 2 &&
-                       R <= 64 && gdn_vpre_ok(l, R);
+                       R <= 64 && gdn_vpre_ok(l, R, /*vseg=*/true);
         for (int s = 0; vseg_ok && s < nseg; s++) {
           const int t = sl[s];
           if (!slot_spec_snap(t) || slot_ngram_verify_active(t) || slot_cut_r_(t) || Ps[s] > 65)
@@ -9679,11 +9815,19 @@ struct GpuModel {
     snprintf(buf, sizeof buf, "%s.input_mix_weight_down.weight", prefix.c_str());
     gemv_silu(wview(ckpt.at(buf)), d_mRhat, d_t320);  // D3: silu*0.25 epilogue
     snprintf(buf, sizeof buf, "%s.input_mix_weight_up.weight", prefix.c_str());
-    gemv(wview(ckpt.at(buf)), d_t320, d_G);
+    const WView up = wview(ckpt.at(buf));
     static const bool gr_sig = !env_zero("QWENOX_GR_COMBINE_SIG");
-    if (gr_sig) {
+    static const bool hc_upc_q8 = !env_zero("QWENOX_HC_FUSE");
+    if (gr_sig && hc_upc_q8 && up.dtype == 8 && g_cfg.branches == 4 &&
+        up.rows == (uint64_t)4 * d && (up.cols % 32) == 0 && up.cols < 1024) {
+      q8g32_hc_up_combine_f32_st((const int8_t*)up.data,
+                                 (const __half*)(up.data + up.rows * up.cols), d_t320, d_mRhat,
+                                 x_out, (uint64_t)d, up.cols, g_str);
+    } else if (gr_sig) {
+      gemv(up, d_t320, d_G);
       launch_k_gr_combine_v1((d + 255) / 256, 1, 1, 256, 0, d_G, d_mRhat, x_out, d, g_cfg.branches, g_str);
     } else {
+      gemv(up, d_t320, d_G);
       launch_k_sigmoid_inplace((rb + 255) / 256, 1, 1, 256, 0, d_G, rb, g_str);
       launch_k_gr_combine_v2((d + 255) / 256, 1, 1, 256, 0, d_G, d_mRhat, x_out, d, g_cfg.branches, g_str);
     }
@@ -9801,14 +9945,17 @@ struct GpuModel {
     char buf[128];
     mtp_index_slot(bound_, x);
     snprintf(buf, sizeof buf, "%s.q_proj.weight", pfx);
-    gemv(wview(ckpt.at(buf)), x, d_qg);
+    const WView mqw = wview(ckpt.at(buf));
     snprintf(buf, sizeof buf, "%s.k_proj.weight", pfx);
     const WView mkw = wview(ckpt.at(buf));
     snprintf(buf, sizeof buf, "%s.v_proj.weight", pfx);
     const WView mvw = wview(ckpt.at(buf));
-    if (!gemv2(mkw, mvw, x, d_kb, d_vb)) {  // D4
-      gemv(mkw, x, d_kb);
-      gemv(mvw, x, d_vb);
+    if (!gemv3(mqw, mkw, mvw, x, d_qg, d_kb, d_vb)) {
+      gemv(mqw, x, d_qg);
+      if (!gemv2(mkw, mvw, x, d_kb, d_vb)) {  // D4
+        gemv(mkw, x, d_kb);
+        gemv(mvw, x, d_vb);
+      }
     }
     mtp_qsa_row(bound_, d_qg, d_kb, d_vb, d_qs, d_gs, d_attn);
     snprintf(buf, sizeof buf, "%s.o_proj.weight", pfx);

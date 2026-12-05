@@ -19,10 +19,12 @@ drafter 也可以用 `QWENOX_DRAFTER` 环境变量直接指定（启动器不覆
 
 ### 草稿头高频子词表（QDV1）
 
-GGUF + MTP 部署默认从 GGUF 内嵌词表自动构建高频子词表（`32K` 前缀高频区 + 全部 CJK 汉字 + 特殊 token，约 `88K` 词，占完整 248K 词表的 35.5%），直接从 `lm_head` 原样收集子表供 Greedy 与采样草稿 HIP Graph 使用，降低草稿阶段 `lm_head` 访存耗时；验证阶段始终使用完整词表，输出分布保持严格无偏。
+GGUF + MTP 部署默认从 GGUF 内嵌词表自动构建高频子词表（`98,304` 前缀高频区 + 全部 CJK 汉字 + 特殊 token，按 128 行对齐，约 `151K` 词，占完整 248K 词表的 61.0%），供 Greedy 与采样草稿 HIP Graph 使用以降低草稿阶段 `lm_head` 访存耗时；当主模型 `lm_head` 为 `q8g32`（`Q8_0`）时，加载期在 GPU 上将草稿子表重编码为 `IQ4_NL`（4.5 bit/weight），其余编码格式原样收集子表行。验证阶段始终使用完整词表，输出分布保持严格无偏。
 
 - `QWENOX_DRAFT_VOCAB_FILE=<path>`：使用自定义 QDV1 文件（可由 `tools/mtp/make_draft_vocab.py` 生成）。
 - `QWENOX_DRAFT_VOCAB_FILE=0`（或 `off` / `none`）：显式关闭子词表，草稿头回退完整词表。
+- `QWENOX_DRAFT_VOCAB_PREFIX=<N>`：指定自动构建 GGUF 子词表时的前缀高频区行数（默认 `98304`）。
+- `QWENOX_DRAFT_LM_Q8=1`：当 `lm_head` 为 `q8g32` 时保留草稿子表的 `q8g32` 编码，不做 `IQ4_NL` 量化。
 
 ## 草稿长度 γ
 

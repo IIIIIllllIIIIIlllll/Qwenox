@@ -2202,15 +2202,65 @@ static bool ggd_wmma(const WView& w, const void* x, bool xbf16, uint64_t xs, flo
   return true;
 #endif
 }
-// D4: merge two independent GEMVs that share x and dtype/cols. Only the
-// native-GGUF path is fused today; everything else falls back (caller runs
-// the old two launches). QWENOX_GEMV_MERGE=0 disables.
-static bool gemv2(const WView& a, const WView& b, const float* x, float* ya, float* yb) {
+// D4: merge two or three independent GEMVs that share x and dtype/cols.
+// Supports native-GGUF and q8g32 (bit-identical to separate P=1 GEMVs).
+// QWENOX_GEMV_MERGE=0 disables.
+static bool gemv_merge_on() {
   static const bool on = [] {
     const char* s = getenv("QWENOX_GEMV_MERGE");
     return !(s && s[0] == '0' && s[1] == 0);
   }();
-  return on && ggd_gemv2(a, b, x, ya, yb);
+  return on;
+}
+static bool gemv_merge_q8_on() {
+  static const bool on = [] {
+    const char* s = getenv("QWENOX_GEMV_MERGE_Q8");
+    return s && s[0] != 0 && !(s[0] == '0' && s[1] == 0);
+  }();
+  return on;
+}
+static bool gemv2(const WView& a, const WView& b, const float* x, float* ya, float* yb) {
+  if (!gemv_merge_on()) return false;
+  if (gemv_merge_q8_on() && a.dtype == 8 && b.dtype == 8 && a.cols == b.cols && a.rows > 0 &&
+      b.rows > 0 && (a.cols % 32) == 0 && (((uintptr_t)x & 15) == 0)) {
+    Q8Mat4 m{};
+    m.q[0] = (const int8_t*)a.data;
+    m.s[0] = (const __half*)(a.data + a.rows * a.cols);
+    m.y[0] = ya;
+    m.rows[0] = a.rows;
+    m.q[1] = (const int8_t*)b.data;
+    m.s[1] = (const __half*)(b.data + b.rows * b.cols);
+    m.y[1] = yb;
+    m.rows[1] = b.rows;
+    m.n = 2;
+    q8g32_gemv_fused4_st(1, false, a.cols < 1024 ? 8 : 32, m, x, a.cols, a.cols, g_str);
+    return true;
+  }
+  return ggd_gemv2(a, b, x, ya, yb);
+}
+static bool gemv3(const WView& a, const WView& b, const WView& c, const float* x, float* ya,
+                  float* yb, float* yc) {
+  if (!gemv_merge_on() || !gemv_merge_q8_on()) return false;
+  if (a.dtype == 8 && b.dtype == 8 && c.dtype == 8 && a.cols == b.cols && a.cols == c.cols &&
+      a.rows > 0 && b.rows > 0 && c.rows > 0 && (a.cols % 32) == 0 && (((uintptr_t)x & 15) == 0)) {
+    Q8Mat4 m{};
+    m.q[0] = (const int8_t*)a.data;
+    m.s[0] = (const __half*)(a.data + a.rows * a.cols);
+    m.y[0] = ya;
+    m.rows[0] = a.rows;
+    m.q[1] = (const int8_t*)b.data;
+    m.s[1] = (const __half*)(b.data + b.rows * b.cols);
+    m.y[1] = yb;
+    m.rows[1] = b.rows;
+    m.q[2] = (const int8_t*)c.data;
+    m.s[2] = (const __half*)(c.data + c.rows * c.cols);
+    m.y[2] = yc;
+    m.rows[2] = c.rows;
+    m.n = 3;
+    q8g32_gemv_fused4_st(1, false, a.cols < 1024 ? 8 : 32, m, x, a.cols, a.cols, g_str);
+    return true;
+  }
+  return false;
 }
 #ifndef QWENOX_SPLIT_TU
 static void ggd_deq_bf16(const WView& w, uint16_t* out, hipStream_t st) {

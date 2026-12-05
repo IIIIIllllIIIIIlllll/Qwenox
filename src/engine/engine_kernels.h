@@ -485,6 +485,7 @@ __device__ __forceinline__ void gdn_rec_body(const int h, const float* qb, const
 #pragma unroll
     for (int j = 0; j < 32; ++j) {
       if constexpr (sizeof(ST) == 2) Sh[(j0 + j) * 128 + i] = f2bf(state[j]);
+      else if constexpr (!kOut) __builtin_nontemporal_store(state[j], Sh + (j0 + j) * 128 + i);
       else Sh[(j0 + j) * 128 + i] = state[j];
     }
   }
@@ -699,6 +700,15 @@ template <class KVT> constexpr int qsa_kvt_id() {
 struct DpfRange { const uint4* p; unsigned long long n; };
 struct DpfSet { DpfRange r[12]; int nr; };
 
+// 多矩阵共享输入单 launch q8g32 GEMV 描述符（如 GDN qkv+z+a+b / QSA q+k+v）
+struct Q8Mat4 {
+  const int8_t* q[4];
+  const __half* s[4];
+  float* y[4];
+  uint64_t rows[4];
+  int n;
+};
+
 // ---- Cross-TU host launch declarations (split-TU builds only) --------------
 #ifdef QWENOX_SPLIT_TU
 
@@ -839,6 +849,9 @@ bool ggd_wmma_st(const WView& w, const void* x, bool xbf16, uint64_t xs, float* 
 void ggd_deq_bf16(const WView& w, uint16_t* out, hipStream_t st_);
 void launch_rows_gather32(const uint8_t* src, uint64_t rb, const int* ids, uint8_t* out,
                           uint64_t n, uint64_t rb4, hipStream_t st_);
+void launch_q8g32_gather_iq4nl(const int8_t* src_q, const __half* src_s, uint64_t src_rows,
+                               uint64_t cols, const int* ids, uint8_t* out, uint64_t n,
+                               hipStream_t st_);
 
 // tu_vision.hip
 void launch_vit_f32_to_fp16(const float* x, uint16_t* y, uint64_t n, hipStream_t st_);
@@ -928,14 +941,6 @@ bool q4cp_gemv_mr_st(int P, bool xbf16, const uint8_t* codes,
                                uint64_t cols, uint64_t scale_stride,
                                uint64_t xstride, int blocks, int threads,
                                hipStream_t st);
-// 多矩阵共享输入单 launch q8g32 GEMV 描述符（如 GDN qkv+z+a+b / QSA q+k+v）
-struct Q8Mat4 {
-  const int8_t* q[4];
-  const __half* s[4];
-  float* y[4];
-  uint64_t rows[4];
-  int n;
-};
 
 void q8g32_gemv_brow_r_st(int P, const int8_t* q, const __half* s,
                           const void* x, float* y, uint64_t rows,
@@ -953,6 +958,12 @@ void q8g32_hc_up_combine_st(int P, const int8_t* q, const __half* s,
                             const float* t, const uint16_t* Rhat, float* x,
                             uint16_t* xbf16, uint64_t d, uint64_t gr,
                             hipStream_t st);
+void q8g32_hc_up_combine_f32_st(const int8_t* q, const __half* s, const float* t,
+                                const float* Rhat, float* x, uint64_t d, uint64_t gr,
+                                hipStream_t st);
+void launch_k_hcf_wn_bf16(bool norm, const uint16_t* winj, int cols, const float* rh_old,
+                          float* R, const float* y, const float* nw, float* rh_new, float* w4,
+                          int d, float eps, hipStream_t st_);
 void q8g32_gemv_multi_st(int P, bool xbf16, int lpr, const int8_t* q,
                          const __half* s, const void* x, float* y,
                          uint64_t rows, uint64_t cols, uint64_t xstride,
@@ -1042,6 +1053,8 @@ void launch_k_gdn_intra_p2(int gx, int gy, int gz, int nb, int lds, const float*
 void launch_k_gdn_verify_vseg(int gx, int gy, int gz, int nb, int lds, float* qkv, const float* g48, const float* b48, GdnVSegs sg, int stride, hipStream_t st_);
 void launch_k_gdnf_pre(int gx, int gy, int gz, int nb, int lds, float* qkv, const float* cw, float* convst, float qscale, const uint8_t* ac, const uint8_t* as_, const float* acb, uint64_t a_ss, const uint8_t* bc, const uint8_t* bs, const float* bcb, uint64_t b_ss, const float* x, int cols, float* ga, float* gb, const float* A_log, const float* dt_bias, int* cnt, hipStream_t st_);
 void launch_k_gdnf_verify_pre_b(int gx, int gy, int gz, int nb, int lds, const float* qkvb, const float* cw, float* convst, float* convb, float* csnap, size_t csnap_rs, float* grow, size_t grow_rs, float qscale, const uint8_t* ac, const uint8_t* as_, const float* acb, uint64_t a_ss, const uint8_t* bc, const uint8_t* bs, const float* bcb, uint64_t b_ss, const float* xb, int cols, float* g48b, float* beta48b, const float* A_log, const float* dt_bias, int P, hipStream_t st_);
+void launch_k_gdnf_bf16_pre(int nqkv, int hv, float* qkv, const float* cw, float* convst, float qscale, const uint16_t* aw, const uint16_t* bw, const float* x, int cols, float* ga, float* gb, const float* A_log, const float* dt_bias, hipStream_t st_);
+void launch_k_gdnf_bf16_verify_pre_b(int P, int nqkv, int hv, const float* qkvb, const float* cw, float* convst, float* convb, float* csnap, size_t csnap_rs, float* grow, size_t grow_rs, float qscale, const uint16_t* aw, const uint16_t* bw, const float* xb, int cols, float* g48b, float* beta48b, const float* A_log, const float* dt_bias, hipStream_t st_);
 void launch_k_gdnf_vseg_pre(int gx, int gy, int gz, int nb, int lds, const float* qkvb, const float* cw, float* convb, GdnVSegs sg, size_t csnap_rs, float* grow, size_t grow_rs, float qscale, const uint8_t* ac, const uint8_t* as_, const float* acb, uint64_t a_ss, const uint8_t* bc, const uint8_t* bs, const float* bcb, uint64_t b_ss, const float* xb, int cols, float* g48b, float* beta48b, const float* A_log, const float* dt_bias, int R, hipStream_t st_);
 void launch_k_l2norm_qk_b(int gx, int gy, int gz, int nb, int lds, float* qkv, int dk, float qscale, int qkvstride, int hk, hipStream_t st_);
 void launch_k_set_i32(int gx, int gy, int gz, int nb, int lds, I32Set s, hipStream_t st_);

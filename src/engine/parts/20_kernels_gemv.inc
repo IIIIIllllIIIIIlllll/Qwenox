@@ -837,40 +837,57 @@ __global__ void k_q8g32_gemv_fused4(Q8Mat4 m, const void* __restrict__ x,
   float acc[P];
 #pragma unroll
   for (int p = 0; p < P; p++) acc[p] = 0.f;
-  for (uint64_t g = ll; g < gpr; g += LPR) {
-    const uint4* c = (const uint4*)(qr + g * 32);
-    const uint4 a0 = c[0], a1 = c[1];
-    const uint32_t w[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
-    const float sc = __half2float(sr[g]);
-    float wf[32];
-#pragma unroll
-    for (int i = 0; i < 8; i++)
-#pragma unroll
-      for (int k = 0; k < 4; k++) wf[i * 4 + k] = q8_b(w[i], k);
-#pragma unroll
-    for (int p = 0; p < P; p++) {
+  if constexpr (P == 1 && !XBF16) {
+#pragma unroll 2
+    for (uint64_t g = ll; g < gpr; g += LPR) {
+      const uint4* c = (const uint4*)(qr + g * 32);
+      const uint4 a0 = c[0], a1 = c[1];
+      const uint32_t w[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+      const float* xg = (const float*)x + g * 32;
       float d = 0.f;
-      if (XBF16) {
-        const uint16_t* xg = (const uint16_t*)x + (size_t)p * xstride + g * 32;
 #pragma unroll
-        for (int i = 0; i < 4; i++) {
-          const uint4 t = *(const uint4*)(xg + i * 8);
-          const uint32_t tv[4] = {t.x, t.y, t.z, t.w};
+      for (int i = 0; i < 8; i++) {
+        const float4 t = *(const float4*)(xg + i * 4);
+        d += q8_b(w[i], 0) * t.x + q8_b(w[i], 1) * t.y + q8_b(w[i], 2) * t.z + q8_b(w[i], 3) * t.w;
+      }
+      acc[0] += __half2float(sr[g]) * d;
+    }
+  } else {
+    for (uint64_t g = ll; g < gpr; g += LPR) {
+      const uint4* c = (const uint4*)(qr + g * 32);
+      const uint4 a0 = c[0], a1 = c[1];
+      const uint32_t w[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+      const float sc = __half2float(sr[g]);
+      float wf[32];
 #pragma unroll
-          for (int j = 0; j < 4; j++) {
-            d += wf[i * 8 + 2 * j] * __uint_as_float(tv[j] << 16);
-            d += wf[i * 8 + 2 * j + 1] * __uint_as_float(tv[j] & 0xFFFF0000u);
+      for (int i = 0; i < 8; i++)
+#pragma unroll
+        for (int k = 0; k < 4; k++) wf[i * 4 + k] = q8_b(w[i], k);
+#pragma unroll
+      for (int p = 0; p < P; p++) {
+        float d = 0.f;
+        if (XBF16) {
+          const uint16_t* xg = (const uint16_t*)x + (size_t)p * xstride + g * 32;
+#pragma unroll
+          for (int i = 0; i < 4; i++) {
+            const uint4 t = *(const uint4*)(xg + i * 8);
+            const uint32_t tv[4] = {t.x, t.y, t.z, t.w};
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+              d += wf[i * 8 + 2 * j] * __uint_as_float(tv[j] << 16);
+              d += wf[i * 8 + 2 * j + 1] * __uint_as_float(tv[j] & 0xFFFF0000u);
+            }
+          }
+        } else {
+          const float* xg = (const float*)x + (size_t)p * xstride + g * 32;
+#pragma unroll
+          for (int i = 0; i < 8; i++) {
+            const float4 t = *(const float4*)(xg + i * 4);
+            d += wf[i * 4] * t.x + wf[i * 4 + 1] * t.y + wf[i * 4 + 2] * t.z + wf[i * 4 + 3] * t.w;
           }
         }
-      } else {
-        const float* xg = (const float*)x + (size_t)p * xstride + g * 32;
-#pragma unroll
-        for (int i = 0; i < 8; i++) {
-          const float4 t = *(const float4*)(xg + i * 4);
-          d += wf[i * 4] * t.x + wf[i * 4 + 1] * t.y + wf[i * 4 + 2] * t.z + wf[i * 4 + 3] * t.w;
-        }
+        acc[p] += sc * d;
       }
-      acc[p] += sc * d;
     }
   }
 #pragma unroll
@@ -890,10 +907,10 @@ __device__ inline uint16_t f2bf_hc_rne(float f) {
   return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 
-template <int P>
+template <int P, typename TRhat = uint16_t>
 __launch_bounds__(256) __global__
 void k_q8g32_hc_up_combine(const int8_t* __restrict__ q, const __half* __restrict__ s,
-                           const float* __restrict__ t, const uint16_t* __restrict__ Rhat,
+                           const float* __restrict__ t, const TRhat* __restrict__ Rhat,
                            float* __restrict__ x, uint16_t* __restrict__ xbf16,
                            uint64_t d, uint64_t gr) {
   constexpr int LPR = 8;
@@ -955,16 +972,20 @@ void k_q8g32_hc_up_combine(const int8_t* __restrict__ q, const __half* __restric
 #pragma unroll
     for (int p = 0; p < P; p++) {
       float sum = 0.f;
-      const uint16_t* Rt = Rhat + (size_t)p * 4 * d;
+      const TRhat* Rt = Rhat + (size_t)p * 4 * d;
 #pragma unroll
       for (int b = 0; b < 4; b++) {
         const float gate = 1.f / (1.f + expf(-acc[b][p]));
-        const float rh = __uint_as_float((uint32_t)Rt[(size_t)b * d + j] << 16);
+        float rh;
+        if constexpr (sizeof(TRhat) == 2)
+          rh = __uint_as_float((uint32_t)Rt[(size_t)b * d + j] << 16);
+        else
+          rh = Rt[(size_t)b * d + j];
         sum += gate * rh;
       }
       const float val = sum * 0.25f;
       x[(size_t)p * d + j] = val;
-      xbf16[(size_t)p * d + j] = f2bf_hc_rne(val);
+      if (xbf16) xbf16[(size_t)p * d + j] = f2bf_hc_rne(val);
     }
   }
 }
@@ -1007,6 +1028,69 @@ void k_bf16_gemv_row(const uint16_t* __restrict__ w, const float* __restrict__ x
     for (int i = 0; i < (int)(blockDim.x / warpSize); i++) t += red[i];
     y[blockIdx.x] = t;
   }
+}
+// Fused P=1 BF16 HC inject (4 x 4*d) + k_gr_write + next hc_norm (4 blocks x 1024 threads):
+// threads 0..255 run the exact k_bf16_gemv_row reduction for branch b = blockIdx.x,
+// then all 1024 threads update R[b*d + i] and run k_rmsnorm_zc_grouped into rh_new.
+template <bool kNorm>
+__launch_bounds__(1024) __global__
+void k_hcf_wn_bf16(const uint16_t* __restrict__ winj, int cols,
+                   const float* __restrict__ rh_old, float* __restrict__ R,
+                   const float* __restrict__ y, const float* __restrict__ nw,
+                   float* __restrict__ rh_new, float* __restrict__ w4,
+                   int d, float eps) {
+  const int b = blockIdx.x, tid = threadIdx.x;
+  __shared__ float sm[1024];
+  __shared__ float sw;
+  if (tid < 256) {
+    const uint16_t* rw = winj + (uint64_t)b * cols;
+    float acc = 0.f;
+    for (uint64_t c = (uint64_t)tid * 8; c < (uint64_t)cols; c += 256 * 8) {
+      uint4 pk = *(const uint4*)(rw + c);
+      float4 xa = *(const float4*)(rh_old + c);
+      float4 xb = *(const float4*)(rh_old + c + 4);
+      const uint32_t pw[4] = {pk.x, pk.y, pk.z, pk.w};
+      const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        acc += __uint_as_float(pw[j] << 16) * xv[2 * j];
+        acc += __uint_as_float(pw[j] & 0xFFFF0000u) * xv[2 * j + 1];
+      }
+    }
+    for (int off = warpSize / 2; off > 0; off >>= 1) acc += __shfl_down_sync(~0ull, acc, off);
+    const int lane = tid % warpSize, wid = tid / warpSize;
+    if (lane == 0) sm[wid] = acc;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float t = 0.f;
+    for (int i = 0; i < 8; i++) t += sm[i];
+    sw = t;
+    w4[b] = t;
+  }
+  __syncthreads();
+  const float s2 = 2.f / (1.f + expf(-sw * 0.25f));
+  float* Rb = R + (size_t)b * d;
+  float ss = 0.f;
+  for (int i = tid; i < d; i += 1024) {
+    float v = Rb[i] + s2 * y[i];
+    Rb[i] = v;
+    if constexpr (kNorm) {
+      asm volatile("" : "+v"(v));
+      ss += v * v;
+    }
+  }
+  if constexpr (!kNorm) return;
+  sm[tid] = ss;
+  __syncthreads();
+  for (int off = 512; off > 0; off >>= 1) {
+    if (tid < off) sm[tid] += sm[tid + off];
+    __syncthreads();
+  }
+  const float inv = rsqrtf(sm[0] / d + eps);
+  const float* wg = nw + (size_t)b * d;
+  float* og = rh_new + (size_t)b * d;
+  for (int i = tid; i < d; i += 1024) og[i] = Rb[i] * inv * (1.f + wg[i]);
 }
 // Multi-row (P input rows, stride xstride, fp32 or bf16) version: the spec
 // verify HC inject (4 x 10240, bf16 x) otherwise falls to the rocBLAS LT

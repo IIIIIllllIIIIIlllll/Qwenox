@@ -829,4 +829,84 @@ QWENOX_TU_API void launch_rows_gather32(const uint8_t* src, uint64_t rb, const i
   k_rows_gather32<<<(unsigned)(((size_t)n * rb4 + 255) / 256), 256, 0, st>>>(src, rb, ids, out,
                                                                              n, rb4);
 }
+
+// Gather selected rows from a q8g32 lm_head ([src_rows, cols] int8 codes +
+// [src_rows, cols/32] fp16 scales) and quantize each 32-element block to
+// GGUF IQ4_NL (18 B/32, least-squares scale refinement matching gguf_map.h).
+__global__ __launch_bounds__(256) void k_q8g32_gather_iq4nl(
+    const int8_t* __restrict__ src_q, const __half* __restrict__ src_s, uint64_t src_rows,
+    uint64_t cols, const int* __restrict__ ids, uint8_t* __restrict__ out, uint64_t n) {
+  const uint64_t nb = cols / 32;
+  const uint64_t idx = (uint64_t)blockIdx.x * 256 + threadIdx.x;
+  if (idx >= n * nb) return;
+  const uint64_t j = idx / nb, b = idx - j * nb;
+  const uint64_t r = (uint64_t)(uint32_t)ids[j];
+  if (r >= src_rows) return;
+  const float d0 = __half2float(src_s[r * nb + b]);
+  const int8_t* qs = src_q + r * cols + b * 32;
+  int8_t qv[32];
+  int amax = 0, vmax = 0;
+#pragma unroll
+  for (int m = 0; m < 32; m++) {
+    const int8_t v = qs[m];
+    qv[m] = v;
+    const int av = v < 0 ? -(int)v : (int)v;
+    if (av > amax) {
+      amax = av;
+      vmax = (int)v;
+    }
+  }
+  uint8_t* blk = out + idx * 18;
+  if (amax == 0 || d0 == 0.f) {
+#pragma unroll
+    for (int m = 0; m < 18; m++) blk[m] = 0;
+    return;
+  }
+  auto nearest = [](float x) -> uint8_t {
+    constexpr float kv[16] = {-127.f, -104.f, -83.f, -65.f, -49.f, -35.f, -22.f, -10.f,
+                              1.f,    13.f,   25.f,  38.f,  53.f,  69.f,  89.f,  113.f};
+    int best = 0;
+    float bd = fabsf(x - kv[0]);
+#pragma unroll
+    for (int k = 1; k < 16; k++) {
+      const float d = fabsf(x - kv[k]);
+      if (d < bd) {
+        bd = d;
+        best = k;
+      }
+    }
+    return (uint8_t)best;
+  };
+  const float sc = (float)vmax / -127.f;
+  const float inv = 1.f / sc;
+  float sum_vk = 0.f, sum_kk = 0.f;
+#pragma unroll
+  for (int m = 0; m < 32; m++) {
+    const uint8_t qi = nearest((float)qv[m] * inv);
+    const float k = (float)ggd::c_iq4nl_kv[qi];
+    sum_vk += (float)qv[m] * k;
+    sum_kk += k * k;
+  }
+  const float sc_rel = sum_kk > 0.f ? sum_vk / sum_kk : sc;
+  const __half dh = __float2half_rn(d0 * sc_rel);
+  const float df = __half2float(dh);
+  const float inv2 = df != 0.f ? d0 / df : 0.f;
+  const uint16_t dhu = __half_as_ushort(dh);
+  blk[0] = (uint8_t)(dhu & 0xFFu);
+  blk[1] = (uint8_t)(dhu >> 8);
+#pragma unroll
+  for (int m = 0; m < 16; m++) {
+    const uint8_t q0 = nearest((float)qv[m] * inv2);
+    const uint8_t q1 = nearest((float)qv[m + 16] * inv2);
+    blk[2 + m] = (uint8_t)(q0 | (q1 << 4));
+  }
+}
+
+QWENOX_TU_API void launch_q8g32_gather_iq4nl(const int8_t* src_q, const __half* src_s,
+                                             uint64_t src_rows, uint64_t cols, const int* ids,
+                                             uint8_t* out, uint64_t n, hipStream_t st) {
+  const uint64_t total_blks = n * (cols / 32);
+  k_q8g32_gather_iq4nl<<<(unsigned)((total_blks + 255) / 256), 256, 0, st>>>(
+      src_q, src_s, src_rows, cols, ids, out, n);
+}
 #endif
