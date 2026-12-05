@@ -102,3 +102,16 @@ bash tools/mtp/tg_verify.sh
 ```
 
 Prerequisites: `build/qwenox-engine` and `build/qwenox-api` are built (`bash build.sh`), and `data/ppbench/tok8192.txt` exists (if missing, it can be filled in from `data/qsa-oracle/8192.tokens`). Optionally pass `BASE=build/qwenox.base` to compare per-token IDs against an older binary.
+
+## DFlash2 draft head
+
+In addition to embedded/external MTP, the engine supports DFlash2 block-diffusion draft heads (`QWENOX_DFLASH2=<path>`, paired with `QWENOX_DRAFTER=dflash2` in serve mode or `QWENOX_SPEC_DF2=1` with offline `--spec-gen`):
+
+- **Weight formats**: accepts both GGUF sidecars (`BF16` / `Q8_0` / `F16` / `F32`) and raw `.safetensors` files (auto-detected by file magic with HF tensor name mapping). Draft projections are quantized to `q8g32` at load time by default (`QWENOX_DF2_WQ=bf16` keeps BF16).
+- **Supported geometries** (inferred from tensor shapes and validated against trunk `hidden_size`):
+  - `Qwen3.8-Flash-Next`: `H=2560`, `32q/8kv`, `FF=7680`, `rope_theta=10000`, non-causal block attention, 4-stream mean (`stream_mean`) after completed layers `[5,15,25,35,45]`.
+  - `Qwen4-35B-A3B`: `H=2048`, `16q/2kv`, `FF=6144`, `rope_theta=10000000`, block-causal attention (`dflash.attention.causal=true`), HC mixed attention input (`hc_mixed`) at layers `[20,24,28,32,36]`.
+- **Key environment variables**:
+  - `QWENOX_DF2_CONF` (default `0.5`): cumulative selector-probability threshold for truncating the verified prefix (`0` always verifies the full block `gamma=7`).
+  - `QWENOX_DF2_PROF=1`: prints per-round draft stage timings (`inject` / `blocks` / `lm_head+topk` / `select` / `verify`).
+- **Current limitations**: applies only to single-slot (`nslots=1`) requests without prefix continuation or checkpoint restore; other requests fall back automatically.

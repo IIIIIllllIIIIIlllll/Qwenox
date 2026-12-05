@@ -102,3 +102,16 @@ bash tools/mtp/tg_verify.sh
 ```
 
 前置依赖：`build/qwenox-engine` 和 `build/qwenox-api` 已编译（`bash build.sh`）、`data/ppbench/tok8192.txt` 存在（如缺失，可从 `data/qsa-oracle/8192.tokens` 补齐）。可选 `BASE=build/qwenox.base` 指定旧二进制做逐 token 一致性对比。
+
+## DFlash2 草稿头
+
+引擎除内置/外置 MTP 外，也支持 DFlash2 块扩散草稿头（通过 `QWENOX_DFLASH2=<path>` 指定权重，服务模式配合 `QWENOX_DRAFTER=dflash2`，离线 `--spec-gen` 配合 `QWENOX_SPEC_DF2=1`）：
+
+- **权重格式**：同时支持 GGUF sidecar（`BF16` / `Q8_0` / `F16` / `F32`）与原始 `.safetensors`（自动按文件魔数识别并映射张量名），加载时默认将草稿投影重编码为 `q8g32`（`QWENOX_DF2_WQ=bf16` 可保留 BF16）。
+- **支持的模型几何**（按权重张量维度自动推断，并与主模型 `hidden_size` 校验）：
+  - `Qwen3.8-Flash-Next`：`H=2560`、`32q/8kv`、`FF=7680`、`rope_theta=10000`、非因果块注意力、目标特征为已完成层 `[5,15,25,35,45]` 的 4 流均值（`stream_mean`）。
+  - `Qwen4-35B-A3B`：`H=2048`、`16q/2kv`、`FF=6144`、`rope_theta=10000000`、块内因果注意力（`dflash.attention.causal=true`）、目标特征为第 `[20,24,28,32,36]` 层注意力入口的 HC 混合读（`hc_mixed`）。
+- **常用开关**：
+  - `QWENOX_DF2_CONF`（默认 `0.5`）：按选择器累积概率截断送入验证的前缀长度（`0` 表示始终验证满块 `gamma=7`）。
+  - `QWENOX_DF2_PROF=1`：输出每轮草稿各阶段耗时（`inject` / `blocks` / `lm_head+topk` / `select` / `verify`）。
+- **当前限制**：仅用于单槽（`nslots=1`）、无前缀续算/检查点恢复的请求；不满足条件时自动回退。

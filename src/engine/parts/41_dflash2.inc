@@ -47,18 +47,223 @@ static const uint8_t* df2_selector_host(const gguf::Tensor& t, const char* what,
   return (const uint8_t*)out.data();
 }
 
-// Opens the sidecar (mmap stays alive). Nothing is added to the Checkpoint:
-// df2_init builds its own device copies (fused, q8g32 by default) straight
-// from the mmap, and the selector codebooks stay host-only (CPU chain walk,
-// 2 x 127 MiB). Q8_0 sidecars are accepted; the codebooks are expanded to
-// BF16 once here.
+// Minimal read-only safetensors mmap reader for DFlash2 sidecars (no external
+// JSON header, safe inside hipcc TU). Maps HF tensor names to the canonical
+// GGUF tensor names used by df2_init/df2_upload.
+struct Df2Safetensors {
+  const uint8_t* base = nullptr;
+  size_t size = 0;
+  std::unordered_map<std::string, gguf::Tensor> tensors;
+
+  static std::string map_name(const std::string& hf) {
+    if (hf == "fc.weight") return hf;
+    if (hf == "hidden_norm.weight") return "enc.output_norm.weight";
+    if (hf == "norm.weight") return "output_norm.weight";
+    if (hf == "candidate_selector.hidden_projection.weight") return "selector_hidden.weight";
+    if (hf == "candidate_selector.predecessor_codebook") return "selector_predecessor.weight";
+    if (hf == "candidate_selector.successor_codebook") return "selector_successor.weight";
+    if (hf.compare(0, 7, "layers.") == 0) {
+      size_t dot = hf.find('.', 7);
+      if (dot != std::string::npos) {
+        std::string idx = hf.substr(7, dot - 7);
+        std::string rest = hf.substr(dot + 1);
+        std::string b = "blk." + idx + ".";
+        if (rest == "input_layernorm.weight") return b + "attn_norm.weight";
+        if (rest == "post_attention_layernorm.weight") return b + "ffn_norm.weight";
+        if (rest == "self_attn.q_norm.weight") return b + "attn_q_norm.weight";
+        if (rest == "self_attn.k_norm.weight") return b + "attn_k_norm.weight";
+        if (rest == "self_attn.q_proj.weight") return b + "attn_q.weight";
+        if (rest == "self_attn.k_proj.weight") return b + "attn_k.weight";
+        if (rest == "self_attn.v_proj.weight") return b + "attn_v.weight";
+        if (rest == "self_attn.o_proj.weight") return b + "attn_output.weight";
+        if (rest == "mlp.gate_proj.weight") return b + "ffn_gate.weight";
+        if (rest == "mlp.up_proj.weight") return b + "ffn_up.weight";
+        if (rest == "mlp.down_proj.weight") return b + "ffn_down.weight";
+        if (rest == "attention_conv.base_kernel") return b + "attn_conv_base";
+        if (rest == "attention_conv.kernel_projection.weight") return b + "attn_conv_proj.weight";
+        if (rest == "mlp_conv.base_kernel") return b + "ffn_conv_base";
+        if (rest == "mlp_conv.kernel_projection.weight") return b + "ffn_conv_proj.weight";
+      }
+    }
+    return hf;
+  }
+
+  explicit Df2Safetensors(const char* path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) throw std::runtime_error(std::string("dflash2: cannot open ") + path);
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < 16) {
+      close(fd);
+      throw std::runtime_error(std::string("dflash2: bad safetensors file ") + path);
+    }
+    size = (size_t)st.st_size;
+    void* m = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED)
+      throw std::runtime_error(std::string("dflash2: mmap failed ") + path);
+    base = (const uint8_t*)m;
+    uint64_t hlen = 0;
+    memcpy(&hlen, base, 8);
+    if (hlen == 0 || 8 + hlen > size)
+      throw std::runtime_error(std::string("dflash2: corrupt safetensors header ") + path);
+    const char* s = (const char*)(base + 8);
+    const char* end = s + hlen;
+    const uint8_t* data_base = base + 8 + hlen;
+    auto skip_ws = [&] {
+      while (s < end && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) s++;
+    };
+    auto parse_str = [&]() -> std::string {
+      skip_ws();
+      if (s >= end || *s != '"') throw std::runtime_error("dflash2: safetensors JSON string expected");
+      s++;
+      std::string out;
+      while (s < end && *s != '"') {
+        if (*s == '\\' && s + 1 < end) { s++; out.push_back(*s++); }
+        else out.push_back(*s++);
+      }
+      if (s >= end || *s != '"') throw std::runtime_error("dflash2: safetensors unterminated string");
+      s++;
+      return out;
+    };
+    auto parse_u64 = [&]() -> uint64_t {
+      skip_ws();
+      if (s >= end || *s < '0' || *s > '9')
+        throw std::runtime_error("dflash2: safetensors integer expected");
+      uint64_t v = 0;
+      while (s < end && *s >= '0' && *s <= '9') v = v * 10 + (uint64_t)(*s++ - '0');
+      return v;
+    };
+    auto skip_val = [&](auto&& self) -> void {
+      skip_ws();
+      if (s >= end) return;
+      if (*s == '"') { parse_str(); return; }
+      if (*s == '{' || *s == '[') {
+        char op = *s++, cl = op == '{' ? '}' : ']';
+        int depth = 1;
+        while (s < end && depth > 0) {
+          if (*s == '"') { parse_str(); continue; }
+          if (*s == op) depth++;
+          else if (*s == cl) depth--;
+          s++;
+        }
+        return;
+      }
+      while (s < end && *s != ',' && *s != '}' && *s != ']') s++;
+    };
+    skip_ws();
+    if (s >= end || *s != '{') throw std::runtime_error("dflash2: safetensors JSON '{' expected");
+    s++;
+    while (s < end) {
+      skip_ws();
+      if (s < end && *s == '}') break;
+      std::string key = parse_str();
+      skip_ws();
+      if (s >= end || *s != ':') throw std::runtime_error("dflash2: safetensors ':' expected");
+      s++;
+      if (key == "__metadata__") {
+        skip_val(skip_val);
+      } else {
+        skip_ws();
+        if (s >= end || *s != '{') throw std::runtime_error("dflash2: safetensors entry '{' expected");
+        s++;
+        std::string dtype;
+        std::vector<uint64_t> shape;
+        uint64_t off0 = 0, off1 = 0;
+        while (s < end) {
+          skip_ws();
+          if (s < end && *s == '}') { s++; break; }
+          std::string fk = parse_str();
+          skip_ws();
+          if (s >= end || *s != ':') throw std::runtime_error("dflash2: safetensors field ':' expected");
+          s++;
+          if (fk == "dtype") {
+            dtype = parse_str();
+          } else if (fk == "shape") {
+            skip_ws();
+            if (s >= end || *s != '[') throw std::runtime_error("dflash2: safetensors shape '[' expected");
+            s++;
+            while (s < end) {
+              skip_ws();
+              if (s < end && *s == ']') { s++; break; }
+              shape.push_back(parse_u64());
+              skip_ws();
+              if (s < end && *s == ',') s++;
+            }
+          } else if (fk == "data_offsets") {
+            skip_ws();
+            if (s >= end || *s != '[') throw std::runtime_error("dflash2: safetensors offsets '[' expected");
+            s++;
+            off0 = parse_u64();
+            skip_ws();
+            if (s < end && *s == ',') s++;
+            off1 = parse_u64();
+            skip_ws();
+            if (s < end && *s == ']') s++;
+          } else {
+            skip_val(skip_val);
+          }
+          skip_ws();
+          if (s < end && *s == ',') s++;
+        }
+        gguf::Tensor t{};
+        t.name = map_name(key);
+        if (dtype == "BF16") t.type = gguf::BF16;
+        else if (dtype == "F32") t.type = gguf::F32;
+        else if (dtype == "F16") t.type = gguf::F16;
+        else throw std::runtime_error("dflash2: unsupported safetensors dtype " + dtype + " at " + key);
+        t.nd = (uint32_t)shape.size();
+        if (t.nd == 0 || t.nd > 4)
+          throw std::runtime_error("dflash2: bad safetensors ndims at " + key);
+        for (uint32_t i = 0; i < t.nd; i++) t.ne[i] = shape[t.nd - 1 - i];
+        if (8 + hlen + off1 > size || off1 < off0)
+          throw std::runtime_error("dflash2: bad safetensors offsets at " + key);
+        t.data = data_base + off0;
+        tensors[t.name] = t;
+      }
+      skip_ws();
+      if (s < end && *s == ',') s++;
+    }
+  }
+
+  const gguf::Tensor& at(const std::string& name) const {
+    auto it = tensors.find(name);
+    if (it == tensors.end())
+      throw std::runtime_error("dflash2: missing safetensors tensor " + name);
+    return it->second;
+  }
+};
+
+static Df2Safetensors* g_st_df2 = nullptr;
+
+static const gguf::Tensor& df2_at(const std::string& name) {
+  if (g_gguf_df2) return g_gguf_df2->at(name);
+  if (g_st_df2) return g_st_df2->at(name);
+  throw std::runtime_error("dflash2: sidecar not loaded");
+}
+
+// Opens the sidecar (GGUF or safetensors; mmap stays alive). Nothing is added
+// to the Checkpoint: df2_init builds its own device copies (fused, q8g32 by
+// default) straight from the mmap, and the selector codebooks stay host-only
+// (CPU chain walk, 2 x 127 MiB). Q8_0 sidecars are accepted; the codebooks are
+// expanded to BF16 once here.
 static void df2_load_sidecar(Checkpoint& ck) {
   (void)ck;
   const char* path = getenv("QWENOX_DFLASH2");
   if (!path || !*path) return;
-  if (!g_gguf_df2) g_gguf_df2 = new gguf::File(path);
-  const gguf::Tensor& pred = g_gguf_df2->at("selector_predecessor.weight");
-  const gguf::Tensor& succ = g_gguf_df2->at("selector_successor.weight");
+  if (!g_gguf_df2 && !g_st_df2) {
+    char magic[4] = {};
+    FILE* f = fopen(path, "rb");
+    if (!f) throw std::runtime_error(std::string("dflash2: cannot open ") + path);
+    size_t nr = fread(magic, 1, 4, f);
+    fclose(f);
+    if (nr == 4 && memcmp(magic, "GGUF", 4) == 0) {
+      g_gguf_df2 = new gguf::File(path);
+    } else {
+      g_st_df2 = new Df2Safetensors(path);
+    }
+  }
+  const gguf::Tensor& pred = df2_at("selector_predecessor.weight");
+  const gguf::Tensor& succ = df2_at("selector_successor.weight");
   g_df2_pred_host = df2_selector_host(pred, "predecessor", g_df2_pred_storage);
   g_df2_succ_host = df2_selector_host(succ, "successor", g_df2_succ_storage);
   if (pred.ne[1] != succ.ne[1])
@@ -68,10 +273,12 @@ static void df2_load_sidecar(Checkpoint& ck) {
                              ? std::string("BF16 codebooks")
                              : std::string(gguf::type_name(pred.type)) +
                                    " codebooks -> BF16";
+  const long long mask_id =
+      g_gguf_df2 ? (long long)g_gguf_df2->kv_i("tokenizer.ggml.mask_token_id", 248077)
+                 : 248077LL;
   fprintf(stderr,
-          "dflash2: sidecar %s (5 blocks, mask=%lld, selector vocab=%d, %s)\n", path,
-          (long long)g_gguf_df2->kv_i("tokenizer.ggml.mask_token_id", 248077),
-          g_df2_vocab, cb.c_str());
+          "dflash2: sidecar %s (%s, 5 blocks, mask=%lld, selector vocab=%d, %s)\n", path,
+          g_gguf_df2 ? "gguf" : "safetensors", mask_id, g_df2_vocab, cb.c_str());
 }
 
 // Host f32 <-> f16 (RNE) for the q8g32 scale plane.
@@ -137,7 +344,7 @@ static WView df2_upload(const std::vector<std::string>& names, int wq,
   std::vector<const gguf::Tensor*> ts;
   bool all_bf16 = true;
   for (const std::string& n : names) {
-    const gguf::Tensor& t = g_gguf_df2->at(n);
+    const gguf::Tensor& t = df2_at(n);
     if (t.nd != 2 || (t.type != gguf::BF16 && t.type != gguf::Q8_0 &&
                       t.type != gguf::F32 && t.type != gguf::F16))
       throw std::runtime_error("dflash2: " + n + " is not a supported matrix (" +
@@ -279,7 +486,7 @@ static WView df2_upload(const std::vector<std::string>& names, int wq,
 }
 
 static float* df2_up_f32(const std::string& name, uint64_t want) {
-  const gguf::Tensor& t = g_gguf_df2->at(name);
+  const gguf::Tensor& t = df2_at(name);
   if (t.numel() != want ||
       (t.type != gguf::BF16 && t.type != gguf::F32 && t.type != gguf::F16))
     throw std::runtime_error("dflash2: bad tensor " + name);
@@ -314,41 +521,52 @@ __global__ void k_df2_rope_tab_init(double theta, int rotary, float mscale) {
   if (i == 0) g_df2_rope_mscale = mscale;
 }
 
-// HC mean of one completed trunk layer: out = mean over the 4 x 2560 streams,
+// HC mean of one completed trunk layer: out = mean over the 4 x H streams,
 // for chunk rows r0 + blockIdx.y. ring_cap > 0: prompt tap ring (slot =
 // (base+r) % ring_cap); 0: verify vtap (row = local r).
 template <bool BF16>
 __global__ void k_df2_tap_capture(const void* __restrict__ Rb,
                                   float* __restrict__ out, int P, int r0,
-                                  int base, int t, int ring_cap) {
+                                  int base, int t, int ring_cap, int H) {
   int c = blockIdx.x * blockDim.x + threadIdx.x;
   int r = r0 + blockIdx.y;
-  if (c >= kDf2H || r >= P) return;
+  if (c >= H || r >= P) return;
   float v;
   if (BF16) {
-    const uint16_t* p = (const uint16_t*)Rb + (size_t)r * 4 * kDf2H;
-    v = (bf2f(p[c]) + bf2f(p[kDf2H + c]) + bf2f(p[2 * kDf2H + c]) +
-         bf2f(p[3 * kDf2H + c])) *
+    const uint16_t* p = (const uint16_t*)Rb + (size_t)r * 4 * H;
+    v = (bf2f(p[c]) + bf2f(p[H + c]) + bf2f(p[2 * H + c]) +
+         bf2f(p[3 * H + c])) *
         0.25f;
   } else {
-    const float* p = (const float*)Rb + (size_t)r * 4 * kDf2H;
-    v = (p[c] + p[kDf2H + c] + p[2 * kDf2H + c] + p[3 * kDf2H + c]) * 0.25f;
+    const float* p = (const float*)Rb + (size_t)r * 4 * H;
+    v = (p[c] + p[H + c] + p[2 * H + c] + p[3 * H + c]) * 0.25f;
   }
   const int row = ring_cap ? ((base + r) % ring_cap) : r;
-  out[((size_t)row * kDf2Layers + t) * kDf2H + c] = v;
+  out[((size_t)row * kDf2Layers + t) * H + c] = v;
+}
+
+// HC mixed read of one trunk layer's attention input (d_xb: f32 [P][H]).
+__global__ void k_df2_tap_capture_mixed(const float* __restrict__ xb,
+                                        float* __restrict__ out, int P, int r0,
+                                        int base, int t, int ring_cap, int H) {
+  int c = blockIdx.x * blockDim.x + threadIdx.x;
+  int r = r0 + blockIdx.y;
+  if (c >= H || r >= P) return;
+  const int row = ring_cap ? ((base + r) % ring_cap) : r;
+  out[((size_t)row * kDf2Layers + t) * H + c] = xb[(size_t)r * H + c];
 }
 
 // Gather P tap rows ([layer][H] each) into [row][layer][H] (fc input layout).
 __global__ void k_df2_gather_tap(const float* __restrict__ tap,
                                  float* __restrict__ feat, int base, int P,
-                                 int is_vtap) {
+                                 int is_vtap, int H) {
   int c = blockIdx.x * blockDim.x + threadIdx.x;
   int t = blockIdx.y;
   int r = blockIdx.z;
-  if (c >= kDf2H || r >= P) return;
+  if (c >= H || r >= P) return;
   const size_t row = is_vtap ? (size_t)r : (size_t)((base + r) % kDf2TapRows);
-  feat[((size_t)r * kDf2Layers + t) * kDf2H + c] =
-      tap[(row * kDf2Layers + t) * kDf2H + c];
+  feat[((size_t)r * kDf2Layers + t) * H + c] =
+      tap[(row * kDf2Layers + t) * H + c];
 }
 
 // Standard RMSNorm (Qwen3): y = x * rsqrt(mean(x^2)+eps) * w.
@@ -377,40 +595,42 @@ __global__ void k_df2_rmsnorm(const float* __restrict__ x,
 __global__ void k_df2_conv(const float* __restrict__ in,
                            const float* __restrict__ dyn,
                            const float* __restrict__ base,
-                           float* __restrict__ out, int P, int side) {
+                           float* __restrict__ out, int P, int side, int H) {
   int c = blockIdx.x * blockDim.x + threadIdx.x;
   int r = blockIdx.y;
-  if (c >= kDf2H || r >= P) return;
+  if (c >= H || r >= P) return;
   const int G = kDf2ConvG;
+  const int groups = H / G;
   float acc = 0.f;
   for (int tap = 0; tap < kDf2ConvK; tap++) {
     if (r - tap < 0) break;
-    const float b = base[(side * kDf2ConvK + tap) * kDf2H + c];
+    const float b = base[(side * kDf2ConvK + tap) * H + c];
     const float d =
-        dyn[(size_t)r * (2 * kDf2ConvK * kDf2Groups) +
-            (side * kDf2ConvK + tap) * kDf2Groups + c / G];
-    acc += (b + d) * in[(size_t)(r - tap) * kDf2H + c];
+        dyn[(size_t)r * (2 * kDf2ConvK * groups) +
+            (side * kDf2ConvK + tap) * groups + c / G];
+    acc += (b + d) * in[(size_t)(r - tap) * H + c];
   }
-  out[(size_t)r * kDf2H + c] = acc;
+  out[(size_t)r * H + c] = acc;
 }
 
 // conv side 1 + residual add: x += conv(in, side 1).
 __global__ void k_df2_conv_add(const float* __restrict__ in,
                                const float* __restrict__ dyn,
                                const float* __restrict__ base,
-                               float* __restrict__ x, int P) {
+                               float* __restrict__ x, int P, int H) {
   int c = blockIdx.x * blockDim.x + threadIdx.x;
   int r = blockIdx.y;
-  if (c >= kDf2H || r >= P) return;
+  if (c >= H || r >= P) return;
+  const int groups = H / kDf2ConvG;
   float acc = 0.f;
   for (int tap = 0; tap < kDf2ConvK; tap++) {
     if (r - tap < 0) break;
-    const float b = base[(kDf2ConvK + tap) * kDf2H + c];
-    const float d = dyn[(size_t)r * (2 * kDf2ConvK * kDf2Groups) +
-                        (kDf2ConvK + tap) * kDf2Groups + c / kDf2ConvG];
-    acc += (b + d) * in[(size_t)(r - tap) * kDf2H + c];
+    const float b = base[(kDf2ConvK + tap) * H + c];
+    const float d = dyn[(size_t)r * (2 * kDf2ConvK * groups) +
+                        (kDf2ConvK + tap) * groups + c / kDf2ConvG];
+    acc += (b + d) * in[(size_t)(r - tap) * H + c];
   }
-  x[(size_t)r * kDf2H + c] += acc;
+  x[(size_t)r * H + c] += acc;
 }
 
 // Per-head RMSNorm + NeoX RoPE (half split) for q (NH heads) and k (NKV),
@@ -418,12 +638,12 @@ __global__ void k_df2_conv_add(const float* __restrict__ in,
 __global__ void k_df2_qk_norm_rope(float* __restrict__ q, float* __restrict__ k,
                                    const float* __restrict__ qw,
                                    const float* __restrict__ kw, int P, int base,
-                                   float eps, int rs) {
+                                   float eps, int rs, int NH, int NKV) {
   const int h = blockIdx.x;
   const int r = blockIdx.y;
-  if (r >= P) return;
-  const bool isq = h < kDf2NH;
-  const int hh = isq ? h : h - kDf2NH;
+  if (r >= P || h >= NH + NKV) return;
+  const bool isq = h < NH;
+  const int hh = isq ? h : h - NH;
   float* x = (isq ? q : k) + (size_t)r * rs + (size_t)hh * kDf2HD;
   const float* w = isq ? qw : kw;
   __shared__ float sm[128], yn[128];
@@ -449,20 +669,20 @@ __global__ void k_df2_qk_norm_rope(float* __restrict__ q, float* __restrict__ k,
   x[t] = yn[t];
 }
 
-// Non-causal sliding-window GQA for one (kv head, block row): the 4 q heads
-// sharing the kv head run together so every K/V row is read once. Keys are
-// the context ring (positions [lo, hi)) then the block's own noise K/V (all
-// visible). 128 threads = 4 wave32s: the K pass is wave-cooperative (each
-// lane owns 4 of the 128 dims, coalesced 512 B rows), the V pass is
-// thread-per-dim. q/kb/vb live in the fused qkv rows (row stride rs).
+// Sliding-window GQA for one (4-q-head tile, block row): 4 q heads sharing a
+// kv head run together so every K/V row is read once per tile. Keys are the
+// context ring (positions [lo, hi)) then the block's own noise K/V (all P when
+// !causal, or 0..r when causal). 128 threads = 4 wave32s.
 __global__ void __launch_bounds__(128)
 k_df2_attn(const float* __restrict__ q, const float* __restrict__ kb,
            const float* __restrict__ vb, int rs, const float* __restrict__ kctx,
            const float* __restrict__ vctx, float* __restrict__ out, int P,
-           int base, int tap_hi, int window) {
-  constexpr int G = kDf2NH / kDf2NKV;  // 4
+           int base, int tap_hi, int window, int NH, int NKV, bool causal) {
+  constexpr int G = 4;  // query heads per block (NH % 4 == 0, (NH/NKV) % 4 == 0)
   constexpr int NMAX = kDf2Window + kDf2Block + 8;
-  const int kvh = blockIdx.x;
+  const int qg = blockIdx.x;
+  const int q0 = qg * G;
+  const int kvh = q0 / (NH / NKV);
   const int r = blockIdx.y;
   const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
   const int qpos = base + r;
@@ -470,7 +690,7 @@ k_df2_attn(const float* __restrict__ q, const float* __restrict__ kb,
   if (lo < 0) lo = 0;
   const int hi = base < tap_hi ? base : tap_hi;
   const int nctx = hi > lo ? hi - lo : 0;
-  const int n = nctx + P;
+  const int n = nctx + (causal ? (r + 1) : P);
   __shared__ float sc[G][NMAX];
   __shared__ float red[G][4];
   const float scale = rsqrtf((float)kDf2HD);
@@ -478,7 +698,7 @@ k_df2_attn(const float* __restrict__ q, const float* __restrict__ kb,
 #pragma unroll
   for (int g = 0; g < G; g++) {
     const float4 q4 = *(const float4*)(q + (size_t)r * rs +
-                                       (size_t)(kvh * G + g) * kDf2HD + lane * 4);
+                                       (size_t)(q0 + g) * kDf2HD + lane * 4);
     qv[g][0] = q4.x * scale;
     qv[g][1] = q4.y * scale;
     qv[g][2] = q4.z * scale;
@@ -486,7 +706,7 @@ k_df2_attn(const float* __restrict__ q, const float* __restrict__ kb,
   }
   for (int idx = wv; idx < n; idx += 4) {
     const float* kp =
-        idx < nctx ? kctx + ((size_t)((lo + idx) % kDf2Window) * kDf2NKV + kvh) * kDf2HD
+        idx < nctx ? kctx + ((size_t)((lo + idx) % kDf2Window) * NKV + kvh) * kDf2HD
                    : kb + (size_t)(idx - nctx) * rs + (size_t)kvh * kDf2HD;
     const float4 k4 = *(const float4*)(kp + lane * 4);
     float d[G];
@@ -547,7 +767,7 @@ k_df2_attn(const float* __restrict__ q, const float* __restrict__ kb,
   for (int g = 0; g < G; g++) acc[g] = 0.f;
   for (int idx = 0; idx < n; idx++) {
     const float* vp =
-        idx < nctx ? vctx + ((size_t)((lo + idx) % kDf2Window) * kDf2NKV + kvh) * kDf2HD
+        idx < nctx ? vctx + ((size_t)((lo + idx) % kDf2Window) * NKV + kvh) * kDf2HD
                    : vb + (size_t)(idx - nctx) * rs + (size_t)kvh * kDf2HD;
     const float vv = vp[t];
 #pragma unroll
@@ -555,28 +775,30 @@ k_df2_attn(const float* __restrict__ q, const float* __restrict__ kb,
   }
 #pragma unroll
   for (int g = 0; g < G; g++)
-    out[((size_t)r * kDf2NH + kvh * G + g) * kDf2HD + t] = acc[g] * inv[g];
+    out[((size_t)r * NH + q0 + g) * kDf2HD + t] = acc[g] * inv[g];
 }
 
-// Split-key variant for long contexts: every block takes one kv head and a
-// 128-key slice of [context ring | block keys] for ALL B rows x 4 q heads
-// (32 queries), so each K/V row is read once per round instead of once per
-// block row. Partial (max, sum, acc) per (split, query) go to part; the
-// combine kernel merges them. Key p of the context is visible to row r iff
-// p >= base + r - (window - 1) (row 0's window start is the common lo).
+// Split-key variant for long contexts: every block takes one 4-q-head tile and
+// a 128-key slice of [context ring | block keys] for ALL B rows x 4 q heads
+// (32 queries). Key p of the context is visible to row r iff
+// p >= base + r - (window - 1); with causal, block key br is visible iff br <= r.
 #ifndef QWENOX_ENGINE_KERNELS_H
 constexpr int kDf2AttnS = 128;  // keys per split
-constexpr int kDf2AttnQ = kDf2Block * (kDf2NH / kDf2NKV);  // 32 queries
+constexpr int kDf2AttnG = 4;    // query heads per attention tile
+constexpr int kDf2AttnQ = kDf2Block * kDf2AttnG;  // 32 queries
 constexpr int kDf2AttnMaxSplit = (kDf2Window + kDf2Block + kDf2AttnS - 1) / kDf2AttnS;
 #endif  // QWENOX_ENGINE_KERNELS_H
 __global__ void __launch_bounds__(256)
 k_df2_attn_part(const float* __restrict__ q, const float* __restrict__ kb,
                 const float* __restrict__ vb, int rs,
                 const float* __restrict__ kctx, const float* __restrict__ vctx,
-                float* __restrict__ part, int P, int base, int tap_hi, int window) {
-  constexpr int G = kDf2NH / kDf2NKV;
+                float* __restrict__ part, int P, int base, int tap_hi,
+                int window, int NH, int NKV, bool causal) {
+  constexpr int G = kDf2AttnG;
   constexpr int QN = kDf2AttnQ, S = kDf2AttnS, T = 32;  // key tile
-  const int kvh = blockIdx.x, sp = blockIdx.y, t = threadIdx.x;
+  const int qg = blockIdx.x, sp = blockIdx.y, t = threadIdx.x;
+  const int q0 = qg * G;
+  const int kvh = q0 / (NH / NKV);
   int lo = base - (window - 1);
   if (lo < 0) lo = 0;
   const int hi = base < tap_hi ? base : tap_hi;
@@ -584,7 +806,7 @@ k_df2_attn_part(const float* __restrict__ q, const float* __restrict__ kb,
   const int n = nctx + P;
   const int k0 = sp * S;
   const int nq = P * G;
-  float* pm = part + ((size_t)(kvh * kDf2AttnMaxSplit + sp) * QN) * (2 + kDf2HD);
+  float* pm = part + ((size_t)(qg * kDf2AttnMaxSplit + sp) * QN) * (2 + kDf2HD);
   if (k0 >= n) {
     if (t < QN) pm[(size_t)t * (2 + kDf2HD)] = -INFINITY, pm[(size_t)t * (2 + kDf2HD) + 1] = 0.f;
     return;
@@ -596,10 +818,10 @@ k_df2_attn_part(const float* __restrict__ q, const float* __restrict__ kb,
   for (int i = t; i < QN * kDf2HD; i += 256) {
     const int qi = i / kDf2HD, d = i - qi * kDf2HD;
     const int r = qi / G, g = qi - r * G;
-    qs[qi][d] = qi < nq ? q[(size_t)r * rs + (size_t)(kvh * G + g) * kDf2HD + d] * scale : 0.f;
+    qs[qi][d] = qi < nq ? q[(size_t)r * rs + (size_t)(q0 + g) * kDf2HD + d] * scale : 0.f;
   }
   auto kptr = [&](int idx, const float* ctx, const float* blk) -> const float* {
-    return idx < nctx ? ctx + ((size_t)((lo + idx) % kDf2Window) * kDf2NKV + kvh) * kDf2HD
+    return idx < nctx ? ctx + ((size_t)((lo + idx) % kDf2Window) * NKV + kvh) * kDf2HD
                       : blk + (size_t)(idx - nctx) * rs + (size_t)kvh * kDf2HD;
   };
   const int kn = min(S, n - k0);
@@ -621,6 +843,7 @@ k_df2_attn_part(const float* __restrict__ q, const float* __restrict__ kb,
       const int r = qi / G;
       bool vis = tb + j < kn && qi < nq;
       if (vis && idx < nctx) vis = lo + idx >= base + r - (window - 1);
+      if (vis && causal && idx >= nctx) vis = (idx - nctx) <= r;
       if (tb + j < S) sc[qi][tb + j] = vis ? acc : -INFINITY;
     }
   }
@@ -667,34 +890,34 @@ k_df2_attn_part(const float* __restrict__ q, const float* __restrict__ kb,
   for (int i = 0; i < 16; i++) pm[(size_t)qi * (2 + kDf2HD) + 2 + d0 + i] = acc[i];
 }
 
-// Merge split partials -> out[(r*NH + head)*HD + d]. grid (NKV, P*G), 128 thr.
+// Merge split partials -> out[(r*NH + head)*HD + d]. grid (NH/4, P*4), 128 thr.
 __global__ void k_df2_attn_combine(const float* __restrict__ part,
-                                   float* __restrict__ out, int nsplit) {
-  constexpr int G = kDf2NH / kDf2NKV;
-  const int kvh = blockIdx.x, qi = blockIdx.y, d = threadIdx.x;
-  const int r = qi / G, g = qi - r * G;
+                                   float* __restrict__ out, int nsplit, int NH) {
+  constexpr int G = kDf2AttnG;
+  const int qg = blockIdx.x, qi = blockIdx.y, d = threadIdx.x;
+  const int r = qi / G, g = qi - r * G, q0 = qg * G;
   float M = -INFINITY;
   for (int s = 0; s < nsplit; s++)
-    M = fmaxf(M, part[((size_t)(kvh * kDf2AttnMaxSplit + s) * kDf2AttnQ + qi) * (2 + kDf2HD)]);
+    M = fmaxf(M, part[((size_t)(qg * kDf2AttnMaxSplit + s) * kDf2AttnQ + qi) * (2 + kDf2HD)]);
   float L = 0.f, O = 0.f;
   for (int s = 0; s < nsplit; s++) {
-    const float* p = part + ((size_t)(kvh * kDf2AttnMaxSplit + s) * kDf2AttnQ + qi) * (2 + kDf2HD);
+    const float* p = part + ((size_t)(qg * kDf2AttnMaxSplit + s) * kDf2AttnQ + qi) * (2 + kDf2HD);
     if (p[0] == -INFINITY) continue;
     const float w = expf(p[0] - M);
     L += p[1] * w;
     O += p[2 + d] * w;
   }
-  out[((size_t)r * kDf2NH + kvh * G + g) * kDf2HD + d] = O / L;
+  out[((size_t)r * NH + q0 + g) * kDf2HD + d] = O / L;
 }
 
 // out[r][c] = silu(gu[r][c]) * gu[r][FF + c]  (fused gate|up rows).
 __global__ void k_df2_silu_mul(const float* __restrict__ gu,
-                               float* __restrict__ out, int P) {
+                               float* __restrict__ out, int P, int FF) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= P * kDf2FF) return;
-  const int r = i / kDf2FF, c = i - r * kDf2FF;
-  const float g = gu[(size_t)r * 2 * kDf2FF + c];
-  out[i] = (g / (1.f + expf(-g))) * gu[(size_t)r * 2 * kDf2FF + kDf2FF + c];
+  if (i >= P * FF) return;
+  const int r = i / FF, c = i - r * FF;
+  const float g = gu[(size_t)r * 2 * FF + c];
+  out[i] = (g / (1.f + expf(-g))) * gu[(size_t)r * 2 * FF + FF + c];
 }
 
 // Context injection for one draft layer: per-head k RMSNorm + RoPE at the
@@ -705,10 +928,10 @@ __global__ void k_df2_inject_kv(const float* __restrict__ kn,
                                 const float* __restrict__ kw,
                                 float* __restrict__ kctx,
                                 float* __restrict__ vctx, int P, int base,
-                                float eps, int rs) {
+                                float eps, int rs, int NKV) {
   const int h = blockIdx.x;
   const int r = blockIdx.y;
-  if (r >= P) return;
+  if (r >= P || h >= NKV) return;
   const int t = threadIdx.x;
   const float* kp = kn + (size_t)r * rs + (size_t)h * kDf2HD;
   __shared__ float sm[128], yn[128];
@@ -731,20 +954,20 @@ __global__ void k_df2_inject_kv(const float* __restrict__ kn,
   }
   __syncthreads();
   const size_t slot = (size_t)((base + r) % kDf2Window);
-  kctx[(slot * kDf2NKV + h) * kDf2HD + t] = yn[t];
-  vctx[(slot * kDf2NKV + h) * kDf2HD + t] = vn[(size_t)r * rs + (size_t)h * kDf2HD + t];
+  kctx[(slot * NKV + h) * kDf2HD + t] = yn[t];
+  vctx[(slot * NKV + h) * kDf2HD + t] = vn[(size_t)r * rs + (size_t)h * kDf2HD + t];
 }
 
 // BF16 embedding gather (dtype 0 trunks / QWENOX_DF2_EMB_BF16); dtype 5/8
 // use embed_rows.
 __global__ void k_df2_embed_bf16(const uint16_t* __restrict__ et,
                                  const int* __restrict__ tok,
-                                 float* __restrict__ out, int P) {
+                                 float* __restrict__ out, int P, int H) {
   const int r = blockIdx.x;
   if (r >= P) return;
-  const uint16_t* row = et + (size_t)tok[r] * kDf2H;
-  for (int c = threadIdx.x; c < kDf2H; c += blockDim.x)
-    out[(size_t)r * kDf2H + c] = bf2f(row[c]);
+  const uint16_t* row = et + (size_t)tok[r] * H;
+  for (int c = threadIdx.x; c < H; c += blockDim.x)
+    out[(size_t)r * H + c] = bf2f(row[c]);
 }
 
 // Two-stage top-16 + log-sum-exp per logits row (ties -> lower id, same as a
@@ -898,69 +1121,79 @@ QWENOX_TU_API void launch_df2_rope_tab_init(double theta, int rotary, float msca
   k_df2_rope_tab_init<<<1, 64, 0, st>>>(theta, rotary, mscale);
 }
 QWENOX_TU_API void launch_df2_tap_capture(bool bf16, const void* Rb, float* out, int P,
-                                          int r0, int base, int t, int ring_cap,
+                                          int r0, int base, int t, int ring_cap, int H,
                                           hipStream_t st) {
-  const dim3 grid((kDf2H + 255) / 256, P - r0);
+  const dim3 grid((H + 255) / 256, P - r0);
   if (bf16)
-    k_df2_tap_capture<true><<<grid, 256, 0, st>>>(Rb, out, P, r0, base, t, ring_cap);
+    k_df2_tap_capture<true><<<grid, 256, 0, st>>>(Rb, out, P, r0, base, t, ring_cap, H);
   else
-    k_df2_tap_capture<false><<<grid, 256, 0, st>>>(Rb, out, P, r0, base, t, ring_cap);
+    k_df2_tap_capture<false><<<grid, 256, 0, st>>>(Rb, out, P, r0, base, t, ring_cap, H);
+}
+QWENOX_TU_API void launch_df2_tap_capture_mixed(const float* xb, float* out, int P,
+                                                int r0, int base, int t, int ring_cap,
+                                                int H, hipStream_t st) {
+  const dim3 grid((H + 255) / 256, P - r0);
+  k_df2_tap_capture_mixed<<<grid, 256, 0, st>>>(xb, out, P, r0, base, t, ring_cap, H);
 }
 QWENOX_TU_API void launch_df2_gather_tap(const float* tap, float* feat, int base, int P,
-                                         int is_vtap, hipStream_t st) {
-  const dim3 grid((kDf2H + 255) / 256, kDf2Layers, P);
-  k_df2_gather_tap<<<grid, 256, 0, st>>>(tap, feat, base, P, is_vtap);
+                                         int is_vtap, int H, hipStream_t st) {
+  const dim3 grid((H + 255) / 256, kDf2Layers, P);
+  k_df2_gather_tap<<<grid, 256, 0, st>>>(tap, feat, base, P, is_vtap, H);
 }
 QWENOX_TU_API void launch_df2_rmsnorm(const float* x, const float* w, float* y, int H,
                                       float eps, int P, hipStream_t st) {
   k_df2_rmsnorm<<<P, 256, 0, st>>>(x, w, y, H, eps);
 }
 QWENOX_TU_API void launch_df2_conv(const float* in, const float* dyn, const float* base,
-                                   float* out, int P, int side, hipStream_t st) {
-  const dim3 grid((kDf2H + 255) / 256, P);
-  k_df2_conv<<<grid, 256, 0, st>>>(in, dyn, base, out, P, side);
+                                   float* out, int P, int side, int H, hipStream_t st) {
+  const dim3 grid((H + 255) / 256, P);
+  k_df2_conv<<<grid, 256, 0, st>>>(in, dyn, base, out, P, side, H);
 }
 QWENOX_TU_API void launch_df2_conv_add(const float* in, const float* dyn, const float* base,
-                                       float* x, int P, hipStream_t st) {
-  const dim3 grid((kDf2H + 255) / 256, P);
-  k_df2_conv_add<<<grid, 256, 0, st>>>(in, dyn, base, x, P);
+                                       float* x, int P, int H, hipStream_t st) {
+  const dim3 grid((H + 255) / 256, P);
+  k_df2_conv_add<<<grid, 256, 0, st>>>(in, dyn, base, x, P, H);
 }
 QWENOX_TU_API void launch_df2_qk_norm_rope(float* q, float* k, const float* qw,
                                            const float* kw, int P, int base, float eps,
-                                           int rs, hipStream_t st) {
-  k_df2_qk_norm_rope<<<dim3(kDf2NH + kDf2NKV, P), kDf2HD, 0, st>>>(q, k, qw, kw, P, base,
-                                                                   eps, rs);
+                                           int rs, int NH, int NKV, hipStream_t st) {
+  k_df2_qk_norm_rope<<<dim3(NH + NKV, P), kDf2HD, 0, st>>>(q, k, qw, kw, P, base,
+                                                           eps, rs, NH, NKV);
 }
 QWENOX_TU_API void launch_df2_attn(const float* q, const float* kb, const float* vb, int rs,
                                    const float* kctx, const float* vctx, float* out, int P,
-                                   int base, int tap_hi, int window, hipStream_t st) {
-  k_df2_attn<<<dim3(kDf2NKV, P), 128, 0, st>>>(q, kb, vb, rs, kctx, vctx, out, P, base,
-                                               tap_hi, window);
+                                   int base, int tap_hi, int window, int NH, int NKV,
+                                   bool causal, hipStream_t st) {
+  k_df2_attn<<<dim3(NH / kDf2AttnG, P), 128, 0, st>>>(q, kb, vb, rs, kctx, vctx, out, P,
+                                                      base, tap_hi, window, NH, NKV, causal);
 }
 QWENOX_TU_API void launch_df2_attn_part(const float* q, const float* kb, const float* vb,
                                         int rs, const float* kctx, const float* vctx,
                                         float* part, int P, int base, int tap_hi,
-                                        int window, int ns, hipStream_t st) {
-  k_df2_attn_part<<<dim3(kDf2NKV, ns), 256, 0, st>>>(q, kb, vb, rs, kctx, vctx, part, P,
-                                                    base, tap_hi, window);
+                                        int window, int ns, int NH, int NKV, bool causal,
+                                        hipStream_t st) {
+  k_df2_attn_part<<<dim3(NH / kDf2AttnG, ns), 256, 0, st>>>(q, kb, vb, rs, kctx, vctx, part,
+                                                            P, base, tap_hi, window, NH, NKV,
+                                                            causal);
 }
 QWENOX_TU_API void launch_df2_attn_combine(const float* part, float* out, int nsplit,
-                                           int P, hipStream_t st) {
-  k_df2_attn_combine<<<dim3(kDf2NKV, P * (kDf2NH / kDf2NKV)), kDf2HD, 0, st>>>(part, out,
-                                                                               nsplit);
+                                           int P, int NH, hipStream_t st) {
+  k_df2_attn_combine<<<dim3(NH / kDf2AttnG, P * kDf2AttnG), kDf2HD, 0, st>>>(part, out,
+                                                                             nsplit, NH);
 }
-QWENOX_TU_API void launch_df2_silu_mul(const float* gu, float* out, int P, hipStream_t st) {
-  k_df2_silu_mul<<<(unsigned)(((size_t)P * kDf2FF + 255) / 256), 256, 0, st>>>(gu, out, P);
+QWENOX_TU_API void launch_df2_silu_mul(const float* gu, float* out, int P, int FF,
+                                       hipStream_t st) {
+  k_df2_silu_mul<<<(unsigned)(((size_t)P * FF + 255) / 256), 256, 0, st>>>(gu, out, P, FF);
 }
 QWENOX_TU_API void launch_df2_inject_kv(const float* kn, const float* vn, const float* kw,
                                         float* kctx, float* vctx, int P, int base,
-                                        float eps, int rs, hipStream_t st) {
-  k_df2_inject_kv<<<dim3(kDf2NKV, P), kDf2HD, 0, st>>>(kn, vn, kw, kctx, vctx, P, base, eps,
-                                                       rs);
+                                        float eps, int rs, int NKV, hipStream_t st) {
+  k_df2_inject_kv<<<dim3(NKV, P), kDf2HD, 0, st>>>(kn, vn, kw, kctx, vctx, P, base, eps,
+                                                   rs, NKV);
 }
 QWENOX_TU_API void launch_df2_embed_bf16(const uint16_t* et, const int* tok, float* out,
-                                         int P, hipStream_t st) {
-  k_df2_embed_bf16<<<P, 256, 0, st>>>(et, tok, out, P);
+                                         int P, int H, hipStream_t st) {
+  k_df2_embed_bf16<<<P, 256, 0, st>>>(et, tok, out, P, H);
 }
 QWENOX_TU_API void launch_df2_topk_part(const float* lg, int V, float* part, int npos,
                                         hipStream_t st) {
@@ -979,28 +1212,78 @@ QWENOX_TU_API void launch_df2_topk_merge(const float* part, float* out, int npos
 bool GpuModel::df2_init() {
   const char* path = getenv("QWENOX_DFLASH2");
   if (!path || !*path) return false;
-  if (!g_gguf_df2) {
+  if (!g_gguf_df2 && !g_st_df2) {
     fprintf(stderr, "dflash2: sidecar %s was not loaded (df2_load_sidecar)\n", path);
     return false;
   }
   auto t_init = std::chrono::steady_clock::now();
-  df2.mask_id = (int)g_gguf_df2->kv_i("tokenizer.ggml.mask_token_id", 248077);
-  df2.block_size = (int)g_gguf_df2->kv_i("dflash.block_size", kDf2Block);
-  df2.window = (int)g_gguf_df2->kv_i("dflash.attention.sliding_window", kDf2Window);
-  df2.norm_eps = (float)g_gguf_df2->kv_f("dflash.attention.layer_norm_rms_epsilon",
-                                         g_cfg.norm_eps);
-  if (df2.block_size > kDf2Block) df2.block_size = kDf2Block;
-  if (df2.window > kDf2Window) df2.window = kDf2Window;
+
+  // Infer drafter geometry from tensor shapes (works for both GGUF and safetensors).
   {
+    const gguf::Tensor& fc_t = df2_at("fc.weight");
+    const gguf::Tensor& q_t = df2_at("blk.0.attn_q.weight");
+    const gguf::Tensor& k_t = df2_at("blk.0.attn_k.weight");
+    const gguf::Tensor& g_t = df2_at("blk.0.ffn_gate.weight");
+    df2.H = (int)fc_t.ne[1];
+    df2.NH = (int)(q_t.ne[1] / kDf2HD);
+    df2.NKV = (int)(k_t.ne[1] / kDf2HD);
+    df2.FF = (int)g_t.ne[1];
+    if (df2.H != g_cfg.d)
+      throw std::runtime_error("dflash2: hidden size " + std::to_string(df2.H) +
+                               " != trunk hidden " + std::to_string(g_cfg.d));
+    if (df2.H % kDf2ConvG != 0 || df2.NH <= 0 || df2.NKV <= 0 ||
+        df2.NH % kDf2AttnG != 0 || df2.NH % df2.NKV != 0 ||
+        (df2.NH / df2.NKV) % kDf2AttnG != 0)
+      throw std::runtime_error("dflash2: unsupported head/hidden geometry");
+  }
+  const bool q4_def = (df2.H == 2048);  // RadixArk/Qwen4-35B-A3B-Dflash2 defaults
+
+  if (g_gguf_df2) {
+    df2.mask_id = (int)g_gguf_df2->kv_i("tokenizer.ggml.mask_token_id", 248077);
+    df2.block_size = (int)g_gguf_df2->kv_i("dflash.block_size", kDf2Block);
+    df2.window = (int)g_gguf_df2->kv_i("dflash.attention.sliding_window", kDf2Window);
+    df2.norm_eps = (float)g_gguf_df2->kv_f("dflash.attention.layer_norm_rms_epsilon",
+                                           g_cfg.norm_eps);
+    df2.rope_theta = g_gguf_df2->kv_f("dflash.rope.freq_base", q4_def ? 10000000.0 : 10000.0);
+    df2.causal = g_gguf_df2->kv_i("dflash.attention.causal", q4_def ? 1 : 0) != 0;
+    const std::string tf = g_gguf_df2->kv_s("dflash.target_feature", "");
+    df2.use_hc_mixed = (tf == "hc_mixed") || (tf.empty() && q4_def);
+    if (df2.use_hc_mixed) {
+      const int def_l[kDf2Layers] = {20, 24, 28, 32, 36};
+      for (int i = 0; i < kDf2Layers; i++) df2.trunk_layer[i] = def_l[i];
+    } else {
+      const int def_l[kDf2Layers] = {5, 15, 25, 35, 45};
+      for (int i = 0; i < kDf2Layers; i++) df2.trunk_layer[i] = def_l[i];
+    }
     const gguf::Value* tv = g_gguf_df2->kv("dflash.target_layers");
     if (tv && tv->is_array && tv->ai.size() >= kDf2Layers) {
       for (int i = 0; i < kDf2Layers; i++) {
         // GGUF stores layer INPUT indices (HF completed layer + 1).
-        const int l = (int)tv->ai[(size_t)i] - 1;
+        // hc_mixed captures that layer's attention HC mixed read;
+        // stream_mean captures the completed previous layer's 4-stream mean.
+        const int l = df2.use_hc_mixed ? (int)tv->ai[(size_t)i]
+                                       : ((int)tv->ai[(size_t)i] - 1);
         df2.trunk_layer[i] = l >= 0 ? l : 0;
       }
     }
+  } else {
+    df2.mask_id = 248077;
+    df2.block_size = kDf2Block;
+    df2.window = kDf2Window;
+    df2.norm_eps = 1e-6f;
+    df2.rope_theta = q4_def ? 10000000.0 : 10000.0;
+    df2.causal = q4_def;
+    df2.use_hc_mixed = q4_def;
+    if (q4_def) {
+      const int def_l[kDf2Layers] = {20, 24, 28, 32, 36};
+      for (int i = 0; i < kDf2Layers; i++) df2.trunk_layer[i] = def_l[i];
+    } else {
+      const int def_l[kDf2Layers] = {5, 15, 25, 35, 45};
+      for (int i = 0; i < kDf2Layers; i++) df2.trunk_layer[i] = def_l[i];
+    }
   }
+  if (df2.block_size > kDf2Block) df2.block_size = kDf2Block;
+  if (df2.window > kDf2Window) df2.window = kDf2Window;
   if (g_df2_vocab && g_df2_vocab != g_cfg.vocab)
     throw std::runtime_error("dflash2: selector vocab " + std::to_string(g_df2_vocab) +
                              " != trunk vocab " + std::to_string(g_cfg.vocab));
@@ -1008,6 +1291,9 @@ bool GpuModel::df2_init() {
   df2.sel_succ_host = g_df2_succ_host;
   if (!df2.sel_pred_host || !df2.sel_succ_host)
     throw std::runtime_error("dflash2: selector codebooks not loaded");
+
+  const int H = df2.H, NH = df2.NH, NKV = df2.NKV, FF = df2.FF;
+  const int feat = df2.feat(), qkv = df2.qkv(), groups = df2.groups();
 
   // QWENOX_DF2_WQ=bf16|q8 (default q8): draft matrix storage.
   const int q8 = [] {
@@ -1024,13 +1310,13 @@ bool GpuModel::df2_init() {
   }
   df2.kv_all = df2_upload(kvn, q8, &wbytes);
   df2.sel_hidden = df2_upload({"selector_hidden.weight"}, kDf2WBF16, &wbytes);
-  if (df2.fc.cols != kDf2Feat || df2.fc.rows != kDf2H ||
-      df2.kv_all.rows != (uint64_t)kDf2Layers * 2 * kDf2NKV * kDf2HD ||
-      df2.kv_all.cols != kDf2H || df2.sel_hidden.rows != kDf2Rank ||
-      df2.sel_hidden.cols != kDf2H)
+  if (df2.fc.cols != (uint64_t)feat || df2.fc.rows != (uint64_t)H ||
+      df2.kv_all.rows != (uint64_t)kDf2Layers * 2 * NKV * kDf2HD ||
+      df2.kv_all.cols != (uint64_t)H || df2.sel_hidden.rows != kDf2Rank ||
+      df2.sel_hidden.cols != (uint64_t)H)
     throw std::runtime_error("dflash2: fc/kv/selector_hidden shape mismatch");
-  df2.d_enc_norm = df2_up_f32("enc.output_norm.weight", kDf2H);
-  df2.d_out_norm = df2_up_f32("output_norm.weight", kDf2H);
+  df2.d_enc_norm = df2_up_f32("enc.output_norm.weight", H);
+  df2.d_out_norm = df2_up_f32("output_norm.weight", H);
 
   for (int l = 0; l < kDf2Layers; l++) {
     auto nm = [&](const char* n) { return "blk." + std::to_string(l) + "." + n; };
@@ -1042,52 +1328,53 @@ bool GpuModel::df2_init() {
     w.down = df2_upload({nm("ffn_down.weight")}, q8, &wbytes);
     w.attn_conv_proj = df2_upload({nm("attn_conv_proj.weight")}, q8, &wbytes);
     w.ffn_conv_proj = df2_upload({nm("ffn_conv_proj.weight")}, q8, &wbytes);
-    if (w.qkv.rows != kDf2QKV || w.qkv.cols != kDf2H || w.o.rows != kDf2H ||
-        w.o.cols != kDf2NH * kDf2HD || w.gu.rows != 2 * kDf2FF || w.gu.cols != kDf2H ||
-        w.down.rows != kDf2H || w.down.cols != kDf2FF ||
-        w.attn_conv_proj.rows != 2 * kDf2ConvK * kDf2Groups ||
-        w.attn_conv_proj.cols != kDf2H ||
-        w.ffn_conv_proj.rows != 2 * kDf2ConvK * kDf2Groups ||
-        w.ffn_conv_proj.cols != kDf2H)
+    if (w.qkv.rows != (uint64_t)qkv || w.qkv.cols != (uint64_t)H ||
+        w.o.rows != (uint64_t)H || w.o.cols != (uint64_t)NH * kDf2HD ||
+        w.gu.rows != (uint64_t)2 * FF || w.gu.cols != (uint64_t)H ||
+        w.down.rows != (uint64_t)H || w.down.cols != (uint64_t)FF ||
+        w.attn_conv_proj.rows != (uint64_t)2 * kDf2ConvK * groups ||
+        w.attn_conv_proj.cols != (uint64_t)H ||
+        w.ffn_conv_proj.rows != (uint64_t)2 * kDf2ConvK * groups ||
+        w.ffn_conv_proj.cols != (uint64_t)H)
       throw std::runtime_error("dflash2: block tensor shape mismatch at layer " +
                                std::to_string(l));
-    w.d_attn_norm = df2_up_f32(nm("attn_norm.weight"), kDf2H);
-    w.d_ffn_norm = df2_up_f32(nm("ffn_norm.weight"), kDf2H);
+    w.d_attn_norm = df2_up_f32(nm("attn_norm.weight"), H);
+    w.d_ffn_norm = df2_up_f32(nm("ffn_norm.weight"), H);
     w.d_q_norm = df2_up_f32(nm("attn_q_norm.weight"), kDf2HD);
     w.d_k_norm = df2_up_f32(nm("attn_k_norm.weight"), kDf2HD);
-    w.d_attn_base = df2_up_f32(nm("attn_conv_base"), 2 * kDf2ConvK * kDf2H);
-    w.d_ffn_base = df2_up_f32(nm("ffn_conv_base"), 2 * kDf2ConvK * kDf2H);
+    w.d_attn_base = df2_up_f32(nm("attn_conv_base"), 2 * kDf2ConvK * H);
+    w.d_ffn_base = df2_up_f32(nm("ffn_conv_base"), 2 * kDf2ConvK * H);
   }
 
-  const size_t tap_bytes = (size_t)kDf2TapRows * kDf2Layers * kDf2H * 4;
-  const size_t vtap_bytes = (size_t)kDf2VerifyRows * kDf2Layers * kDf2H * 4;
-  const size_t kv_bytes = (size_t)kDf2Layers * kDf2Window * kDf2NKV * kDf2HD * 4;
+  const size_t tap_bytes = (size_t)kDf2TapRows * kDf2Layers * H * 4;
+  const size_t vtap_bytes = (size_t)kDf2VerifyRows * kDf2Layers * H * 4;
+  const size_t kv_bytes = (size_t)kDf2Layers * kDf2Window * NKV * kDf2HD * 4;
   const size_t inj = kDf2InjRows;
   const size_t B = kDf2Block;
   DALLOC(&df2.d_tap, tap_bytes);
   DALLOC(&df2.d_vtap, vtap_bytes);
   DALLOC(&df2.d_kctx, kv_bytes);
   DALLOC(&df2.d_vctx, kv_bytes);
-  DALLOC(&df2.d_feat, inj * kDf2Feat * 4);
-  DALLOC(&df2.d_th, inj * kDf2H * 4);
-  DALLOC(&df2.d_thn, inj * kDf2H * 4);
+  DALLOC(&df2.d_feat, inj * feat * 4);
+  DALLOC(&df2.d_th, inj * H * 4);
+  DALLOC(&df2.d_thn, inj * H * 4);
   DALLOC(&df2.d_kvn, inj * df2.kv_all.rows * 4);
-  DALLOC(&df2.d_x, B * kDf2H * 4);
-  DALLOC(&df2.d_norm, B * kDf2H * 4);
-  DALLOC(&df2.d_conv, B * kDf2H * 4);
-  DALLOC(&df2.d_qkv, B * kDf2QKV * 4);
-  DALLOC(&df2.d_attn, B * kDf2NH * kDf2HD * 4);
-  DALLOC(&df2.d_o, B * kDf2H * 4);
-  DALLOC(&df2.d_dyn, B * 2 * kDf2ConvK * kDf2Groups * 4);
-  DALLOC(&df2.d_gu, B * 2 * kDf2FF * 4);
-  DALLOC(&df2.d_ff, B * kDf2FF * 4);
-  DALLOC(&df2.d_out, B * kDf2H * 4);
+  DALLOC(&df2.d_x, B * H * 4);
+  DALLOC(&df2.d_norm, B * H * 4);
+  DALLOC(&df2.d_conv, B * H * 4);
+  DALLOC(&df2.d_qkv, B * qkv * 4);
+  DALLOC(&df2.d_attn, B * NH * kDf2HD * 4);
+  DALLOC(&df2.d_o, B * H * 4);
+  DALLOC(&df2.d_dyn, B * 2 * kDf2ConvK * groups * 4);
+  DALLOC(&df2.d_gu, B * 2 * FF * 4);
+  DALLOC(&df2.d_ff, B * FF * 4);
+  DALLOC(&df2.d_out, B * H * 4);
   DALLOC(&df2.d_selh, B * kDf2Rank * 4);
   DALLOC(&df2.d_topk, B * kDf2TopkRow * 4);
   DALLOC(&df2.d_topk_part, B * kDf2TopkChunks * kDf2TopkPart * 4);
   DALLOC(&df2.d_tok, B * 4);
   DALLOC(&df2.d_apart,
-         (size_t)kDf2NKV * kDf2AttnMaxSplit * kDf2AttnQ * (2 + kDf2HD) * 4);
+         (size_t)(NH / kDf2AttnG) * kDf2AttnMaxSplit * kDf2AttnQ * (2 + kDf2HD) * 4);
   {
     const char* e = getenv("QWENOX_DF2_ATTN_SPLIT_MIN");
     df2.attn_split_min = e && *e ? atoi(e) : 256;
@@ -1100,7 +1387,7 @@ bool GpuModel::df2_init() {
   auto load_raw = [&](const char* env, const char* what) -> const uint16_t* {
     const char* p = getenv(env);
     if (!p || !*p) return nullptr;
-    const size_t bytes = (size_t)g_cfg.vocab * kDf2H * 2;
+    const size_t bytes = (size_t)g_cfg.vocab * H * 2;
     FILE* f = fopen(p, "rb");
     if (!f) throw std::runtime_error(std::string("dflash2: cannot open ") + p);
     std::vector<uint16_t> h(bytes / 2);
@@ -1118,7 +1405,7 @@ bool GpuModel::df2_init() {
     df2.lm_bf16.dtype = 0;
     df2.lm_bf16.data = (const uint8_t*)lm;
     df2.lm_bf16.rows = (uint64_t)g_cfg.vocab;
-    df2.lm_bf16.cols = kDf2H;
+    df2.lm_bf16.cols = H;
     df2.lm_bf16_on = true;
   }
   if (const char* s = getenv("QWENOX_DF2_LSHIFT")) {
@@ -1133,16 +1420,16 @@ bool GpuModel::df2_init() {
 
   df2.tap_hi = 0;
   df2.cap_mode = 0;
-  launch_df2_rope_tab_init(10000.0, kDf2HD, 1.0f, g_str);
+  launch_df2_rope_tab_init(df2.rope_theta, kDf2HD, 1.0f, g_str);
   CK(hipStreamSynchronize(g_str));
   df2.on = true;
   if (const char* gb = getenv("QWENOX_DF2_GBENCH")) {
     // Debug: GEMV time / effective bandwidth of each draft matrix at P rows.
     const int P = atoi(gb) > 0 ? atoi(gb) : 8;
     float *x = nullptr, *y = nullptr;
-    DALLOC(&x, (size_t)P * kDf2Feat * 4);
+    DALLOC(&x, (size_t)P * feat * 4);
     DALLOC(&y, (size_t)P * g_cfg.vocab * 4);
-    CK(hipMemset(x, 0, (size_t)P * kDf2Feat * 4));
+    CK(hipMemset(x, 0, (size_t)P * feat * 4));
     auto bench = [&](const char* nm, const WView& w) {
       for (int i = 0; i < 3; i++) gemm(w, x, y, P, w.cols);
       CK(hipStreamSynchronize(g_str));
@@ -1171,8 +1458,11 @@ bool GpuModel::df2_init() {
     CK(hipFree(y));
   }
   fprintf(stderr,
-          "dflash2: draft head enabled (layers [%d,%d,%d,%d,%d], %s weights %.0f MiB, "
-          "tap %.0f MiB, kv %.0f MiB, conf %.2f, %.1f s)\n",
+          "dflash2: draft head enabled (H=%d %dq/%dkv FF=%d %s %s theta=%.0f "
+          "layers [%d,%d,%d,%d,%d], %s weights %.0f MiB, tap %.0f MiB, kv %.0f MiB, "
+          "conf %.2f, %.1f s)\n",
+          H, NH, NKV, FF, df2.use_hc_mixed ? "hc_mixed" : "stream_mean",
+          df2.causal ? "causal" : "non-causal", df2.rope_theta,
           df2.trunk_layer[0], df2.trunk_layer[1], df2.trunk_layer[2],
           df2.trunk_layer[3], df2.trunk_layer[4], q8 == kDf2WQ8 ? "q8g32" : "BF16",
           wbytes / 1048576.0, tap_bytes / 1048576.0, kv_bytes * 2 / 1048576.0,
@@ -1196,7 +1486,32 @@ void GpuModel::df2_capture_layer(int l, int P, int base, int mode) {
   const int r0 = ring && P > kDf2TapRows ? P - kDf2TapRows : 0;
   float* dst = ring ? df2.d_tap : df2.d_vtap;
   launch_df2_tap_capture(gr_bf16, (const void*)d_Rb, dst, P, r0, base, t,
-                         ring ? kDf2TapRows : 0, g_str);
+                         ring ? kDf2TapRows : 0, df2.H, g_str);
+}
+
+bool GpuModel::df2_need_mixed(int l) const {
+  if (!df2.on || !df2.use_hc_mixed || vz_rowtab_ != nullptr) return false;
+  const int mode = df2.cap_mode ? df2.cap_mode : (spec_snap ? 2 : 0);
+  if (!mode) return false;
+  for (int i = 0; i < kDf2Layers; i++)
+    if (df2.trunk_layer[i] == l) return true;
+  return false;
+}
+
+void GpuModel::df2_capture_mixed_layer(int l, int P) {
+  if (!df2.on || !df2.use_hc_mixed || vz_rowtab_ != nullptr) return;
+  const int mode = df2.cap_mode ? df2.cap_mode : (spec_snap ? 2 : 0);
+  if (!mode) return;
+  int t = -1;
+  for (int i = 0; i < kDf2Layers; i++)
+    if (df2.trunk_layer[i] == l) t = i;
+  if (t < 0) return;
+  const bool ring = mode == 1;
+  if (!ring && P > kDf2VerifyRows) return;
+  const int r0 = ring && P > kDf2TapRows ? P - kDf2TapRows : 0;
+  float* dst = ring ? df2.d_tap : df2.d_vtap;
+  launch_df2_tap_capture_mixed(d_xb, dst, P, r0, vz_base_, t,
+                               ring ? kDf2TapRows : 0, df2.H, g_str);
 }
 
 // Called after an HC MLP write-back completes (prefix = "layers.<l>.mlp_...").
@@ -1205,7 +1520,7 @@ void GpuModel::df2_capture_layer(int l, int P, int base, int mode) {
 // into vtap, so verify graphs recorded by one drafter serve the other and the
 // DFlash2 context can follow MTP rounds.
 void GpuModel::df2_hc_capture(const std::string& prefix, int P) {
-  if (!df2.on || vz_rowtab_ != nullptr) return;
+  if (!df2.on || df2.use_hc_mixed || vz_rowtab_ != nullptr) return;
   const int mode = df2.cap_mode ? df2.cap_mode : (spec_snap ? 2 : 0);
   if (!mode) return;
   // Only the MLP site is a completed layer; the attention site writes the
@@ -1235,28 +1550,29 @@ void GpuModel::df2_inject(int base, int P, bool verify_rows) {
     fprintf(stderr, "dflash2: inject P=%d exceeds %d\n", P, kDf2InjRows);
     return;
   }
+  const int H = df2.H, NKV = df2.NKV, feat = df2.feat();
   if (verify_rows) {
     // Keep the tap ring complete for committed generated rows too (same
     // [row][layer][H] layout, one contiguous row each).
-    const size_t rb = (size_t)kDf2Layers * kDf2H * 4;
+    const size_t rb = (size_t)kDf2Layers * H * 4;
     for (int r = 0; r < P; r++)
-      CK(hipMemcpyAsync(df2.d_tap + (size_t)((base + r) % kDf2TapRows) * kDf2Layers * kDf2H,
-                        df2.d_vtap + (size_t)r * kDf2Layers * kDf2H, rb,
+      CK(hipMemcpyAsync(df2.d_tap + (size_t)((base + r) % kDf2TapRows) * kDf2Layers * H,
+                        df2.d_vtap + (size_t)r * kDf2Layers * H, rb,
                         hipMemcpyDeviceToDevice, g_str));
   }
   launch_df2_gather_tap(verify_rows ? df2.d_vtap : df2.d_tap, df2.d_feat, base, P,
-                        verify_rows ? 1 : 0, g_str);
-  gemm(df2.fc, df2.d_feat, df2.d_th, P, kDf2Feat);
-  launch_df2_rmsnorm(df2.d_th, df2.d_enc_norm, df2.d_thn, kDf2H, df2.norm_eps, P, g_str);
+                        verify_rows ? 1 : 0, H, g_str);
+  gemm(df2.fc, df2.d_feat, df2.d_th, P, feat);
+  launch_df2_rmsnorm(df2.d_th, df2.d_enc_norm, df2.d_thn, H, df2.norm_eps, P, g_str);
   // One projection for all 5 layers' K|V: row = [l0 K | l0 V | l1 K | ...].
   const int rs = (int)df2.kv_all.rows;
-  gemm(df2.kv_all, df2.d_thn, df2.d_kvn, P, kDf2H);
+  gemm(df2.kv_all, df2.d_thn, df2.d_kvn, P, H);
   for (int l = 0; l < kDf2Layers; l++) {
-    const float* kn = df2.d_kvn + (size_t)l * 2 * kDf2NKV * kDf2HD;
-    launch_df2_inject_kv(kn, kn + kDf2NKV * kDf2HD, df2.lw[l].d_k_norm,
-                         df2.d_kctx + (size_t)l * kDf2Window * kDf2NKV * kDf2HD,
-                         df2.d_vctx + (size_t)l * kDf2Window * kDf2NKV * kDf2HD, P, base,
-                         df2.norm_eps, rs, g_str);
+    const float* kn = df2.d_kvn + (size_t)l * 2 * NKV * kDf2HD;
+    launch_df2_inject_kv(kn, kn + NKV * kDf2HD, df2.lw[l].d_k_norm,
+                         df2.d_kctx + (size_t)l * kDf2Window * NKV * kDf2HD,
+                         df2.d_vctx + (size_t)l * kDf2Window * NKV * kDf2HD, P, base,
+                         df2.norm_eps, rs, NKV, g_str);
   }
   if (base + P > df2.tap_hi) df2.tap_hi = base + P;
 }
@@ -1335,13 +1651,15 @@ void GpuModel::df2_propose(int anchor, int g, int* drafts, bool select) {
     df2.prof_ms[0] += tms(pt0, t);
     pt0 = t;
   }
+  const int H = df2.H, NH = df2.NH, NKV = df2.NKV, FF = df2.FF;
+  const int qkv = df2.qkv();
   WView et = wview(ckpt.at("embed_tokens.weight"));
   if (df2.d_emb_bf16) {
-    launch_df2_embed_bf16(df2.d_emb_bf16, df2.d_tok, df2.d_x, B, g_str);
+    launch_df2_embed_bf16(df2.d_emb_bf16, df2.d_tok, df2.d_x, B, H, g_str);
   } else if (et.dtype == 5 || et.dtype == 8) {
-    embed_rows(et, df2.d_tok, B, df2.d_x, kDf2H);
+    embed_rows(et, df2.d_tok, B, df2.d_x, H);
   } else if (et.dtype == 0) {
-    launch_df2_embed_bf16((const uint16_t*)et.data, df2.d_tok, df2.d_x, B, g_str);
+    launch_df2_embed_bf16((const uint16_t*)et.data, df2.d_tok, df2.d_x, B, H, g_str);
   } else {
     throw std::runtime_error("dflash2: unsupported embed dtype " +
                              std::to_string(et.dtype));
@@ -1353,10 +1671,9 @@ void GpuModel::df2_propose(int anchor, int g, int* drafts, bool select) {
     const int hi = std::min(base, df2.tap_hi);
     return std::max(0, hi - lo) + B;
   }();
-  const dim3 cgrid((kDf2H + 255) / 256, B);
   float* const dq = df2.d_qkv;
-  float* const dk = df2.d_qkv + kDf2NH * kDf2HD;
-  float* const dv = dk + kDf2NKV * kDf2HD;
+  float* const dk = df2.d_qkv + NH * kDf2HD;
+  float* const dv = dk + NKV * kDf2HD;
   // QWENOX_DF2_SKIP=gemm|other|attn (timing experiments only: output invalid).
   static const int skip = [] {
     const char* e = getenv("QWENOX_DF2_SKIP");
@@ -1369,49 +1686,46 @@ void GpuModel::df2_propose(int anchor, int g, int* drafts, bool select) {
   for (int l = 0; l < kDf2Layers && skip != 4; l++) {
     const Df2LayerW& w = df2.lw[l];
     if (skip == 2) {  // only the GEMVs
-      gemm(w.attn_conv_proj, df2.d_norm, df2.d_dyn, B, kDf2H);
-      gemm(w.qkv, df2.d_conv, df2.d_qkv, B, kDf2H);
-      gemm(w.o, df2.d_attn, df2.d_o, B, kDf2NH * kDf2HD);
-      gemm(w.ffn_conv_proj, df2.d_norm, df2.d_dyn, B, kDf2H);
-      gemm(w.gu, df2.d_conv, df2.d_gu, B, kDf2H);
-      gemm(w.down, df2.d_ff, df2.d_o, B, kDf2FF);
+      gemm(w.attn_conv_proj, df2.d_norm, df2.d_dyn, B, H);
+      gemm(w.qkv, df2.d_conv, df2.d_qkv, B, H);
+      gemm(w.o, df2.d_attn, df2.d_o, B, NH * kDf2HD);
+      gemm(w.ffn_conv_proj, df2.d_norm, df2.d_dyn, B, H);
+      gemm(w.gu, df2.d_conv, df2.d_gu, B, H);
+      gemm(w.down, df2.d_ff, df2.d_o, B, FF);
       continue;
     }
     // attention sublayer: norm -> conv(side 0) -> attn -> conv(side 1) + x
-    launch_df2_rmsnorm(df2.d_x, w.d_attn_norm, df2.d_norm, kDf2H, df2.norm_eps, B,
-                       g_str);
-    gemm(w.attn_conv_proj, df2.d_norm, df2.d_dyn, B, kDf2H);
-    launch_df2_conv(df2.d_norm, df2.d_dyn, w.d_attn_base, df2.d_conv, B, 0, g_str);
-    gemm(w.qkv, df2.d_conv, df2.d_qkv, B, kDf2H);
+    launch_df2_rmsnorm(df2.d_x, w.d_attn_norm, df2.d_norm, H, df2.norm_eps, B, g_str);
+    gemm(w.attn_conv_proj, df2.d_norm, df2.d_dyn, B, H);
+    launch_df2_conv(df2.d_norm, df2.d_dyn, w.d_attn_base, df2.d_conv, B, 0, H, g_str);
+    gemm(w.qkv, df2.d_conv, df2.d_qkv, B, H);
     launch_df2_qk_norm_rope(dq, dk, w.d_q_norm, w.d_k_norm, B, base, df2.norm_eps,
-                              kDf2QKV, g_str);
+                            qkv, NH, NKV, g_str);
     if (skip != 3) {
-      const float* kc = df2.d_kctx + (size_t)l * kDf2Window * kDf2NKV * kDf2HD;
-      const float* vc = df2.d_vctx + (size_t)l * kDf2Window * kDf2NKV * kDf2HD;
+      const float* kc = df2.d_kctx + (size_t)l * kDf2Window * NKV * kDf2HD;
+      const float* vc = df2.d_vctx + (size_t)l * kDf2Window * NKV * kDf2HD;
       if (nkeys > df2.attn_split_min) {
         const int ns = (nkeys + kDf2AttnS - 1) / kDf2AttnS;
-        launch_df2_attn_part(dq, dk, dv, kDf2QKV, kc, vc, df2.d_apart, B, base,
-                                 df2.tap_hi, df2.window, ns, g_str);
-        launch_df2_attn_combine(df2.d_apart, df2.d_attn, ns, B, g_str);
+        launch_df2_attn_part(dq, dk, dv, qkv, kc, vc, df2.d_apart, B, base,
+                             df2.tap_hi, df2.window, ns, NH, NKV, df2.causal, g_str);
+        launch_df2_attn_combine(df2.d_apart, df2.d_attn, ns, B, NH, g_str);
       } else {
-        launch_df2_attn(dq, dk, dv, kDf2QKV, kc, vc, df2.d_attn, B, base,
-                            df2.tap_hi, df2.window, g_str);
+        launch_df2_attn(dq, dk, dv, qkv, kc, vc, df2.d_attn, B, base,
+                        df2.tap_hi, df2.window, NH, NKV, df2.causal, g_str);
       }
     }
-    gemm(w.o, df2.d_attn, df2.d_o, B, kDf2NH * kDf2HD);
-    launch_df2_conv_add(df2.d_o, df2.d_dyn, w.d_attn_base, df2.d_x, B, g_str);
+    gemm(w.o, df2.d_attn, df2.d_o, B, NH * kDf2HD);
+    launch_df2_conv_add(df2.d_o, df2.d_dyn, w.d_attn_base, df2.d_x, B, H, g_str);
     // FFN sublayer
-    launch_df2_rmsnorm(df2.d_x, w.d_ffn_norm, df2.d_norm, kDf2H, df2.norm_eps, B,
-                       g_str);
-    gemm(w.ffn_conv_proj, df2.d_norm, df2.d_dyn, B, kDf2H);
-    launch_df2_conv(df2.d_norm, df2.d_dyn, w.d_ffn_base, df2.d_conv, B, 0, g_str);
-    gemm(w.gu, df2.d_conv, df2.d_gu, B, kDf2H);
-    launch_df2_silu_mul(df2.d_gu, df2.d_ff, B, g_str);
-    gemm(w.down, df2.d_ff, df2.d_o, B, kDf2FF);
-    launch_df2_conv_add(df2.d_o, df2.d_dyn, w.d_ffn_base, df2.d_x, B, g_str);
+    launch_df2_rmsnorm(df2.d_x, w.d_ffn_norm, df2.d_norm, H, df2.norm_eps, B, g_str);
+    gemm(w.ffn_conv_proj, df2.d_norm, df2.d_dyn, B, H);
+    launch_df2_conv(df2.d_norm, df2.d_dyn, w.d_ffn_base, df2.d_conv, B, 0, H, g_str);
+    gemm(w.gu, df2.d_conv, df2.d_gu, B, H);
+    launch_df2_silu_mul(df2.d_gu, df2.d_ff, B, FF, g_str);
+    gemm(w.down, df2.d_ff, df2.d_o, B, FF);
+    launch_df2_conv_add(df2.d_o, df2.d_dyn, w.d_ffn_base, df2.d_x, B, H, g_str);
   }
-  launch_df2_rmsnorm(df2.d_x, df2.d_out_norm, df2.d_out, kDf2H, df2.norm_eps, B,
-                       g_str);
+  launch_df2_rmsnorm(df2.d_x, df2.d_out_norm, df2.d_out, H, df2.norm_eps, B, g_str);
   if (prof) {
     CK(hipStreamSynchronize(g_str));
     auto t = tnow();
@@ -1419,11 +1733,11 @@ void GpuModel::df2_propose(int anchor, int g, int* drafts, bool select) {
     pt0 = t;
   }
   const int npos = g;
-  gemm(df2.sel_hidden, df2.d_out + kDf2H, df2.d_selh, npos, kDf2H);
+  gemm(df2.sel_hidden, df2.d_out + H, df2.d_selh, npos, H);
   const WView lm = df2.lm_bf16_on ? df2.lm_bf16
                    : dlm_on       ? w_dlm
                                   : wview(ckpt.at("lm_head.weight"));
-  gemm(lm, df2.d_out + kDf2H, d_logits_b, npos, kDf2H);
+  gemm(lm, df2.d_out + H, d_logits_b, npos, H);
   launch_df2_topk_part(d_logits_b, g_cfg.vocab, df2.d_topk_part, npos, g_str);
   launch_df2_topk_merge(df2.d_topk_part, df2.d_topk, npos, g_str);
   CK(hipMemcpyAsync(df2.h_topk, df2.d_topk, (size_t)npos * kDf2TopkRow * 4,
@@ -1492,8 +1806,8 @@ void GpuModel::df2_round_dump(int round, int anchor, int g, const int* drafts) {
       fclose(f);
     }
   };
-  bin("tap", df2.d_tap, (size_t)kDf2TapRows * kDf2Layers * kDf2H * 4, true);
-  bin("out", df2.d_out, (size_t)df2.last_B * kDf2H * 4, true);
+  bin("tap", df2.d_tap, (size_t)kDf2TapRows * kDf2Layers * df2.H * 4, true);
+  bin("out", df2.d_out, (size_t)df2.last_B * df2.H * 4, true);
   bin("drafts", drafts, (size_t)g * 4, false);
   fprintf(stderr, "dflash2: round dump r%d (base %d anchor %d g %d)\n", round, pos,
           anchor, g);
@@ -1505,7 +1819,7 @@ void GpuModel::df2_round_dump(int round, int anchor, int g, const int* drafts) {
 static void df2_ring_dump(const Df2State& s, int pos, const char* tag) {
   const char* dir = getenv("QWENOX_DF2_RINGDUMP");
   if (!dir || !*dir) return;
-  const size_t n = (size_t)kDf2Layers * kDf2Window * kDf2NKV * kDf2HD;
+  const size_t n = (size_t)kDf2Layers * kDf2Window * s.NKV * kDf2HD;
   std::vector<float> h(n);
   char p[512];
   snprintf(p, sizeof p, "%s/%s_%d.ring", dir, tag, pos);

@@ -1015,6 +1015,8 @@ struct GpuModel {
   Df2State df2;
   bool df2_init();
   void df2_capture_layer(int l, int P, int base, int mode);
+  bool df2_need_mixed(int l) const;
+  void df2_capture_mixed_layer(int l, int P);
   void df2_hc_capture(const std::string& prefix, int P);
   void df2_inject(int base, int P, bool verify_rows);
   void df2_inject_chunk(int base, int P);
@@ -8635,8 +8637,9 @@ struct GpuModel {
     KP("hc");
     static const bool hc_noxb = !env_zero("QWENOX_HC_NOXB");
     static const bool hc_noxb_all = !env_zero("QWENOX_HC_NOXB_ALL");
+    const bool df2_mix = df2_need_mixed(l);
 #ifndef QWENOX_NPU
-    hc_skip_xb_f32_ = hc_noxb && (!is_qsa(l) || (hc_noxb_all && !index_f32)) && P >= 1024 && !dbg;
+    hc_skip_xb_f32_ = hc_noxb && !df2_mix && (!is_qsa(l) || (hc_noxb_all && !index_f32)) && P >= 1024 && !dbg;
 #endif
     if (fuse_prev_mlp) {
       snprintf(mlp_prefix, sizeof mlp_prefix,
@@ -8646,6 +8649,7 @@ struct GpuModel {
       gr_read_b(attn_prefix, P);
     }
     hc_skip_xb_f32_ = false;
+    if (df2_mix) df2_capture_mixed_layer(l, P);
   }
 
   void enq_layer_b(int l, int P, bool fuse_prev_mlp = false,

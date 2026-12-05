@@ -6,29 +6,22 @@
 // pointers; the methods and HIP kernels live in 41_dflash2.inc (included
 // after 40_model.inc).
 //
-// Geometry (DFlash2 / Qwen3.8-Flash-Next, see DFLASH2-HANDOFF.md):
-//   5 blocks, hidden 2560, 32 q heads / 8 kv heads, head_dim 128, FFN 7680,
-//   conv K=2 groups=16, selector rank 256 top_k 16, block size 8, window 2048.
-//   Target features: 5 completed trunk layers [5,15,25,35,45], each averaged
-//   over the 4 hyper-connection streams (2560 wide), concatenated to 12800.
+// Geometry (5 blocks, head_dim 128, conv K=2 groups=16, selector rank 256
+// top_k 16, block size 8, window 2048; hidden/heads/ff/causal/target_feature
+// come from the sidecar):
+//   Qwen3.8-Flash-Next: H=2560, 32q/8kv, FF=7680, stream_mean, non-causal, theta=1e4
+//   Qwen4-35B-A3B:      H=2048, 16q/2kv, FF=6144, hc_mixed,    causal,     theta=1e7
 static constexpr int kDf2Layers = 5;
-static constexpr int kDf2H = 2560;
-static constexpr int kDf2NH = 32;
-static constexpr int kDf2NKV = 8;
 static constexpr int kDf2HD = 128;
-static constexpr int kDf2FF = 7680;
 static constexpr int kDf2Rank = 256;
 static constexpr int kDf2TopK = 16;
 static constexpr int kDf2Block = 8;      // block_size: anchor + gamma <= 8
 static constexpr int kDf2Window = 2048;  // attention sliding window
 static constexpr int kDf2ConvK = 2;
 static constexpr int kDf2ConvG = 16;
-static constexpr int kDf2Groups = kDf2H / kDf2ConvG;  // 160
-static constexpr int kDf2Feat = kDf2Layers * kDf2H;   // 12800
 static constexpr int kDf2TapRows = 2048;  // tap ring == window
 static constexpr int kDf2VerifyRows = 9;  // gamma + 1 <= 9
-static constexpr int kDf2QKV = (kDf2NH + 2 * kDf2NKV) * kDf2HD;  // 6144 fused
-static constexpr int kDf2InjRows = 48;   // injection rows per pass (q8 WMMA P<=48)
+static constexpr int kDf2InjRows = 48;    // injection rows per pass (q8 WMMA P<=48)
 static constexpr int kDf2TopkRow = 2 * kDf2TopK + 1;  // [16 v][16 id][lse]
 
 // Separate RoPE table: the trunk's global table is initialized for rotary=64,
@@ -57,6 +50,17 @@ struct Df2State {
   bool on = false;
   // 0 = off, 1 = prompt prefill (tap ring), 2 = verify (vtap scratch).
   int cap_mode = 0;
+  // Runtime drafter geometry (from sidecar GGUF or safetensors).
+  int H = 2560;
+  int NH = 32;
+  int NKV = 8;
+  int FF = 7680;
+  double rope_theta = 10000.0;
+  bool causal = false;        // dflash.attention.causal: block-causal attention
+  bool use_hc_mixed = false;  // dflash.target_feature == "hc_mixed"
+  int groups() const { return H / kDf2ConvG; }
+  int feat() const { return kDf2Layers * H; }
+  int qkv() const { return (NH + 2 * NKV) * kDf2HD; }
   int mask_id = 248077;
   int block_size = kDf2Block;
   int window = kDf2Window;
@@ -64,7 +68,9 @@ struct Df2State {
   // Verify only the drafted prefix whose running selector probability stays
   // >= conf_th (QWENOX_DF2_CONF; 0 = verify the full gamma).
   float conf_th = 0.5f;
-  int trunk_layer[kDf2Layers] = {5, 15, 25, 35, 45};  // completed, zero-based
+  // For stream_mean: completed trunk layer indices [5,15,25,35,45].
+  // For hc_mixed: attention-input trunk layer indices [20,24,28,32,36].
+  int trunk_layer[kDf2Layers] = {5, 15, 25, 35, 45};
   // Valid tap/context positions are [max(0, tap_hi - window), tap_hi).
   int tap_hi = 0;
 

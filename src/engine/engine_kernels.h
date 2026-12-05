@@ -391,9 +391,10 @@ static inline bool ggd_dtype(int dt) { return dt >= 100 && ggd::type_ok(dt - ggd
 // DFlash2 split constants: shared between the kernel section (41_dflash2.inc
 // -> tu_dflash2.hip) and the host GpuModel methods; host uses them for split
 // counts and buffer sizing. Values mirror 40a_dflash2_state.inc
-// (kDf2Window=2048, kDf2Block=8, kDf2NH=32, kDf2NKV=8, kDf2TopK=16).
+// (kDf2Window=2048, kDf2Block=8, 4-q-head tiles, kDf2TopK=16).
 constexpr int kDf2AttnS = 128;         // keys per split
-constexpr int kDf2AttnQ = 8 * (32 / 8);  // kDf2Block * (kDf2NH / kDf2NKV) = 32
+constexpr int kDf2AttnG = 4;           // query heads per attention tile
+constexpr int kDf2AttnQ = 8 * kDf2AttnG;  // kDf2Block * kDf2AttnG = 32
 constexpr int kDf2AttnMaxSplit = (2048 + 8 + kDf2AttnS - 1) / kDf2AttnS;
 constexpr int kDf2TopkChunks = 32;
 constexpr int kDf2TopkPart = 2 * 16 + 2;  // 2 * kDf2TopK + 2
@@ -879,29 +880,33 @@ void launch_img_inject_bf16(const uint16_t* emb, const int2* map, uint16_t* Rb,
 // tu_dflash2.hip
 void launch_df2_rope_tab_init(double theta, int rotary, float mscale, hipStream_t st_);
 void launch_df2_tap_capture(bool bf16, const void* Rb, float* out, int P, int r0, int base,
-                            int t, int ring_cap, hipStream_t st_);
+                            int t, int ring_cap, int H, hipStream_t st_);
+void launch_df2_tap_capture_mixed(const float* xb, float* out, int P, int r0, int base,
+                                  int t, int ring_cap, int H, hipStream_t st_);
 void launch_df2_gather_tap(const float* tap, float* feat, int base, int P, int is_vtap,
-                           hipStream_t st_);
+                           int H, hipStream_t st_);
 void launch_df2_rmsnorm(const float* x, const float* w, float* y, int H, float eps, int P,
                         hipStream_t st_);
 void launch_df2_conv(const float* in, const float* dyn, const float* base, float* out, int P,
-                     int side, hipStream_t st_);
+                     int side, int H, hipStream_t st_);
 void launch_df2_conv_add(const float* in, const float* dyn, const float* base, float* x, int P,
-                         hipStream_t st_);
+                         int H, hipStream_t st_);
 void launch_df2_qk_norm_rope(float* q, float* k, const float* qw, const float* kw, int P,
-                             int base, float eps, int rs, hipStream_t st_);
+                             int base, float eps, int rs, int NH, int NKV, hipStream_t st_);
 void launch_df2_attn(const float* q, const float* kb, const float* vb, int rs,
                      const float* kctx, const float* vctx, float* out, int P, int base,
-                     int tap_hi, int window, hipStream_t st_);
+                     int tap_hi, int window, int NH, int NKV, bool causal, hipStream_t st_);
 void launch_df2_attn_part(const float* q, const float* kb, const float* vb, int rs,
                           const float* kctx, const float* vctx, float* part, int P, int base,
-                          int tap_hi, int window, int ns, hipStream_t st_);
-void launch_df2_attn_combine(const float* part, float* out, int nsplit, int P,
+                          int tap_hi, int window, int ns, int NH, int NKV, bool causal,
+                          hipStream_t st_);
+void launch_df2_attn_combine(const float* part, float* out, int nsplit, int P, int NH,
                              hipStream_t st_);
-void launch_df2_silu_mul(const float* gu, float* out, int P, hipStream_t st_);
+void launch_df2_silu_mul(const float* gu, float* out, int P, int FF, hipStream_t st_);
 void launch_df2_inject_kv(const float* kn, const float* vn, const float* kw, float* kctx,
-                          float* vctx, int P, int base, float eps, int rs, hipStream_t st_);
-void launch_df2_embed_bf16(const uint16_t* et, const int* tok, float* out, int P,
+                          float* vctx, int P, int base, float eps, int rs, int NKV,
+                          hipStream_t st_);
+void launch_df2_embed_bf16(const uint16_t* et, const int* tok, float* out, int P, int H,
                            hipStream_t st_);
 void launch_df2_topk_part(const float* lg, int V, float* part, int npos, hipStream_t st_);
 void launch_df2_topk_merge(const float* part, float* out, int npos, hipStream_t st_);
