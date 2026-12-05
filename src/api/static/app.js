@@ -16,7 +16,7 @@ const I18N = {
   zh: {
     "app.title": "Qwenox 控制台",
     "hint.theme": "切换明暗主题",
-    "hint.style": "切换界面风格（卡带 / 打孔机 / 构成主义 / Frutiger Aero）",
+    "hint.style": "切换界面风格（卡带 / 打孔机 / 构成主义 / Frutiger Aero / 褪色包装 / 千禧艺术字）",
     "nav.overview": "总览", "nav.usage": "用量", "nav.requests": "请求",
     "common.loading": "加载中…",
     "common.refresh": "刷新", "common.all": "全部", "common.read_failed": "读取失败",
@@ -150,7 +150,7 @@ const I18N = {
   en: {
     "app.title": "Qwenox console",
     "hint.theme": "toggle light/dark theme",
-    "hint.style": "switch UI style (cassette / punch card / constructivist / Frutiger Aero)",
+    "hint.style": "switch UI style (cassette / punch card / constructivist / Frutiger Aero / faded / WordArt)",
     "nav.overview": "Overview", "nav.usage": "Usage", "nav.requests": "Requests",
     "common.loading": "Loading…",
     "common.refresh": "Refresh", "common.all": "All", "common.read_failed": "read failed",
@@ -352,9 +352,9 @@ document.getElementById("theme-btn").addEventListener("click", () => {
 // 每种风格一份 skin-<名>.css，规则全部挂在 <html data-style="<名>"> 下，页面预加载全部皮肤，
 // 切换只改属性。旋钮按 STYLES 顺序轮换，data-pos 决定指针角度。
 // 新增风格：STYLES 加一项；index.html 加 link 与首帧脚本白名单；各皮肤的旋钮 CSS 加档位。
-const STYLES = ["cassette", "punch", "constructivist", "aero", "faded"];
-// 显示累计请求数的风格（打孔机读卡计数器 / 构成主义海报大数字 / 褪色包装的小票流水号与侧板批号）
-const COUNT_STYLES = ["punch", "constructivist", "faded"];
+const STYLES = ["cassette", "punch", "constructivist", "aero", "faded", "wordart"];
+// 显示累计请求数的风格（打孔机读卡计数器 / 构成主义海报大数字 / 褪色包装小票流水号 / 千禧艺术字访客计数器）
+const COUNT_STYLES = ["punch", "constructivist", "faded", "wordart"];
 
 function applyStyle(s) {
   if (!STYLES.includes(s)) s = STYLES[0];
@@ -540,7 +540,7 @@ async function readerCountRefresh() {
   try {
     const j = await getJSON("/reqstat/page?offset=0&limit=1");
     const txt = String(Math.min(j.total || 0, 999999)).padStart(6, "0");
-    for (const el of document.querySelectorAll("#reader-count, #proun-count, .fade-count")) el.textContent = txt;
+    for (const el of document.querySelectorAll("#reader-count, #proun-count, .fade-count, #wordart-count")) el.textContent = txt;
   } catch (e) { /* 计数器只是装饰，失败保持原值 */ }
 }
 function readerCountTick(dotCls) {

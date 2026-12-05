@@ -13,6 +13,7 @@
 <link rel="stylesheet" href="/skin-constructivist.css">
 <link rel="stylesheet" href="/skin-aero.css">
 <link rel="stylesheet" href="/skin-faded.css">
+<link rel="stylesheet" href="/skin-wordart.css">
 <style>
 /* 采样页共用排版（五套皮肤一致，只管位置/尺寸；颜色、字体、按钮外观全部继承皮肤）。
    皮肤里同名规则带 [data-style]，优先级更高，需要时可单独覆盖。 */
@@ -64,12 +65,22 @@
   (function () {
     var d = document.documentElement, s = null, t = null;
     try { s = localStorage.getItem("qwenox-style"); t = localStorage.getItem("qwenox-theme"); } catch (e) { /* 隐私模式 */ }
-    if (s === "cassette" || s === "punch" || s === "constructivist" || s === "aero" || s === "faded") d.dataset.style = s;
+    if (s === "cassette" || s === "punch" || s === "constructivist" || s === "aero" || s === "faded" || s === "wordart") d.dataset.style = s;
     d.dataset.theme = t || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
   })();
 </script>
 </head>
 <body>
+<!-- 千禧艺术字风：CRT 扫描线与闪烁星星背景（其它风格下 .deco-wordart 隐藏） -->
+<div class="wa-crt-scan deco-wordart" aria-hidden="true"></div>
+<div class="wa-stars deco-wordart" aria-hidden="true">
+  <i class="wa-star" style="top:5%;left:4%;font-size:22px;color:#ff0044;">★</i>
+  <i class="wa-star" style="top:12%;left:45%;font-size:18px;color:#00ff55;animation-delay:.4s;">✦</i>
+  <i class="wa-star" style="top:8%;right:26%;font-size:24px;color:#ffee00;animation-delay:.8s;">★</i>
+  <i class="wa-star" style="bottom:18%;left:2%;font-size:26px;color:#00e5ff;animation-delay:1.1s;">✦</i>
+  <i class="wa-star" style="bottom:12%;right:2%;font-size:22px;color:#ff00cc;animation-delay:.3s;">★</i>
+  <i class="wa-star" style="top:46%;right:1%;font-size:18px;color:#ffff00;animation-delay:.6s;">✦</i>
+</div>
 <!-- 整页是一台机器：左屏（全部页面内容）、右侧模块、底部按键/指示灯条、铭牌。
      卡带风格 = CRT 绿屏 + 走带模块；打孔机风格 = 连续打印纸 + 读卡机/寄存器灯板；
      构成主义风格 = 红黑新闻纸印刷页 + 海报构图（红楔刺入白圆）；
@@ -115,6 +126,13 @@
 <span class="fade-tape fade-tape-l deco-faded" aria-hidden="true"></span>
 <span class="fade-tape fade-tape-r deco-faded" aria-hidden="true"></span>
 <main class="main">
+  <!-- 千禧艺术字风：顶部七彩跑马灯公告条 -->
+  <div class="wa-marquee deco-wordart" aria-hidden="true">
+    <div class="wa-marquee-inner">
+      <span class="wa-zh">★☆★ 热烈欢迎光临 Qwenox 本地推理控制台！！ GFX-1151 全速运转中 · 本地推理易如反掌 · 最佳浏览分辨率 800×600 ★☆★</span>
+      <span class="wa-en">★☆★ WELCOME TO QWENOX LOCAL INFERENCE CONSOLE!! GFX-1151 AT FULL SPEED · BEST VIEWED IN 800×600 ★☆★</span>
+    </div>
+  </div>
   <!-- 褪色包装：小票票头（流水号 = 累计请求数） -->
   <header class="fade-rhead deco-faded" aria-hidden="true">
     <span class="fade-shop">QWENOX <span class="fade-zh">推理服务</span><span class="fade-en">INFERENCE</span></span>
@@ -380,6 +398,31 @@
       <span class="aero-bubble b2"></span>
       <span class="aero-bubble b3"></span>
     </div>
+    <!-- 千禧艺术字风：右侧 3D 斜切艺术字大舞台 + 笑脸 + 累计请求计数器 -->
+    <div class="wa-stage deco-wordart" aria-hidden="true">
+      <span class="wa-burst"><span class="wa-zh">★本地推理★</span><span class="wa-en">★LOCAL AI★</span></span>
+      <svg class="wa-smiley" viewBox="0 0 64 64">
+        <circle cx="32" cy="32" r="28" fill="#ffee00" stroke="#1b0038" stroke-width="4"/>
+        <circle cx="22" cy="24" r="4" fill="#1b0038"/>
+        <circle cx="42" cy="24" r="4" fill="#1b0038"/>
+        <path d="M18 37 Q32 52 46 37" fill="none" stroke="#1b0038" stroke-width="4" stroke-linecap="round"/>
+        <circle cx="15" cy="34" r="3.5" fill="#ff55aa" opacity=".75"/>
+        <circle cx="49" cy="34" r="3.5" fill="#ff55aa" opacity=".75"/>
+      </svg>
+      <div class="wa-hero-3d wa-zh">
+        <div class="wa-hero-line1"><span class="wa-ch wa-c1">我</span><span class="wa-ch wa-c2">已</span><span class="wa-ch wa-c3">经</span><span class="wa-ch wa-c4">完</span><span class="wa-ch wa-c5">全</span></div>
+        <div class="wa-hero-line2"><span class="wa-ch wa-c2">学</span><span class="wa-ch wa-c1">会</span><span class="wa-ch wa-c3">了</span><span class="wa-ch wa-c5">推</span><span class="wa-ch wa-c4">理</span><span class="wa-ch wa-c1">!</span></div>
+      </div>
+      <div class="wa-hero-3d wa-en">
+        <div class="wa-hero-line1"><span class="wa-ch wa-c1">IN</span><span class="wa-ch wa-c2">FER</span><span class="wa-ch wa-c3">ENCE</span></div>
+        <div class="wa-hero-line2"><span class="wa-ch wa-c4">IS MY</span> <span class="wa-ch wa-c5">PASSION!</span></div>
+      </div>
+      <div class="wa-hero-sub"><span class="wa-zh">✨ 推理简直易如反掌 ✨</span><span class="wa-en">✨ EASY AS PIE ✨</span></div>
+      <div class="wa-counter-box">
+        <span class="wa-counter-label"><span class="wa-zh">★ 累计请求计数器 ★</span><span class="wa-en">★ TOTAL REQUESTS ★</span></span>
+        <span id="wordart-count">000000</span>
+      </div>
+    </div>
     <div class="deck-label">
       <span class="brand-name">Qwenox</span>
       <span class="deck-sub deco-cassette" aria-hidden="true">qwenox-api / gfx1151</span>
@@ -387,6 +430,7 @@
       <span class="deck-sub deco-constructivist" aria-hidden="true">qwenox / gfx1151</span>
       <span class="deck-sub deco-aero" aria-hidden="true">fresh intelligence / gfx1151</span>
       <span class="deck-sub deco-faded" aria-hidden="true">本地推理服务器</span>
+      <span class="deck-sub deco-wordart" aria-hidden="true">本地推理引擎 · GFX1151 豪华版</span>
     </div>
     <!-- 褪色包装的侧板：规格 + 条码（批号 = 累计请求数） -->
     <div class="fade-side deco-faded" aria-hidden="true">
@@ -426,7 +470,7 @@
   </div>
   <div class="sidebar-foot">
     <button class="style-knob" id="style-btn" data-pos="cassette" data-i18n-title="hint.style" title="切换界面风格">
-      <span class="sk-scale"><span class="sk-a">CASSETTE</span><span class="sk-b">PUNCH</span><span class="sk-c">CONSTRUCT</span><span class="sk-d">AERO</span><span class="sk-e">FADED</span></span>
+      <span class="sk-scale"><span class="sk-a">CASSETTE</span><span class="sk-b">PUNCH</span><span class="sk-c">CONSTRUCT</span><span class="sk-d">AERO</span><span class="sk-e">FADED</span><span class="sk-f">WORDART</span></span>
       <span class="sk-dial"><span class="sk-pointer"></span></span>
     </button>
     <button class="hw-switch" id="lang-btn">
@@ -449,6 +493,7 @@
   <!-- 褪色包装的顶面：印厂色控条（C 还在，M 褪成粉，Y 几乎变回纸色，K 发蓝） -->
   <span class="fade-cbar deco-faded"><i class="c"></i><i class="c5"></i><i class="m"></i><i class="m5"></i><i class="y"></i><i class="y5"></i><i class="k"></i><i class="k5"></i></span>
   <span class="fade-plate-note deco-faded">此面向上　请勿重压</span>
+  <span class="wa-plate-note deco-wordart"><span class="wa-zh">★ 建议使用 IE 6.0 / 800×600 分辨率浏览本站 ★ Qwenox 2000 豪华版 ★</span><span class="wa-en">★ BEST VIEWED IN IE 6.0 / 800×600 ★ QWENOX 2000 DELUXE ★</span></span>
 </div>
 
 <!-- 褪色包装：压扁的盒角，露出灰纸芯 -->

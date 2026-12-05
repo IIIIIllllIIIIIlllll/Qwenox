@@ -863,14 +863,16 @@ html[lang="en"][data-style="faded"] #req-table td:nth-child(12)::before { conten
 [data-style="faded"] .style-knob[data-pos="punch"] .sk-b,
 [data-style="faded"] .style-knob[data-pos="constructivist"] .sk-c,
 [data-style="faded"] .style-knob[data-pos="aero"] .sk-d,
-[data-style="faded"] .style-knob[data-pos="faded"] .sk-e { opacity: 1; }
+[data-style="faded"] .style-knob[data-pos="faded"] .sk-e,
+[data-style="faded"] .style-knob[data-pos="wordart"] .sk-f { opacity: 1; }
 [data-style="faded"] .sk-dial { position: relative; width: 30px; height: 30px; border: 1.5px solid #E6E0CE; border-radius: 50%; transition: transform .25s cubic-bezier(.5, 1.5, .5, 1); }
 [data-style="faded"] .sk-pointer { position: absolute; left: 50%; top: 2px; width: 2px; height: 11px; margin-left: -1px; background: #E6E0CE; }
-[data-style="faded"] .style-knob[data-pos="cassette"] .sk-dial { transform: rotate(-72deg); }
-[data-style="faded"] .style-knob[data-pos="punch"] .sk-dial { transform: rotate(-36deg); }
-[data-style="faded"] .style-knob[data-pos="constructivist"] .sk-dial { transform: rotate(0deg); }
-[data-style="faded"] .style-knob[data-pos="aero"] .sk-dial { transform: rotate(36deg); }
-[data-style="faded"] .style-knob[data-pos="faded"] .sk-dial { transform: rotate(72deg); }
+[data-style="faded"] .style-knob[data-pos="cassette"] .sk-dial { transform: rotate(-75deg); }
+[data-style="faded"] .style-knob[data-pos="punch"] .sk-dial { transform: rotate(-45deg); }
+[data-style="faded"] .style-knob[data-pos="constructivist"] .sk-dial { transform: rotate(-15deg); }
+[data-style="faded"] .style-knob[data-pos="aero"] .sk-dial { transform: rotate(15deg); }
+[data-style="faded"] .style-knob[data-pos="faded"] .sk-dial { transform: rotate(45deg); }
+[data-style="faded"] .style-knob[data-pos="wordart"] .sk-dial { transform: rotate(75deg); }
 [data-style="faded"] .hw-switch { display: flex; align-items: center; gap: 5px; padding: 0; border: 0; background: none; color: inherit; font: 600 11px/1 var(--f-pack); cursor: pointer; }
 [data-style="faded"] .hw-switch-slot { position: relative; width: 30px; height: 16px; border: 1.5px solid #E6E0CE; }
 [data-style="faded"] .hw-switch-knob { position: absolute; left: 2px; top: 2px; width: 9px; height: 9px; background: #E6E0CE; transition: transform .18s ease; }
@@ -880,7 +882,8 @@ html[lang="en"][data-style="faded"] #req-table td:nth-child(12)::before { conten
 [data-style="faded"] .deco-cassette,
 [data-style="faded"] .deco-punch,
 [data-style="faded"] .deco-constructivist,
-[data-style="faded"] .deco-aero { display: none !important; }
+[data-style="faded"] .deco-aero,
+[data-style="faded"] .deco-wordart { display: none !important; }
 
 /* ================= 响应式 ================= */
 @media (max-width: 1499px) {
