@@ -316,6 +316,95 @@ QWENOX_TU_API void q8g32_gemv_fused4_st(int P, bool xbf16, int lpr, Q8Mat4 m, co
 #undef QWENOX_Q8F4
 }
 
+QWENOX_TU_API void q8g32_repack_g4_st(const int8_t* q, const __half* s, uint8_t* dst,
+                                      uint64_t rows, uint64_t cols, hipStream_t st) {
+  const uint64_t tot = (rows >> 2) * (cols >> 5);
+  k_repack_q8g32_to_g4<<<(unsigned)((tot + 255) / 256), 256, 0, st>>>(q, s, dst, rows, cols);
+}
+
+QWENOX_TU_API bool q8g32_g4_wmma_st(int P, bool xbf16, const uint8_t* w, const void* x,
+                                    float* y, uint64_t rows, uint64_t cols,
+                                    uint64_t xstride, hipStream_t st) {
+  if (P < 1 || P > 8 || (rows & 3) || (cols & 127)) return false;
+  const uint64_t ng = rows >> 2;
+  const bool use_sk4 = (ng <= 512 && cols >= 2048 && (cols & 511) == 0);
+  const bool w4 = (ng <= 512);
+#define QWENOX_Q8G4(PP, XB)                                                                  \
+  case PP:                                                                                   \
+    if (use_sk4)                                                                             \
+      k_q8g32_g4_wmma_sk4<PP, XB><<<(unsigned)ng, 128, 0, st>>>(                             \
+          w, x, y, rows, cols, xstride);                                                     \
+    else if (w4)                                                                             \
+      k_q8g32_g4_wmma<PP, XB, 4><<<(unsigned)((ng + 3) / 4), 128, 0, st>>>(                  \
+          w, x, y, rows, cols, xstride);                                                     \
+    else                                                                                     \
+      k_q8g32_g4_wmma<PP, XB, 8><<<(unsigned)((ng + 7) / 8), 256, 0, st>>>(                  \
+          w, x, y, rows, cols, xstride);                                                     \
+    return true;
+#define QWENOX_Q8G4_S(XB) \
+  do {                    \
+    switch (P) {          \
+      QWENOX_Q8G4(1, XB)  \
+      QWENOX_Q8G4(2, XB)  \
+      QWENOX_Q8G4(3, XB)  \
+      QWENOX_Q8G4(4, XB)  \
+      QWENOX_Q8G4(5, XB)  \
+      QWENOX_Q8G4(6, XB)  \
+      QWENOX_Q8G4(7, XB)  \
+      QWENOX_Q8G4(8, XB)  \
+      default:            \
+        return false;     \
+    }                     \
+  } while (0)
+  if (xbf16) QWENOX_Q8G4_S(true);
+  else QWENOX_Q8G4_S(false);
+#undef QWENOX_Q8G4_S
+#undef QWENOX_Q8G4
+}
+
+QWENOX_TU_API bool q8g32_g4_wmma_fused4_st(int P, bool xbf16, Q8G4Mat4 m, const void* x,
+                                           uint64_t cols, uint64_t xstride, hipStream_t st) {
+  if (P < 1 || P > 8 || m.n < 1 || m.n > 4 || (cols & 127)) return false;
+  uint64_t tot_grp = 0;
+  for (int i = 0; i < m.n; ++i) {
+    if (m.rows[i] & 3) return false;
+    tot_grp += m.rows[i] >> 2;
+  }
+  const bool use_sk4 = (tot_grp <= 512 && cols >= 2048 && (cols & 511) == 0);
+  const bool w4 = (tot_grp <= 512);
+#define QWENOX_Q8G4F(PP, XB)                                                                 \
+  case PP:                                                                                   \
+    if (use_sk4)                                                                             \
+      k_q8g32_g4_wmma_fused4_sk4<PP, XB><<<(unsigned)tot_grp, 128, 0, st>>>(                 \
+          m, x, cols, xstride);                                                              \
+    else if (w4)                                                                             \
+      k_q8g32_g4_wmma_fused4<PP, XB, 4><<<(unsigned)((tot_grp + 3) / 4), 128, 0, st>>>(      \
+          m, x, cols, xstride);                                                              \
+    else                                                                                     \
+      k_q8g32_g4_wmma_fused4<PP, XB, 8><<<(unsigned)((tot_grp + 7) / 8), 256, 0, st>>>(      \
+          m, x, cols, xstride);                                                              \
+    return true;
+#define QWENOX_Q8G4F_S(XB) \
+  do {                     \
+    switch (P) {           \
+      QWENOX_Q8G4F(1, XB)  \
+      QWENOX_Q8G4F(2, XB)  \
+      QWENOX_Q8G4F(3, XB)  \
+      QWENOX_Q8G4F(4, XB)  \
+      QWENOX_Q8G4F(5, XB)  \
+      QWENOX_Q8G4F(6, XB)  \
+      QWENOX_Q8G4F(7, XB)  \
+      QWENOX_Q8G4F(8, XB)  \
+      default:             \
+        return false;      \
+    }                      \
+  } while (0)
+  if (xbf16) QWENOX_Q8G4F_S(true);
+  else QWENOX_Q8G4F_S(false);
+#undef QWENOX_Q8G4F_S
+#undef QWENOX_Q8G4F
+}
+
 QWENOX_TU_API void q8g32_hc_up_combine_st(int P, const int8_t* q, const __half* s,
                                           const float* t, const uint16_t* Rhat, float* x,
                                           uint16_t* xbf16, uint64_t d, uint64_t gr,

@@ -29,7 +29,8 @@ GGUF + MTP 部署默认从 GGUF 内嵌词表自动构建高频子词表（`98,30
 ### 验证阶段小批量优化
 
 - **并行共享专家流（`QWENOX_SE_PAR_V`）**：验证批次 `P = 2..48` 在 HGN v2 与 GGUF 路径下均默认使用独立流与私有缓冲区并行执行共享专家与路由专家（设 `QWENOX_SE_PAR_V=0` 可退回串行）。
-- **`q8g32` 小批量投影（`QWENOX_BROW_F32`）**：验证批次 `P = 2..8` 的 `q8g32` 多行 GEMV（`k_q8g32_gemv_mlpr`、`k_q8g32_gemv_fused4`）启用下一组权重软件预取；FP32 输入的长行矩阵（`cols >= 4096` 且 `rows <= 4096`，如 QSA `o_proj`）默认走 `k_q8g32_gemv_brow`（设 `QWENOX_BROW_F32=0` 可关闭）。
+- **`q8g32_g4` 4 行交错布局与 FP16 WMMA（`QWENOX_Q8_G4`）**：加载 `q8g32` 稠密投影权重（`rows % 4 == 0 && cols % 128 == 0`，排除路由专家、词表嵌入、`lm_head` 与 HC 权重）时，默认在 GPU 权重池内原地重排为 4 行交错 split-scale 布局（`dtype 25`，零额外常驻显存），以 512B 连续访存消除 2 的幂行跨度 bank 冲突；`P = 1` 走无 WMMA 的 FP32 标量路径，`P = 2..8` 走单遍权重流 FP16 WMMA（支持 QKV/Z/A/B、Q/K/V 与共享专家 gate+up 单 launch 融合；`rows <= 2048 && cols >= 2048` 启用单 launch 块内 4-way split-K），长批次 prefill 通过 `k_dequant_q8g32_g4_bf16` 反量化（设 `QWENOX_Q8_G4=0` 可退回平面 `q8g32`）。
+- **`q8g32` 小批量投影（`QWENOX_BROW_F32`）**：平面 `q8g32` 的验证批次 `P = 2..8` 多行 GEMV（`k_q8g32_gemv_mlpr`、`k_q8g32_gemv_fused4`）启用下一组权重软件预取；FP32 输入的长行矩阵（`cols >= 4096` 且 `rows <= 4096`，如 QSA `o_proj`）默认走 `k_q8g32_gemv_brow`（设 `QWENOX_BROW_F32=0` 可关闭）。
 - **4-branch `d=2048, gr=256` 单发射验证 HC 融合（`QWENOX_VHC_Q8_FUSED`）**：对于 `q8g32` 权重的 `d=2048, gr=256` 4-branch HC 模型，`P = 1..8` 在设备可同时驻留 40 个 256 线程 block 时默认启用 40-block 单发射网格同步融合算子 `k_vhc_q8_d2048_fused`（合并 `scatter_norm_inj`、`hc_down + silu` 与 `hc_up + sigmoid combine`；设 `QWENOX_VHC_Q8_FUSED=0` 可退回 3-launch 路径）。
 
 ## 草稿长度 γ

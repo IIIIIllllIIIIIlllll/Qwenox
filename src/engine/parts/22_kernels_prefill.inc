@@ -155,6 +155,38 @@ __global__ void k_dequant_q8g32_bf16(const int8_t* __restrict__ q,
   }
 }
 
+// --- q8g32_g4 (dtype 25) 4-row interleaved split-scale dequant to bf16 -------
+__global__ void k_dequant_q8g32_g4_bf16(const uint8_t* __restrict__ w,
+                                        uint16_t* __restrict__ out,
+                                        uint64_t rows, uint64_t cols) {
+  const uint64_t blocks = cols >> 5;
+  const uint64_t total_groups = rows * blocks;
+  const uint64_t g_base = (uint64_t)blockIdx.x * 256;
+  const int tid = threadIdx.x;
+  const int sub = tid & 7;
+  const int grp_in_pass = tid >> 3;
+#pragma unroll
+  for (int pass = 0; pass < 8; pass++) {
+    const uint64_t gid = g_base + (uint64_t)pass * 32 + (uint64_t)grp_in_pass;
+    if (gid >= total_groups) return;
+    const uint64_t row = gid / blocks;
+    const uint64_t b = gid - row * blocks;
+    const uint64_t g4 = row >> 2;
+    const uint64_t r4 = row & 3;
+    const uint8_t* gp = w + g4 * (blocks * 136);
+    const float sc = __half2float(((const __half*)(gp + b * 8))[r4]);
+    const uint32_t qv =
+        *(const uint32_t*)(gp + blocks * 8 + b * 128 + r4 * 32 + (uint64_t)sub * 4);
+    const uint16_t b0 = f2bf((float)(int8_t)(uint8_t)(qv) * sc);
+    const uint16_t b1 = f2bf((float)(int8_t)(uint8_t)(qv >> 8) * sc);
+    const uint16_t b2 = f2bf((float)(int8_t)(uint8_t)(qv >> 16) * sc);
+    const uint16_t b3 = f2bf((float)(int8_t)(uint8_t)(qv >> 24) * sc);
+    const uint2 ov = {(uint32_t)b0 | ((uint32_t)b1 << 16),
+                      (uint32_t)b2 | ((uint32_t)b3 << 16)};
+    *(uint2*)(out + gid * 32 + (uint64_t)sub * 4) = ov;
+  }
+}
+
 // --- fp32 [P,n] (row stride xs) -> compact bf16 [P,n]
 __global__ void k_f32_to_bf16(const float* __restrict__ x, uint16_t* __restrict__ out,
                               uint64_t xs, int P, int n) {
@@ -3894,6 +3926,10 @@ QWENOX_TU_API void launch_k_dequant_q4cp_bf16(int gx, int gy, int gz, int nb, in
 QWENOX_TU_API void launch_k_dequant_q8g32_bf16(int gx, int gy, int gz, int nb, int lds, const int8_t* q, const __half* s, uint16_t* out, uint64_t rows, uint64_t cols,
                                hipStream_t st_) {
   k_dequant_q8g32_bf16<<<dim3(gx, gy, gz), nb, lds, st_>>>(q, s, out, rows, cols);
+}
+QWENOX_TU_API void launch_k_dequant_q8g32_g4_bf16(int gx, int gy, int gz, int nb, int lds, const uint8_t* w, uint16_t* out, uint64_t rows, uint64_t cols,
+                                  hipStream_t st_) {
+  k_dequant_q8g32_g4_bf16<<<dim3(gx, gy, gz), nb, lds, st_>>>(w, out, rows, cols);
 }
 QWENOX_TU_API void launch_k_dequant_q8g64_bf16(int gx, int gy, int gz, int nb, int lds, const uint8_t* w, uint16_t* out, uint64_t rows, uint64_t cols,
                                hipStream_t st_) {

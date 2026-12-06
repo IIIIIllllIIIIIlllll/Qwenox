@@ -638,6 +638,84 @@ int main() {
     TCK(hipFree(dy0)); TCK(hipFree(dy1));
   }
 
+  // ---- 1d2. q8g32_g4 (dtype 25) repack, dequant bit-exactness, WMMA & row-invariance ----
+  {
+    const uint64_t rows = 256, cols = 2048, blocks = cols / 32;
+    const size_t nbytes = (size_t)(rows * cols + rows * blocks * 2);
+    std::vector<int8_t> hq(rows * cols);
+    std::vector<__half> hs(rows * blocks);
+    std::vector<float> hx(5 * cols);
+    uint32_t st = 0x9e3779b9u;
+    auto rnd = [&]() { st ^= st << 13; st ^= st >> 17; st ^= st << 5; return st; };
+    for (auto& v : hq) v = (int8_t)((int)(rnd() % 255) - 127);
+    for (auto& v : hs) v = __float2half(((float)(rnd() & 1023) / 1023.f - 0.5f) * 0.05f);
+    for (auto& v : hx) v = ((float)(rnd() & 4095) / 4095.f - 0.5f) * 2.0f;
+
+    int8_t* dq = nullptr;
+    __half* ds = nullptr;
+    uint8_t* dg4 = nullptr;
+    uint16_t *dbf0 = nullptr, *dbf1 = nullptr;
+    float *dx = nullptr, *dy1 = nullptr, *dy3 = nullptr, *dy5 = nullptr, *dysk = nullptr;
+    TCK(hipMalloc(&dq, hq.size()));
+    TCK(hipMalloc(&ds, hs.size() * 2));
+    TCK(hipMalloc(&dg4, nbytes));
+    TCK(hipMalloc(&dbf0, (size_t)rows * cols * 2));
+    TCK(hipMalloc(&dbf1, (size_t)rows * cols * 2));
+    TCK(hipMalloc(&dx, hx.size() * 4));
+    TCK(hipMalloc(&dy1, rows * 4));
+    TCK(hipMalloc(&dy3, 3 * rows * 4));
+    TCK(hipMalloc(&dy5, 5 * rows * 4));
+    TCK(hipMalloc(&dysk, 3 * rows * 4));
+    TCK(hipMemcpy(dq, hq.data(), hq.size(), hipMemcpyHostToDevice));
+    TCK(hipMemcpy(ds, hs.data(), hs.size() * 2, hipMemcpyHostToDevice));
+    TCK(hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice));
+
+    q8g32_repack_g4_st(dq, ds, dg4, rows, cols, nullptr);
+    const uint64_t tot = rows * blocks;
+    k_dequant_q8g32_bf16<<<(unsigned)((tot + 255) / 256), 256>>>(dq, ds, dbf0, rows, cols);
+    k_dequant_q8g32_g4_bf16<<<(unsigned)((tot + 255) / 256), 256>>>(dg4, dbf1, rows, cols);
+    std::vector<uint16_t> bf0(rows * cols), bf1(rows * cols);
+    TCK(hipMemcpy(bf0.data(), dbf0, bf0.size() * 2, hipMemcpyDeviceToHost));
+    TCK(hipMemcpy(bf1.data(), dbf1, bf1.size() * 2, hipMemcpyDeviceToHost));
+    size_t deq_mism = 0;
+    for (size_t i = 0; i < bf0.size(); ++i) deq_mism += (bf0[i] != bf1[i]);
+    printf("%-28s mismatches=%zu %s\n", "q8g32_g4_deq_bitexact", deq_mism,
+           deq_mism == 0 ? "PASS" : "FAIL");
+    if (deq_mism) fails++;
+
+    k_q8g32_g4_wmma<1, false, 4><<<(unsigned)(((rows >> 2) + 3) / 4), 128>>>(dg4, dx, dy1, rows, cols, cols);
+    k_q8g32_g4_wmma<3, false, 4><<<(unsigned)(((rows >> 2) + 3) / 4), 128>>>(dg4, dx, dy3, rows, cols, cols);
+    k_q8g32_g4_wmma<5, false, 4><<<(unsigned)(((rows >> 2) + 3) / 4), 128>>>(dg4, dx, dy5, rows, cols, cols);
+    k_q8g32_g4_wmma_sk4<3, false><<<(unsigned)(rows >> 2), 128>>>(dg4, dx, dysk, rows, cols, cols);
+    std::vector<float> y1 = dget(dy1, rows), y3 = dget(dy3, 3 * rows),
+                       y5 = dget(dy5, 5 * rows), ysk = dget(dysk, 3 * rows);
+
+    double max_err_p1 = 0.0, max_err_p3 = 0.0, max_err_sk = 0.0;
+    size_t ri_mism = 0;
+    for (uint64_t r = 0; r < rows; ++r) {
+      for (int p = 0; p < 3; ++p) {
+        double ref = 0.0;
+        for (uint64_t b = 0; b < blocks; ++b) {
+          double d = 0.0;
+          for (int k = 0; k < 32; ++k) d += (double)hq[r * cols + b * 32 + k] * (double)hx[p * cols + b * 32 + k];
+          ref += d * (double)__half2float(hs[r * blocks + b]);
+        }
+        if (p == 0) max_err_p1 = std::max(max_err_p1, std::abs(ref - (double)y1[r]));
+        max_err_p3 = std::max(max_err_p3, std::abs(ref - (double)y3[p * rows + r]));
+        max_err_sk = std::max(max_err_sk, std::abs(ref - (double)ysk[p * rows + r]));
+        ri_mism += (y3[p * rows + r] != y5[p * rows + r]);
+      }
+    }
+    const bool g4_ok = (max_err_p1 < 1e-3 && max_err_p3 < 5e-2 && max_err_sk < 5e-2 && ri_mism == 0);
+    printf("%-28s p1=%.2e p3=%.2e sk4=%.2e ri_mism=%zu %s\n", "q8g32_g4_wmma_ri",
+           max_err_p1, max_err_p3, max_err_sk, ri_mism, g4_ok ? "PASS" : "FAIL");
+    if (!g4_ok) fails++;
+
+    TCK(hipFree(dq)); TCK(hipFree(ds)); TCK(hipFree(dg4));
+    TCK(hipFree(dbf0)); TCK(hipFree(dbf1));
+    TCK(hipFree(dx)); TCK(hipFree(dy1)); TCK(hipFree(dy3)); TCK(hipFree(dy5)); TCK(hipFree(dysk));
+  }
+
   // ---- 1e. P3-A d_vb device-base plumbing: scalar base vs device-mirrored ----
   // base must give bit-identical outputs (same value, read from *d_vb).
   {

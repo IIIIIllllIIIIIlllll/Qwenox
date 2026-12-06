@@ -331,6 +331,9 @@ struct GpuModel {
     } else if (w.dtype == 8) {
       const uint64_t tot = N * K / 32;
       launch_k_dequant_q8g32_bf16((unsigned)((tot + 255) / 256), 1, 1, 256, 0, (const int8_t*)w.data, (const __half*)(w.data + N * K), out, N, K, st);
+    } else if (w.dtype == 25) {
+      const uint64_t tot = N * K / 32;
+      launch_k_dequant_q8g32_g4_bf16((unsigned)((tot + 255) / 256), 1, 1, 256, 0, w.data, out, N, K, st);
     } else if (ggd_dtype(w.dtype)) {
       ggd_deq_bf16(w, out, st);
     } else {
@@ -4595,6 +4598,14 @@ struct GpuModel {
       launch_k_dequant_q8g32_bf16((unsigned)((tot + 255) / 256), 1, 1, 256, 0, (const int8_t*)w.data, (const __half*)(w.data + N * K), d_wbf16, N, K, g_str);
       KP_SUB_END();
       wp = d_wbf16;
+    } else if (w.dtype == 25) {
+      if (N * K * 2 > ((size_t)64 << 20))
+        throw std::runtime_error("gemm: weight too big for d_wbf16");
+      uint64_t tot = N * K / 32;
+      KP_SUB("ht_deq");
+      launch_k_dequant_q8g32_g4_bf16((unsigned)((tot + 255) / 256), 1, 1, 256, 0, w.data, d_wbf16, N, K, g_str);
+      KP_SUB_END();
+      wp = d_wbf16;
     } else if (w.dtype == 16 || w.dtype == 24) {  // hgn v2 ht / q6g64
       if (N * K * 2 > ((size_t)64 << 20))
         throw std::runtime_error("gemm: weight too big for d_wbf16");
@@ -5652,6 +5663,48 @@ struct GpuModel {
     snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_z.weight", l);
     const WView wz = wview(ckpt.at(buf));
     static const bool q8_fuse = !env_zero("QWENOX_Q8_FUSE");
+    if (q8_fuse && !bf16_io && npu_z_nr == 0 && P >= 1 && P <= 8 &&
+        wqkv.dtype == 25 && wz.dtype == 25 && wqkv.cols == (uint64_t)g_cfg.d &&
+        wz.cols == (uint64_t)g_cfg.d && (g_cfg.d & 127) == 0 &&
+        ((((uintptr_t)xb | (uintptr_t)qkvb | (uintptr_t)zb) & 15) == 0)) {
+      Q8G4Mat4 m{};
+      m.w[0] = wqkv.data;
+      m.y[0] = qkvb;
+      m.rows[0] = wqkv.rows;
+      m.w[1] = wz.data;
+      m.y[1] = zb;
+      m.rows[1] = wz.rows;
+      m.n = 2;
+      bool ab_fused = skip_ab;
+      WView wa{}, wb{};
+      if (!skip_ab) {
+        snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_a.weight", l);
+        wa = wview(ckpt.at(buf));
+        snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_b.weight", l);
+        wb = wview(ckpt.at(buf));
+        if (wa.dtype == 25 && wb.dtype == 25 && wa.cols == (uint64_t)g_cfg.d &&
+            wb.cols == (uint64_t)g_cfg.d &&
+            ((((uintptr_t)g48b | (uintptr_t)beta48b) & 15) == 0)) {
+          m.w[2] = wa.data;
+          m.y[2] = g48b;
+          m.rows[2] = wa.rows;
+          m.w[3] = wb.data;
+          m.y[3] = beta48b;
+          m.rows[3] = wb.rows;
+          m.n = 4;
+          ab_fused = true;
+        }
+      }
+      if (q8g32_g4_wmma_fused4_st(P, false, m, (const void*)xb, (uint64_t)g_cfg.d,
+                                  (uint64_t)g_cfg.d, g_str)) {
+        if (!ab_fused) {
+          gemm(wa, xb, g48b, P);
+          gemm(wb, xb, beta48b, P);
+        }
+        KP_SUB_END();
+        return;
+      }
+    }
     if (q8_fuse && !bf16_io && npu_z_nr == 0 && P >= 1 && P <= 8 &&
         wqkv.dtype == 8 && wz.dtype == 8 && wqkv.cols == (uint64_t)g_cfg.d &&
         wz.cols == (uint64_t)g_cfg.d && (g_cfg.d % 32) == 0 &&
@@ -6935,6 +6988,35 @@ struct GpuModel {
     static const bool q8_fuse_qsa = !env_zero("QWENOX_Q8_FUSE");
     bool qsa_fused = false;
     if (q8_fuse_qsa && !qsa_q_bf16 && P >= 1 && P <= 8 &&
+        wq.dtype == 25 && wk.dtype == 25 && wv.dtype == 25 &&
+        wq.cols == (uint64_t)gd && wk.cols == (uint64_t)gd && wv.cols == (uint64_t)gd &&
+        (gd & 127) == 0 &&
+        ((((uintptr_t)xb | (uintptr_t)qgb | (uintptr_t)kbb | (uintptr_t)vbb) & 15) == 0)) {
+#ifdef QWENOX_NPU
+      const bool has_npu = npu_qg_pend_rows(l) > 0;
+#else
+      const bool has_npu = false;
+#endif
+      if (!has_npu) {
+        Q8G4Mat4 m{};
+        m.w[0] = wq.data;
+        m.y[0] = qgb;
+        m.rows[0] = wq.rows;
+        m.w[1] = wk.data;
+        m.y[1] = kbb;
+        m.rows[1] = wk.rows;
+        m.w[2] = wv.data;
+        m.y[2] = vbb;
+        m.rows[2] = wv.rows;
+        m.n = 3;
+        const bool use_bf16 = (xf16_src == xb && xf16_P >= P && xf16_K == gd &&
+                               xf16_xs == gd && (((uintptr_t)d_xbf16 & 15) == 0));
+        qsa_fused = q8g32_g4_wmma_fused4_st(P, use_bf16, m,
+                                            use_bf16 ? (const void*)d_xbf16 : (const void*)xb,
+                                            (uint64_t)gd, (uint64_t)gd, g_str);
+      }
+    }
+    if (!qsa_fused && q8_fuse_qsa && !qsa_q_bf16 && P >= 1 && P <= 8 &&
         wq.dtype == 8 && wk.dtype == 8 && wv.dtype == 8 &&
         wq.cols == (uint64_t)gd && wk.cols == (uint64_t)gd && wv.cols == (uint64_t)gd &&
         (gd % 32) == 0 &&
@@ -8229,6 +8311,20 @@ struct GpuModel {
       return;
     if (one_row && gemv2(g, u, x, yg, yu)) return;  // D4: same dtype/cols
     static const bool q8_fuse_se = !env_zero("QWENOX_Q8_FUSE");
+    if (!one_row && !no_mr && q8_fuse_se && P >= 1 && P <= 8 && g.dtype == 25 && u.dtype == 25 &&
+        g.cols == u.cols && g.rows > 0 && u.rows > 0 && (g.cols & 127) == 0 &&
+        ((((uintptr_t)x | (uintptr_t)yg | (uintptr_t)yu) & 15) == 0)) {
+      Q8G4Mat4 m{};
+      m.w[0] = g.data;
+      m.y[0] = yg;
+      m.rows[0] = g.rows;
+      m.w[1] = u.data;
+      m.y[1] = yu;
+      m.rows[1] = u.rows;
+      m.n = 2;
+      if (q8g32_g4_wmma_fused4_st(P, false, m, (const void*)x, g.cols, g.cols, g_str))
+        return;
+    }
     if (!one_row && !no_mr && q8_fuse_se && P >= 1 && P <= 8 && g.dtype == 8 && u.dtype == 8 &&
         g.cols == u.cols && g.rows > 0 && u.rows > 0 && (g.cols % 32) == 0 &&
         (!dense_wmma_q8_on() || (g.cols >= 256 && (g.cols & (g.cols - 1)) == 0)) &&

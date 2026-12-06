@@ -932,6 +932,415 @@ __global__ void k_q8g32_gemv_fused4(Q8Mat4 m, const void* __restrict__ x,
   }
 }
 
+// --- q8g32_g4 (dtype 25): 4-row interleaved split-scale + BF16 WMMA ----------
+// Layout per 4-row group (grp = 0 .. rows/4 - 1), blocks = cols / 32 (cols % 128 == 0):
+//   [0 .. blocks*8 - 1]          : __half scales[blocks][4]
+//   [blocks*8 .. blocks*136 - 1] : int8_t codes[blocks][4][32]
+// Same byte size as planar q8g32 (136 B / 128 weights = 1.0625 B/weight).
+// Wave32 reads 512 B contiguous (4 adjacent cache lines, zero bank conflict, zero LDS)
+// and computes 4 rows x 4 K-blocks via v_wmma_f32_16x16x16_bf16_w32 with strictly
+// ascending block-order scale-outside fmaf (row-invariant across P = 1..8).
+__global__ void k_repack_q8g32_to_g4(const int8_t* __restrict__ src_q,
+                                     const __half* __restrict__ src_s,
+                                     uint8_t* __restrict__ dst,
+                                     uint64_t rows, uint64_t cols) {
+  const uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const uint64_t blocks = cols >> 5;
+  const uint64_t ngrp = rows >> 2;
+  if (idx >= ngrp * blocks) return;
+  const uint64_t grp = idx / blocks;
+  const uint64_t b = idx - grp * blocks;
+  uint8_t* gp = dst + grp * (blocks * 136);
+  __half* ds = (__half*)(gp + b * 8);
+  int8_t* dq = (int8_t*)(gp + blocks * 8 + b * 128);
+#pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    const uint64_t row = grp * 4 + (uint64_t)r;
+    ds[r] = src_s[row * blocks + b];
+    const uint4* sq = (const uint4*)(src_q + row * cols + b * 32);
+    uint4* tdq = (uint4*)(dq + r * 32);
+    tdq[0] = sq[0];
+    tdq[1] = sq[1];
+  }
+}
+
+typedef _Float16 q8g4_f16x16 __attribute__((ext_vector_type(16)));
+typedef float q8g4_f32x8 __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ float q8g4_quad_xor1(float v) {
+  return __uint_as_float((uint32_t)__builtin_amdgcn_mov_dpp(
+      (int)__float_as_uint(v), 0xb1, 0xf, 0xf, true));
+}
+__device__ __forceinline__ float q8g4_quad_xor2(float v) {
+  return __uint_as_float((uint32_t)__builtin_amdgcn_mov_dpp(
+      (int)__float_as_uint(v), 0x4e, 0xf, 0xf, true));
+}
+__device__ __forceinline__ float q8g4_quad_xor3(float v) {
+  return __uint_as_float((uint32_t)__builtin_amdgcn_mov_dpp(
+      (int)__float_as_uint(v), 0x1b, 0xf, 0xf, true));
+}
+
+__device__ __forceinline__ void q8g4_dec4(uint32_t w, uint32_t& lo, uint32_t& hi) {
+  // int8 [-128..127] -> exact fp16 via 1024 + (c ^ 0x80) - 1152 (5 VALU ops / 4 weights).
+  const uint32_t x = w ^ 0x80808080u;
+  const __half2 k = __half2half2(__float2half(1152.f));
+  const uint32_t p0 = __builtin_amdgcn_perm(x, 0x64646464u, 0x01050004u);
+  const uint32_t p1 = __builtin_amdgcn_perm(x, 0x64646464u, 0x03070206u);
+  const __half2 h0 = __hsub2(*(const __half2*)&p0, k);
+  const __half2 h1 = __hsub2(*(const __half2*)&p1, k);
+  lo = *(const uint32_t*)&h0;
+  hi = *(const uint32_t*)&h1;
+}
+
+template <bool XBF16>
+__device__ __forceinline__ void q8g4_load_x16(const void* __restrict__ x, uint64_t tok,
+                                              uint64_t xstride, uint64_t col_off,
+                                              q8g4_f16x16& x_lo, q8g4_f16x16& x_hi) {
+  uint32_t lo_u[8], hi_u[8];
+  if constexpr (XBF16) {
+    const uint16_t* xp = (const uint16_t*)x + tok * xstride + col_off;
+    const uint4 v0 = *(const uint4*)(xp + 0);
+    const uint4 v1 = *(const uint4*)(xp + 8);
+    const uint4 v2 = *(const uint4*)(xp + 16);
+    const uint4 v3 = *(const uint4*)(xp + 24);
+    const uint32_t u0[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+    const uint32_t u1[8] = {v2.x, v2.y, v2.z, v2.w, v3.x, v3.y, v3.z, v3.w};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const __half2 hl = __floats2half2_rn(__uint_as_float(u0[i] << 16),
+                                           __uint_as_float(u0[i] & 0xFFFF0000u));
+      const __half2 hh = __floats2half2_rn(__uint_as_float(u1[i] << 16),
+                                           __uint_as_float(u1[i] & 0xFFFF0000u));
+      lo_u[i] = *(const uint32_t*)&hl;
+      hi_u[i] = *(const uint32_t*)&hh;
+    }
+  } else {
+    const float* xp = (const float*)x + tok * xstride + col_off;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float4 v = *(const float4*)(xp + i * 4);
+      const __half2 h0 = __floats2half2_rn(v.x, v.y);
+      const __half2 h1 = __floats2half2_rn(v.z, v.w);
+      lo_u[2 * i + 0] = *(const uint32_t*)&h0;
+      lo_u[2 * i + 1] = *(const uint32_t*)&h1;
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float4 v = *(const float4*)(xp + 16 + i * 4);
+      const __half2 h0 = __floats2half2_rn(v.x, v.y);
+      const __half2 h1 = __floats2half2_rn(v.z, v.w);
+      hi_u[2 * i + 0] = *(const uint32_t*)&h0;
+      hi_u[2 * i + 1] = *(const uint32_t*)&h1;
+    }
+  }
+  memcpy(&x_lo, lo_u, 32);
+  memcpy(&x_hi, hi_u, 32);
+}
+
+__device__ __forceinline__ void q8g4_unpack_q(uint4 qi, bool is_lo,
+                                              q8g4_f16x16& rl, q8g4_f16x16& rh) {
+  const uint32_t w[4] = {qi.x, qi.y, qi.z, qi.w};
+  uint32_t own[8];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) q8g4_dec4(w[i], own[2 * i], own[2 * i + 1]);
+  uint32_t lo_u[8], hi_u[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const uint32_t peer = (uint32_t)__builtin_amdgcn_permlanex16(
+        (int)own[i], (int)own[i], 0x76543210, (int)0xfedcba98, false, false);
+    lo_u[i] = is_lo ? own[i] : peer;
+    hi_u[i] = is_lo ? peer : own[i];
+  }
+  memcpy(&rl, lo_u, 32);
+  memcpy(&rh, hi_u, 32);
+}
+
+template <bool NEED_B>
+__device__ __forceinline__ void q8g4_tile4_step(q8g4_f16x16 rl, q8g4_f16x16 rh,
+                                                float sc0, float sc1, float sc2, float sc3,
+                                                q8g4_f16x16 x_lo, q8g4_f16x16 x_hi,
+                                                int j, float& aa, float& ab) {
+  const q8g4_f32x8 z = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  const q8g4_f32x8 d0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x_lo, rl, z);
+  const q8g4_f32x8 d1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x_hi, rh, d0);
+  const float da0 = (j == 0) ? d1[0] : (j == 1) ? d1[2] : (j == 2) ? d1[4] : d1[6];
+  const float da1 = q8g4_quad_xor1(da0);
+  const float da2 = q8g4_quad_xor2(da0);
+  const float da3 = q8g4_quad_xor3(da0);
+  aa = fmaf(da0, sc0, aa);
+  aa = fmaf(da1, sc1, aa);
+  aa = fmaf(da2, sc2, aa);
+  aa = fmaf(da3, sc3, aa);
+  if constexpr (NEED_B) {
+    const float db0 = (j == 0) ? d1[1] : (j == 1) ? d1[3] : (j == 2) ? d1[5] : d1[7];
+    const float db1 = q8g4_quad_xor1(db0);
+    const float db2 = q8g4_quad_xor2(db0);
+    const float db3 = q8g4_quad_xor3(db0);
+    ab = fmaf(db0, sc0, ab);
+    ab = fmaf(db1, sc1, ab);
+    ab = fmaf(db2, sc2, ab);
+    ab = fmaf(db3, sc3, ab);
+  }
+}
+
+template <int P, bool XBF16>
+__device__ __forceinline__ void q8g4_wmma_row4_range(const uint8_t* __restrict__ w,
+                                                     const void* __restrict__ x,
+                                                     uint64_t cols, uint64_t xstride,
+                                                     uint64_t grp,
+                                                     uint64_t bb_start, uint64_t bb_end,
+                                                     float& aa, float& ab,
+                                                     float& aa2, float& ab2) {
+  const uint64_t blocks = cols >> 5;
+  const int lane = threadIdx.x & 31;
+  const int l16 = lane & 15;
+  const int lhalf = lane >> 4;
+  const bool is_lo = (lhalf == 0);
+  const int row_in_4 = l16 >> 2;
+  const int j = l16 & 3;
+  const int aj = l16 >> 2;
+  const int at = l16 & 3;
+  const uint8_t* gp = w + grp * (blocks * 136);
+  const __half* scale_base = (const __half*)gp + row_in_4;
+  const uint8_t* code_base =
+      gp + blocks * 8 + (uint64_t)row_in_4 * 32 + (uint64_t)lhalf * 16;
+  const uint64_t tok0 = (at < P) ? (uint64_t)at : 0ull;
+  const uint64_t tok1 = (4 + at < P) ? (uint64_t)(4 + at) : 0ull;
+
+  aa = 0.f; ab = 0.f; aa2 = 0.f; ab2 = 0.f;
+
+  __half sh_cur = scale_base[(bb_start + (uint64_t)j) * 4];
+  uint4 qi_cur = *(const uint4*)(code_base + (bb_start + (uint64_t)j) * 128);
+
+  for (uint64_t bb = bb_start; bb < bb_end; bb += 4) {
+    __half sh_nxt = sh_cur;
+    uint4 qi_nxt = qi_cur;
+    if (bb + 4 < bb_end) {
+      const uint64_t bn = bb + 4 + (uint64_t)j;
+      sh_nxt = scale_base[bn * 4];
+      qi_nxt = *(const uint4*)(code_base + bn * 128);
+    }
+    const float sc0 = __half2float(sh_cur);
+    const float sc1 = q8g4_quad_xor1(sc0);
+    const float sc2 = q8g4_quad_xor2(sc0);
+    const float sc3 = q8g4_quad_xor3(sc0);
+    q8g4_f16x16 rl, rh;
+    q8g4_unpack_q(qi_cur, is_lo, rl, rh);
+
+    const uint64_t xcol = (bb + (uint64_t)aj) * 32;
+    q8g4_f16x16 x_lo, x_hi;
+    q8g4_load_x16<XBF16>(x, tok0, xstride, xcol, x_lo, x_hi);
+    q8g4_tile4_step<(P > 2)>(rl, rh, sc0, sc1, sc2, sc3, x_lo, x_hi, j, aa, ab);
+
+    if constexpr (P > 4) {
+      q8g4_f16x16 x_lo2, x_hi2;
+      q8g4_load_x16<XBF16>(x, tok1, xstride, xcol, x_lo2, x_hi2);
+      q8g4_tile4_step<(P > 6)>(rl, rh, sc0, sc1, sc2, sc3, x_lo2, x_hi2, j, aa2, ab2);
+    }
+    sh_cur = sh_nxt;
+    qi_cur = qi_nxt;
+  }
+}
+
+__device__ __forceinline__ float q8g4_p1_row4_range(const uint8_t* __restrict__ w,
+                                                    const float* __restrict__ x,
+                                                    uint64_t cols, uint64_t grp,
+                                                    uint64_t bb_start, uint64_t bb_end) {
+  const uint64_t blocks = cols >> 5;
+  const int lane = threadIdx.x & 31;
+  const int l16 = lane & 15;
+  const int lhalf = lane >> 4;
+  const int row_in_4 = l16 >> 2;
+  const int j = l16 & 3;
+  const uint8_t* gp = w + grp * (blocks * 136);
+  const __half* scale_base = (const __half*)gp + row_in_4;
+  const uint8_t* code_base =
+      gp + blocks * 8 + (uint64_t)row_in_4 * 32 + (uint64_t)lhalf * 16;
+
+  float acc = 0.f;
+  __half sh_cur = scale_base[(bb_start + (uint64_t)j) * 4];
+  uint4 qi_cur = *(const uint4*)(code_base + (bb_start + (uint64_t)j) * 128);
+
+  for (uint64_t bb = bb_start; bb < bb_end; bb += 4) {
+    __half sh_nxt = sh_cur;
+    uint4 qi_nxt = qi_cur;
+    if (bb + 4 < bb_end) {
+      const uint64_t bn = bb + 4 + (uint64_t)j;
+      sh_nxt = scale_base[bn * 4];
+      qi_nxt = *(const uint4*)(code_base + bn * 128);
+    }
+    const uint32_t ww[4] = {qi_cur.x, qi_cur.y, qi_cur.z, qi_cur.w};
+    const float* xp = x + (bb + (uint64_t)j) * 32 + (uint64_t)lhalf * 16;
+    float d = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float4 v = *(const float4*)(xp + i * 4);
+      d = fmaf((float)(int8_t)(uint8_t)(ww[i]), v.x, d);
+      d = fmaf((float)(int8_t)(uint8_t)(ww[i] >> 8), v.y, d);
+      d = fmaf((float)(int8_t)(uint8_t)(ww[i] >> 16), v.z, d);
+      d = fmaf((float)(int8_t)(uint8_t)(ww[i] >> 24), v.w, d);
+    }
+    acc = fmaf(d, __half2float(sh_cur), acc);
+    sh_cur = sh_nxt;
+    qi_cur = qi_nxt;
+  }
+  acc += q8g4_quad_xor1(acc);
+  acc += q8g4_quad_xor2(acc);
+  acc += __uint_as_float((uint32_t)__builtin_amdgcn_permlanex16(
+      (int)__float_as_uint(acc), (int)__float_as_uint(acc), 0x76543210,
+      (int)0xfedcba98, false, false));
+  return acc;
+}
+
+template <int P, bool XBF16>
+__device__ __forceinline__ void q8g4_wmma_row4_body(const uint8_t* __restrict__ w,
+                                                    const void* __restrict__ x,
+                                                    float* __restrict__ y,
+                                                    uint64_t rows, uint64_t cols,
+                                                    uint64_t xstride, uint64_t grp) {
+  const int lane = threadIdx.x & 31;
+  const int l16 = lane & 15;
+  const int lhalf = lane >> 4;
+  const int row_in_4 = l16 >> 2;
+  const int j = l16 & 3;
+  if constexpr (P == 1 && !XBF16) {
+    const float acc = q8g4_p1_row4_range(w, (const float*)x, cols, grp, 0, cols >> 5);
+    if (lhalf == 0 && j == 0) y[grp * 4 + (uint64_t)row_in_4] = acc;
+    return;
+  }
+  float aa, ab, aa2, ab2;
+  q8g4_wmma_row4_range<P, XBF16>(w, x, cols, xstride, grp, 0, cols >> 5, aa, ab, aa2, ab2);
+  if (j == 0) {
+    const uint64_t row = grp * 4 + (uint64_t)row_in_4;
+    if (lhalf < P) y[(size_t)lhalf * rows + row] = aa;
+    if constexpr (P > 2) {
+      if (lhalf + 2 < P) y[(size_t)(lhalf + 2) * rows + row] = ab;
+    }
+    if constexpr (P > 4) {
+      if (lhalf + 4 < P) y[(size_t)(lhalf + 4) * rows + row] = aa2;
+    }
+    if constexpr (P > 6) {
+      if (lhalf + 6 < P) y[(size_t)(lhalf + 6) * rows + row] = ab2;
+    }
+  }
+}
+
+template <int P, bool XBF16>
+__device__ __forceinline__ void q8g4_wmma_row4_sk4_body(const uint8_t* __restrict__ w,
+                                                        const void* __restrict__ x,
+                                                        float* __restrict__ y,
+                                                        uint64_t rows, uint64_t cols,
+                                                        uint64_t xstride, uint64_t grp) {
+  __shared__ float smem[4][4][8];
+  const int wid = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int l16 = lane & 15;
+  const int lhalf = lane >> 4;
+  const int row_in_4 = l16 >> 2;
+  const int j = l16 & 3;
+  const uint64_t b_per_w = (cols >> 5) >> 2;
+  const uint64_t bb0 = (uint64_t)wid * b_per_w;
+  if constexpr (P == 1 && !XBF16) {
+    const float acc = q8g4_p1_row4_range(w, (const float*)x, cols, grp, bb0, bb0 + b_per_w);
+    if (lhalf == 0 && j == 0) smem[wid][row_in_4][0] = acc;
+    __syncthreads();
+    if (wid == 0 && lhalf == 0 && j == 0) {
+      y[grp * 4 + (uint64_t)row_in_4] = smem[0][row_in_4][0] + smem[1][row_in_4][0] +
+                                        smem[2][row_in_4][0] + smem[3][row_in_4][0];
+    }
+    return;
+  }
+  float aa, ab, aa2, ab2;
+  q8g4_wmma_row4_range<P, XBF16>(w, x, cols, xstride, grp, bb0, bb0 + b_per_w, aa, ab, aa2, ab2);
+  if (j == 0) {
+    if (lhalf < P) smem[wid][row_in_4][lhalf] = aa;
+    if constexpr (P > 2) {
+      if (lhalf + 2 < P) smem[wid][row_in_4][lhalf + 2] = ab;
+    }
+    if constexpr (P > 4) {
+      if (lhalf + 4 < P) smem[wid][row_in_4][lhalf + 4] = aa2;
+    }
+    if constexpr (P > 6) {
+      if (lhalf + 6 < P) smem[wid][row_in_4][lhalf + 6] = ab2;
+    }
+  }
+  __syncthreads();
+  if (wid == 0 && j == 0) {
+    const uint64_t row = grp * 4 + (uint64_t)row_in_4;
+    if (lhalf < P)
+      y[(size_t)lhalf * rows + row] = smem[0][row_in_4][lhalf] + smem[1][row_in_4][lhalf] +
+                                      smem[2][row_in_4][lhalf] + smem[3][row_in_4][lhalf];
+    if constexpr (P > 2) {
+      if (lhalf + 2 < P)
+        y[(size_t)(lhalf + 2) * rows + row] =
+            smem[0][row_in_4][lhalf + 2] + smem[1][row_in_4][lhalf + 2] +
+            smem[2][row_in_4][lhalf + 2] + smem[3][row_in_4][lhalf + 2];
+    }
+    if constexpr (P > 4) {
+      if (lhalf + 4 < P)
+        y[(size_t)(lhalf + 4) * rows + row] =
+            smem[0][row_in_4][lhalf + 4] + smem[1][row_in_4][lhalf + 4] +
+            smem[2][row_in_4][lhalf + 4] + smem[3][row_in_4][lhalf + 4];
+    }
+    if constexpr (P > 6) {
+      if (lhalf + 6 < P)
+        y[(size_t)(lhalf + 6) * rows + row] =
+            smem[0][row_in_4][lhalf + 6] + smem[1][row_in_4][lhalf + 6] +
+            smem[2][row_in_4][lhalf + 6] + smem[3][row_in_4][lhalf + 6];
+    }
+  }
+}
+
+template <int P, bool XBF16>
+__launch_bounds__(128) __global__
+void k_q8g32_g4_wmma_sk4(const uint8_t* __restrict__ w, const void* __restrict__ x,
+                         float* __restrict__ y, uint64_t rows, uint64_t cols,
+                         uint64_t xstride) {
+  const uint64_t grp = (uint64_t)blockIdx.x;
+  if (grp >= (rows >> 2)) return;
+  q8g4_wmma_row4_sk4_body<P, XBF16>(w, x, y, rows, cols, xstride, grp);
+}
+
+template <int P, bool XBF16>
+__launch_bounds__(128) __global__
+void k_q8g32_g4_wmma_fused4_sk4(Q8G4Mat4 m, const void* __restrict__ x,
+                                uint64_t cols, uint64_t xstride) {
+  uint64_t grp = (uint64_t)blockIdx.x;
+  int mi = 0;
+  for (; mi < m.n; ++mi) {
+    const uint64_t ng = m.rows[mi] >> 2;
+    if (grp < ng) break;
+    grp -= ng;
+  }
+  if (mi >= m.n) return;
+  q8g4_wmma_row4_sk4_body<P, XBF16>(m.w[mi], x, m.y[mi], m.rows[mi], cols, xstride, grp);
+}
+
+template <int P, bool XBF16, int WPB>
+__launch_bounds__(WPB * 32) __global__
+void k_q8g32_g4_wmma(const uint8_t* __restrict__ w, const void* __restrict__ x,
+                     float* __restrict__ y, uint64_t rows, uint64_t cols,
+                     uint64_t xstride) {
+  const uint64_t grp = (uint64_t)blockIdx.x * WPB + (uint64_t)(threadIdx.x >> 5);
+  if (grp >= (rows >> 2)) return;
+  q8g4_wmma_row4_body<P, XBF16>(w, x, y, rows, cols, xstride, grp);
+}
+
+template <int P, bool XBF16, int WPB>
+__launch_bounds__(WPB * 32) __global__
+void k_q8g32_g4_wmma_fused4(Q8G4Mat4 m, const void* __restrict__ x,
+                            uint64_t cols, uint64_t xstride) {
+  uint64_t grp = (uint64_t)blockIdx.x * WPB + (uint64_t)(threadIdx.x >> 5);
+  int mi = 0;
+  for (; mi < m.n; ++mi) {
+    const uint64_t ng = m.rows[mi] >> 2;
+    if (grp < ng) break;
+    grp -= ng;
+  }
+  if (mi >= m.n) return;
+  q8g4_wmma_row4_body<P, XBF16>(m.w[mi], x, m.y[mi], m.rows[mi], cols, xstride, grp);
+}
+
 // 融合 HC up (q8g32 [4*d, gr]) + sigmoid + 4-branch combine (k_gr_combine_b_hc_bf16)：
 // 每个 8-lane 子组负责一个输出列 j ∈ [0, d)，一次读入 t[p, g*32..+31] 并复用于 4 个分支行
 // (j, j+d, j+2d, j+3d)，规约后直接做 sigmoid(g)*Rhat 求均值写出 x 和 xbf16，省去 d_Gb 写读。

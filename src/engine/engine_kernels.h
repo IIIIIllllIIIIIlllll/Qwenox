@@ -709,6 +709,14 @@ struct Q8Mat4 {
   int n;
 };
 
+// q8g32_g4 (dtype 25) 4-row interleaved split-scale multi-matrix descriptor
+struct Q8G4Mat4 {
+  const uint8_t* w[4];
+  float* y[4];
+  uint64_t rows[4];
+  int n;
+};
+
 // ---- Cross-TU host launch declarations (split-TU builds only) --------------
 #ifdef QWENOX_SPLIT_TU
 
@@ -980,6 +988,13 @@ bool q8g32_gemv_brow_silu_st(int P, bool use_brow_r, const int8_t* q,
                              hipStream_t st);
 void q8g32_gemv_fused4_st(int P, bool xbf16, int lpr, Q8Mat4 m, const void* x,
                           uint64_t cols, uint64_t xstride, hipStream_t st);
+void q8g32_repack_g4_st(const int8_t* q, const __half* s, uint8_t* dst,
+                        uint64_t rows, uint64_t cols, hipStream_t st);
+bool q8g32_g4_wmma_st(int P, bool xbf16, const uint8_t* w, const void* x,
+                      float* y, uint64_t rows, uint64_t cols,
+                      uint64_t xstride, hipStream_t st);
+bool q8g32_g4_wmma_fused4_st(int P, bool xbf16, Q8G4Mat4 m, const void* x,
+                             uint64_t cols, uint64_t xstride, hipStream_t st);
 void q8g32_hc_up_combine_st(int P, const int8_t* q, const __half* s,
                             const float* t, const uint16_t* Rhat, float* x,
                             uint16_t* xbf16, uint64_t d, uint64_t gr,
@@ -1135,6 +1150,7 @@ void launch_k_bf16_rows_to_bt(int gx, int gy, int gz, int nb, int lds, const uin
 void launch_k_bf16_to_f32(int gx, int gy, int gz, int nb, int lds, const uint16_t* x, float* out, uint64_t n, hipStream_t st_);
 void launch_k_dequant_q4cp_bf16(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const uint8_t* scales, const float* cb, uint16_t* out, uint64_t rows, uint64_t cols, uint64_t scale_stride, hipStream_t st_);
 void launch_k_dequant_q8g32_bf16(int gx, int gy, int gz, int nb, int lds, const int8_t* q, const __half* s, uint16_t* out, uint64_t rows, uint64_t cols, hipStream_t st_);
+void launch_k_dequant_q8g32_g4_bf16(int gx, int gy, int gz, int nb, int lds, const uint8_t* w, uint16_t* out, uint64_t rows, uint64_t cols, hipStream_t st_);
 void launch_k_dequant_q8g64_bf16(int gx, int gy, int gz, int nb, int lds, const uint8_t* w, uint16_t* out, uint64_t rows, uint64_t cols, hipStream_t st_);
 void launch_k_f32_to_bf16(int gx, int gy, int gz, int nb, int lds, const float* x, uint16_t* out, uint64_t xs, int P, int n, hipStream_t st_);
 void launch_k_f32_to_bf16_v4(int gx, int gy, int gz, int nb, int lds, const float* x, uint16_t* out, uint64_t xs, int P, int n, const int* dvb, hipStream_t st_);

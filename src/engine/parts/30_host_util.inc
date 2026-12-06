@@ -985,6 +985,65 @@ static void gguf_dense_release(Checkpoint& ck) {
 // --- weight arena: copy trunk tensors (except the 47.7 GiB PLE table and the
 // tiny u64 config arrays) into one big device allocation at startup ----------
 static std::unordered_map<std::string, const uint8_t*> g_devtensor;
+static std::unordered_map<const uint8_t*, bool> g_q8_g4_ptrs;
+
+static bool q8_g4_on() {
+  static const bool on = [] {
+    const char* e = getenv("QWENOX_Q8_G4");
+    return !(e && e[0] == '0' && e[1] == 0);
+  }();
+  return on;
+}
+
+static bool q8_g4_eligible(const std::string& name, const Tensor& t) {
+  if (t.dtype != 8 || t.ndims < 2) return false;
+  const uint64_t cols = t.dims[t.ndims - 1];
+  const uint64_t rows = t.numel() / cols;
+  if ((rows & 3) || (cols & 127)) return false;
+  if (name.find(".mlp.experts.") != std::string::npos) return false;
+  if (name.find("embed_tokens") != std::string::npos) return false;
+  if (name.find("lm_head") != std::string::npos) return false;
+  if (name.find("hyper_connection") != std::string::npos) return false;
+  if (name.find("block_inject_weight") != std::string::npos) return false;
+  return true;
+}
+
+static void q8_g4_repack_arena(const Checkpoint& ck) {
+  if (!q8_g4_on()) return;
+  size_t max_bytes = 0, tot_bytes = 0;
+  struct Item { uint8_t* ptr; uint64_t rows, cols; size_t bytes; };
+  std::vector<Item> items;
+  for (const auto& kv : ck.tensors()) {
+    const Tensor& t = kv.second;
+    if (!q8_g4_eligible(kv.first, t)) continue;
+    auto it = g_devtensor.find(kv.first);
+    if (it == g_devtensor.end()) continue;
+    const uint64_t cols = t.dims[t.ndims - 1];
+    const uint64_t rows = t.numel() / cols;
+    const size_t bytes = (size_t)(rows * cols + rows * (cols >> 5) * 2);
+    if (bytes != t.data_size) continue;
+    items.push_back({const_cast<uint8_t*>(it->second), rows, cols, bytes});
+    if (bytes > max_bytes) max_bytes = bytes;
+    tot_bytes += bytes;
+  }
+  if (items.empty()) return;
+  auto t0 = std::chrono::steady_clock::now();
+  uint8_t* tmp = nullptr;
+  CK(hipMalloc(&tmp, max_bytes));
+  for (const auto& it : items) {
+    const int8_t* src_q = (const int8_t*)it.ptr;
+    const __half* src_s = (const __half*)(it.ptr + it.rows * it.cols);
+    q8g32_repack_g4_st(src_q, src_s, tmp, it.rows, it.cols, nullptr);
+    CK(hipMemcpyAsync(it.ptr, tmp, it.bytes, hipMemcpyDeviceToDevice, nullptr));
+    g_q8_g4_ptrs[it.ptr] = true;
+  }
+  CK(hipDeviceSynchronize());
+  CK(hipFree(tmp));
+  const double ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - t0).count();
+  fprintf(stderr, "q8g32_g4: repacked %zu dense tensors (%.2f GiB, %.1f ms)\n",
+          items.size(), tot_bytes / 1073741824.0, ms);
+}
 
 // parallel loader: N worker threads memcpy page-cache -> pinned staging -> H2D
 static void load_arena(const Checkpoint& ck) {
@@ -1275,6 +1334,7 @@ static void load_arena(const Checkpoint& ck) {
 #endif
   if (isatty(2)) fprintf(stderr, "\n");
   fprintf(stderr, "%s pload done: %.1f GiB\n", log_ts(), total / 1073741824.0);
+  q8_g4_repack_arena(ck);
 }
 
 // device pointer for a tensor's data
@@ -1404,6 +1464,8 @@ static WView wview(const Tensor& t) {
   WView w;
   w.dtype = t.dtype;
   w.data = dev_ptr(t);
+  if (w.dtype == 8 && !g_q8_g4_ptrs.empty() && g_q8_g4_ptrs.find(w.data) != g_q8_g4_ptrs.end())
+    w.dtype = 25;
   w.cols = t.dims[t.ndims - 1];
   w.rows = t.numel() / w.cols;
   if (t.dtype == 5) {
@@ -2226,6 +2288,19 @@ static bool gemv_merge_q8_on() {
 }
 static bool gemv2(const WView& a, const WView& b, const float* x, float* ya, float* yb) {
   if (!gemv_merge_on()) return false;
+  if (a.dtype == 25 && b.dtype == 25 && a.cols == b.cols && a.rows > 0 && b.rows > 0 &&
+      (a.rows & 3) == 0 && (b.rows & 3) == 0 && (a.cols & 127) == 0 &&
+      (((uintptr_t)x & 15) == 0)) {
+    Q8G4Mat4 m{};
+    m.w[0] = a.data;
+    m.y[0] = ya;
+    m.rows[0] = a.rows;
+    m.w[1] = b.data;
+    m.y[1] = yb;
+    m.rows[1] = b.rows;
+    m.n = 2;
+    return q8g32_g4_wmma_fused4_st(1, false, m, x, a.cols, a.cols, g_str);
+  }
   if (gemv_merge_q8_on() && a.dtype == 8 && b.dtype == 8 && a.cols == b.cols && a.rows > 0 &&
       b.rows > 0 && (a.cols % 32) == 0 && (((uintptr_t)x & 15) == 0)) {
     Q8Mat4 m{};
@@ -2245,7 +2320,24 @@ static bool gemv2(const WView& a, const WView& b, const float* x, float* ya, flo
 }
 static bool gemv3(const WView& a, const WView& b, const WView& c, const float* x, float* ya,
                   float* yb, float* yc) {
-  if (!gemv_merge_on() || !gemv_merge_q8_on()) return false;
+  if (!gemv_merge_on()) return false;
+  if (a.dtype == 25 && b.dtype == 25 && c.dtype == 25 && a.cols == b.cols && a.cols == c.cols &&
+      a.rows > 0 && b.rows > 0 && c.rows > 0 && (a.rows & 3) == 0 && (b.rows & 3) == 0 &&
+      (c.rows & 3) == 0 && (a.cols & 127) == 0 && (((uintptr_t)x & 15) == 0)) {
+    Q8G4Mat4 m{};
+    m.w[0] = a.data;
+    m.y[0] = ya;
+    m.rows[0] = a.rows;
+    m.w[1] = b.data;
+    m.y[1] = yb;
+    m.rows[1] = b.rows;
+    m.w[2] = c.data;
+    m.y[2] = yc;
+    m.rows[2] = c.rows;
+    m.n = 3;
+    return q8g32_g4_wmma_fused4_st(1, false, m, x, a.cols, a.cols, g_str);
+  }
+  if (!gemv_merge_q8_on()) return false;
   if (a.dtype == 8 && b.dtype == 8 && c.dtype == 8 && a.cols == b.cols && a.cols == c.cols &&
       a.rows > 0 && b.rows > 0 && c.rows > 0 && (a.cols % 32) == 0 && (((uintptr_t)x & 15) == 0)) {
     Q8Mat4 m{};
@@ -2326,6 +2418,11 @@ static void gemv(const WView& w, const float* x, float* y, uint64_t row_off = 0,
     launch_k_bf16_gemv_row((unsigned)rows, 1, 1, 256, 0, (const uint16_t*)w.data + row_off * w.cols, x, y, w.cols, g_str);
   } else if (w.dtype == 0) {
     launch_k_bf16_gemv((unsigned)blocks, 1, 1, threads, 0, (const uint16_t*)w.data + row_off * w.cols, x, y, rows, w.cols, g_str);
+  } else if (w.dtype == 25) {
+    if ((row_off & 3) || (rows & 3) || (w.cols & 127))
+      throw std::runtime_error("gemv: q8g32_g4 shape/offset");
+    const uint8_t* wp = w.data + (row_off >> 2) * ((w.cols >> 5) * 136);
+    q8g32_g4_wmma_st(1, false, wp, x, y, rows, w.cols, w.cols, g_str);
   } else if (w.dtype == 8) {
     // P = 1 decode forward / MTP draft step keeps the bandwidth-tuned GEMV
     // (k_q8g32_wmma at P = 1 is 15-20% slower). Nothing compares this path
@@ -2470,6 +2567,9 @@ static bool gemv_multi_q4cp_le8(const WView& w, const void* x, float* y, int P,
       return true;
     }
     return false;
+  }
+  if (w.dtype == 25 && (w.rows & 3) == 0 && (w.cols & 127) == 0) {
+    return q8g32_g4_wmma_st(P, xbf16, w.data, x, y, w.rows, w.cols, xstride, g_str);
   }
   if (w.dtype == 8 && w.cols % 32 == 0) {
     // LPR lanes per row (tools/q8g32_gemv_bench.cu, P=4): short rows (HC up
