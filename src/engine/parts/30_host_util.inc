@@ -697,7 +697,8 @@ static void gguf_experts_open() {
   if (!path || !*path || g_ggx_opened) return;
   if (!g_gguf) g_gguf = new gguf::File(path);  // may be open already (gguf_dense_apply)
   const bool i4r_embedded = gguf_map::has_i4r(*g_gguf);
-  const bool trunk_off = i4r_embedded ||
+  const bool ht4r_embedded = gguf_map::has_ht4r_experts(*g_gguf);
+  const bool trunk_off = i4r_embedded || ht4r_embedded ||
       (getenv("QWENOX_GGUF_EXPERTS") && !strcmp(getenv("QWENOX_GGUF_EXPERTS"), "0"));
   auto t0 = std::chrono::steady_clock::now();
   gguf_cfg_apply(*g_gguf);
@@ -926,6 +927,8 @@ static void gguf_dense_apply(Checkpoint& ck) {
   map_opts.dims.shexp_mid = g_cfg.shexp_mid;
   map_opts.dims.ple_row = g_cfg.ple_row;
   map_opts.dims.ple_layer = g_cfg.ple_layer;
+  if (size_t nh = gguf_map::build_ht4r(ck, *g_gguf))
+    fprintf(stderr, "gguf ht4r: embedded weights and rotation sidecars (%zu views)\n", nh);
   size_t n = gguf_map::build(ck, *g_gguf, mtp_src, map_opts);
   if (size_t ni = gguf_map::build_i4r(ck, *g_gguf))
     fprintf(stderr, "gguf i4r: embedded experts and rotation sidecars (%zu views)\n", ni);

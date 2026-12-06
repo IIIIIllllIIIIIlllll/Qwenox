@@ -4492,6 +4492,7 @@ static std::string build_weights_json(const GpuModel& m, const kvsnap::Cfg& kvs)
   };
 
   bool has_i4r_experts = false;
+  bool has_ht4r_experts = false;
   bool has_bf16_router = false;
   std::vector<std::pair<std::string, int>> experts_mix;
   auto add_mix = [](std::vector<std::pair<std::string, int>>& v, const std::string& k) {
@@ -4560,6 +4561,7 @@ static std::string build_weights_json(const GpuModel& m, const kvsnap::Cfg& kvs)
     if (n.find(".mlp.experts.") != std::string::npos) {
       add_tensor("experts", dt, bytes, params);
       if (t.dtype == 23) has_i4r_experts = true;
+      if (t.dtype == 26) has_ht4r_experts = true;
       if (ends_with(n, ".down_proj.weight")) {
         if (t.dtype == 23) ckpt_expert_layers_i4r++;
         else if (t.dtype == 5) ckpt_expert_layers_q4cp++;
@@ -4618,7 +4620,7 @@ static std::string build_weights_json(const GpuModel& m, const kvsnap::Cfg& kvs)
 
   // Format tag.
   std::string fmt;
-  if (g_gguf) fmt = has_i4r_experts ? "gguf+i4r" : "gguf";
+  if (g_gguf) fmt = has_ht4r_experts ? "gguf+ht4r" : (has_i4r_experts ? "gguf+i4r" : "gguf");
   else fmt = g_hgn_v2 ? "hgn-v2" : "hgn-v1";
 
   int qsa_layers = 0;

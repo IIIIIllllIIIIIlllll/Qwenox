@@ -585,27 +585,38 @@ inline void build_layer(hgn::Checkpoint& ck, const gguf::File& g, int bl, const 
     add_q8(ck, hp + "input_mix_weight_up.weight", G(gp + "up.weight"), {D.rb(), D.gr_rank});
     add_f32v(ck, hp + "hc_norm.weight", norm_vec(G(gp + "norm.weight"), o.fold_hc), {D.rb()});
   }
+  auto keep_nm = [](const std::string& nm) -> bool { return !g_keep || g_keep(nm); };
   add_bf16(ck, P + ".mlp.gate.weight", G("ffn_gate_inp.weight"),
            {(uint64_t)g.kv_i(g.arch() + ".expert_count", 512), D.d});
   add_bf16(ck, P + ".mlp.shared_expert_gate.weight", G("ffn_gate_inp_shexp.weight"), {1, D.d});
-  add_q8(ck, P + ".mlp.shared_expert.gate_proj.weight", G("ffn_gate_shexp.weight"),
-         {D.shexp_mid, D.d});
-  add_q8(ck, P + ".mlp.shared_expert.up_proj.weight", G("ffn_up_shexp.weight"), {D.shexp_mid, D.d});
-  add_q8(ck, P + ".mlp.shared_expert.down_proj.weight", G("ffn_down_shexp.weight"),
-         {D.d, D.shexp_mid});
+  if (keep_nm(P + ".mlp.shared_expert.gate_proj.weight"))
+    add_q8(ck, P + ".mlp.shared_expert.gate_proj.weight", G("ffn_gate_shexp.weight"),
+           {D.shexp_mid, D.d});
+  if (keep_nm(P + ".mlp.shared_expert.up_proj.weight"))
+    add_q8(ck, P + ".mlp.shared_expert.up_proj.weight", G("ffn_up_shexp.weight"),
+           {D.shexp_mid, D.d});
+  if (keep_nm(P + ".mlp.shared_expert.down_proj.weight"))
+    add_q8(ck, P + ".mlp.shared_expert.down_proj.weight", G("ffn_down_shexp.weight"),
+           {D.d, D.shexp_mid});
   if (qsa) {
     const std::string A = P + ".self_attn.";
-    add_q8(ck, A + "q_proj.weight", G("attn_q.weight"), {D.qsa_qg(), D.d});
-    add_q8(ck, A + "k_proj.weight", G("attn_k.weight"), {D.qsa_kv(), D.d});
-    add_q8(ck, A + "v_proj.weight", G("attn_v.weight"), {D.qsa_kv(), D.d});
-    add_q8(ck, A + "o_proj.weight", G("attn_output.weight"), {D.d, D.qsa_q()});
+    if (keep_nm(A + "q_proj.weight"))
+      add_q8(ck, A + "q_proj.weight", G("attn_q.weight"), {D.qsa_qg(), D.d});
+    if (keep_nm(A + "k_proj.weight"))
+      add_q8(ck, A + "k_proj.weight", G("attn_k.weight"), {D.qsa_kv(), D.d});
+    if (keep_nm(A + "v_proj.weight"))
+      add_q8(ck, A + "v_proj.weight", G("attn_v.weight"), {D.qsa_kv(), D.d});
+    if (keep_nm(A + "o_proj.weight"))
+      add_q8(ck, A + "o_proj.weight", G("attn_output.weight"), {D.d, D.qsa_q()});
     add_f32v(ck, A + "q_norm.weight", norm_vec(G("attn_q_norm.weight"), o.fold_qk), {D.qsa_dh});
     add_f32v(ck, A + "k_norm.weight", norm_vec(G("attn_k_norm.weight"), o.fold_qk), {D.qsa_dh});
-    std::vector<float> iq = rows_f32(G("indexer.q_proj.weight"));
-    std::vector<float> ik = rows_f32(G("indexer.k_proj.weight"));
-    need(iq.size() == 512 * D.d && ik.size() == 128 * D.d, B + "indexer shapes");
-    iq.insert(iq.end(), ik.begin(), ik.end());
-    add_bf16v(ck, A + "indexer.index_qk_proj.weight", iq, {640, D.d});
+    if (keep_nm(A + "indexer.index_qk_proj.weight")) {
+      std::vector<float> iq = rows_f32(G("indexer.q_proj.weight"));
+      std::vector<float> ik = rows_f32(G("indexer.k_proj.weight"));
+      need(iq.size() == 512 * D.d && ik.size() == 128 * D.d, B + "indexer shapes");
+      iq.insert(iq.end(), ik.begin(), ik.end());
+      add_bf16v(ck, A + "indexer.index_qk_proj.weight", iq, {640, D.d});
+    }
     add_f32v(ck, A + "indexer.q_layernorm.weight", norm_vec(G("indexer.q_norm.weight"), o.fold_idx),
              {128});
     add_f32v(ck, A + "indexer.k_layernorm.weight", norm_vec(G("indexer.k_norm.weight"), o.fold_idx),
@@ -621,15 +632,21 @@ inline void build_layer(hgn::Checkpoint& ck, const gguf::File& g, int bl, const 
   const uint32_t bph = dv / 32;
   for (uint32_t h = 0; h < hv; h++)
     for (uint32_t j = 0; j < bph; j++) mout.push_back(vhead(o, h) * bph + j);
-  if (const gguf::Tensor* qkvg = g.find(B + "attn_qkv_gate.weight")) {
-    Map mz_m;
-    mz_m.reserve(mz.size());
-    for (uint32_t r : mz) mz_m.push_back((uint32_t)D.gdn_nqkv() + r);
-    add_q8(ck, L + "in_proj_qkv.weight", *qkvg, {D.gdn_nqkv(), D.d}, mqkv);
-    add_q8(ck, L + "in_proj_z.weight", *qkvg, {D.gdn_v(), D.d}, mz_m);
-  } else {
-    add_q8(ck, L + "in_proj_qkv.weight", G("attn_qkv.weight"), {D.gdn_nqkv(), D.d}, mqkv);
-    add_q8(ck, L + "in_proj_z.weight", G("attn_gate.weight"), {D.gdn_v(), D.d}, mz);
+  if (keep_nm(L + "in_proj_qkv.weight") || keep_nm(L + "in_proj_z.weight")) {
+    if (const gguf::Tensor* qkvg = g.find(B + "attn_qkv_gate.weight")) {
+      Map mz_m;
+      mz_m.reserve(mz.size());
+      for (uint32_t r : mz) mz_m.push_back((uint32_t)D.gdn_nqkv() + r);
+      if (keep_nm(L + "in_proj_qkv.weight"))
+        add_q8(ck, L + "in_proj_qkv.weight", *qkvg, {D.gdn_nqkv(), D.d}, mqkv);
+      if (keep_nm(L + "in_proj_z.weight"))
+        add_q8(ck, L + "in_proj_z.weight", *qkvg, {D.gdn_v(), D.d}, mz_m);
+    } else {
+      if (keep_nm(L + "in_proj_qkv.weight"))
+        add_q8(ck, L + "in_proj_qkv.weight", G("attn_qkv.weight"), {D.gdn_nqkv(), D.d}, mqkv);
+      if (keep_nm(L + "in_proj_z.weight"))
+        add_q8(ck, L + "in_proj_z.weight", G("attn_gate.weight"), {D.gdn_v(), D.d}, mz);
+    }
   }
   if (const gguf::Tensor* ba = g.find(B + "ssm_beta_alpha.weight")) {
     // Merged layout: [beta (hv rows) | alpha (hv rows)]
@@ -642,7 +659,8 @@ inline void build_layer(hgn::Checkpoint& ck, const gguf::File& g, int bl, const 
     add_bf16(ck, L + "in_proj_a.weight", G("ssm_alpha.weight"), {D.gdn_hv, D.d}, mhv);
     add_bf16(ck, L + "in_proj_b.weight", G("ssm_beta.weight"), {D.gdn_hv, D.d}, mhv);
   }
-  add_q8(ck, L + "out_proj.weight", G("ssm_out.weight"), {D.d, D.gdn_v()}, {}, mout);
+  if (keep_nm(L + "out_proj.weight"))
+    add_q8(ck, L + "out_proj.weight", G("ssm_out.weight"), {D.d, D.gdn_v()}, {}, mout);
   add_f32v(ck, L + "conv1d.weight", rows_f32(G("ssm_conv1d.weight"), mqkv),
            {D.gdn_nqkv(), 1, D.gdn_conv});
   std::vector<float> a = rows_f32(G("ssm_a")), dt = rows_f32(G("ssm_dt.bias"));
@@ -675,7 +693,8 @@ inline size_t build(hgn::Checkpoint& ck, const gguf::File& g, const gguf::File* 
   if (o.globals) {
     add_q8(ck, "embed_tokens.weight", g.at("token_embd.weight"),
            {g.at("token_embd.weight").rows(), D.d});
-    add_q8(ck, "lm_head.weight", g.at("output.weight"), {g.at("output.weight").rows(), D.d});
+    if (!g_keep || g_keep("lm_head.weight"))
+      add_q8(ck, "lm_head.weight", g.at("output.weight"), {g.at("output.weight").rows(), D.d});
     add_q8(ck, "hyper_connection_mixer.input_mix_weight_down.weight", g.at("output_hc_down.weight"),
            {D.gr_rank, D.rb()});
     add_q8(ck, "hyper_connection_mixer.input_mix_weight_up.weight", g.at("output_hc_up.weight"),
@@ -796,6 +815,105 @@ inline size_t build_i4r(hgn::Checkpoint& ck, const gguf::File& g) {
     need(weights.count(p + "gate_up_proj.weight") && weights.count(p + "down_proj.weight"),
          "embedded i4r missing expert role at layer " + std::to_string(l));
   }
+  return ck.synthetic_count() - n0;
+}
+
+// Qwenox-specific GGUF extension for native Trellis-4 (ht4r, HGN dtype 26):
+// supports embedded 3D routed experts and/or 2D dense + lm_head weights with
+// their f16 rotation sidecars. Exposed as zero-copy hgn::Tensor views.
+inline bool has_ht4r(const gguf::File& g) {
+  return g.kv_i("qwenox.ht4r.version", 0) != 0;
+}
+inline bool has_ht4r_experts(const gguf::File& g) {
+  return has_ht4r(g) && g.kv_i("qwenox.ht4r.experts", 0) > 0;
+}
+inline size_t build_ht4r(hgn::Checkpoint& ck, const gguf::File& g) {
+  const int version = (int)g.kv_i("qwenox.ht4r.version", 0);
+  if (!version) return 0;
+  need(version == 1, "unsupported qwenox.ht4r.version " + std::to_string(version));
+  const int layers = (int)g.kv_i("qwenox.ht4r.layers", 0);
+  const int experts = (int)g.kv_i("qwenox.ht4r.experts", 0);
+  const int dense_want = (int)g.kv_i("qwenox.ht4r.dense", 0);
+  need((layers > 0 && experts > 0) || dense_want > 0,
+       "qwenox.ht4r metadata specifies neither experts nor dense tensors");
+  const size_t n0 = ck.synthetic_count();
+  std::unordered_set<std::string> exp_weights, added;
+  int dense_found = 0;
+  auto add_sidecar = [&](const std::string& name, std::initializer_list<uint64_t> dims) {
+    if (added.count(name)) return;
+    need(!ck.find(name), "embedded ht4r sidecar conflicts with an overlay: " + name);
+    const gguf::Tensor& s = g.at(name);
+    uint64_t want = 1;
+    for (uint64_t d : dims) want *= d;
+    need(s.type == gguf::F16 && s.numel() == want && s.nbytes == want * 2,
+         "embedded ht4r sidecar shape/type: " + name);
+    hgn::Tensor d = desc(name, 2, dims);
+    d.data = s.data;
+    d.data_size = s.nbytes;
+    ck.add_view(d);
+    added.insert(name);
+  };
+  for (const auto& item : g.tensors()) {
+    const gguf::Tensor& t = item.second;
+    if (t.type != gguf::QWENOX_HT4R) continue;
+    const std::string& name = t.name;
+    need(name.size() > 7 && name.compare(name.size() - 7, 7, ".weight") == 0,
+         "embedded ht4r weight name: " + name);
+    need(!ck.find(name), "embedded ht4r weights conflict with an external patch: " + name);
+    const std::string base = name.substr(0, name.size() - 7);
+    if (t.nd == 3) {
+      need(layers > 0 && experts > 0 && name.rfind("layers.", 0) == 0,
+           "embedded ht4r 3D weight unexpected: " + name);
+      const size_t pos = name.find(".mlp.experts.");
+      need(pos != std::string::npos, "embedded ht4r 3D weight name: " + name);
+      const std::string role = name.substr(pos + 13);
+      need(role == "gate_up_proj.weight" || role == "down_proj.weight",
+           "embedded ht4r expert role: " + name);
+      size_t consumed = 0;
+      const int layer = std::stoi(name.substr(7, pos - 7), &consumed);
+      need(consumed == pos - 7 && layer >= 0 && layer < layers,
+           "embedded ht4r layer: " + name);
+      const uint64_t K = t.ne[0], O = t.ne[1], E = t.ne[2];
+      need(E == (uint64_t)experts && K % 128 == 0 && O % 128 == 0,
+           "embedded ht4r weight grid: " + name);
+      need(t.nbytes == t.numel() / 2, "embedded ht4r payload size: " + name);
+      hgn::Tensor d = desc(name, 26, {E, O, K});
+      d.data = t.data;
+      d.data_size = t.nbytes;
+      ck.add_view(d);
+      exp_weights.insert(name);
+      if (g.find(base + ".suh")) {
+        add_sidecar(base + ".suh", {E, K});
+      } else {
+        const size_t dot = base.rfind('.');
+        need(dot != std::string::npos, "embedded ht4r input sidecar: " + name);
+        add_sidecar(base.substr(0, dot) + ".su", {K});
+      }
+      add_sidecar(base + ".svh", {E, O});
+    } else if (t.nd == 2) {
+      const uint64_t K = t.ne[0], O = t.ne[1];
+      need(K % 128 == 0 && O % 128 == 0, "embedded ht4r 2D weight grid: " + name);
+      need(t.nbytes == t.numel() / 2, "embedded ht4r 2D payload size: " + name);
+      hgn::Tensor d = desc(name, 26, {O, K});
+      d.data = t.data;
+      d.data_size = t.nbytes;
+      ck.add_view(d);
+      add_sidecar(base + ".suh", {K});
+      add_sidecar(base + ".svh", {O});
+      dense_found++;
+    } else {
+      need(false, "embedded ht4r unsupported rank: " + name);
+    }
+  }
+  if (experts > 0) {
+    need((int)exp_weights.size() == layers * 2, "embedded ht4r expert layer/role coverage");
+    for (int l = 0; l < layers; l++) {
+      const std::string p = "layers." + std::to_string(l) + ".mlp.experts.";
+      need(exp_weights.count(p + "gate_up_proj.weight") && exp_weights.count(p + "down_proj.weight"),
+           "embedded ht4r missing expert role at layer " + std::to_string(l));
+    }
+  }
+  if (dense_want > 0) need(dense_found == dense_want, "embedded ht4r dense tensor count mismatch");
   return ck.synthetic_count() - n0;
 }
 

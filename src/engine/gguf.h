@@ -46,6 +46,8 @@ enum Type : uint32_t {
   // The block entry below is for whole-tensor size accounting only; payloads are
   // planar, not row-interleaved, and dequant_row deliberately does not accept it.
   QWENOX_I4R = 256,
+  // Qwenox native Trellis-4 (ht4r, HGN dtype 26): 128x128 8 KiB tiles (4 bits/weight).
+  QWENOX_HT4R = 257,
 };
 
 // (elements per block, bytes per block); {0,0} = unsupported.
@@ -76,6 +78,7 @@ inline void block_info(uint32_t t, uint32_t& be, uint32_t& bb) {
     case IQ2_S: be = 256; bb = 82; return;
     case Q2_0: be = 64; bb = 18; return;
     case QWENOX_I4R: be = 128; bb = 66; return;
+    case QWENOX_HT4R: be = 128; bb = 64; return;
     default: be = 0; bb = 0; return;
   }
 }
@@ -92,6 +95,7 @@ inline const char* type_name(uint32_t t) {
     case IQ1_S: return "IQ1_S"; case IQ2_S: return "IQ2_S"; case IQ1_M: return "IQ1_M";
     case MXFP4: return "MXFP4";
     case Q2_0: return "Q2_0"; case QWENOX_I4R: return "QWENOX_I4R";
+    case QWENOX_HT4R: return "QWENOX_HT4R";
     case I32: return "I32"; case I64: return "I64";
     default: return "?";
   }

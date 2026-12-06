@@ -285,7 +285,32 @@ build/gguf_ht4_patch \
 
 ### Runtime Usage
 
-Set `QWENOX_GGUF_EXPERTS=0` and pass one or more `ht4r` patches as positional arguments (e.g. both the experts patch and dense patch). `gguf_dense_apply` preserves any `dtype=26` tensors already loaded from overlays. The engine auto-detects `dtype=26`:
+Two loading modes are supported:
+
+1. **Single-file embedded GGUF (recommended; pass the `.gguf` directly to the engine/launcher with no extra flags)**:
+   Use `tools/gguf/gguf_ht4r_embed.py` to embed one or more `.hgn` patches (3D experts and/or 2D dense + `lm_head`) into a base GGUF, dropping replaced source tensors and merging shards into one Qwenox-specific GGUF v3 file (custom tensor type `QWENOX_HT4R = 257`, metadata `qwenox.ht4r.{version,layers,experts,dense}`; not compatible with stock `llama.cpp`):
+   - **Purpose**: Verify multi-shard/single-file GGUF merging, replaced-tensor stripping, custom type `257` + `F16` sidecar reversed dimensions, and byte-exact payload preservation.
+   - **Scenarios**: `tools/gguf/gguf_ht4r_embed_test.py` covers multi-shard GGUF + 3D experts + 2D dense/`lm_head` packing; run whenever modifying the embedder or `gguf_map::build_ht4r`.
+   - **Prerequisites**: Python 3 standard library (no GPU needed for packing); source GGUF (or its first shard), `ht4r` `.hgn` patch(es), and free disk space for the merged output.
+   - **Commands**:
+     ```bash
+     # Regression test
+     python3 tools/gguf/gguf_ht4r_embed_test.py
+
+     # Build standalone single-file GGUF (--patch is repeatable; add --dry-run to inspect size first)
+     python3 tools/gguf/gguf_ht4r_embed.py \
+       --gguf models/<shard1>.gguf \
+       --patch models/<model>-ht4r-patch.hgn \
+       --patch models/<model>-ht4r-dense.hgn \
+       --out models/<model>-HT4R.gguf
+     ```
+   - **Acceptance criteria**: Test exits `0` with `PASS: gguf_ht4r_embed_test`; embedder exits `0` with `done: <out> <bytes> B`, and loading `<out>` in `qwenox-engine` logs `gguf ht4r: embedded weights and rotation sidecars`.
+   - **Artifacts and cleanup**: Writes to `<out>.partial` and atomically renames to `<out>`, keeping all inputs read-only; the unit test uses a temporary directory and cleans up automatically.
+
+2. **External `.hgn` overlay**:
+   Set `QWENOX_GGUF_EXPERTS=0` and pass one or more `ht4r` patches as positional arguments (e.g. both the experts patch and dense patch). `gguf_dense_apply` preserves any `dtype=26` tensors already loaded from overlays.
+
+Both modes share the same zero-copy `dtype=26` views and execution paths:
 - 3D routed experts: decode runs rotated-domain fused GEMV (`k_ht4r_moe_gu` / `k_ht4r_mid_rot` / `k_ht4r_moe_dn`), and prefill (`P > 16`) runs hybrid `BN=128/64` bucketed FP16 WMMA (`k_ht4r_wmma_gu` / `k_ht4r_mid_rot_h` / `k_ht4r_wmma_dn` + shared-expert/HC-writeback fused `k_ht4r_reduce_f16`, with `hc2_skip_xb` enabled to skip redundant FP32 `d_xb`).
 - 2D dense and `lm_head`: P=1 decode runs `k_ht_gemv<..., true>`, P≥2 verify / small batches run `k_ht_wmma<..., true>` (including fused `ht_wmma_pair` for SharedExp), and large prefill runs `k_ht_deq_bf16_h<true>` + hipBLASLt. `ht4r` does not use `QWENOX_MOE_A4`.
 
@@ -306,4 +331,4 @@ Set `QWENOX_GGUF_EXPERTS=0` and pass one or more `ht4r` patches as positional ar
 | **`ht4r` (BF16 src, experts + Hessian LDLQ dense + `lm_head`)** | **15.97 GiB** | **6.0747** | **0.0774** | **88.04%** | **69.0 / 68.8 / 68.8 tok/s** | **91.4 tok/s** | **2874 / 3230 / ~3150 tok/s** (16K **3281**) |
 
 - 16-chunk per-module KLD ablation (single module in data-free `ht4r`, rest Q8): `idx = 0.0000`, `lm_head = 0.0145`, `shared = 0.0295`, `qsa = 0.0457`, `gdn = 0.0497`.
-- External `.hgn` patch only (single-file GGUF embedding currently covers `i4r` only); Windows has not yet been tested on hardware.
+- Windows has not yet been tested on hardware.

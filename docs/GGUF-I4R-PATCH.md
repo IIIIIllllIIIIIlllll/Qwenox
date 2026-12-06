@@ -257,7 +257,32 @@ build/gguf_ht4_patch \
 
 ### 运行方式
 
-设置 `QWENOX_GGUF_EXPERTS=0`，并将一个或多个 `ht4r` 补丁作为位置参数传入引擎（例如同时传入专家补丁与 Dense 补丁）。`gguf_dense_apply` 自动保留 overlay 中的 `dtype=26` 权重不被 GGUF 覆盖。引擎自动识别 `dtype=26`：
+支持两种加载方式：
+
+1. **单文件内嵌 GGUF（推荐，直接把 `.gguf` 传给引擎/启动器，无需额外参数）**：
+   使用 `tools/gguf/gguf_ht4r_embed.py` 将一个或多个 `.hgn` 补丁（3D 专家和/或 2D Dense + `lm_head`）内嵌进基础 GGUF，删掉被替换的原张量并合并为单个 Qwenox 专用 GGUF v3 文件（自定义张量类型 `QWENOX_HT4R = 257`，元数据 `qwenox.ht4r.{version,layers,experts,dense}`；不兼容标准 `llama.cpp`）：
+   - **测试目的**：验证多分片/单文件 GGUF 合并、被替换张量裁剪、扩展类型 `257` 与 `F16` sidecar 维度翻转及字节一致性。
+   - **测试场景**：`tools/gguf/gguf_ht4r_embed_test.py` 覆盖多分片 GGUF + 3D 专家 + 2D Dense/lm_head 组合打包；修改嵌入器或 `gguf_map::build_ht4r` 时必须运行。
+   - **前置依赖**：Python 3 标准库（打包无需 GPU）；输入 GGUF（或其首分片）与 `ht4r` `.hgn` 补丁，输出路径所在磁盘有足够空间。
+   - **运行方法**：
+     ```bash
+     # 回归测试
+     python3 tools/gguf/gguf_ht4r_embed_test.py
+
+     # 打包完整单文件 GGUF（--patch 可重复传入多个补丁，可先加 --dry-run 核对体积）
+     python3 tools/gguf/gguf_ht4r_embed.py \
+       --gguf models/<shard1>.gguf \
+       --patch models/<model>-ht4r-patch.hgn \
+       --patch models/<model>-ht4r-dense.hgn \
+       --out models/<model>-HT4R.gguf
+     ```
+   - **判定标准**：回归测试退出码 `0` 且输出 `PASS: gguf_ht4r_embed_test`；打包命令退出码 `0` 且末尾打印 `done: <out> <bytes> B`，引擎直接加载 `<out>` 启动无报错并显示 `gguf ht4r: embedded weights and rotation sidecars`。
+   - **产物与清理**：打包过程写入 `<out>.partial` 并在完成后原子重命名为 `<out>`，输入文件只读；单测使用临时目录并自动清理。
+
+2. **外挂 `.hgn` 补丁**：
+   设置 `QWENOX_GGUF_EXPERTS=0`，并将一个或多个 `ht4r` 补丁作为位置参数传入引擎（例如同时传入专家补丁与 Dense 补丁）。`gguf_dense_apply` 自动保留 overlay 中的 `dtype=26` 权重不被 GGUF 覆盖。
+
+两种方式在引擎内共享同一套 `dtype=26` 零拷贝视图与执行路径：
 - 3D 路由专家：decode 走旋转域融合 GEMV（`k_ht4r_moe_gu` / `k_ht4r_mid_rot` / `k_ht4r_moe_dn`），`P > 16` prefill 自动走 `BN=128/64` 混合分桶 FP16 WMMA（`k_ht4r_wmma_gu` / `k_ht4r_mid_rot_h` / `k_ht4r_wmma_dn` + 支持共享专家门控与 HC 写回融合的 `k_ht4r_reduce_f16`，并启用 `hc2_skip_xb` 跳过冗余 FP32 `d_xb`）。
 - 2D Dense 与 `lm_head`：P=1 decode 走 `k_ht_gemv<..., true>`，P≥2 verify / 小批次走 `k_ht_wmma<..., true>`（含 SharedExp `ht_wmma_pair` 融合），大 prefill 走 `k_ht_deq_bf16_h<true>` + hipBLASLt。`ht4r` 不使用 `QWENOX_MOE_A4`。
 
@@ -278,4 +303,4 @@ build/gguf_ht4_patch \
 | **`ht4r`（BF16 源，专家 + Hessian LDLQ Dense + `lm_head`）** | **15.97 GiB** | **6.0747** | **0.0774** | **88.04%** | **69.0 / 68.8 / 68.8 tok/s** | **91.4 tok/s** | **2874 / 3230 / ~3150 tok/s**（16K **3281**） |
 
 - 16-chunk 单模块 KLD 消融（仅该模块为 data-free `ht4r`，其余 Q8）：`idx = 0.0000`、`lm_head = 0.0145`、`shared = 0.0295`、`qsa = 0.0457`、`gdn = 0.0497`。
-- 仅支持外挂 `.hgn` 补丁，单文件 GGUF 内嵌打包目前仅针对 `i4r`；Windows 平台尚未实机验证。
+- Windows 平台尚未实机验证。
