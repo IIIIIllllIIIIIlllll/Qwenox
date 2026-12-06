@@ -222,9 +222,27 @@ input:disabled,select:disabled{opacity:.42}
 .kv{font-size:12.5px;color:var(--dim);overflow-wrap:anywhere}
 .pf{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 10px;font-size:12.5px}
 .pf .i{font-weight:700;text-align:center;width:16px}
-.pf .i.ok{color:var(--ok)} .pf .i.bad{color:var(--bad)} .pf .i.skip{color:var(--faint)}
+.pf .i.ok{color:var(--ok)} .pf .i.bad{color:var(--bad)} .pf .i.warn{color:var(--warn)} .pf .i.skip{color:var(--faint)}
 .pf .t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pf .t small{color:var(--faint);font-family:var(--mono)}
+.membox{margin-top:10px;padding-top:9px;border-top:1px solid var(--line)}
+.memhd{display:flex;align-items:baseline;justify-content:space-between;gap:8px;font-size:12.5px;margin-bottom:5px;flex-wrap:wrap}
+.memhd .mv{font-family:var(--mono);font-weight:600}
+.memhd .mv.ok{color:var(--ok)} .memhd .mv.warn{color:var(--warn)} .memhd .mv.danger{color:var(--bad)}
+.membar{height:8px;border-radius:4px;background:rgba(255,255,255,.07);overflow:hidden;display:flex;margin-bottom:6px}
+.membar .seg{height:100%;transition:width .2s}
+.membar .s-w{background:#5b8def} .membar .s-kv{background:#9b7bf7} .membar .s-ws{background:#3cc8c8}
+.membar .s-v{background:#e879a8} .membar .s-st{background:#6b7694}
+.memleg{display:flex;flex-wrap:wrap;gap:4px 10px;font:11.5px var(--mono);color:var(--dim)}
+.memleg .dot{display:inline-block;width:7px;height:7px;border-radius:2px;margin-right:4px;vertical-align:1px}
+.memhints{margin-top:6px;padding:6px 8px;border-radius:6px;font-size:12px;line-height:1.45;
+  background:rgba(240,170,60,.10);border:1px solid rgba(240,170,60,.3);color:var(--warn)}
+.memhints.danger{background:rgba(240,95,95,.12);border-color:rgba(240,95,95,.35);color:#ffb3b3}
+.mempill{font:12px var(--mono);padding:3px 8px;border-radius:5px;border:1px solid var(--line2);
+  background:rgba(255,255,255,.04);color:var(--dim);white-space:nowrap}
+.mempill.ok{color:var(--ok);border-color:rgba(95,201,138,.35)}
+.mempill.warn{color:var(--warn);border-color:rgba(240,170,60,.4);background:rgba(240,170,60,.08)}
+.mempill.danger{color:#ffb3b3;border-color:rgba(240,95,95,.45);background:rgba(240,95,95,.12)}
 .logbar{display:flex;align-items:center;gap:10px;margin:16px 0 6px;flex-wrap:wrap}
 .logbar .path{font:11.5px var(--mono);color:var(--faint);flex:1;min-width:0;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -352,8 +370,15 @@ zh:{
   ck:{MODEL_FILE:"主模型",NGRAM_FILE:"n-gram 表",OVERLAY_FILE:"overlay",MTP_FILE:"MTP 草稿",
       VISION_FILE:"视觉塔",GGUF_FILE:"GGUF 主模型",GGUF_MTP_FILE:"MTP 草稿",GGUF_VISION_FILE:"视觉塔",GGUF_PLE_FILE:"PLE 表",CVEC:"控制向量",
       TOKENIZER_JSON:"tokenizer.json",api:"API 程序",engine:"引擎程序",kernel_db:"kernel 库",
-      scripts:"启动脚本",eport:"引擎端口",aport:"API 端口"},
+      scripts:"启动脚本",eport:"引擎端口",aport:"API 端口",mem:"显存预估"},
   ck_off:"未启用", ck_empty:"未填写", ck_free:"空闲", ck_busy:"被占用", ck_missing:"缺少",
+  mem_title:"显存预估", mem_free:"剩余 {v} GiB", mem_over:"超出 {v} GiB",
+  mem_w:"权重", mem_kv:"KV 缓存", mem_ws:"Prefill 工作区", mem_v:"视觉塔", mem_st:"状态/杂项",
+  mem_vpeak:"含视觉峰值 +{v}G", mem_cap:"超过 MEMORY_CAP_GB ({c}G)",
+  mem_danger:"余量不足，启动或发图极易 OOM / 卡死",
+  mem_h_kvpool:"建议将 KV_POOL_TOKENS 从 {cur} 调为 {rec}（可省约 {s} GiB）",
+  mem_h_chunk:"建议将 PREFILL_CHUNK 从 {cur} 调为 {rec}（可省约 {s} GiB）",
+  mem_h_kvq8:"建议将 KV_TYPE 从 {cur} 改为 q8（可省约 {s} GiB）",
   log:"日志", log_engine:"引擎", log_api:"API", log_script:"启动脚本", log_launcher:"启动器",
   follow:"跟随最新",
   // 对话框
@@ -434,8 +459,15 @@ en:{
   ck:{MODEL_FILE:"main model",NGRAM_FILE:"n-gram table",OVERLAY_FILE:"overlay",MTP_FILE:"MTP draft",
       VISION_FILE:"vision tower",GGUF_FILE:"GGUF model",GGUF_MTP_FILE:"MTP draft",GGUF_VISION_FILE:"vision tower",GGUF_PLE_FILE:"PLE table",CVEC:"control vector",
       TOKENIZER_JSON:"tokenizer.json",api:"API binary",engine:"engine binary",kernel_db:"kernel db",
-      scripts:"launch scripts",eport:"engine port",aport:"API port"},
+      scripts:"launch scripts",eport:"engine port",aport:"API port",mem:"GPU memory"},
   ck_off:"disabled", ck_empty:"empty", ck_free:"free", ck_busy:"in use", ck_missing:"missing",
+  mem_title:"GPU Memory Estimate", mem_free:"{v} GiB free", mem_over:"over by {v} GiB",
+  mem_w:"Weights", mem_kv:"KV cache", mem_ws:"Prefill WS", mem_v:"Vision", mem_st:"State/misc",
+  mem_vpeak:"+ {v}G vision peak", mem_cap:"exceeds MEMORY_CAP_GB ({c}G)",
+  mem_danger:"Insufficient headroom; startup or image requests may OOM / hang",
+  mem_h_kvpool:"Lower KV_POOL_TOKENS from {cur} to {rec} (saves ~{s} GiB)",
+  mem_h_chunk:"Set PREFILL_CHUNK from {cur} to {rec} (saves ~{s} GiB)",
+  mem_h_kvq8:"Switch KV_TYPE from {cur} to q8 (saves ~{s} GiB)",
   log:"Logs", log_engine:"Engine", log_api:"API", log_script:"Launch script", log_launcher:"Launcher",
   follow:"Follow tail",
   b_cancel:"Cancel", b_ok:"OK", b_create:"Create", b_overwrite:"Overwrite", b_delete:"Delete",
@@ -1118,8 +1150,69 @@ function scheduleCheck(){
   }, 350);
 }
 
+let memTimer = null;
+function scheduleMemEst(){
+  clearTimeout(memTimer);
+  if (!S.draft) return;
+  memTimer = setTimeout(async () => {
+    try{
+      const vals = Object.assign({}, S.draft.values);
+      S.memEst = await api("/api/mem_estimate", "POST", {
+        model: S.draft.model, weights_ver: S.draft.wv, values: vals
+      });
+      renderSavebar();
+      if (S.tab === "r") fillRun();
+    }catch(e){}
+  }, 250);
+}
+
+function fmtMemHint(h){
+  const s = Number(h.save_gib || 0).toFixed(1);
+  if (h.code === "kv_pool") return t("mem_h_kvpool", {cur:h.cur, rec:h.rec, s});
+  if (h.code === "prefill_chunk") return t("mem_h_chunk", {cur:h.cur, rec:h.rec, s});
+  if (h.code === "kv_q8") return t("mem_h_kvq8", {cur:h.cur, rec:h.rec, s});
+  return "";
+}
+
+function renderMemCard(m){
+  if (!m || !m.gpu_total_gib) return null;
+  const b = m.breakdown || {};
+  const wTot = (b.weights_dense_gib || 0) + (b.weights_experts_gib || 0);
+  const tot = m.total_gib || 0, cap = m.gpu_total_gib || 120, free = m.free_gib || 0;
+  const pct = v => Math.max(0, Math.min(100, (v / cap) * 100)).toFixed(2) + "%";
+  const freeTxt = free >= 0 ? t("mem_free", {v:free.toFixed(1)}) : t("mem_over", {v:(-free).toFixed(1)});
+  const box = el("div", {class:"membox"});
+  box.append(el("div", {class:"memhd"}, [
+    el("span", {style:"color:var(--dim);font-weight:600", text:t("mem_title")}),
+    el("span", {class:"mv " + (m.level || "ok"),
+      text:`${tot.toFixed(1)} / ${cap.toFixed(1)} GiB · ${freeTxt}`})
+  ]));
+  const bar = el("div", {class:"membar"});
+  for (const [cls, v] of [["s-w", wTot], ["s-kv", b.kv_gib||0], ["s-ws", b.workspace_gib||0], ["s-v", b.vision_gib||0], ["s-st", b.state_gib||0]])
+    if (v > 0.05) bar.append(el("div", {class:"seg " + cls, style:"width:" + pct(v)}));
+  box.append(bar);
+  const leg = el("div", {class:"memleg"});
+  const items = [
+    ["#5b8def", t("mem_w"), `${wTot.toFixed(1)}G`],
+    ["#9b7bf7", t("mem_kv"), `${(b.kv_gib||0).toFixed(1)}G`],
+    ["#3cc8c8", t("mem_ws"), `${(b.workspace_gib||0).toFixed(1)}G`],
+    ...(m.vision_on ? [["#e879a8", t("mem_v"), `${(b.vision_gib||0).toFixed(1)}G (${t("mem_vpeak", {v:(m.vision_runtime_gib||1.5).toFixed(1)})})`]] : []),
+    ["#6b7694", t("mem_st"), `${(b.state_gib||0).toFixed(1)}G`]
+  ];
+  for (const [col, nm, val] of items)
+    leg.append(el("span", {}, [el("i", {class:"dot", style:"background:" + col}), `${nm} ${val}`]));
+  box.append(leg);
+  const lines = [];
+  if (m.level === "danger") lines.push(t("mem_danger"));
+  if (m.cap_gib > 0 && tot > m.cap_gib) lines.push(t("mem_cap", {c:m.cap_gib.toFixed(0)}));
+  for (const h of (m.hints || [])) { const s = fmtMemHint(h); if (s) lines.push("· " + s); }
+  if (lines.length)
+    box.append(el("div", {class:"memhints" + (m.level === "danger" ? " danger" : ""), text:lines.join("\n")}));
+  return box;
+}
+
 function changed(){
-  refreshMarks(); renderTabs(); renderSavebar(); renderSide(); renderHeader(); scheduleCheck();
+  refreshMarks(); renderTabs(); renderSavebar(); renderSide(); renderHeader(); scheduleCheck(); scheduleMemEst();
 }
 
 // ============================================================================
@@ -1140,6 +1233,13 @@ function renderSavebar(){
     el("span", {class:"keys", text: dk.slice(0, 4).map(k => k === "model" ? "MODEL" : k === "weights_ver" ? "WEIGHTS" : k).join(", ") + (dk.length > 4 ? " …" : "")})];
   else msg = ["✓ " + t("sb_clean")];
   bar.append(el("div", {class:"msg"}, msg));
+  const me = S.memEst || S.cfg?.mem_estimate;
+  if (me && me.gpu_total_gib){
+    const freeTxt = me.free_gib >= 0 ? t("mem_free", {v:me.free_gib.toFixed(1)}) : t("mem_over", {v:(-me.free_gib).toFixed(1)});
+    bar.append(el("span", {class:"mempill " + (me.level || "ok"),
+      title:(me.hints || []).map(fmtMemHint).filter(Boolean).join("\n"),
+      text:`VRAM ${me.total_gib.toFixed(1)}/${me.gpu_total_gib.toFixed(0)}G · ${freeTxt}`}));
+  }
   bar.append(el("button", {class:"btn ghost", text:t("revert"), disabled:!dk.length, onclick:doRevert}));
   bar.append(el("button", {class:"btn ghost", text:t("save_as"), disabled:!!nErr, onclick:doNew}));
   bar.append(el("button", {class:"btn big", disabled:!dk.length || !!nErr, onclick:() => doSave(),
@@ -1220,6 +1320,12 @@ function preflight(){
     out.push({k:"eport", st: c.ports.engine_free ? "ok" : "bad", note: c.ports.engine + " " + (c.ports.engine_free ? t("ck_free") : t("ck_busy"))});
     out.push({k:"aport", st: c.ports.api_free ? "ok" : "bad", note: c.ports.api + " " + (c.ports.api_free ? t("ck_free") : t("ck_busy"))});
   }
+  const me = c.mem_estimate;
+  if (me && me.gpu_total_gib){
+    const freeTxt = me.free_gib >= 0 ? t("mem_free", {v:me.free_gib.toFixed(1)}) : t("mem_over", {v:(-me.free_gib).toFixed(1)});
+    out.push({k:"mem", st: me.level === "danger" ? "bad" : me.level === "warn" ? "warn" : "ok",
+      note:`${me.total_gib.toFixed(1)} / ${me.gpu_total_gib.toFixed(1)} GiB (${freeTxt})`});
+  }
   return out;
 }
 
@@ -1246,12 +1352,14 @@ function fillRun(){
       ? el("div", {class:"kv", style:"margin-top:6px"}, el("a", {href:S.svc.console_url, target:"_blank", text:S.svc.console_url})) : "");
   const pfBox = el("div", {class:"pf"});
   for (const it of preflight())
-    pfBox.append(el("span", {class:"i " + it.st, text: it.st === "ok" ? "✓" : it.st === "bad" ? "✗" : "–"}),
+    pfBox.append(el("span", {class:"i " + it.st, text: it.st === "ok" ? "✓" : it.st === "bad" ? "✗" : it.st === "warn" ? "!" : "–"}),
       el("span", {class:"t", title:it.note}, [t("ck")[it.k] || it.k, " ", el("small", {text:it.note})]));
+  const mc = renderMemCard(S.cfg?.mem_estimate);
   pre.replaceChildren(
     el("h4", {}, [t("pre_title"), el("span", {style:"font-weight:400;color:var(--faint);margin-left:8px",
       text: ACTIVE.includes(st) ? t("pre_busy") : t("pre_note")})]),
-    pfBox);
+    pfBox,
+    mc || "");
 }
 
 function renderRun(pane){
@@ -1363,12 +1471,13 @@ function askName(title, body, init, exclude){
 async function reloadCfg(){
   S.cfg = await api("/api/config");
   S.plat = S.cfg.platform || "windows";
+  S.memEst = S.cfg.mem_estimate || null;
   if (S.cfg.service) S.svc = {...S.svc, ...S.cfg.service};
 }
 async function reloadProfiles(){
   try{ S.prof = (await api("/api/profiles")).profiles || {}; }catch(e){ S.prof = {}; }
 }
-function resetDraft(){ S.base = draftFromCfg(); S.draft = clone(S.base); S.ex = {}; }
+function resetDraft(){ S.base = draftFromCfg(); S.draft = clone(S.base); S.ex = {}; S.memEst = S.cfg?.mem_estimate || null; }
 function renderAll(){ renderSide(); renderTabs(); renderPane(); renderSavebar(); renderHeader(); scheduleCheck(); }
 
 function collectAll(){

@@ -89,6 +89,8 @@ Select the model (**Qwen3.8-Flash-Next** or **Qwen4-35B-A3B**), check the weight
 
 When a GGUF main model file is selected, the launcher inspects its GGUF header metadata and shows a one-click switch warning if the file does not match the selected model. The model choice is stored via `# start_win: model=` in `service.conf` and saved with each launcher profile.
 
+The launcher includes a built-in **GPU memory pre-flight estimator** (`GET /api/config` and `POST /api/mem_estimate`): it reads weight file headers only (without loading weights) to estimate GPU memory for weights (excluding host-resident PLE tables), KV cache, prefill workspace, vision tower, and state/runtime overhead, displaying a live breakdown bar and headroom in both the save bar and the Run tab pre-flight card. When headroom is too tight (especially with vision enabled), it flags a red warning with concrete GiB savings for `KV_POOL_TOKENS`, `PREFILL_CHUNK`, and `KV_TYPE`, and prompts for confirmation before starting.
+
 On Windows, allocate **96 GiB of VRAM** to the GPU in the BIOS. If the default KV pool is too large, reduce `KV_POOL_TOKENS` in the launcher.
 
 #### Fallback for Linux Without a Graphical Environment

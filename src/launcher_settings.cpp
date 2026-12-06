@@ -28,6 +28,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1600,6 +1601,545 @@ void handle_check(const http::Request& q, http::Response* r, http::Stream*) {
     send_json(r, out);
 }
 
+// ---- /api/mem_estimate：启动前显存/内存占用预估（仅读文件头，不加载权重） -------
+struct SysMemInfo {
+    double gpu_total_gib = 0.0;
+    double ram_total_gib = 0.0;
+    double ram_avail_gib = 0.0;
+};
+
+static SysMemInfo detect_sys_mem() {
+    SysMemInfo m;
+    constexpr double kGiB = 1073741824.0;
+#ifdef _WIN32
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st)) {
+        m.ram_total_gib = static_cast<double>(st.ullTotalPhys) / kGiB;
+        m.ram_avail_gib = static_cast<double>(st.ullAvailPhys) / kGiB;
+    }
+    // Windows devarena 单次上限 95 GiB（可由 ARENA_CAP_GB 覆盖）
+    m.gpu_total_gib = m.ram_total_gib > 0.0 ? std::min(95.0, m.ram_total_gib) : 95.0;
+#else
+    if (FILE* f = fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            unsigned long long kb = 0;
+            if (sscanf(line, "MemTotal: %llu kB", &kb) == 1)
+                m.ram_total_gib = static_cast<double>(kb) * 1024.0 / kGiB;
+            else if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1)
+                m.ram_avail_gib = static_cast<double>(kb) * 1024.0 / kGiB;
+        }
+        fclose(f);
+    }
+    // Linux AMD APU/GPU：读 /sys/class/drm/card*/device/mem_info_gtt_total（与 HIP total 一致）
+    std::error_code ec;
+    double best_gtt = 0.0, best_vram = 0.0;
+    for (const auto& ent : std::filesystem::directory_iterator("/sys/class/drm", ec)) {
+        if (ec) break;
+        const std::string name = ent.path().filename().string();
+        if (name.rfind("card", 0) != 0 || name.find('-') != std::string::npos) continue;
+        auto rd_u64_file = [](const std::filesystem::path& p) -> double {
+            FILE* f = fopen(p.c_str(), "r");
+            if (!f) return 0.0;
+            unsigned long long v = 0;
+            const int ok = fscanf(f, "%llu", &v);
+            fclose(f);
+            return ok == 1 ? static_cast<double>(v) / 1073741824.0 : 0.0;
+        };
+        const double gtt = rd_u64_file(ent.path() / "device" / "mem_info_gtt_total");
+        const double vram = rd_u64_file(ent.path() / "device" / "mem_info_vram_total");
+        if (gtt > best_gtt) best_gtt = gtt;
+        if (vram > best_vram) best_vram = vram;
+    }
+    if (best_gtt > 1.0) m.gpu_total_gib = best_gtt;
+    else if (best_vram > 1.0) m.gpu_total_gib = best_vram;
+    else m.gpu_total_gib = m.ram_total_gib;
+#endif
+    return m;
+}
+
+struct GgufMemStats {
+    uint64_t expert_bytes = 0;
+    uint64_t dense_q8_bytes = 0;
+    uint64_t dense_other_bytes = 0;
+    uint64_t ple_bytes = 0;
+    bool has_i4r = false;
+    bool ok = false;
+};
+
+static void gguf_type_block(uint32_t t, uint32_t& be, uint32_t& bb) {
+    switch (t) {
+        case 0: be = 1; bb = 4; return;           // F32
+        case 1: case 30: be = 1; bb = 2; return;  // F16 / BF16
+        case 2: be = 32; bb = 18; return;         // Q4_0
+        case 3: be = 32; bb = 20; return;         // Q4_1
+        case 6: be = 32; bb = 22; return;         // Q5_0
+        case 7: be = 32; bb = 24; return;         // Q5_1
+        case 8: be = 32; bb = 34; return;         // Q8_0
+        case 9: be = 32; bb = 36; return;         // Q8_1
+        case 10: be = 256; bb = 84; return;       // Q2_K
+        case 11: be = 256; bb = 110; return;      // Q3_K
+        case 12: be = 256; bb = 144; return;      // Q4_K
+        case 13: be = 256; bb = 176; return;      // Q5_K
+        case 14: be = 256; bb = 210; return;      // Q6_K
+        case 15: be = 256; bb = 292; return;      // Q8_K
+        case 16: be = 256; bb = 66; return;       // IQ2_XXS
+        case 17: be = 256; bb = 74; return;       // IQ2_XS
+        case 18: be = 256; bb = 98; return;       // IQ3_XXS
+        case 19: be = 256; bb = 50; return;       // IQ1_S
+        case 20: be = 32; bb = 18; return;        // IQ4_NL
+        case 21: be = 256; bb = 110; return;      // IQ3_S
+        case 22: be = 256; bb = 82; return;       // IQ2_S
+        case 23: be = 256; bb = 136; return;      // IQ4_XS
+        case 24: be = 1; bb = 1; return;          // I8
+        case 25: be = 1; bb = 2; return;          // I16
+        case 26: be = 1; bb = 4; return;          // I32
+        case 27: case 28: be = 1; bb = 8; return; // I64 / F64
+        case 29: be = 256; bb = 56; return;       // IQ1_M
+        case 39: be = 32; bb = 17; return;        // MXFP4
+        case 42: be = 64; bb = 18; return;        // Q2_0
+        case 256: be = 128; bb = 66; return;      // QWENOX_I4R
+        default: be = 0; bb = 0; return;
+    }
+}
+
+static bool probe_gguf_shard_mem(const std::filesystem::path& path, GgufMemStats* st) {
+    FILE* f = nullptr;
+#ifdef _WIN32
+    f = _wfopen(path.wstring().c_str(), L"rb");
+#else
+    f = fopen(path.c_str(), "rb");
+#endif
+    if (!f) return false;
+    struct Closer { FILE* fp; ~Closer() { if (fp) fclose(fp); } } closer{f};
+
+    auto rd = [&](void* dst, size_t n) -> bool { return fread(dst, 1, n, f) == n; };
+    auto skip = [&](uint64_t n) -> bool {
+        if (n > (1ULL << 30)) return false;
+#ifdef _WIN32
+        return _fseeki64(f, static_cast<long long>(n), SEEK_CUR) == 0;
+#else
+        return fseeko(f, static_cast<off_t>(n), SEEK_CUR) == 0;
+#endif
+    };
+    auto rd_u32 = [&](uint32_t* out) -> bool { return rd(out, 4); };
+    auto rd_u64 = [&](uint64_t* out) -> bool { return rd(out, 8); };
+    auto rd_str = [&](std::string* out, size_t max_keep) -> bool {
+        uint64_t len = 0;
+        if (!rd_u64(&len) || len > (1ULL << 26)) return false;
+        if (out && len <= max_keep) {
+            out->resize(static_cast<size_t>(len));
+            return len == 0 || rd(&(*out)[0], static_cast<size_t>(len));
+        }
+        if (out) out->clear();
+        return skip(len);
+    };
+    auto scalar_size = [](uint32_t t) -> size_t {
+        switch (t) {
+            case 0: case 1: case 7: return 1;
+            case 2: case 3: return 2;
+            case 4: case 5: case 6: return 4;
+            case 10: case 11: case 12: return 8;
+            default: return 0;
+        }
+    };
+    auto skip_val = [&](uint32_t t, auto& self, int depth) -> bool {
+        if (depth > 4) return false;
+        if (const size_t sz = scalar_size(t)) return skip(sz);
+        if (t == 8) return rd_str(nullptr, 0);
+        if (t == 9) {
+            uint32_t et = 0;
+            uint64_t cnt = 0;
+            if (!rd_u32(&et) || !rd_u64(&cnt) || cnt > (1ULL << 24)) return false;
+            if (const size_t esz = scalar_size(et)) return skip(cnt * esz);
+            for (uint64_t i = 0; i < cnt; ++i)
+                if (!self(et, self, depth + 1)) return false;
+            return true;
+        }
+        return false;
+    };
+
+    char magic[4];
+    uint32_t ver = 0;
+    uint64_t n_tensors = 0, n_kv = 0;
+    if (!rd(magic, 4) || memcmp(magic, "GGUF", 4) != 0) return false;
+    if (!rd_u32(&ver) || (ver != 2 && ver != 3)) return false;
+    if (!rd_u64(&n_tensors) || !rd_u64(&n_kv)) return false;
+    if (n_tensors > 100000 || n_kv > 16384) return false;
+
+    for (uint64_t i = 0; i < n_kv; ++i) {
+        uint32_t vtype = 0;
+        if (!rd_str(nullptr, 0) || !rd_u32(&vtype)) return false;
+        if (!skip_val(vtype, skip_val, 0)) return false;
+    }
+    for (uint64_t i = 0; i < n_tensors; ++i) {
+        std::string name;
+        uint32_t nd = 0, dtype = 0;
+        uint64_t off = 0, nelems = 1;
+        if (!rd_str(&name, 256) || !rd_u32(&nd) || nd > 8) return false;
+        for (uint32_t d = 0; d < nd; ++d) {
+            uint64_t dim = 0;
+            if (!rd_u64(&dim)) return false;
+            nelems *= dim;
+        }
+        if (!rd_u32(&dtype) || !rd_u64(&off)) return false;
+        uint32_t be = 0, bb = 0;
+        gguf_type_block(dtype, be, bb);
+        const uint64_t nbytes = be ? ((nelems + be - 1) / be) * bb : 0;
+        if (dtype == 256) st->has_i4r = true;
+        if (name.find("ngram") != std::string::npos ||
+            name.find("per_layer") != std::string::npos ||
+            name.find("ple_embed") != std::string::npos) {
+            st->ple_bytes += nbytes;
+        } else if (dtype == 256 ||
+                   name.find("_exps.") != std::string::npos ||
+                   name.find(".experts.") != std::string::npos) {
+            st->expert_bytes += nbytes;
+        } else if (dtype == 8 && nd >= 2) {
+            st->dense_q8_bytes += nbytes;
+        } else {
+            st->dense_other_bytes += nbytes;
+        }
+    }
+    st->ok = true;
+    return true;
+}
+
+static uint64_t file_size_bytes(const std::filesystem::path& p) {
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(p, ec);
+    return ec ? 0 : static_cast<uint64_t>(sz);
+}
+
+static GgufMemStats probe_gguf_all_shards(const std::filesystem::path& first_path) {
+    namespace fs = std::filesystem;
+    const std::string key = first_path.u8string();
+    const uint64_t fsz = file_size_bytes(first_path);
+    static std::mutex s_cache_mtx;
+    static std::map<std::string, std::pair<uint64_t, GgufMemStats>> s_cache;
+    {
+        std::lock_guard<std::mutex> lk(s_cache_mtx);
+        auto it = s_cache.find(key);
+        if (it != s_cache.end() && it->second.first == fsz && fsz > 0) return it->second.second;
+    }
+    GgufMemStats st;
+    const std::string s = key;
+    // 识别分片命名：...-00001-of-00004.gguf
+    const size_t pos_of = s.rfind("-of-");
+    if (pos_of != std::string::npos && pos_of >= 6 && s.size() >= pos_of + 14 &&
+        s[pos_of - 6] == '-' && s.substr(s.size() - 5) == ".gguf") {
+        const std::string total_s = s.substr(pos_of + 4, 5);
+        int nshards = atoi(total_s.c_str());
+        if (nshards >= 1 && nshards <= 64) {
+            const std::string prefix = s.substr(0, pos_of - 5);
+            const std::string suffix = s.substr(pos_of);
+            bool any = false;
+            for (int i = 1; i <= nshards; ++i) {
+                char num[16];
+                snprintf(num, sizeof(num), "%05d", i);
+                fs::path sp = fs::u8path(prefix + num + suffix);
+                if (probe_gguf_shard_mem(sp, &st)) any = true;
+            }
+            if (any) {
+                std::lock_guard<std::mutex> lk(s_cache_mtx);
+                s_cache[key] = {fsz, st};
+                return st;
+            }
+        }
+    }
+    probe_gguf_shard_mem(first_path, &st);
+    if (st.ok) {
+        std::lock_guard<std::mutex> lk(s_cache_mtx);
+        s_cache[key] = {fsz, st};
+    }
+    return st;
+}
+
+static std::filesystem::path resolve_rel_path(const std::string& p) {
+    namespace fs = std::filesystem;
+    if (p.empty()) return {};
+    std::string rel = p;
+    std::replace(rel.begin(), rel.end(), '\\', '/');
+    fs::path sub = fs::u8path(rel);
+    if (sub.is_relative()) sub = fs::u8path(g_root) / sub;
+    std::error_code ec;
+    fs::path canon = fs::weakly_canonical(sub, ec);
+    return ec ? sub : canon;
+}
+
+static json estimate_memory_json(const svcconf::Conf& conf, const std::string& model,
+                                 const std::string& wv) {
+    constexpr double kGiB = 1073741824.0;
+    auto cfg_str = [&](const std::string& k) -> std::string {
+        auto it = conf.find(k);
+        if (it != conf.end()) return it->second;
+        return default_of(k);
+    };
+    auto cfg_int = [&](const std::string& k, int def) -> int {
+        const std::string s = cfg_str(k);
+        if (s.empty()) return def;
+        return atoi(s.c_str());
+    };
+
+    const SysMemInfo sys = detect_sys_mem();
+    const bool is_35b = (model == "qwen4-35b");
+    const size_t gd = is_35b ? 2048 : 2560;
+    const size_t rb = gd * 4;
+    const size_t layers = is_35b ? 40 : 48;
+    const size_t nqsa = layers / 4;
+    const size_t ngdn = layers - nqsa;
+    const size_t hv = is_35b ? 32 : 48;
+    const size_t nqkv = is_35b ? 8192 : 10240;
+    const size_t gv = is_35b ? 4096 : 6144;
+    const size_t qq = is_35b ? 4096 : 6144;
+    const size_t qqg = qq * 2;
+    const size_t gr_rank = is_35b ? 256 : 320;
+    const size_t topk = is_35b ? 8 : 10;
+    const size_t moe_mid = is_35b ? 512 : 640;
+    const size_t vocab = 248320;
+
+    const int maxctx = std::max(4096, cfg_int("MAX_CONTEXT", 262144));
+    const int parallel = std::max(1, std::min(8, cfg_int("PARALLEL", 1)));
+    const bool kv_paged = cfg_int("KV_PAGED", 1) != 0;
+    const int kv_pool_toks = std::max(maxctx, cfg_int("KV_POOL_TOKENS", maxctx));
+    std::string kv_type = cfg_str("KV_TYPE");
+    for (char& c : kv_type) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (kv_type.empty()) kv_type = "bf16";
+    const bool kv_q8 = (kv_type == "q8");
+    const bool kv_fp32 = (kv_type == "fp32");
+    const bool mtp_on = cfg_int("MTP", 1) != 0;
+    const bool dense_q6 = cfg_int("GGUF_DENSE_Q6", 0) != 0;
+
+    int prefill_chunk = cfg_int("PREFILL_CHUNK", 0);
+    int conc_chunk = cfg_int("CONC_PREFILL_CHUNK", 8192);
+#ifdef _WIN32
+    int eff_chunk = prefill_chunk > 0 ? std::min(maxctx, prefill_chunk) : std::min(maxctx, 8192);
+    const int tail_slack = 0;
+    const double cap_gib = cfg_int("ARENA_CAP_GB", 0) > 0 ? static_cast<double>(cfg_int("ARENA_CAP_GB", 95)) : 95.0;
+#else
+    int eff_chunk = prefill_chunk > 0 ? std::min(maxctx, prefill_chunk) : std::min(maxctx, 16384);
+    if (parallel > 1 && conc_chunk > 0) eff_chunk = std::min(eff_chunk, conc_chunk);
+    const int tail_slack = 1024;
+    const double cap_gib = cfg_int("MEMORY_CAP_GB", 0) > 0 ? static_cast<double>(cfg_int("MEMORY_CAP_GB", 0)) : 0.0;
+#endif
+    const size_t mc = static_cast<size_t>(maxctx);
+    const size_t BP = std::min(mc, static_cast<size_t>(eff_chunk + tail_slack));
+    const size_t nkv = nqsa + (mtp_on ? 1 : 0);
+
+    // 1. 权重估算
+    double w_dense_gib = 0.0, w_experts_gib = 0.0, w_vision_gib = 0.0;
+    bool vision_on = false;
+    bool weights_probed = false;
+    const bool is_gguf = (wv == "gguf");
+    if (is_gguf) {
+        const auto gg_path = resolve_rel_path(cfg_str("GGUF_FILE"));
+        const GgufMemStats gs = probe_gguf_all_shards(gg_path);
+        if (gs.ok) {
+            weights_probed = true;
+            double dense_b = static_cast<double>(gs.dense_other_bytes) +
+                             static_cast<double>(gs.dense_q8_bytes) * (dense_q6 ? 0.77 : 1.0);
+            double exp_b = static_cast<double>(gs.expert_bytes);
+            const std::string i4r_s = cfg_str("GGUF_I4R_PATCH");
+            if (!i4r_s.empty()) {
+                const uint64_t isz = file_size_bytes(resolve_rel_path(i4r_s));
+                if (isz > 0) exp_b = static_cast<double>(isz);
+            }
+            if (mtp_on) {
+                const std::string mtp_s = cfg_str("GGUF_MTP_FILE");
+                if (!mtp_s.empty()) {
+                    const GgufMemStats ms = probe_gguf_all_shards(resolve_rel_path(mtp_s));
+                    if (ms.ok) {
+                        dense_b += static_cast<double>(ms.dense_other_bytes) +
+                                   static_cast<double>(ms.dense_q8_bytes) * (dense_q6 ? 0.77 : 1.0);
+                        exp_b += static_cast<double>(ms.expert_bytes);
+                    }
+                }
+                dense_b += 300.0 * 1024.0 * 1024.0;  // draft vocab shortlist (~300 MiB)
+            }
+            w_dense_gib = (dense_b / kGiB) + 0.20;  // weight arena 对齐余量
+            w_experts_gib = exp_b / kGiB;
+        }
+        const std::string vis_s = cfg_str("GGUF_VISION_FILE");
+        if (!vis_s.empty()) {
+            const uint64_t vsz = file_size_bytes(resolve_rel_path(vis_s));
+            if (vsz > 0) {
+                vision_on = true;
+                w_vision_gib = static_cast<double>(vsz) / kGiB;
+            }
+        }
+    } else {
+        const auto mp = resolve_rel_path(cfg_str("MODEL_FILE"));
+        const uint64_t msz = file_size_bytes(mp);
+        if (msz > 0) {
+            weights_probed = true;
+            double total_w = static_cast<double>(msz);
+            const std::string ng = cfg_str("NGRAM_FILE");
+            // HGN v1 单文件内嵌 ~47.7 GiB PLE 表（不进显存）；v2 独立 NGRAM_FILE
+            if (msz > (80ULL << 30) && (ng.empty() || resolve_rel_path(ng) == mp)) {
+                total_w = std::max(0.0, total_w - 47.7 * kGiB);
+            }
+            const std::string ov = cfg_str("OVERLAY_FILE");
+            if (!ov.empty()) total_w += static_cast<double>(file_size_bytes(resolve_rel_path(ov)));
+            const std::string mf = cfg_str("MTP_FILE");
+            if (mtp_on && !mf.empty()) total_w += static_cast<double>(file_size_bytes(resolve_rel_path(mf)));
+            w_dense_gib = 4.5;
+            w_experts_gib = std::max(0.0, total_w / kGiB - w_dense_gib);
+        }
+        const std::string vis_s = cfg_str("VISION_FILE");
+        if (!vis_s.empty()) {
+            const uint64_t vsz = file_size_bytes(resolve_rel_path(vis_s));
+            if (vsz > 0) {
+                vision_on = true;
+                w_vision_gib = static_cast<double>(vsz) / kGiB;
+            }
+        }
+    }
+
+    // 2. KV 缓存 + Indexer（与 30_host_util.inc devarena_estimate 对齐）
+    const size_t kv_page = 256;
+    const size_t kvpool_pg = (static_cast<size_t>(kv_pool_toks) + kv_page - 1) / kv_page;
+    const size_t kv_rows = kv_paged ? (kvpool_pg + 1) * kv_page : mc;
+    const size_t ib = (mc + 3) / 4;
+    const size_t ik_rows = kv_paged ? (kvpool_pg + 1) * (kv_page / 4) : ib;
+
+    auto calc_kv_bytes = [&](size_t pool_rows, size_t pool_ik_rows, bool q8_mode, bool fp32_mode) -> double {
+        double b = 0.0;
+        if (q8_mode) {
+            b += 2.0 * nkv * pool_rows * 544.0;
+            b += 2.0 * mc * 512.0 * 2.0;  // expand scratch
+        } else if (fp32_mode) {
+            b += 2.0 * nkv * pool_rows * 512.0 * 4.0;
+        } else {
+            b += 2.0 * nkv * pool_rows * 512.0 * 2.0;        // K + V
+            b += 1.0 * nqsa * pool_rows * 512.0 * 2.0;       // BTV transposed V
+        }
+        // Indexer: d_ik (f32) + d_ikh (f16) + d_iscores + d_iselected + union
+        b += static_cast<double>(nkv) * pool_ik_rows * 128.0 * 6.0;
+        b += static_cast<double>(std::min(mc, static_cast<size_t>(256))) * 4.0 * ib * 4.0;
+        b += static_cast<double>(BP) * 512.0 * 4.0;
+        if (!fp32_mode) {
+            const size_t ng = BP / 4 + 1;
+            b += static_cast<double>(ng) * 2048.0 * 6.0;  // d_ublk + d_umask
+        }
+        return b;
+    };
+    const double kv_gib = calc_kv_bytes(kv_rows, ik_rows, kv_q8, kv_fp32) / kGiB;
+
+    // 3. Prefill 工作区（与 devarena_estimate L308-345 + MTP batch 对齐）
+    auto calc_ws_bytes = [&](size_t bp) -> double {
+        double b = 0.0;
+        b += 10.0 * bp * std::max(rb, nqkv) * 4.0;
+        b += 6.0 * bp * gd * 4.0;
+        b += 1.0 * bp * gr_rank * 4.0;
+        b += 2.0 * bp * std::max(gv, qq) * 4.0;
+        b += 2.0 * bp * hv * 4.0;
+        b += 1.0 * bp * qqg * 4.0;
+        b += 2.0 * bp * qq * 4.0;
+        b += 3.0 * bp * 512.0 * 4.0;
+        b += 1.0 * bp * (32.0 * 8.0 + 16.0 + 128.0 + 4.0 + 128.0);
+        b += 1.0 * bp * topk * gd * 2.0;          // guvb (f16)
+        b += 1.0 * bp * topk * moe_mid * 4.0;     // hidb
+        b += 1.0 * bp * (std::max(rb, nqkv) + 2 * std::max(gv, qq) + rb) * 2.0;  // xbf16/skx/Rhatbf16
+        b += 1.0 * bp * topk * 28.0 + (8.0 * 1024.0 * 1024.0);                   // routing + tiles
+        if (mtp_on) b += 3.0 * bp * rb * 4.0;                                    // mRb/mRhatb/mtap
+        return b;
+    };
+    const double ws_gib = calc_ws_bytes(BP) / kGiB;
+
+    // 4. 状态、缓冲与驱动常驻杂项
+    double state_b = 0.0;
+    state_b += 2.0 * ngdn * hv * 128.0 * 128.0 * 4.0 * parallel;  // d_S + d_ckpt
+    state_b += 1.0 * vocab * 4.0 * 65.0;                          // d_logits_b
+    state_b += 192.0 * 1024.0 * 1024.0;                           // d_wbf16 + d_ltws + decode small
+    state_b += 520.0 * 1024.0 * 1024.0;                           // pinned host staging
+    state_b += 800.0 * 1024.0 * 1024.0;                           // HIP/rocBLAS/hipBLASLt runtime
+    const double state_gib = state_b / kGiB;
+
+    const double vision_rt_gib = vision_on ? 1.5 : 0.0;
+    const double total_gib = w_dense_gib + w_experts_gib + w_vision_gib + kv_gib + ws_gib + state_gib;
+    const double gpu_total = sys.gpu_total_gib > 0.0 ? sys.gpu_total_gib : 120.0;
+    const double free_gib = gpu_total - total_gib;
+
+    // 5. 告警分级与具体优化建议（预留 ~1.7 GiB HIP 驱动开销 + 视觉前向峰值 ~1.5 GiB）
+    const double danger_margin = vision_on ? 4.5 : 2.5;
+    const double warn_margin = vision_on ? 8.0 : 5.0;
+    std::string level = "ok";
+    if (free_gib < danger_margin) level = "danger";
+    else if (free_gib < warn_margin || (cap_gib > 0.0 && total_gib > cap_gib)) level = "warn";
+
+    json hints = json::array();
+    if (level != "ok") {
+        if (parallel == 1 && kv_pool_toks > maxctx) {
+            const size_t base_pg = (mc + kv_page - 1) / kv_page;
+            const size_t base_rows = kv_paged ? (base_pg + 1) * kv_page : mc;
+            const size_t base_ik = kv_paged ? (base_pg + 1) * (kv_page / 4) : ib;
+            const double save = kv_gib - calc_kv_bytes(base_rows, base_ik, kv_q8, kv_fp32) / kGiB;
+            if (save > 0.5) {
+                hints.push_back({{"code", "kv_pool"}, {"cur", kv_pool_toks}, {"rec", maxctx}, {"save_gib", save}});
+            }
+        }
+        if (eff_chunk > 8192) {
+            const size_t bp8 = std::min(mc, static_cast<size_t>(8192 + tail_slack));
+            const double save = ws_gib - calc_ws_bytes(bp8) / kGiB;
+            if (save > 0.5) {
+                hints.push_back({{"code", "prefill_chunk"}, {"cur", eff_chunk}, {"rec", 8192}, {"save_gib", save}});
+            }
+        }
+        if (!kv_q8) {
+            const double save = kv_gib - calc_kv_bytes(kv_rows, ik_rows, true, false) / kGiB;
+            if (save > 0.5) {
+                hints.push_back({{"code", "kv_q8"}, {"cur", kv_type}, {"rec", "q8"}, {"save_gib", save}});
+            }
+        }
+    }
+
+    auto r2 = [](double v) { return std::round(v * 100.0) / 100.0; };
+    return json{
+        {"probed", weights_probed},
+        {"gpu_total_gib", r2(gpu_total)},
+        {"ram_total_gib", r2(sys.ram_total_gib)},
+        {"ram_avail_gib", r2(sys.ram_avail_gib)},
+        {"cap_gib", r2(cap_gib)},
+        {"total_gib", r2(total_gib)},
+        {"free_gib", r2(free_gib)},
+        {"vision_on", vision_on},
+        {"vision_runtime_gib", r2(vision_rt_gib)},
+        {"eff_chunk", eff_chunk},
+        {"level", level},
+        {"breakdown", {
+            {"weights_dense_gib", r2(w_dense_gib)},
+            {"weights_experts_gib", r2(w_experts_gib)},
+            {"kv_gib", r2(kv_gib)},
+            {"workspace_gib", r2(ws_gib)},
+            {"vision_gib", r2(w_vision_gib)},
+            {"state_gib", r2(state_gib)},
+        }},
+        {"hints", std::move(hints)},
+    };
+}
+
+void handle_mem_estimate(const http::Request& q, http::Response* r, http::Stream*) {
+    const json body = json::parse(q.body, nullptr, false);
+    svcconf::Conf conf;
+    {
+        std::lock_guard<std::mutex> lk(g_conf_mtx);
+        conf = g_conf;
+    }
+    std::string model = current_model();
+    std::string wv = weights_ver();
+    if (!body.is_discarded() && body.is_object()) {
+        if (body.contains("model") && body["model"].is_string()) model = body["model"].get<std::string>();
+        if (body.contains("weights_ver") && body["weights_ver"].is_string()) wv = body["weights_ver"].get<std::string>();
+        if (body.contains("values") && body["values"].is_object()) {
+            for (auto it = body["values"].begin(); it != body["values"].end(); ++it) {
+                if (it.value().is_string()) conf[it.key()] = it.value().get<std::string>();
+            }
+        }
+    }
+    send_json(r, estimate_memory_json(conf, model, wv));
+}
+
 // ---- /media/：面板同款背景与立绘（白名单，防目录穿越） ---------------------------
 void handle_media(const http::Request& q, http::Response* r, http::Stream*) {
     const std::string name = q.path.substr(7);  // "/media/" 之后
@@ -1753,6 +2293,15 @@ void handle_config_get(const http::Request&, http::Response* r, http::Stream*) {
 #endif
     j["binaries"] = std::move(bins);
     j["service"] = status_json();
+    {
+        svcconf::Conf snap;
+        {
+            std::lock_guard<std::mutex> lk(g_conf_mtx);
+            snap = g_conf;
+        }
+        j["mem_estimate"] = estimate_memory_json(snap, j["model"].get<std::string>(),
+                                                 j["weights_ver"].get<std::string>());
+    }
     send_json(r, j);
 }
 
@@ -3108,6 +3657,7 @@ int main(int argc, char** argv) {
     g_server.on("POST", "/api/shutdown", handle_shutdown);
     g_server.on("GET", "/api/files", handle_files);
     g_server.on("POST", "/api/check", handle_check);
+    g_server.on("POST", "/api/mem_estimate", handle_mem_estimate);
     g_server.on("GET", "/api/profiles", handle_profiles_get);
     g_server.on("POST", "/api/profiles", handle_profiles_post);
     g_server.on("POST", "/api/profiles/delete", handle_profiles_delete);
