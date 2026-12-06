@@ -4384,6 +4384,431 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
   }
 }
 
+// Build a single-line JSON report for the WEIGHTS control verb: model weight
+// groups, tensor quantization breakdown, active bytes/token, and active
+// runtime acceleration switches.
+static std::string build_weights_json(const GpuModel& m, const kvsnap::Cfg& kvs) {
+  auto quote = [](const std::string& s) {
+    std::string out = "\"";
+    static const char* hex = "0123456789abcdef";
+    for (unsigned char ch : s) {
+      switch (ch) {
+        case '\"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+          if (ch < 0x20) {
+            out += "\\u00";
+            out += hex[ch >> 4];
+            out += hex[ch & 15];
+          } else {
+            out += (char)ch;
+          }
+      }
+    }
+    out += "\"";
+    return out;
+  };
+  auto hgn_dt_name = [](uint32_t dt) -> std::string {
+    switch (dt) {
+      case 0: return "BF16";
+      case 1: return "F32";
+      case 2: return "F16";
+      case 4: return "U64";
+      case 5: return "Q4CP";
+      case 7: return "Q8G64";
+      case 8: return "Q8G32";
+      case 10: return "FP8";
+      case 11: return "IQ4_NL";
+      case 12: return "Q5_0";
+      case 13: return "Q8_0";
+      case 16: return "HT4";
+      case 23: return "I4R";
+      case 24: return "Q6G64";
+      default:
+        if (dt >= 100) return gguf::type_name(dt - 100);
+        return "DTYPE_" + std::to_string(dt);
+    }
+  };
+  auto ends_with = [](const std::string& s, const char* sfx) {
+    const size_t n = strlen(sfx);
+    return s.size() >= n && s.compare(s.size() - n, n, sfx) == 0;
+  };
+  struct DtAcc {
+    uint64_t bytes = 0;
+    uint64_t params = 0;
+    int tensors = 0;
+  };
+  struct GrpAcc {
+    const char* key;
+    bool resident;
+    uint64_t bytes = 0;
+    uint64_t params = 0;
+    int tensors = 0;
+    std::map<std::string, DtAcc> dtypes;
+  };
+  // Fixed presentation order of weight groups.
+  std::vector<GrpAcc> groups = {
+      {"experts", true},
+      {"attention", true},
+      {"shared_experts", true},
+      {"hc", true},
+      {"lm_head", true},
+      {"embed", true},
+      {"router_norm", true},
+      {"draft", true},
+      {"ple", false},
+  };
+  auto find_grp = [&](const char* key) -> GrpAcc& {
+    for (auto& g : groups)
+      if (!strcmp(g.key, key)) return g;
+    return groups[6];
+  };
+  std::map<std::string, DtAcc> all_dtypes;  // resident weights only
+  auto add_tensor = [&](const char* grp_key, const std::string& dt, uint64_t bytes,
+                        uint64_t params) {
+    GrpAcc& g = find_grp(grp_key);
+    g.bytes += bytes;
+    g.params += params;
+    g.tensors += 1;
+    auto& d = g.dtypes[dt];
+    d.bytes += bytes;
+    d.params += params;
+    d.tensors += 1;
+    if (g.resident) {
+      auto& a = all_dtypes[dt];
+      a.bytes += bytes;
+      a.params += params;
+      a.tensors += 1;
+    }
+  };
+
+  bool has_i4r_experts = false;
+  bool has_bf16_router = false;
+  std::vector<std::pair<std::string, int>> experts_mix;
+  auto add_mix = [](std::vector<std::pair<std::string, int>>& v, const std::string& k) {
+    for (auto& p : v) {
+      if (p.first == k) {
+        p.second++;
+        return;
+      }
+    }
+    v.push_back({k, 1});
+  };
+
+  // 1. GGUF routed experts (if active, they replace ckpt's trunk/MTP expert entries).
+  if (gg_on()) {
+    for (const auto& g : g_ggx) {
+      for (const gguf::Tensor* t : g.src) {
+        if (!t) continue;
+        add_tensor("experts", gguf::type_name(t->type), t->nbytes, t->numel());
+      }
+      add_mix(experts_mix, std::string(gguf::type_name(g.tgu)) + " / " + gguf::type_name(g.tdn));
+    }
+  }
+  std::string mtp_experts_mix;
+  if (gg_mtp_on()) {
+    for (const gguf::Tensor* t : g_ggx_mtp.src) {
+      if (!t) continue;
+      add_tensor("draft", gguf::type_name(t->type), t->nbytes, t->numel());
+    }
+    mtp_experts_mix =
+        std::string(gguf::type_name(g_ggx_mtp.tgu)) + " / " + gguf::type_name(g_ggx_mtp.tdn);
+  }
+
+  // 2. Checkpoint tensors (HGN weights + synthetic GGUF dense/HC/i4r/MTP/DFlash2 + PLE).
+  int ckpt_expert_layers_i4r = 0, ckpt_expert_layers_q4cp = 0, ckpt_expert_layers_other = 0;
+  for (const auto& kv : m.ckpt.tensors()) {
+    const std::string& n = kv.first;
+    const Tensor& t = kv.second;
+    if (is_gguf_experts(n)) continue;  // already accounted via g_ggx / g_ggx_mtp
+    // Skip tiny u64 hash configs and f16 rotation sign sidecars (.su/.suh/.svh).
+    if (t.dtype == 4) continue;
+    if (t.dtype == 2 && (ends_with(n, ".su") || ends_with(n, ".suh") || ends_with(n, ".svh")))
+      continue;
+    const std::string dt = hgn_dt_name(t.dtype);
+    const uint64_t bytes = t.data_size;
+    const uint64_t params = t.numel();
+    if (is_ple_offarena(t)) {
+      add_tensor("ple", dt, bytes, params);
+      continue;
+    }
+    if (n.rfind("mtp.", 0) == 0 || n.rfind("df2.", 0) == 0) {
+      add_tensor("draft", dt, bytes, params);
+      continue;
+    }
+    if (n == "embed_tokens.weight") {
+      add_tensor("embed", dt, bytes, params);
+      continue;
+    }
+    if (n == "lm_head.weight") {
+      add_tensor("lm_head", dt, bytes, params);
+      continue;
+    }
+    if (n.find("hyper_connection") != std::string::npos) {
+      add_tensor("hc", dt, bytes, params);
+      continue;
+    }
+    if (n.find(".mlp.experts.") != std::string::npos) {
+      add_tensor("experts", dt, bytes, params);
+      if (t.dtype == 23) has_i4r_experts = true;
+      if (ends_with(n, ".down_proj.weight")) {
+        if (t.dtype == 23) ckpt_expert_layers_i4r++;
+        else if (t.dtype == 5) ckpt_expert_layers_q4cp++;
+        else ckpt_expert_layers_other++;
+      }
+      continue;
+    }
+    if (n.find(".mlp.shared_expert") != std::string::npos) {
+      add_tensor("shared_experts", dt, bytes, params);
+      continue;
+    }
+    if (n.find(".linear_attn.") != std::string::npos ||
+        n.find(".self_attn.") != std::string::npos ||
+        n.find(".indexer.") != std::string::npos) {
+      add_tensor("attention", dt, bytes, params);
+      continue;
+    }
+    if (n.find(".mlp.gate.weight") != std::string::npos && t.dtype == 0)
+      has_bf16_router = true;
+    add_tensor("router_norm", dt, bytes, params);
+  }
+  if (!gg_on()) {
+    if (ckpt_expert_layers_i4r > 0)
+      experts_mix.push_back({"I4R (4.13 bpw)", ckpt_expert_layers_i4r});
+    if (ckpt_expert_layers_q4cp > 0)
+      experts_mix.push_back({"Q4CP (4.50 bpw)", ckpt_expert_layers_q4cp});
+    if (ckpt_expert_layers_other > 0)
+      experts_mix.push_back({"Other", ckpt_expert_layers_other});
+  }
+
+  // Totals & active bytes per decode token.
+  uint64_t total_bytes = 0, total_params = 0, off_vram_bytes = 0, off_vram_params = 0;
+  for (const auto& g : groups) {
+    if (g.resident) {
+      total_bytes += g.bytes;
+      total_params += g.params;
+    } else {
+      off_vram_bytes += g.bytes;
+      off_vram_params += g.params;
+    }
+  }
+  const bool hc_q4_effective =
+      GpuModel::hc_q4_on() && (m.hcf_on_ || (m.vhc_on_ && m.vhc_dtype_ == 24));
+  uint64_t hc_read_bytes = find_grp("hc").bytes;
+  if (hc_q4_effective && hc_read_bytes > 0) {
+    // q6g64 (6.5 bpw) mirrored to q4g64 (4.5 bpw) for decode/verify HC reads.
+    hc_read_bytes = (uint64_t)((double)hc_read_bytes * (4.5 / 6.5));
+  }
+  const uint64_t exp_bytes = find_grp("experts").bytes;
+  const uint64_t exp_active =
+      g_cfg.experts > 0 ? (uint64_t)((double)exp_bytes * g_cfg.topk / g_cfg.experts) : exp_bytes;
+  const uint64_t active_bytes_per_token =
+      exp_active + find_grp("attention").bytes + find_grp("shared_experts").bytes +
+      hc_read_bytes + find_grp("lm_head").bytes + find_grp("router_norm").bytes;
+  const double avg_bpw = total_params > 0 ? (double)total_bytes * 8.0 / (double)total_params : 0.0;
+
+  // Format tag.
+  std::string fmt;
+  if (g_gguf) fmt = has_i4r_experts ? "gguf+i4r" : "gguf";
+  else fmt = g_hgn_v2 ? "hgn-v2" : "hgn-v1";
+
+  int qsa_layers = 0;
+  for (int l = 0; l < g_cfg.layers; l++)
+    if (is_qsa(l)) qsa_layers++;
+  const int gdn_layers = g_cfg.layers - qsa_layers;
+
+  // Sort global resident dtypes by bytes descending.
+  std::vector<std::pair<std::string, DtAcc>> sorted_dt(all_dtypes.begin(), all_dtypes.end());
+  std::sort(sorted_dt.begin(), sorted_dt.end(),
+            [](const auto& a, const auto& b) { return a.second.bytes > b.second.bytes; });
+
+  // Build acceleration switches list.
+  struct AccelItem {
+    std::string id;
+    bool active;
+    std::string detail;
+  };
+  std::vector<AccelItem> accels;
+  // 1. HC Q4 weight acceleration
+  {
+    std::string det;
+    if (hc_q4_effective) det = "q6g64 -> q4g64";
+    else if (!GpuModel::hc_q4_on()) det = "QWENOX_HC_Q4=0";
+    else det = "requires q6g64 HC";
+    accels.push_back({"hc_q4", hc_q4_effective, det});
+  }
+  // 2. HC fusion kernels (decode + verify)
+  {
+    const bool on = m.hcf_active() || m.vhc_on_;
+    std::string det;
+    if (on) {
+      if (m.hcf_active()) det += m.hcf_q8_on_ ? "decode(q8g32)" : "decode(q6g64)";
+      if (m.vhc_on_) {
+        if (!det.empty()) det += " + ";
+        det += m.vhc_fused_on_ ? "verify(grid-fused)" : "verify(2-launch)";
+        det += m.vhc_dtype_ == 8 ? "/q8" : "/q6";
+      }
+    } else if (m.cvec_.on()) {
+      det = "disabled by CVEC";
+    } else {
+      det = "off";
+    }
+    accels.push_back({"hc_fuse", on, det});
+  }
+  // 3. GGUF dense Q6 / Q4 recompression
+  if (g_gguf) {
+    if (gguf_map::g_dense_q4 > 0) {
+      accels.push_back({"dense_q6", true,
+                        gguf_map::g_dense_q4 == 2 ? "Q4 (IQ4_NL, keep lm_head)"
+                                                  : "Q4 (IQ4_NL, all dense)"});
+    } else {
+      accels.push_back({"dense_q6", g_gguf_dense && gguf_map::g_dense_q6,
+                        (g_gguf_dense && gguf_map::g_dense_q6) ? "q8g32 -> q6g64" : "off"});
+    }
+  }
+  // 4. i4r fast expert path
+  accels.push_back({"moe_i4r", has_i4r_experts,
+                    has_i4r_experts ? (g_gguf ? "embedded i4r GGUF" : "hgn v2 i4r") : "off"});
+  // 5. Prefill 4-bit activation (W4A4)
+  {
+    const int a4 = (g_hgn_v2 && moe_q4w_env()) ? moe_a4_env() : gg_a4_env();
+    std::string det = "off";
+    if (a4 == 1) det = "gate+up (W4A4)";
+    else if (a4 == 2) det = "down (W4A4)";
+    else if (a4 == 3) det = "gate+up+down (W4A4)";
+    accels.push_back({"moe_a4", a4 != 0, det});
+  }
+  // 6. Router Q8 mirror
+  {
+    const bool on = GpuModel::router_q8_on() && has_bf16_router &&
+                    (g_cfg.experts == 512 || g_cfg.experts == 256);
+    accels.push_back({"router_q8", on,
+                      on ? "BF16 -> Q8 row" : (has_bf16_router ? "off" : "n/a")});
+  }
+  // 7. Speculative decoding (MTP / DFlash2)
+  {
+    std::string det = "off";
+    if (m.mtp_avail) {
+      if (g_gguf) det = g_gguf_mtp_embedded ? "embedded MTP" : "MTP sidecar";
+      else det = g_hgn_v2 ? "v2 8-bit MTP" : "MTP";
+      if (!mtp_experts_mix.empty()) det += " (" + mtp_experts_mix + ")";
+    }
+    accels.push_back({"mtp", m.mtp_avail, det});
+  }
+  if (m.df2.on) {
+    accels.push_back({"dflash2", true,
+                      "block=" + std::to_string(m.df2.block_size) +
+                          ", win=" + std::to_string(m.df2.window)});
+  }
+  // 8. KV cache precision & paging
+  {
+    const char* kv_dt = m.qsa_kv_q8 ? "Q8" : m.qsa_kv_fp16 ? "FP16" : m.qsa_kv_fp32 ? "FP32" : "BF16";
+    std::string det = std::string(kv_dt) + (m.kv_paged ? " · paged" : " · linear");
+    if (!kvs.dir.empty()) det += " · SSD cache";
+    accels.push_back({"kv_cache", m.qsa_kv_q8 || m.kv_paged, det});
+  }
+  // 9. PLE async gather (io_uring / IOCP)
+  if (off_vram_bytes > 0) {
+#ifdef _WIN32
+    accels.push_back({"ple_uring", ple_uring_ready(), ple_uring_ready() ? "IOCP async" : "mmap"});
+#else
+    accels.push_back({"ple_uring", ple_uring_ready(), ple_uring_ready() ? "io_uring" : "madvise"});
+#endif
+  }
+  // 10. GDN BF16 state mirror
+  accels.push_back({"gdn_bf16", m.d_S_bf16 != nullptr, m.d_S_bf16 ? "BF16 state" : "FP32 state"});
+  // 11. Control vector (if active)
+  if (m.cvec_.on()) {
+    accels.push_back({"cvec", true, m.cvec_.project() ? "project" : "add"});
+  }
+
+  // Serialize JSON.
+  char nb[384];
+  std::string out = "{";
+  out += "\"format\":" + quote(fmt);
+  out += ",\"model_name\":" + quote(g_gguf ? g_gguf->kv_s("general.name") : "");
+  out += ",\"arch\":{";
+  snprintf(nb, sizeof nb,
+           "\"layers\":%d,\"qsa_layers\":%d,\"gdn_layers\":%d,\"d\":%d,"
+           "\"experts\":%d,\"topk\":%d,\"moe_mid\":%d,\"shexp_mid\":%d,"
+           "\"branches\":%d,\"vocab\":%d,\"has_mtp\":%s,\"has_dflash2\":%s,\"has_vision\":%s}",
+           g_cfg.layers, qsa_layers, gdn_layers, g_cfg.d, g_cfg.experts, g_cfg.topk,
+           g_cfg.moe_mid, g_cfg.shexp_mid, g_cfg.branches, g_cfg.vocab,
+           m.mtp_avail ? "true" : "false", m.df2.on ? "true" : "false",
+           m.vt.patch_w != nullptr ? "true" : "false");
+  out += nb;
+
+  out += ",\"summary\":{";
+  snprintf(nb, sizeof nb,
+           "\"total_bytes\":%llu,\"total_params\":%llu,\"avg_bpw\":%.2f,"
+           "\"active_bytes_per_token\":%llu,\"off_vram_bytes\":%llu,\"off_vram_params\":%llu}",
+           (unsigned long long)total_bytes, (unsigned long long)total_params, avg_bpw,
+           (unsigned long long)active_bytes_per_token, (unsigned long long)off_vram_bytes,
+           (unsigned long long)off_vram_params);
+  out += nb;
+
+  out += ",\"experts_mix\":[";
+  for (size_t i = 0; i < experts_mix.size(); i++) {
+    if (i) out += ",";
+    out += "{\"label\":" + quote(experts_mix[i].first) +
+           ",\"layers\":" + std::to_string(experts_mix[i].second) + "}";
+  }
+  out += "]";
+
+  out += ",\"dtypes\":[";
+  for (size_t i = 0; i < sorted_dt.size(); i++) {
+    if (i) out += ",";
+    const auto& kv = sorted_dt[i];
+    const double bpw =
+        kv.second.params > 0 ? (double)kv.second.bytes * 8.0 / (double)kv.second.params : 0.0;
+    snprintf(nb, sizeof nb, ",\"bytes\":%llu,\"params\":%llu,\"tensors\":%d,\"bpw\":%.2f}",
+             (unsigned long long)kv.second.bytes, (unsigned long long)kv.second.params,
+             kv.second.tensors, bpw);
+    out += "{\"dtype\":" + quote(kv.first) + nb;
+  }
+  out += "]";
+
+  out += ",\"groups\":[";
+  bool first_g = true;
+  for (const auto& g : groups) {
+    if (g.tensors == 0) continue;
+    if (!first_g) out += ",";
+    first_g = false;
+    const double bpw = g.params > 0 ? (double)g.bytes * 8.0 / (double)g.params : 0.0;
+    snprintf(nb, sizeof nb,
+             ",\"resident\":%s,\"bytes\":%llu,\"params\":%llu,\"tensors\":%d,\"bpw\":%.2f,\"dtypes\":[",
+             g.resident ? "true" : "false", (unsigned long long)g.bytes,
+             (unsigned long long)g.params, g.tensors, bpw);
+    out += "{\"key\":" + quote(g.key) + nb;
+    std::vector<std::pair<std::string, DtAcc>> gd(g.dtypes.begin(), g.dtypes.end());
+    std::sort(gd.begin(), gd.end(),
+              [](const auto& a, const auto& b) { return a.second.bytes > b.second.bytes; });
+    for (size_t i = 0; i < gd.size(); i++) {
+      if (i) out += ",";
+      snprintf(nb, sizeof nb, ",\"bytes\":%llu,\"tensors\":%d}",
+               (unsigned long long)gd[i].second.bytes, gd[i].second.tensors);
+      out += "{\"dtype\":" + quote(gd[i].first) + nb;
+    }
+    out += "]}";
+  }
+  out += "]";
+
+  out += ",\"accelerations\":[";
+  for (size_t i = 0; i < accels.size(); i++) {
+    if (i) out += ",";
+    out += "{\"id\":" + quote(accels[i].id) +
+           ",\"active\":" + (accels[i].active ? "true" : "false") +
+           ",\"detail\":" + quote(accels[i].detail) + "}";
+  }
+  out += "]}";
+  return out;
+}
+
 // Connection reader: control verbs inline, GEN handed to a worker thread.
 static void conn_main(GpuModel& m, sockfd_t cfd, const kvsnap::Cfg& kvs) {
   hip_use_selected_device();
@@ -4495,6 +4920,8 @@ static void conn_main(GpuModel& m, sockfd_t cfd, const kvsnap::Cfg& kvs) {
                (unsigned long long)ms.process_rss,
                (unsigned long long)ms.process_locked);
       alive = c.send(mb);
+    } else if (verb == "WEIGHTS") {
+      alive = c.send("W " + build_weights_json(m, kvs) + "\n");
     } else if (verb == "KVSYNC") {
       // wait until every in-flight turn committed and the SSD writer is
       // idle (tests/ops); replies "K <ckpts> <pages> <mtp> <bytes>"

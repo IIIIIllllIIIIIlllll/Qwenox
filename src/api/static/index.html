@@ -59,6 +59,30 @@
   html:not([data-style="faded"]) #ovr-table select, html:not([data-style="faded"]) #ovr-table input { width: 100%; }
   .ovr-actions #ovr-status { margin-left: 0; flex-basis: 100%; }
 }
+/* 权重页共用排版（颜色、边框、按钮外观全部继承当前皮肤） */
+.wt-grid { margin-bottom: 16px; }
+.wt-mix { display: flex; flex-wrap: wrap; gap: 6px 8px; margin: 0 0 10px; }
+.wt-tag { display: inline-block; padding: 2px 8px; font-size: 12px;
+  border: 1px solid color-mix(in srgb, currentColor 35%, transparent); border-radius: 4px;
+  font-variant-numeric: tabular-nums; }
+.wt-accel-list { display: flex; flex-direction: column; gap: 2px; }
+.wt-accel-row { display: flex; align-items: center; justify-content: space-between;
+  gap: 8px 12px; padding: 5px 2px;
+  border-bottom: 1px dashed color-mix(in srgb, currentColor 18%, transparent); }
+.wt-accel-row:last-child { border-bottom: 0; }
+.wt-accel-name { font-weight: 600; font-size: 13px; white-space: nowrap; }
+.wt-has-tip { cursor: help; }
+.wt-tip-mark { border-bottom: 1px dotted color-mix(in srgb, currentColor 55%, transparent); }
+.wt-more { display: inline-block; margin-left: 6px; padding: 0 5px; font-size: 11px;
+  opacity: .72; border: 1px solid color-mix(in srgb, currentColor 35%, transparent); border-radius: 3px; }
+#wt-group-table td.wt-dt-cell { white-space: normal; min-width: 140px; }
+.wt-tip { position: fixed; z-index: 9999; max-width: 340px; padding: 8px 10px;
+  font-size: 12px; line-height: 1.45; white-space: pre-line; pointer-events: none;
+  border: 1px solid currentColor; border-radius: 4px;
+  background: var(--bg, #1b1b1b); color: var(--fg, #f0f0f0);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .28); font-variant-numeric: tabular-nums; }
+html[data-theme="light"] .wt-tip { background: #fffdf8; color: #1a1a1a; }
+html[data-theme="dark"] .wt-tip { background: #181a1b; color: #f0f0f0; }
 </style>
 <script>
   // 首帧前定好风格与明暗，避免先按默认皮肤画一帧再跳；按钮状态由 app.js initStyle/initTheme 同步
@@ -170,6 +194,49 @@
         <p class="note muted" id="temp-note"></p>
       </div>
     </div>
+  </section>
+
+  <!-- ======================= 权重 ======================= -->
+  <section class="page hidden" id="page-weights">
+    <header class="page-head">
+      <h1 data-i18n="nav.weights">权重</h1>
+      <div class="head-tools">
+        <button class="btn" id="wt-refresh" data-i18n="common.refresh">刷新</button>
+        <span class="muted" id="wt-stamp"></span>
+      </div>
+    </header>
+    <p class="note form-err hidden" id="wt-err"></p>
+    <div class="grid wt-grid">
+      <div class="card" data-seq="WTMD0010">
+        <h2 data-i18n="wt.overview">模型体量</h2>
+        <dl class="kv" id="wt-overview"><div class="kv-row muted" data-i18n="common.loading">加载中…</div></dl>
+      </div>
+      <div class="card" data-seq="WTAC0020">
+        <h2 data-i18n="wt.accels">加速开关</h2>
+        <div class="wt-accel-list" id="wt-accels"><span class="muted" data-i18n="common.loading">加载中…</span></div>
+      </div>
+      <div class="card" data-seq="WTDT0030">
+        <h2 data-i18n="wt.dtypes">精度分布</h2>
+        <div class="wt-mix" id="wt-experts-mix"></div>
+        <div class="bars" id="wt-dtype-bars"><span class="muted" data-i18n="common.loading">加载中…</span></div>
+      </div>
+    </div>
+    <div class="card" data-seq="WTGP0040">
+      <h2 data-i18n="wt.groups">各模块张量精度</h2>
+      <div class="table-wrap">
+        <table class="table" id="wt-group-table">
+          <thead><tr>
+            <th data-i18n="wt.th_group">模块</th>
+            <th data-i18n="wt.th_dtypes">主精度</th>
+            <th class="r" data-i18n="wt.th_size">体积</th>
+            <th class="r" data-i18n="wt.th_bpw">均位宽</th>
+          </tr></thead>
+          <tbody id="wt-group-body"></tbody>
+        </table>
+      </div>
+      <p class="note muted" data-i18n="wt.hover_hint">悬浮在各项上可查看详细参数、张量数与完整精度分布。</p>
+    </div>
+    <div id="wt-tip" class="wt-tip hidden" role="tooltip"></div>
   </section>
 
   <!-- ======================= 用量 ======================= -->
@@ -455,6 +522,7 @@
   <span class="fade-pull deco-faded" aria-hidden="true">撕</span>
   <nav class="nav" id="nav">
     <button class="nav-btn" data-route="overview" data-i18n="nav.overview">总览</button>
+    <button class="nav-btn" data-route="weights" data-i18n="nav.weights">权重</button>
     <button class="nav-btn" data-route="usage" data-i18n="nav.usage">用量</button>
     <button class="nav-btn" data-route="requests" data-i18n="nav.requests">请求</button>
     <button class="nav-btn" data-route="sample" data-i18n="nav.sample">采样</button>

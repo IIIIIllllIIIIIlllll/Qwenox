@@ -109,6 +109,8 @@ class EngineClient {
     bool metadata(std::string* line, std::string* err);
     // Send MEM and return the raw `M ...` engine-memory line.
     bool memory(std::string* line, std::string* err);
+    // Send WEIGHTS and return the raw `W {json}` model-weights & accelerations line.
+    bool weights(std::string* line, std::string* err);
     // Send `VIZ[ args]` and return the raw `V {json}` line (QWENOX_VIZ taps).
     bool viz(const std::string& args, std::string* line, std::string* err);
 

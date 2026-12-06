@@ -1,6 +1,6 @@
 // ---------------- serve mode (qwenox wire protocol) ----------------------------
 // Batch-1: one connection, one in-flight request. Verbs:
-// PING / INFO [META] / MEM / GEN / X / KVSYNC.
+// PING / INFO [META] / MEM / WEIGHTS / GEN / X / KVSYNC.
 // GEN accepts an optional SAMPLE suffix (temp>0, top_k/top_p/min_p/seed) with
 // PENALTY/BIAS/LOGPROBS as sampler-only companions (SEEDED: the seed is the
 // client's, keep the output reproducible under concurrency); drafter>0 is rejected.

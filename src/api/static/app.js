@@ -17,7 +17,7 @@ const I18N = {
     "app.title": "Qwenox 控制台",
     "hint.theme": "切换明暗主题",
     "hint.style": "切换界面风格（卡带 / 打孔机 / 构成主义 / Frutiger Aero / 褪色包装 / 千禧艺术字）",
-    "nav.overview": "总览", "nav.usage": "用量", "nav.requests": "请求",
+    "nav.overview": "总览", "nav.weights": "权重", "nav.usage": "用量", "nav.requests": "请求",
     "common.loading": "加载中…",
     "common.refresh": "刷新", "common.all": "全部", "common.read_failed": "读取失败",
     "common.close": "关闭",
@@ -148,12 +148,33 @@ const I18N = {
     "cfg.browse": "浏览", "cfg.pick_empty": "此目录下没有可选条目",
     "cfg.pick_here": "选择此目录", "cfg.up": "上一级",
     "cfg.dir_tag": "目录", "cfg.e_files": "文件列表加载失败：{m}",
+    "wt.overview": "模型体量", "wt.accels": "加速开关", "wt.dtypes": "精度分布", "wt.groups": "各模块张量精度",
+    "wt.model": "模型", "wt.format": "权重格式", "wt.arch": "结构规模",
+    "wt.total_vram": "常驻权重体积", "wt.avg_bpw": "平均位宽", "wt.active_read": "每 Token 活跃读取",
+    "wt.off_vram": "盘上权重 (PLE)", "wt.heaviness_note": "解码速度受显存带宽限制：每 Token 活跃读取量越大，权重越“重”，生成速度越慢。",
+    "wt.experts_mix_prefix": "路由专家：", "wt.dtype_note": "按常驻显存权重字节占比排序（不含盘上 PLE 表）。",
+    "wt.th_group": "模块", "wt.th_dtypes": "主精度", "wt.th_size": "体积",
+    "wt.th_bpw": "均位宽", "wt.th_params": "参数量", "wt.th_tensors": "张量数",
+    "wt.other_dtypes": "其他", "wt.hover_hint": "悬浮在各项上可查看详细参数、张量数、加速细节与完整精度分布。",
+    "wt.grp_experts": "路由专家 (MoE)", "wt.grp_attention": "注意力 (GDN / QSA)",
+    "wt.grp_shared_experts": "共享专家", "wt.grp_hc": "超连接 (HC)",
+    "wt.grp_lm_head": "输出头 (LM Head)", "wt.grp_embed": "词嵌入 (Embedding)",
+    "wt.grp_router_norm": "路由与归一化", "wt.grp_draft": "投机草稿头 (MTP / DFlash2)",
+    "wt.grp_ple": "PLE n-gram 表（盘上）",
+    "wt.ac_hc_q4": "HC 权重 Q4 加速", "wt.ac_hc_fuse": "HC 融合核",
+    "wt.ac_dense_q6": "Dense Q6 重压缩", "wt.ac_moe_i4r": "i4r 专家快路径",
+    "wt.ac_moe_a4": "Prefill 4-bit 激活 (W4A4)", "wt.ac_router_q8": "Router Q8 量化镜像",
+    "wt.ac_mtp": "MTP 投机解码", "wt.ac_dflash2": "DFlash2 块级投机",
+    "wt.ac_kv_cache": "KV 缓存", "wt.ac_ple_uring": "PLE 异步聚集读",
+    "wt.ac_gdn_bf16": "GDN BF16 状态", "wt.ac_cvec": "控制向量 (CVEC)",
+    "wt.ac_on": "已激活", "wt.ac_off": "未激活",
+    "wt.offline": "引擎未连接或不支持权重查询（/weights 不可用）",
   },
   en: {
     "app.title": "Qwenox console",
     "hint.theme": "toggle light/dark theme",
     "hint.style": "switch UI style (cassette / punch card / constructivist / Frutiger Aero / faded / WordArt)",
-    "nav.overview": "Overview", "nav.usage": "Usage", "nav.requests": "Requests",
+    "nav.overview": "Overview", "nav.weights": "Weights", "nav.usage": "Usage", "nav.requests": "Requests",
     "common.loading": "Loading…",
     "common.refresh": "Refresh", "common.all": "All", "common.read_failed": "read failed",
     "common.close": "Close",
@@ -292,6 +313,27 @@ const I18N = {
     "cfg.browse": "Browse", "cfg.pick_empty": "no selectable entries in this folder",
     "cfg.pick_here": "Select this folder", "cfg.up": "up one level",
     "cfg.dir_tag": "dir", "cfg.e_files": "file list load failed: {m}",
+    "wt.overview": "Model footprint", "wt.accels": "Accelerations", "wt.dtypes": "Precision breakdown", "wt.groups": "Tensor precision by module",
+    "wt.model": "Model", "wt.format": "Format", "wt.arch": "Architecture",
+    "wt.total_vram": "Resident weights", "wt.avg_bpw": "Avg bits/weight", "wt.active_read": "Active read / token",
+    "wt.off_vram": "Off-VRAM (PLE)", "wt.heaviness_note": "Decode is memory-bandwidth bound: larger active read per token means heavier weights and slower decode.",
+    "wt.experts_mix_prefix": "Routed experts: ", "wt.dtype_note": "Share of resident VRAM weight bytes (excludes off-VRAM PLE table).",
+    "wt.th_group": "Module", "wt.th_dtypes": "Primary quant", "wt.th_size": "Size",
+    "wt.th_bpw": "Avg bpw", "wt.th_params": "Params", "wt.th_tensors": "Tensors",
+    "wt.other_dtypes": "Other", "wt.hover_hint": "Hover any item to view detailed parameters, tensor counts, acceleration details, and full precision breakdown.",
+    "wt.grp_experts": "Routed experts (MoE)", "wt.grp_attention": "Attention (GDN / QSA)",
+    "wt.grp_shared_experts": "Shared experts", "wt.grp_hc": "Hyper-Connection (HC)",
+    "wt.grp_lm_head": "LM Head", "wt.grp_embed": "Embedding",
+    "wt.grp_router_norm": "Router & norms", "wt.grp_draft": "Draft head (MTP / DFlash2)",
+    "wt.grp_ple": "PLE n-gram table (disk)",
+    "wt.ac_hc_q4": "HC Q4 weight accel", "wt.ac_hc_fuse": "HC fused kernels",
+    "wt.ac_dense_q6": "Dense Q6 requant", "wt.ac_moe_i4r": "i4r expert fast path",
+    "wt.ac_moe_a4": "Prefill 4-bit act (W4A4)", "wt.ac_router_q8": "Router Q8 mirror",
+    "wt.ac_mtp": "MTP speculative draft", "wt.ac_dflash2": "DFlash2 block draft",
+    "wt.ac_kv_cache": "KV cache", "wt.ac_ple_uring": "PLE async gather",
+    "wt.ac_gdn_bf16": "GDN BF16 state", "wt.ac_cvec": "Control vector (CVEC)",
+    "wt.ac_on": "Active", "wt.ac_off": "Off",
+    "wt.offline": "Engine offline or does not support /weights",
   },
 };
 
@@ -325,6 +367,7 @@ document.getElementById("lang-btn").addEventListener("click", () => {
   applyLang();
   // 动态文案（徽章/表格外新增文本/时间戳）随当前页面重渲染，不重新发请求
   if (currentPage === "overview") { refreshHealth(); refreshMemory(); refreshPower(); }
+  else if (currentPage === "weights") { if (weightsCache) renderWeights(weightsCache); }
   else if (currentPage === "usage") { if (usageCache.buckets.length) renderUsage(); }
   else if (currentPage === "requests") renderRequests();
   else if (currentPage === "sample") syncSampleLang();
@@ -640,11 +683,11 @@ async function loadReqstat(force) {
 // 引擎页（启停 + service.conf 表单）：配置已统一到启动器（launcher_settings），控制台默认不显示。
 // 改 true 即恢复导航按钮与路由；页面代码保留不动。
 const SHOW_ENGINE_PAGE = false;
-const PAGES = ["overview", "usage", "requests", "sample"].concat(SHOW_ENGINE_PAGE ? ["engine"] : []);
+const PAGES = ["overview", "weights", "usage", "requests", "sample"].concat(SHOW_ENGINE_PAGE ? ["engine"] : []);
 if (!SHOW_ENGINE_PAGE) document.querySelector('.nav-btn[data-route="engine"]')?.remove();
 let currentPage = "";
-const onEnter = { overview: enterOverview, usage: enterUsage, requests: enterRequests,
-  sample: enterSample, engine: enterEngine };
+const onEnter = { overview: enterOverview, weights: enterWeights, usage: enterUsage,
+  requests: enterRequests, sample: enterSample, engine: enterEngine };
 
 function showPage(name) {
   if (!PAGES.includes(name)) name = "overview";
@@ -684,6 +727,241 @@ function enterOverview() {
   });
   obs.observe(document.getElementById("page-overview"), { attributes: true, attributeFilter: ["class"] });
 }
+
+// ---------------- 权重与加速 ----------------
+
+let weightsCache = null;
+
+function enterWeights() {
+  refreshWeights();
+}
+
+function fmtParams(n) {
+  if (n == null || n <= 0) return "—";
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + " B";
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + " M";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + " K";
+  return String(n);
+}
+
+async function refreshWeights() {
+  const errEl = document.getElementById("wt-err");
+  const stamp = document.getElementById("wt-stamp");
+  try {
+    const w = await getJSON("/weights");
+    weightsCache = w;
+    errEl.classList.add("hidden");
+    errEl.textContent = "";
+    renderWeights(w);
+    stampNow(stamp);
+  } catch (e) {
+    errEl.textContent = t("wt.offline") + " (" + e.message + ")";
+    errEl.classList.remove("hidden");
+    stampErr(stamp, e);
+  }
+}
+
+function wtSpan(text, tip) {
+  const s = document.createElement("span");
+  s.textContent = text;
+  if (tip) {
+    s.className = "wt-has-tip wt-tip-mark";
+    s.dataset.tip = tip;
+  }
+  return s;
+}
+
+function renderWeights(w) {
+  const arch = w.arch || {};
+  const sum = w.summary || {};
+
+  // 1. 模型体量概览（简洁主值，细节放悬浮提示）
+  const archShort = arch.layers
+    ? (LANG === "zh"
+        ? `${arch.layers} 层 · ${arch.experts} 专家 (Top-${arch.topk})`
+        : `${arch.layers}L · ${arch.experts} experts (Top-${arch.topk})`)
+    : "—";
+  const archTip = arch.layers
+    ? (LANG === "zh"
+        ? `注意力层：${arch.gdn_layers} GDN + ${arch.qsa_layers} QSA\n隐藏维度 d=${arch.d} · 分支=${arch.branches} · 词表=${fmtInt(arch.vocab)}\n专家中间维：moe_mid=${arch.moe_mid} · 共享专家=${arch.shexp_mid}`
+        : `Layers: ${arch.gdn_layers} GDN + ${arch.qsa_layers} QSA\nHidden d=${arch.d} · branches=${arch.branches} · vocab=${fmtInt(arch.vocab)}\nMoE mid=${arch.moe_mid} · shared=${arch.shexp_mid}`)
+    : "";
+  const activePill = sum.active_bytes_per_token != null
+    ? pill(fmtBytes(sum.active_bytes_per_token) + " / tok",
+           sum.active_bytes_per_token > 4.5e9 ? "err" : sum.active_bytes_per_token > 3.0e9 ? "busy" : "ok")
+    : "—";
+  if (activePill && activePill.nodeType === Node.ELEMENT_NODE) {
+    activePill.classList.add("wt-has-tip");
+    activePill.dataset.tip = t("wt.heaviness_note");
+  }
+  const ovRows = [
+    [t("wt.model"), w.model_name || "—"],
+    [t("wt.format"), (w.format || "—").toUpperCase()],
+    [t("wt.arch"), archTip ? wtSpan(archShort, archTip) : archShort],
+    [t("wt.total_vram"), wtSpan(fmtBytes(sum.total_bytes),
+      sum.total_params ? (LANG === "zh" ? `常驻参数量：${fmtParams(sum.total_params)}` : `Resident params: ${fmtParams(sum.total_params)}`) : "")],
+    [t("wt.avg_bpw"), sum.avg_bpw != null ? Number(sum.avg_bpw).toFixed(2) + " bpw" : "—"],
+    [t("wt.active_read"), activePill],
+  ];
+  if (sum.off_vram_bytes > 0) {
+    ovRows.push([t("wt.off_vram"), wtSpan(fmtBytes(sum.off_vram_bytes),
+      LANG === "zh"
+        ? `盘上 / 页缓存参数量：${fmtParams(sum.off_vram_params)}（不占显存）`
+        : `Off-VRAM params: ${fmtParams(sum.off_vram_params)} (disk / page cache)`)]);
+  }
+  fillKv(document.getElementById("wt-overview"), ovRows);
+
+  // 2. 加速开关（每行单行展示名称 + 激活状态，运行细节悬浮显示）
+  const acBox = document.getElementById("wt-accels");
+  acBox.textContent = "";
+  for (const ac of (w.accelerations || [])) {
+    const row = document.createElement("div");
+    row.className = "wt-accel-row";
+    const hasDet = Boolean(ac.detail && ac.detail !== "off");
+    const nm = document.createElement("span");
+    nm.className = "wt-accel-name" + (hasDet ? " wt-tip-mark" : "");
+    nm.textContent = t("wt.ac_" + ac.id);
+    if (hasDet) {
+      row.classList.add("wt-has-tip");
+      row.dataset.tip = `${t("wt.ac_" + ac.id)}\n${ac.detail}`;
+    }
+    row.append(nm, pill(ac.active ? t("wt.ac_on") : t("wt.ac_off"), ac.active ? "ok" : ""));
+    acBox.appendChild(row);
+  }
+
+  // 3. 精度分布（只展示占比 >= 0.5% 的主精度，其余折叠为“其他”；悬浮看 bpw / 参数量 / 张量数）
+  const mixEl = document.getElementById("wt-experts-mix");
+  mixEl.textContent = "";
+  if ((w.experts_mix || []).length) {
+    for (const mx of w.experts_mix) {
+      const tag = document.createElement("span");
+      tag.className = "wt-tag";
+      tag.textContent = t("wt.experts_mix_prefix") + mx.label + " × " + mx.layers;
+      mixEl.appendChild(tag);
+    }
+  }
+  const bars = document.getElementById("wt-dtype-bars");
+  bars.textContent = "";
+  const totalB = sum.total_bytes || 1;
+  const major = [], minor = [];
+  for (const dt of (w.dtypes || [])) {
+    if ((dt.bytes / totalB) * 100 >= 0.5 && major.length < 5) major.push(dt);
+    else minor.push(dt);
+  }
+  const addBar = (label, bytes, tip) => {
+    const pct = Math.min(100, (bytes / totalB) * 100);
+    const row = document.createElement("div");
+    row.className = "bar-row" + (tip ? " wt-has-tip" : "");
+    if (tip) row.dataset.tip = tip;
+    const l = document.createElement("span");
+    l.className = "bar-label" + (tip ? " wt-tip-mark" : "");
+    l.textContent = label;
+    const tr = document.createElement("div");
+    tr.className = "bar-track";
+    const fl = document.createElement("div");
+    fl.className = "bar-fill";
+    fl.style.width = pct.toFixed(1) + "%";
+    tr.appendChild(fl);
+    const v = document.createElement("span");
+    v.className = "bar-value";
+    v.textContent = fmtBytes(bytes) + " (" + pct.toFixed(1) + "%)";
+    row.append(l, tr, v);
+    bars.appendChild(row);
+  };
+  for (const dt of major) {
+    const tip = LANG === "zh"
+      ? `${dt.dtype}\n均位宽：${Number(dt.bpw).toFixed(2)} bpw\n参数量：${fmtParams(dt.params)} · 张量数：${fmtInt(dt.tensors)}\n${t("wt.dtype_note")}`
+      : `${dt.dtype}\nAvg bpw: ${Number(dt.bpw).toFixed(2)}\nParams: ${fmtParams(dt.params)} · Tensors: ${fmtInt(dt.tensors)}\n${t("wt.dtype_note")}`;
+    addBar(dt.dtype, dt.bytes, tip);
+  }
+  if (minor.length) {
+    const mBytes = minor.reduce((s, x) => s + x.bytes, 0);
+    const mLines = minor.map((x) => `${x.dtype}: ${fmtBytes(x.bytes)} (${Number(x.bpw).toFixed(2)} bpw, ${fmtInt(x.tensors)})`);
+    addBar(`${t("wt.other_dtypes")} (${minor.length})`, mBytes, mLines.join("\n"));
+  }
+
+  // 4. 各模块张量精度明细表（精简为 4 列，主精度只列 >=5%，悬浮整行查看完整构成/参数量/张量数）
+  const tbody = document.getElementById("wt-group-body");
+  tbody.textContent = "";
+  for (const g of (w.groups || [])) {
+    const tr = document.createElement("tr");
+    tr.className = "wt-has-tip";
+    const dts = g.dtypes || [];
+    const mainDts = dts.filter((d) => g.bytes > 0 && (d.bytes / g.bytes) * 100 >= 5);
+    const shown = mainDts.length ? mainDts.slice(0, 2) : dts.slice(0, 1);
+    const hiddenCount = dts.length - shown.length;
+
+    const fullDtLines = dts.map((d) => {
+      const p = g.bytes > 0 ? ((d.bytes / g.bytes) * 100).toFixed(1) : "0.0";
+      return `· ${d.dtype}: ${fmtBytes(d.bytes)} (${p}%, ${fmtInt(d.tensors)})`;
+    });
+    const rowTip = LANG === "zh"
+      ? `${t("wt.grp_" + g.key)}\n参数量：${fmtParams(g.params)} · 张量数：${fmtInt(g.tensors)}\n${fullDtLines.join("\n")}`
+      : `${t("wt.grp_" + g.key)}\nParams: ${fmtParams(g.params)} · Tensors: ${fmtInt(g.tensors)}\n${fullDtLines.join("\n")}`;
+    tr.dataset.tip = rowTip;
+
+    const tdName = document.createElement("td");
+    tdName.textContent = t("wt.grp_" + g.key);
+    const tdDt = document.createElement("td");
+    tdDt.className = "wt-dt-cell";
+    const dtParts = shown.map((d) => {
+      if (shown.length === 1 && hiddenCount === 0) return d.dtype;
+      const p = g.bytes > 0 ? Math.round((d.bytes / g.bytes) * 100) : 0;
+      return d.dtype + " " + p + "%";
+    });
+    tdDt.textContent = dtParts.join(", ") || "—";
+    if (hiddenCount > 0) {
+      const more = document.createElement("span");
+      more.className = "wt-more";
+      more.textContent = "+" + hiddenCount;
+      tdDt.appendChild(more);
+    }
+    const tdSize = document.createElement("td");
+    tdSize.className = "r";
+    tdSize.textContent = fmtBytes(g.bytes);
+    const tdBpw = document.createElement("td");
+    tdBpw.className = "r";
+    tdBpw.textContent = g.bpw != null ? Number(g.bpw).toFixed(2) : "—";
+    tr.append(tdName, tdDt, tdSize, tdBpw);
+    tbody.appendChild(tr);
+  }
+}
+
+// 权重页即时悬浮提示
+(function initWeightsTip() {
+  const page = document.getElementById("page-weights");
+  const tip = document.getElementById("wt-tip");
+  if (!page || !tip) return;
+  let activeEl = null;
+  const place = (ev) => {
+    const pad = 14;
+    const tw = tip.offsetWidth, th = tip.offsetHeight;
+    let x = ev.clientX + pad, y = ev.clientY + pad;
+    if (x + tw > window.innerWidth - 8) x = Math.max(8, ev.clientX - tw - pad);
+    if (y + th > window.innerHeight - 8) y = Math.max(8, ev.clientY - th - pad);
+    tip.style.left = x + "px";
+    tip.style.top = y + "px";
+  };
+  page.addEventListener("mousemove", (ev) => {
+    const target = ev.target.closest("[data-tip]");
+    if (!target || !target.dataset.tip) {
+      if (activeEl) { activeEl = null; tip.classList.add("hidden"); }
+      return;
+    }
+    if (target !== activeEl) {
+      activeEl = target;
+      tip.textContent = target.dataset.tip;
+      tip.classList.remove("hidden");
+    }
+    place(ev);
+  });
+  page.addEventListener("mouseleave", () => {
+    activeEl = null;
+    tip.classList.add("hidden");
+  });
+})();
+
+document.getElementById("wt-refresh").addEventListener("click", refreshWeights);
 
 // ENG 灯：引擎真实状态（不再只看有无在途请求——引擎没启动时 idle 绿灯是误导）。
 // 绿 = 就绪空闲，橙闪 = 推理中/启动中，灭 = 未启动，红 = 异常退出；

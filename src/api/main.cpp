@@ -2743,6 +2743,39 @@ void handle_memory(const http::Request&, http::Response* r, http::Stream*) {
     r->body = json_py::dumps(j, /*spaced=*/false);
 }
 
+// GET /weights — 当前加载模型的权重精度分布、体积、活跃读取量与加速开关状态。
+void handle_weights(const http::Request&, http::Response* r, http::Stream*) {
+    r->set("Cache-Control", "no-store");
+    std::string line, err;
+    {
+        std::lock_guard<std::mutex> lk(g_conn_mtx);
+        if (!g_ctl.connected()) g_ctl.connect(g_cfg.engine_addr, &err);
+    }
+    if (!g_ctl.weights(&line, &err)) {
+        r->status = 502;
+        r->body = http::error_json("engine weights query failed: " + err,
+                                   "server_error", "server_error");
+        return;
+    }
+    if (line.size() < 2 || line[0] != 'W' || line[1] != ' ') {
+        r->status = 501;
+        r->body = http::error_json("engine does not support WEIGHTS query",
+                                   "not_implemented", "unsupported_engine");
+        return;
+    }
+    json j = json::parse(line.substr(2), nullptr, false);
+    if (j.is_discarded() || !j.is_object()) {
+        r->status = 500;
+        r->body = http::error_json("invalid engine weights reply",
+                                   "server_error", "server_error");
+        return;
+    }
+    if (!j.contains("model_name") || j["model_name"].get<std::string>().empty()) {
+        j["model_name"] = effective_model();
+    }
+    r->body = json_py::dumps(j, /*spaced=*/false);
+}
+
 // GET /viz[?slot=S&from=F&n=N] — 运行时可视化数据（引擎 QWENOX_VIZ=1 时有效）。
 // 无参数：各 slot 概况；带 slot：该 slot 当前请求 [F, F+N) 位置的逐层专家路由、
 // 路由集中度/熵、top-5 候选（字段说明见 src/engine/parts/19_viz.inc），每个位置
@@ -6283,6 +6316,7 @@ int main(int argc, char** argv) {
     srv.on("GET", "/v1/models", handle_models);
     srv.on("GET", "/health", handle_health);
     srv.on("GET", "/memory", handle_memory);
+    srv.on("GET", "/weights", handle_weights);
     srv.on("GET", "/power", handle_power);
     srv.on("GET", "/viz", handle_viz);
     srv.on("GET", "/reqstat/summary", handle_reqstat_summary);

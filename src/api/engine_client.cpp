@@ -282,6 +282,10 @@ bool EngineClient::send_ping_pong_c(const char* verb, std::string* line, std::st
             *line = l;
             return true;
         }
+        if (verb[0] == 'W' && !l.empty() && (l[0] == 'W' || l[0] == 'E')) {
+            *line = l;
+            return true;
+        }
     }
 }
 
@@ -297,6 +301,10 @@ bool EngineClient::metadata(std::string* line, std::string* err) {
 
 bool EngineClient::memory(std::string* line, std::string* err) {
     return send_ping_pong_c("MEM", line, err);
+}
+
+bool EngineClient::weights(std::string* line, std::string* err) {
+    return send_ping_pong_c("WEIGHTS", line, err);
 }
 
 bool EngineClient::viz(const std::string& args, std::string* line, std::string* err) {
