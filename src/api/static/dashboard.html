@@ -875,15 +875,20 @@ function renderPerf(p) {
   const el = $("h-perf");
   if (!el) return;
   if (!p || !p.connected) { el.textContent = "未连接"; return; }
-  if (p.state === 1) {
-    const pct = p.prompt_total > 0 ? Math.round(100 * p.prompt_done / p.prompt_total) : 0;
-    el.textContent = `预填充 ${p.pp_toks.toFixed(0)} tok/s (${p.prompt_done}/${p.prompt_total}, ${pct}%)`;
-  } else if (p.state === 2) {
+  const nPp = p.prefill_slots ?? (p.state === 1 ? 1 : 0);
+  const nTg = p.decode_slots ?? (p.state === 2 ? 1 : 0);
+  const parts = [];
+  if (nTg > 0) {
     const acc = p.accept_pct != null ? ` · 接受 ${p.accept_pct.toFixed(1)}%` : "";
-    el.textContent = `解码 ${p.tg_inst.toFixed(1)} tok/s (均 ${p.tg_avg.toFixed(1)})${acc}`;
-  } else {
-    el.textContent = "空闲";
+    const tag = nTg > 1 ? `(${nTg}路)` : "";
+    parts.push(`解码${tag} ${p.tg_inst.toFixed(1)} tok/s (均 ${p.tg_avg.toFixed(1)})${acc}`);
   }
+  if (nPp > 0) {
+    const pct = p.prompt_total > 0 ? Math.round(100 * p.prompt_done / p.prompt_total) : 0;
+    const tag = nPp > 1 ? `(${nPp}路)` : "";
+    parts.push(`预填充${tag} ${p.pp_toks.toFixed(0)} tok/s (${p.prompt_done}/${p.prompt_total}, ${pct}%)`);
+  }
+  el.textContent = parts.length ? parts.join(" | ") : "空闲";
 }
 try {
   const perfEs = new EventSource("/perf/stream");

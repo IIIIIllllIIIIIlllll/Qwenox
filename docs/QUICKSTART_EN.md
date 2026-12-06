@@ -113,9 +113,9 @@ For GGUF weights, replace `start_hgn.sh` with `start_gguf.sh` in both commands.
 Service addresses:
 
 - OpenAI-compatible API: `http://127.0.0.1:8731/v1`
-- Web console: `http://127.0.0.1:8731/` (includes Overview, Weights, Usage, Requests, and Sampling pages; the Weights page shows resident weight size, active read per token, per-module/expert precision breakdown, and runtime acceleration switches such as HC Q4, Dense Q6, i4r, W4A4, and MTP)
+- Web console: `http://127.0.0.1:8731/` (includes Overview, Weights, Usage, Requests, and Sampling pages; the Overview page includes a live performance card fed by `/perf/stream` showing single-stream and concurrent aggregated decode throughput, draft acceptance, and effective prefill rate/progress; the Weights page shows resident weight size, active read per token, per-module/expert precision breakdown, and runtime acceleration switches such as HC Q4, Dense Q6, i4r, W4A4, and MTP)
 - Health check: `http://127.0.0.1:8731/health` (includes the current in-memory live inference snapshot `perf`)
-- Live inference performance: `http://127.0.0.1:8731/perf` (in-memory snapshot) and `http://127.0.0.1:8731/perf/stream` (SSE real-time stream fed by the engine's `SUB PERF` push connection)
+- Live inference performance: `http://127.0.0.1:8731/perf` (in-memory snapshot) and `http://127.0.0.1:8731/perf/stream` (SSE real-time stream fed by the engine's `SUB PERF` push connection; aggregates active decode throughput, effective prefill rate, and active slot counts `prefill_slots`/`decode_slots` across concurrent slots, resetting to idle when no request is active)
 - Weights & accelerations status: `http://127.0.0.1:8731/weights`
 
 Connect an OpenAI-compatible client to the API above and send a chat request to confirm that the service can generate a response. The health check confirms that the API is online, but it does not replace an actual inference test. When connecting from another machine, replace `127.0.0.1` with the server IP.

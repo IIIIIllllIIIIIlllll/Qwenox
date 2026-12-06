@@ -23,8 +23,16 @@ const I18N = {
     "common.close": "关闭",
     "common.requests": "请求数",
     "stamp.updated": "更新", "stamp.failed": "请求失败",
-    "ov.status": "服务状态", "ov.model": "模型配置",
+    "ov.status": "服务状态", "ov.perf": "实时性能", "ov.model": "模型配置",
     "ov.mem": "显存与内存", "ov.power": "功耗",
+    "perf.state": "当前阶段", "perf.decode": "解码速率", "perf.prefill": "填充速率",
+    "perf.accept": "投机接受率", "perf.pp_prog": "填充进度",
+    "perf.offline": "未连接", "perf.idle": "空闲",
+    "perf.decoding": "解码中", "perf.decoding_n": "解码中（{n} 路）",
+    "perf.prefilling": "预填充中", "perf.prefilling_n": "预填充中（{n} 路）",
+    "perf.mixed": "填充 {pp} 路 · 解码 {tg} 路",
+    "perf.avg_single": "均 {v}", "perf.avg_slot": "均 {v}/路",
+    "perf.pp_eff_n": "{n} 路有效",
     "power.socket": "整机封装", "power.gfx": "GPU 功耗", "power.cpu": "CPU 功耗",
     "power.na": "功耗读数不可用",
     "ov.temp": "温度",
@@ -180,8 +188,16 @@ const I18N = {
     "common.close": "Close",
     "common.requests": "Requests",
     "stamp.updated": "Updated", "stamp.failed": "request failed",
-    "ov.status": "Service status", "ov.model": "Model config",
+    "ov.status": "Service status", "ov.perf": "Live performance", "ov.model": "Model config",
     "ov.mem": "VRAM & memory", "ov.power": "Power",
+    "perf.state": "Stage", "perf.decode": "Decode", "perf.prefill": "Prefill",
+    "perf.accept": "Draft accept", "perf.pp_prog": "Prefill",
+    "perf.offline": "offline", "perf.idle": "idle",
+    "perf.decoding": "decoding", "perf.decoding_n": "decoding ({n} slots)",
+    "perf.prefilling": "prefilling", "perf.prefilling_n": "prefilling ({n} slots)",
+    "perf.mixed": "prefill {pp} · decode {tg}",
+    "perf.avg_single": "avg {v}", "perf.avg_slot": "{v}/slot",
+    "perf.pp_eff_n": "{n} slots eff.",
     "power.socket": "Package", "power.gfx": "GPU", "power.cpu": "CPU",
     "power.na": "power reading unavailable",
     "ov.temp": "Temperature",
@@ -342,9 +358,14 @@ try { LANG = localStorage.getItem("qwenox-lang"); } catch (e) { /* 隐私模式 
 if (LANG !== "zh" && LANG !== "en")
   LANG = (navigator.language || "zh").toLowerCase().startsWith("zh") ? "zh" : "en";
 
-function t(key) {
+function t(key, vars) {
   const v = I18N[LANG][key];
-  return v !== undefined ? v : (I18N.zh[key] || key);
+  let s = v !== undefined ? v : (I18N.zh[key] || key);
+  if (vars) {
+    for (const [k, val] of Object.entries(vars))
+      s = s.replaceAll("{" + k + "}", String(val));
+  }
+  return s;
 }
 
 function applyLang() {
@@ -366,7 +387,7 @@ document.getElementById("lang-btn").addEventListener("click", () => {
   try { localStorage.setItem("qwenox-lang", LANG); } catch (e) { /* 同上 */ }
   applyLang();
   // 动态文案（徽章/表格外新增文本/时间戳）随当前页面重渲染，不重新发请求
-  if (currentPage === "overview") { refreshHealth(); refreshMemory(); refreshPower(); }
+  if (currentPage === "overview") { refreshHealth(); refreshMemory(); refreshPower(); renderPerf(lastPerf); }
   else if (currentPage === "weights") { if (weightsCache) renderWeights(weightsCache); }
   else if (currentPage === "usage") { if (usageCache.buckets.length) renderUsage(); }
   else if (currentPage === "requests") renderRequests();
@@ -708,10 +729,43 @@ window.addEventListener("hashchange", () => showPage(location.hash.replace(/^#\/
 // ---------------- 总览 ----------------
 
 let ovTimer = null;
+let perfEs = null;
+let lastPerf = null;
+
+function openPerfStream() {
+  if (perfEs) { try { perfEs.close(); } catch (e) {} perfEs = null; }
+  try {
+    perfEs = new EventSource("/perf/stream");
+    perfEs.addEventListener("perf", ev => {
+      try {
+        lastPerf = JSON.parse(ev.data);
+        if (currentPage === "overview" && !document.hidden) renderPerf(lastPerf);
+      } catch (e) {}
+    });
+    perfEs.onerror = () => {
+      if (perfEs && perfEs.readyState === EventSource.CLOSED) {
+        lastPerf = null;
+        if (currentPage === "overview") renderPerf(null);
+      }
+    };
+  } catch (e) {
+    renderPerf(null);
+  }
+}
+
+function closePerfStream() {
+  if (perfEs) { try { perfEs.close(); } catch (e) {} perfEs = null; }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && currentPage === "overview" && lastPerf) renderPerf(lastPerf);
+});
+
 function enterOverview() {
   refreshHealth();
   refreshMemory();
   refreshPower();
+  openPerfStream();
   if (ovTimer) clearInterval(ovTimer);
   let tick = 0;
   ovTimer = setInterval(() => {
@@ -720,8 +774,11 @@ function enterOverview() {
     refreshPower();
     if (++tick % 5 === 0) refreshMemory();
   }, 2000);
-  // 离开页面时停掉轮询
-  const stop = () => { if (ovTimer) { clearInterval(ovTimer); ovTimer = null; } };
+  // 离开页面时停掉轮询与实时流
+  const stop = () => {
+    if (ovTimer) { clearInterval(ovTimer); ovTimer = null; }
+    closePerfStream();
+  };
   const obs = new MutationObserver(() => {
     if (currentPage !== "overview") { stop(); obs.disconnect(); }
   });
@@ -989,6 +1046,96 @@ async function pollEngLed() {
   catch (e) { engLedDown(); }
 }
 setInterval(() => { if (!document.hidden) pollEngLed(); }, 3000);
+
+function renderPerf(p) {
+  const el = document.getElementById("ov-perf");
+  const bars = document.getElementById("perf-bars");
+  if (!el || !bars) return;
+  if (!p || !p.connected) {
+    bars.textContent = "";
+    bars.classList.add("hidden");
+    fillKv(el, [
+      [t("perf.state"), pill(t("perf.offline"), "")],
+      [t("perf.decode"), "—"],
+      [t("perf.prefill"), "—"],
+    ]);
+    return;
+  }
+  const nPp = p.prefill_slots ?? (p.state === 1 ? 1 : 0);
+  const nTg = p.decode_slots ?? (p.state === 2 ? 1 : 0);
+  if (nPp === 0 && nTg === 0) {
+    bars.textContent = "";
+    bars.classList.add("hidden");
+    fillKv(el, [
+      [t("perf.state"), pill(t("perf.idle"), "ok")],
+      [t("perf.decode"), "—"],
+      [t("perf.prefill"), "—"],
+    ]);
+    return;
+  }
+  let stText;
+  if (nPp > 0 && nTg > 0) {
+    stText = t("perf.mixed", { pp: nPp, tg: nTg });
+  } else if (nTg > 0) {
+    stText = nTg > 1 ? t("perf.decoding_n", { n: nTg }) : t("perf.decoding");
+  } else {
+    stText = nPp > 1 ? t("perf.prefilling_n", { n: nPp }) : t("perf.prefilling");
+  }
+  let tgText = "—";
+  if (nTg > 0) {
+    const inst = (p.tg_inst ?? 0).toFixed(1);
+    const sub = nTg > 1
+      ? t("perf.avg_slot", { v: ((p.tg_inst ?? 0) / nTg).toFixed(1) })
+      : t("perf.avg_single", { v: (p.tg_avg ?? 0).toFixed(1) });
+    tgText = LANG === "zh"
+      ? `${inst} tok/s（${sub}）`
+      : `${inst} tok/s (${sub})`;
+  }
+  let ppText = "—";
+  if (nPp > 0) {
+    const pp = Math.round(p.pp_toks ?? 0);
+    ppText = nPp > 1
+      ? (LANG === "zh"
+          ? `${pp} tok/s（${t("perf.pp_eff_n", { n: nPp })}）`
+          : `${pp} tok/s (${t("perf.pp_eff_n", { n: nPp })})`)
+      : `${pp} tok/s`;
+    const total = p.prompt_total ?? 0;
+    const done = p.prompt_done ?? 0;
+    const pct = total > 0 ? Math.min(100, 100 * done / total) : 0;
+    bars.textContent = "";
+    const row = document.createElement("div");
+    row.className = "bar-row";
+    const l = document.createElement("span");
+    l.className = "bar-label";
+    l.textContent = t("perf.pp_prog");
+    const tr = document.createElement("div");
+    tr.className = "bar-track";
+    const fl = document.createElement("div");
+    fl.className = "bar-fill";
+    fl.style.width = pct.toFixed(1) + "%";
+    tr.appendChild(fl);
+    const v = document.createElement("span");
+    v.className = "bar-value";
+    v.textContent = total > 0
+      ? `${fmtInt(done)} / ${fmtInt(total)} (${pct.toFixed(0)}%)`
+      : fmtInt(done);
+    row.append(l, tr, v);
+    bars.append(row);
+    bars.classList.remove("hidden");
+  } else {
+    bars.textContent = "";
+    bars.classList.add("hidden");
+  }
+  const rows = [
+    [t("perf.state"), pill(stText, "busy")],
+    [t("perf.decode"), tgText],
+  ];
+  if (nTg > 0 && p.accept_pct != null) {
+    rows.push([t("perf.accept"), p.accept_pct.toFixed(1) + "%"]);
+  }
+  rows.push([t("perf.prefill"), ppText]);
+  fillKv(el, rows);
+}
 
 async function refreshHealth() {
   try {

@@ -3700,7 +3700,8 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
       const double siv = std::chrono::duration<double>(now - dl_snap_last).count();
       if (siv >= 0.05 || (dl_snap_last_ngen == 0 && ngen > 0)) {
         const double dt = siv > 1e-4 ? siv : (el > 1e-4 ? el : 0.05);
-        perfsnap::write_decode((uint64_t)g.req, (ngen - dl_snap_last_ngen) / dt,
+        perfsnap::write_decode(s, (uint64_t)g.req, (uint64_t)ngen,
+                               (ngen - dl_snap_last_ngen) / dt,
                                el > 0 ? ngen / el : 0.0,
                                m.live_spec_rounds > 0 && m.live_spec_proposed
                                    ? 100.0 * (m.live_spec_commits - m.live_spec_rounds) /
@@ -4232,7 +4233,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
       m.gdn_s_to_f32();
     }
     if (dead) {  // client gone: no D line, no end-of-turn snapshot
-      perfsnap::write_idle();
+      perfsnap::write_idle(s);
       c.in_flight = false;
       sock_shutdown(c.fd);
       return;
@@ -4329,7 +4330,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
                 g_vr.hist[7], g_vr.hist[8]);
       }
     }
-    perfsnap::write_idle();  // tooltip 下一轮轮询即回归纯地址
+    perfsnap::write_idle(s);  // tooltip 下一轮轮询即回归纯地址
     viz::finish(s);
     // Concurrent paged pool: save an end-of-turn RAM checkpoint so a
     // conversation later evicted from its live slot (e.g. more active clients
@@ -4365,7 +4366,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     char cb[96];
     snprintf(cb, sizeof cb, "D %lld cancel 0 0 0.0 0.0\n", (long long)g.req);
     finish(cb);
-    perfsnap::write_idle();
+    perfsnap::write_idle(s);
     viz::finish(s);
   } catch (const std::exception& e) {
     // prefill/decode failure, or KvOverflow (pool exhausted by concurrent
@@ -4382,7 +4383,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     hist.clear();
     mtp_live = false;
     finish(err_line());
-    perfsnap::write_idle();
+    perfsnap::write_idle(s);
     viz::finish(s);
   }
 }

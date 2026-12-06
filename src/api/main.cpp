@@ -3097,20 +3097,33 @@ class PerfHub {
   private:
     static json parse_perf_line(const std::string& line, bool connected) {
         unsigned long long ts = 0, req = 0, done = 0, total = 0;
-        unsigned st = 0;
+        unsigned st = 0, n_pp = 0, n_tg = 0;
         double pp = 0.0, tg_inst = 0.0, tg_avg = 0.0, accept = -1.0;
-        if (std::sscanf(line.c_str(), "P %llu %u %llu %lf %llu %llu %lf %lf %lf",
-                        &ts, &st, &req, &pp, &done, &total, &tg_inst, &tg_avg,
-                        &accept) != 9) {
-            return json{{"connected", connected}, {"state", 0}, {"state_name", "idle"}};
+        const int parsed = std::sscanf(
+            line.c_str(), "P %llu %u %llu %lf %llu %llu %lf %lf %lf %u %u",
+            &ts, &st, &req, &pp, &done, &total, &tg_inst, &tg_avg, &accept,
+            &n_pp, &n_tg);
+        if (parsed < 9) {
+            return json{{"connected", connected}, {"state", 0}, {"state_name", "idle"},
+                        {"prefill_slots", 0}, {"decode_slots", 0}};
         }
-        const char* sname = st == 1 ? "prefill" : st == 2 ? "decode" : "idle";
+        if (parsed < 11) {
+            n_pp = (st == 1) ? 1u : 0u;
+            n_tg = (st == 2) ? 1u : 0u;
+        }
+        const unsigned eff_state =
+            (n_pp > 0 && n_tg > 0) ? 3u : (n_tg > 0 ? 2u : (n_pp > 0 ? 1u : 0u));
+        const char* sname = eff_state == 3 ? "mixed"
+                            : eff_state == 2 ? "decode"
+                            : eff_state == 1 ? "prefill" : "idle";
         json j;
         j["connected"] = connected;
         j["ts_ms"] = ts;
-        j["state"] = st;
+        j["state"] = eff_state;
         j["state_name"] = sname;
         j["req_id"] = req;
+        j["prefill_slots"] = n_pp;
+        j["decode_slots"] = n_tg;
         j["pp_toks"] = pp;
         j["prompt_done"] = done;
         j["prompt_total"] = total;
@@ -3140,7 +3153,8 @@ class PerfHub {
     }
 
     void worker_loop() {
-        publish_state(false, "", json{{"connected", false}, {"state", 0}, {"state_name", "idle"}});
+        publish_state(false, "", json{{"connected", false}, {"state", 0}, {"state_name", "idle"},
+                                      {"prefill_slots", 0}, {"decode_slots", 0}});
         while (!stop_.load(std::memory_order_acquire)) {
             qwenox::EngineClient cli;
             cli.set_timeouts(5.0, 5.0);
@@ -3178,8 +3192,9 @@ class PerfHub {
     bool started_ = false;
     bool connected_ = false;
     std::string last_raw_;
-    json last_json_ = json{{"connected", false}, {"state", 0}, {"state_name", "idle"}};
-    std::string last_sse_ = "event: perf\ndata: {\"connected\":false,\"state\":0,\"state_name\":\"idle\"}\n\n";
+    json last_json_ = json{{"connected", false}, {"state", 0}, {"state_name", "idle"},
+                           {"prefill_slots", 0}, {"decode_slots", 0}};
+    std::string last_sse_ = "event: perf\ndata: {\"connected\":false,\"state\":0,\"state_name\":\"idle\",\"prefill_slots\":0,\"decode_slots\":0}\n\n";
     uint64_t seq_ = 1;
     std::atomic<bool> stop_{false};
 };

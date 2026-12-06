@@ -8930,7 +8930,8 @@ struct GpuModel {
     int64_t est = prog_base + (int64_t)(P * frac);
     double el = std::chrono::duration<double>(now - prog_t0).count();
     if (siv >= 0.05) {
-      perfsnap::write_prefill((uint64_t)prog_req, (est - prog_snap_last_est) / siv,
+      const int64_t delta = est > prog_snap_last_est ? (est - prog_snap_last_est) : 0;
+      perfsnap::write_prefill(bound_, (uint64_t)prog_req, (double)delta / siv,
                               (uint64_t)est, (uint64_t)prog_total);
       prog_snap_last = now;
       prog_snap_last_est = est;
