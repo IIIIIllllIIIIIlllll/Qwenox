@@ -89,17 +89,15 @@ struct Df2Safetensors {
   }
 
   explicit Df2Safetensors(const char* path) {
-    int fd = open(path, O_RDONLY);
+    int fd = os_open_rd(path);
     if (fd < 0) throw std::runtime_error(std::string("dflash2: cannot open ") + path);
-    struct stat st{};
-    if (fstat(fd, &st) != 0 || st.st_size < 16) {
-      close(fd);
+    const int64_t fsz = os_fsize(fd);
+    os_close(fd);
+    if (fsz < 16)
       throw std::runtime_error(std::string("dflash2: bad safetensors file ") + path);
-    }
-    size = (size_t)st.st_size;
-    void* m = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (m == MAP_FAILED)
+    size = (size_t)fsz;
+    void* m = os_map_ro(path, size);
+    if (!m)
       throw std::runtime_error(std::string("dflash2: mmap failed ") + path);
     base = (const uint8_t*)m;
     uint64_t hlen = 0;
