@@ -312,6 +312,82 @@ bool EngineClient::viz(const std::string& args, std::string* line, std::string* 
     return send_ping_pong_c(v.c_str(), line, err);
 }
 
+bool EngineClient::subscribe_viz(
+    const std::function<bool(const std::string& kind, const std::string& json)>& on_msg,
+    const std::atomic<bool>& stop, std::string* err) {
+    std::lock_guard<std::mutex> lk(gen_mtx_);
+    if (!connected()) {
+        if (err) *err = "not connected";
+        return false;
+    }
+    static constexpr char kSub[] = "SUB VIZ\n";
+    if (!write_all(kSub, sizeof(kSub) - 1)) {
+        if (err) *err = "write SUB VIZ failed";
+        return false;
+    }
+    while (!stop.load(std::memory_order_acquire)) {
+        std::string l;
+        if (!read_line(&l, 0.25)) {
+            if (read_timed_out_) continue;
+            if (err) *err = "viz stream disconnected";
+            close();
+            return false;
+        }
+        if (l.size() >= 3 && l[0] == 'V' && l[1] == 'S' && l[2] == ' ') {
+            if (!on_msg("summary", l.substr(3))) {
+                close();
+                return true;
+            }
+        } else if (l.size() >= 3 && l[0] == 'V' && l[1] == 'D' && l[2] == ' ') {
+            if (!on_msg("data", l.substr(3))) {
+                close();
+                return true;
+            }
+        } else if (l.size() >= 2 && l[0] == 'E' && l[1] == ' ') {
+            if (err) *err = l.substr(2);
+            close();
+            return false;
+        }
+    }
+    close();
+    return true;
+}
+
+bool EngineClient::subscribe_perf(const std::function<bool(const std::string& line)>& on_line,
+                                  const std::atomic<bool>& stop, std::string* err) {
+    std::lock_guard<std::mutex> lk(gen_mtx_);
+    if (!connected()) {
+        if (err) *err = "not connected";
+        return false;
+    }
+    static constexpr char kSub[] = "SUB PERF\n";
+    if (!write_all(kSub, sizeof(kSub) - 1)) {
+        if (err) *err = "write SUB PERF failed";
+        return false;
+    }
+    while (!stop.load(std::memory_order_acquire)) {
+        std::string l;
+        if (!read_line(&l, 0.25)) {
+            if (read_timed_out_) continue;
+            if (err) *err = "perf stream disconnected";
+            close();
+            return false;
+        }
+        if (l.size() >= 2 && l[0] == 'P' && l[1] == ' ') {
+            if (!on_line(l)) {
+                close();
+                return true;
+            }
+        } else if (l.size() >= 2 && l[0] == 'E' && l[1] == ' ') {
+            if (err) *err = l.substr(2);
+            close();
+            return false;
+        }
+    }
+    close();
+    return true;
+}
+
 void EngineClient::cancel(long long req) {
     if (!connected()) return;
     char b[64];

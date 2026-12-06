@@ -73,6 +73,7 @@ class Stream {
     virtual bool send_raw(const std::string& bytes) = 0;
     virtual bool disconnected() const = 0;
     virtual bool started() const = 0;
+    virtual void set_capture(bool) {}
     virtual std::string header(const std::string& name) const = 0;
 };
 

@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -2776,7 +2777,447 @@ void handle_weights(const http::Request&, http::Response* r, http::Stream*) {
     r->body = json_py::dumps(j, /*spaced=*/false);
 }
 
-// GET /viz[?slot=S&from=F&n=N] — 运行时可视化数据（引擎 QWENOX_VIZ=1 时有效）。
+// Fast single-pass enrichment for engine VIZ JSON without DOM-parsing large
+// routing arrays ("e"/"w"/"c"/"h") or base64 blobs ("r"). Scans only inside
+// "items":[...] for "t":<id> and "k":[...] outside string literals, inserting
+// "b":"<hex>", optional "sp":1, and "kb":["<hex>",...] directly by slicing.
+std::string enrich_viz_json_fast(const std::string& raw) {
+    if (!g_tok_ready) return raw;
+    const size_t items_pos = raw.find("\"items\":[");
+    if (items_pos == std::string::npos) return raw;
+
+    static const char* kHex = "0123456789abcdef";
+    auto append_hex = [](std::string& dst, int tid) {
+        if (tid < 0) return;
+        const std::string b = g_tok.decode_bytes({tid}, false);
+        for (unsigned char ch : b) {
+            dst += kHex[ch >> 4];
+            dst += kHex[ch & 15];
+        }
+    };
+
+    std::string out;
+    out.reserve(raw.size() + raw.size() / 8 + 128);
+    size_t i = items_pos + 9;  // right after "items":[
+    size_t last = 0;
+    const size_t n = raw.size();
+    while (i < n) {
+        const char ch = raw[i];
+        if (ch == '"') {
+            // Check for key `"t":` or `"k":[` before skipping the string literal.
+            if (i + 4 <= n && raw[i + 1] == 't' && raw[i + 2] == '"' && raw[i + 3] == ':') {
+                size_t p = i + 4;
+                if (p < n && raw[p] == '-') ++p;
+                const size_t d0 = p;
+                while (p < n && raw[p] >= '0' && raw[p] <= '9') ++p;
+                if (p > d0) {
+                    const int tid = atoi(raw.c_str() + i + 4);
+                    out.append(raw, last, p - last);
+                    out += ",\"b\":\"";
+                    append_hex(out, tid);
+                    out += '"';
+                    if (tid >= 0 && g_tok.is_special_token(tid)) out += ",\"sp\":1";
+                    last = p;
+                    i = p;
+                    continue;
+                }
+            } else if (i + 5 <= n && raw[i + 1] == 'k' && raw[i + 2] == '"' &&
+                       raw[i + 3] == ':' && raw[i + 4] == '[') {
+                size_t p = i + 5;
+                std::vector<int> k_ids;
+                k_ids.reserve(5);
+                while (p < n && raw[p] != ']') {
+                    while (p < n && (raw[p] == ' ' || raw[p] == ',')) ++p;
+                    if (p >= n || raw[p] == ']') break;
+                    const size_t num0 = p;
+                    if (raw[p] == '-') ++p;
+                    while (p < n && raw[p] >= '0' && raw[p] <= '9') ++p;
+                    if (p == num0) break;
+                    k_ids.push_back(atoi(raw.c_str() + num0));
+                }
+                if (p < n && raw[p] == ']') {
+                    ++p;  // include ']'
+                    out.append(raw, last, p - last);
+                    out += ",\"kb\":[";
+                    for (size_t j = 0; j < k_ids.size(); ++j) {
+                        if (j) out += ',';
+                        out += '"';
+                        append_hex(out, k_ids[j]);
+                        out += '"';
+                    }
+                    out += ']';
+                    last = p;
+                    i = p;
+                    continue;
+                }
+            }
+            // Skip any other string literal (including base64 "r":"...") in one tight scan.
+            ++i;
+            while (i < n) {
+                if (raw[i] == '\\' && i + 1 < n) {
+                    i += 2;
+                    continue;
+                }
+                if (raw[i] == '"') {
+                    ++i;
+                    break;
+                }
+                ++i;
+            }
+            continue;
+        }
+        ++i;
+    }
+    out.append(raw, last, n - last);
+    return out;
+}
+
+bool extract_json_ll(const std::string& s, const char* key, long long* out) {
+    const std::string pat = std::string("\"") + key + "\":";
+    const size_t pos = s.find(pat);
+    if (pos == std::string::npos) return false;
+    const size_t v0 = pos + pat.size();
+    if (v0 >= s.size()) return false;
+    char* endp = nullptr;
+    const long long v = std::strtoll(s.c_str() + v0, &endp, 10);
+    if (endp == s.c_str() + v0) return false;
+    *out = v;
+    return true;
+}
+
+// Shared on-demand VIZ subscription hub: multiplexes one engine `SUB VIZ`
+// TCP connection to any number of browser SSE clients (/viz/stream), caching
+// the latest summary and per-slot active request history so late joiners
+// render immediately without touching the engine. Stops the engine subscription
+// automatically when the last client disconnects.
+class VizHub {
+  public:
+    struct Frame {
+        uint64_t seq = 0;
+        std::string sse;
+    };
+
+    struct SubGuard {
+        VizHub& hub;
+        explicit SubGuard(VizHub& h) : hub(h) { hub.attach(); }
+        ~SubGuard() { hub.detach(); }
+    };
+
+    void attach() {
+        std::lock_guard<std::mutex> lk(mu_);
+        ++subs_;
+        stop_.store(false, std::memory_order_release);
+        if (!worker_running_) {
+            worker_running_ = true;
+            std::thread([this] { worker_loop(); }).detach();
+        }
+    }
+
+    void detach() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (subs_ > 0) --subs_;
+        if (subs_ == 0) {
+            stop_.store(true, std::memory_order_release);
+            cv_.notify_all();
+        }
+    }
+
+    void snapshot(std::vector<std::string>* init_frames, uint64_t* cursor) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!last_summary_sse_.empty()) init_frames->push_back(last_summary_sse_);
+        for (const auto& [slot, sc] : slot_cache_) {
+            (void)slot;
+            for (const std::string& f : sc.data_sse) init_frames->push_back(f);
+        }
+        *cursor = next_seq_;
+    }
+
+    // Wait up to timeout_ms for frames with seq >= *cursor. Returns false if
+    // timed out with no new frames.
+    bool next_frames(uint64_t* cursor, std::vector<std::string>* out, int timeout_ms) {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                     [&] { return next_seq_ > *cursor || stop_.load(std::memory_order_acquire); });
+        if (next_seq_ <= *cursor) return false;
+        if (!ring_.empty() && *cursor < ring_.front().seq) {
+            // Slow consumer fell behind the broadcast ring: resync via summary + latest.
+            if (!last_summary_sse_.empty()) out->push_back(last_summary_sse_);
+            for (const auto& [slot, sc] : slot_cache_) {
+                (void)slot;
+                if (!sc.data_sse.empty()) out->push_back(sc.data_sse.back());
+            }
+            *cursor = next_seq_;
+            return !out->empty();
+        }
+        for (const auto& fr : ring_) {
+            if (fr.seq >= *cursor) out->push_back(fr.sse);
+        }
+        *cursor = next_seq_;
+        return !out->empty();
+    }
+
+  private:
+    static constexpr size_t kMaxRing = 256;
+    static constexpr size_t kMaxSlotFrames = 64;
+
+    struct SlotCache {
+        long long req = -1;
+        std::deque<std::string> data_sse;
+    };
+
+    void publish(const std::string& event, const std::string& payload, bool cache_summary,
+                 int slot_id = -1, long long req_id = -1) {
+        std::string sse;
+        sse.reserve(event.size() + payload.size() + 24);
+        sse += "event: ";
+        sse += event;
+        sse += "\ndata: ";
+        sse += payload;
+        sse += "\n\n";
+        std::lock_guard<std::mutex> lk(mu_);
+        if (cache_summary) last_summary_sse_ = sse;
+        if (slot_id >= 0 && req_id >= 0) {
+            auto& sc = slot_cache_[slot_id];
+            if (sc.req != req_id) {
+                sc.req = req_id;
+                sc.data_sse.clear();
+            }
+            sc.data_sse.push_back(sse);
+            while (sc.data_sse.size() > kMaxSlotFrames) sc.data_sse.pop_front();
+        }
+        ring_.push_back(Frame{next_seq_++, std::move(sse)});
+        while (ring_.size() > kMaxRing) ring_.pop_front();
+        cv_.notify_all();
+    }
+
+    void worker_loop() {
+        for (;;) {
+            if (stop_.load(std::memory_order_acquire)) break;
+            qwenox::EngineClient cli;
+            cli.set_timeouts(5.0, 5.0);
+            std::string err;
+            if (!cli.connect(g_cfg.engine_addr, &err, 1.0)) {
+                publish("status",
+                        std::string("{\"connected\":false,\"error\":") +
+                            json(err.empty() ? "connect failed" : err).dump() + "}",
+                        false);
+                for (int i = 0; i < 10 && !stop_.load(std::memory_order_acquire); ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                continue;
+            }
+            cli.subscribe_viz(
+                [&](const std::string& kind, const std::string& raw) -> bool {
+                    if (stop_.load(std::memory_order_acquire)) return false;
+                    if (kind == "summary") {
+                        publish("summary", raw, true);
+                    } else if (kind == "data") {
+                        long long sid = -1, rid = -1;
+                        extract_json_ll(raw, "slot", &sid);
+                        extract_json_ll(raw, "req", &rid);
+                        const std::string enriched = enrich_viz_json_fast(raw);
+                        publish("data", enriched, false, (int)sid, rid);
+                    }
+                    return true;
+                },
+                stop_, &err);
+            if (stop_.load(std::memory_order_acquire)) break;
+            publish("status",
+                    std::string("{\"connected\":false,\"error\":") +
+                        json(err.empty() ? "engine viz stream closed" : err).dump() + "}",
+                    false);
+            for (int i = 0; i < 10 && !stop_.load(std::memory_order_acquire); ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        // If a new subscriber arrived while we were exiting, keep running.
+        if (subs_ > 0) {
+            stop_.store(false, std::memory_order_release);
+            std::thread([this] { worker_loop(); }).detach();
+            return;
+        }
+        worker_running_ = false;
+        ring_.clear();
+        slot_cache_.clear();
+        last_summary_sse_.clear();
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::string last_summary_sse_;
+    std::map<int, SlotCache> slot_cache_;
+    std::deque<Frame> ring_;
+    uint64_t next_seq_ = 1;
+    int subs_ = 0;
+    bool worker_running_ = false;
+    std::atomic<bool> stop_{false};
+};
+
+VizHub g_viz_hub;
+
+// Persistent lightweight real-time performance hub: maintains one dedicated
+// `SUB PERF` TCP connection to the engine, updating an in-memory snapshot for
+// /perf, /health, the Windows tray tooltip (zero short-lived TCP probes), and
+// broadcasting live SSE events on /perf/stream.
+class PerfHub {
+  public:
+    void start() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (started_) return;
+        started_ = true;
+        stop_.store(false, std::memory_order_release);
+        std::thread([this] { worker_loop(); }).detach();
+    }
+
+    std::string latest_raw_line() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return connected_ ? last_raw_ : std::string();
+    }
+
+    json latest_json() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return last_json_;
+    }
+
+    std::string latest_sse(uint64_t* seq_out) {
+        std::lock_guard<std::mutex> lk(mu_);
+        *seq_out = seq_;
+        return last_sse_;
+    }
+
+    bool wait_next_sse(uint64_t* seq_io, std::string* sse_out, int timeout_ms) {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                     [&] { return seq_ != *seq_io; });
+        if (seq_ == *seq_io) return false;
+        *seq_io = seq_;
+        *sse_out = last_sse_;
+        return true;
+    }
+
+  private:
+    static json parse_perf_line(const std::string& line, bool connected) {
+        unsigned long long ts = 0, req = 0, done = 0, total = 0;
+        unsigned st = 0;
+        double pp = 0.0, tg_inst = 0.0, tg_avg = 0.0, accept = -1.0;
+        if (std::sscanf(line.c_str(), "P %llu %u %llu %lf %llu %llu %lf %lf %lf",
+                        &ts, &st, &req, &pp, &done, &total, &tg_inst, &tg_avg,
+                        &accept) != 9) {
+            return json{{"connected", connected}, {"state", 0}, {"state_name", "idle"}};
+        }
+        const char* sname = st == 1 ? "prefill" : st == 2 ? "decode" : "idle";
+        json j;
+        j["connected"] = connected;
+        j["ts_ms"] = ts;
+        j["state"] = st;
+        j["state_name"] = sname;
+        j["req_id"] = req;
+        j["pp_toks"] = pp;
+        j["prompt_done"] = done;
+        j["prompt_total"] = total;
+        j["tg_inst"] = tg_inst;
+        j["tg_avg"] = tg_avg;
+        if (accept >= 0.0) j["accept_pct"] = accept;
+        else j["accept_pct"] = nullptr;
+        return j;
+    }
+
+    void publish_state(bool connected, const std::string& raw, const json& j) {
+        const std::string body = json_py::dumps(j, /*spaced=*/false);
+        std::string sse;
+        sse.reserve(body.size() + 32);
+        sse += "event: perf\ndata: ";
+        sse += body;
+        sse += "\n\n";
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            connected_ = connected;
+            last_raw_ = raw;
+            last_json_ = j;
+            last_sse_ = std::move(sse);
+            ++seq_;
+        }
+        cv_.notify_all();
+    }
+
+    void worker_loop() {
+        publish_state(false, "", json{{"connected", false}, {"state", 0}, {"state_name", "idle"}});
+        while (!stop_.load(std::memory_order_acquire)) {
+            qwenox::EngineClient cli;
+            cli.set_timeouts(5.0, 5.0);
+            std::string err;
+            if (!cli.connect(g_cfg.engine_addr, &err, 1.0)) {
+                bool was_connected = false;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    was_connected = connected_;
+                }
+                if (was_connected) {
+                    publish_state(false, "",
+                                  json{{"connected", false}, {"state", 0}, {"state_name", "idle"}});
+                }
+                for (int i = 0; i < 10 && !stop_.load(std::memory_order_acquire); ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                continue;
+            }
+            cli.subscribe_perf(
+                [&](const std::string& line) -> bool {
+                    if (stop_.load(std::memory_order_acquire)) return false;
+                    publish_state(true, line, parse_perf_line(line, true));
+                    return true;
+                },
+                stop_, &err);
+            publish_state(false, "",
+                          json{{"connected", false}, {"state", 0}, {"state_name", "idle"}});
+            for (int i = 0; i < 10 && !stop_.load(std::memory_order_acquire); ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool started_ = false;
+    bool connected_ = false;
+    std::string last_raw_;
+    json last_json_ = json{{"connected", false}, {"state", 0}, {"state_name", "idle"}};
+    std::string last_sse_ = "event: perf\ndata: {\"connected\":false,\"state\":0,\"state_name\":\"idle\"}\n\n";
+    uint64_t seq_ = 1;
+    std::atomic<bool> stop_{false};
+};
+
+PerfHub g_perf_hub;
+
+// GET /perf — 引擎实时 prefill/decode 性能快照（纯内存读取，由 SUB PERF 长连接维护）。
+void handle_perf(const http::Request&, http::Response* r, http::Stream*) {
+    r->set("Cache-Control", "no-store");
+    r->body = json_py::dumps(g_perf_hub.latest_json(), /*spaced=*/false);
+}
+
+// GET /perf/stream — SSE 实时推送引擎 prefill/decode 性能快照（event: perf）。
+void handle_perf_stream(const http::Request&, http::Response* r, http::Stream* s) {
+    r->sse = true;
+    r->set("Cache-Control", "no-store");
+    r->set("X-Accel-Buffering", "no");
+    s->set_capture(false);
+
+    uint64_t seq = 0;
+    std::string frame = g_perf_hub.latest_sse(&seq);
+    if (!frame.empty() && !s->send_raw(frame)) return;
+    auto last_send = std::chrono::steady_clock::now();
+    while (!s->disconnected()) {
+        if (g_perf_hub.wait_next_sse(&seq, &frame, 500)) {
+            if (!s->send_raw(frame)) return;
+            last_send = std::chrono::steady_clock::now();
+        } else {
+            const auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::seconds>(now - last_send).count() >= 15) {
+                if (!s->send_raw(": ping\n\n")) return;
+                last_send = now;
+            }
+        }
+    }
+}
+
+// GET /viz[?slot=S&from=F&n=N&enc=b64] — 运行时可视化数据（引擎 QWENOX_VIZ=1 时有效）。
 // 无参数：各 slot 概况；带 slot：该 slot 当前请求 [F, F+N) 位置的逐层专家路由、
 // 路由集中度/熵、top-5 候选（字段说明见 src/engine/parts/19_viz.inc），每个位置
 // 另附 b = 该 token 的原始字节（hex，前端按流拼 UTF-8）。允许跨域读取。
@@ -2791,7 +3232,10 @@ void handle_viz(const http::Request& q, http::Response* r, http::Stream*) {
             const auto f = qp.find(k);
             return f == qp.end() ? d : atoi(f->second.c_str());
         };
-        args = std::to_string(atoi(it->second.c_str())) + " " +
+        const auto enc = qp.find("enc");
+        const bool bin = enc != qp.end() && (enc->second == "b64" || enc->second == "b64v1");
+        args = (bin ? std::string("BIN ") : std::string()) +
+               std::to_string(atoi(it->second.c_str())) + " " +
                std::to_string(num("from", 0)) + " " + std::to_string(num("n", 64));
     }
     std::string line, err;
@@ -2805,43 +3249,50 @@ void handle_viz(const http::Request& q, http::Response* r, http::Stream*) {
                                    "server_error");
         return;
     }
-    json j = json::parse(line.substr(2), nullptr, false);
-    if (j.is_discarded()) {
+    const std::string raw = line.substr(2);
+    if (raw.empty() || raw[0] != '{') {
         r->status = 502;
         r->body = http::error_json("invalid engine viz reply", "server_error", "server_error");
         return;
     }
-    if (g_tok_ready && j.contains("items") && j["items"].is_array()) {
-        static const char* hx = "0123456789abcdef";
-        for (auto& itm : j["items"]) {
-            if (!itm.contains("t")) continue;
-            const int t = itm["t"].get<int>();
-            const std::string b = g_tok.decode_bytes({t}, false);
-            std::string h;
-            h.reserve(b.size() * 2);
-            for (unsigned char ch : b) {
-                h += hx[ch >> 4];
-                h += hx[ch & 15];
+    r->body = enrich_viz_json_fast(raw);
+}
+
+// GET /viz/stream — SSE 实时推送 VIZ 概况（event: summary）与紧凑二进制路由块
+// （event: data，enc="b64v1"）。多浏览器复用一条引擎 SUB VIZ 长连接，无人订阅时自动停止。
+void handle_viz_stream(const http::Request&, http::Response* r, http::Stream* s) {
+    r->sse = true;
+    r->set("Cache-Control", "no-store");
+    r->set("X-Accel-Buffering", "no");
+    s->set_capture(false);
+
+    VizHub::SubGuard guard(g_viz_hub);
+    uint64_t cursor = 0;
+    std::vector<std::string> batch;
+    g_viz_hub.snapshot(&batch, &cursor);
+    if (batch.empty()) {
+        if (!s->send_raw(": connected\n\n")) return;
+    } else {
+        for (const std::string& f : batch) {
+            if (!s->send_raw(f)) return;
+        }
+    }
+    auto last_send = std::chrono::steady_clock::now();
+    while (!s->disconnected()) {
+        batch.clear();
+        if (g_viz_hub.next_frames(&cursor, &batch, 500)) {
+            for (const std::string& f : batch) {
+                if (!s->send_raw(f)) return;
             }
-            itm["b"] = h;
-            if (g_tok.is_special_token(t)) itm["sp"] = 1;
-            if (itm.contains("k") && itm["k"].is_array()) {  // top-5 candidates' bytes
-                json kb = json::array();
-                for (const auto& kv : itm["k"]) {
-                    const int kt = kv.get<int>();
-                    std::string kh;
-                    if (kt >= 0)
-                        for (unsigned char ch : g_tok.decode_bytes({kt}, false)) {
-                            kh += hx[ch >> 4];
-                            kh += hx[ch & 15];
-                        }
-                    kb.push_back(kh);
-                }
-                itm["kb"] = kb;
+            last_send = std::chrono::steady_clock::now();
+        } else {
+            const auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::seconds>(now - last_send).count() >= 15) {
+                if (!s->send_raw(": ping\n\n")) return;
+                last_send = now;
             }
         }
     }
-    r->body = j.dump();
 }
 
 // GET /power — APU 功耗与温度瞬时值（Windows ADL PMLog / Linux amdgpu hwmon +
@@ -3533,6 +3984,7 @@ void handle_health(const http::Request&, http::Response* r, http::Stream*) {
     const enginesup::Status est = enginesup::status(eff_engine_host(), eff_engine_port());
     j["engine"] = est.state;
     j["engine_external"] = est.external;
+    j["perf"] = g_perf_hub.latest_json();
     j["decode"] = std::string(
         "greedy at explicit temperature 0; Qwen-default sampling (temp 1.0, top_k 20, "
         "top_p 0.95) when temperature is omitted; sampled at temperature > 0");
@@ -6319,6 +6771,10 @@ int main(int argc, char** argv) {
     srv.on("GET", "/weights", handle_weights);
     srv.on("GET", "/power", handle_power);
     srv.on("GET", "/viz", handle_viz);
+    srv.on("GET", "/viz/stream", handle_viz_stream);
+    srv.on("GET", "/perf", handle_perf);
+    srv.on("GET", "/perf/stream", handle_perf_stream);
+    g_perf_hub.start();
     srv.on("GET", "/reqstat/summary", handle_reqstat_summary);
     srv.on("GET", "/reqstat/usage", handle_reqstat_usage);
     srv.on("GET", "/reqstat/tail", handle_reqstat_tail);
@@ -6362,6 +6818,7 @@ int main(int argc, char** argv) {
         hooks.engine_endpoint = [] {
             return std::make_pair(eff_engine_host(), eff_engine_port());
         };
+        hooks.perf_snapshot = [] { return g_perf_hub.latest_raw_line(); };
         hooks.make_diag = [](std::string* err) { return make_diag("manual export from the tray menu", err); };
         return tray_run(srv, hooks);
     }

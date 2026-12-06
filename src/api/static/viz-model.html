@@ -562,14 +562,15 @@ playBtn.addEventListener("click", () => {
 // stage a box's instance data; the frame uploads each dirty set once
 function touch(b) { writeInst(b.set.data, b.slot, b); b.set.dirty = true; }
 for (let l = 0; l < L; l++) for (let e = 0; e < E; e++) { const b = boxes[expertBase[l] + e]; b.top = b.o[1] + b.s[1]; b.w = 0; }
-// 48 x 10 expert ids / weights (x255): selected experts rise as gold pillars
-function setRouting(ids, ws) {
+// 48 x kCols expert ids / weights (x255): selected experts rise as gold pillars
+function setRouting(ids, ws, kCols) {
+  const kk = kCols || K;
   for (let l = 0; l < L; l++) {
     const base = expertBase[l];
     for (let e = 0; e < E; e++) { const b = boxes[base + e]; if (b.w) { b.w = 0; b.s[1] = 2; b.o[1] = b.top - 2; b.c = C.off; touch(b); } }
-    for (let j = 0; j < K; j++) {
-      const id = ids[l * K + j]; if (id < 0 || id >= E) continue;
-      const b = boxes[base + id], w = ws[l * K + j] / 255;
+    for (let j = 0; j < kk; j++) {
+      const id = ids[l * kk + j]; if (id < 0 || id >= E) continue;
+      const b = boxes[base + id], w = ws[l * kk + j] / 255;
       b.w = w; b.s[1] = 3 + 22 * Math.sqrt(w); b.o[1] = b.top - 2; b.c = C.on; touch(b);
     }
   }
@@ -603,7 +604,22 @@ const liveQ = [];
 let lastLiveAt = -1e9, nextLiveAt = 0, logitsOff = 0, mtpOff = 0;
 const hexBytes = h => { const a = new Uint8Array((h || "").length >> 1); for (let i = 0; i < a.length; i++) a[i] = parseInt(h.substr(i * 2, 2), 16); return a; };
 const tokText = h => new TextDecoder("utf-8").decode(hexBytes(h));
-async function getJSON(u) { const r = await fetch(apiBase + u, { cache: "no-store" }); if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); }
+function unpackRoute(it, kCols) {
+  if (!it.r) { it.k_cols = it.e ? Math.round(it.e.length / L) : (kCols || K); return; }
+  const bin = atob(it.r);
+  const buf = new ArrayBuffer(bin.length);
+  const u8 = new Uint8Array(buf);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  const k = kCols || K;
+  const eBytes = L * k * 2, wBytes = L * k, cBytes = L * 2;
+  if (buf.byteLength < eBytes + wBytes + cBytes * 2) return;
+  it.k_cols = k;
+  it.e = new Int16Array(buf, 0, L * k);
+  it.w = new Uint8Array(buf, eBytes, L * k);
+  it.c = new Int16Array(buf, eBytes + wBytes, L);
+  it.h = new Int16Array(buf, eBytes + wBytes + cBytes, L);
+  delete it.r;
+}
 
 // back to the recording; a finished request stays on screen for 6 s first
 function toDemo(msg) {
@@ -618,56 +634,66 @@ function toDemo(msg) {
   showToken(tokIdx);
 }
 
-let polling = false;
-async function poll() {
-  if (polling) return;
-  polling = true;
-  try {
-    const s = await getJSON("/viz");
-    if (!s.on) return toDemo("回放录制：引擎没开 VIZ（service.conf 设 VIZ=1 后重启服务）");
-    const act = s.slots.filter(x => x.req >= 0);
-    const pick = act.length ? act.reduce((a, b) => (b.req > a.req ? b : a)) : null;
-    const running = pick && (pick.state === 1 || pick.state === 2);
-    if (!live || !pick || live.req !== pick.req || live.slot !== pick.slot) {
-      if (!running) return toDemo("回放录制：引擎空闲，发一条消息就会切到实时");
-      live = {
-        slot: pick.slot, req: pick.req, n_prompt: pick.n_prompt, n_tok: pick.n_tok, state: pick.state,
-        next: Math.max(0, pick.n_prompt - 1, pick.n_tok - 24),  // joining late: start near the end
-        dec: new TextDecoder("utf-8"), text: [], m: new Map(),
-      };
-      liveQ.length = 0;
-      mode = "live"; syncPlayBtn();
-    }
-    for (let guard = 0; guard < 4; guard++) {
-      const d = await getJSON(`/viz?slot=${live.slot}&from=${live.next}&n=64`);
-      if (d.req !== live.req) break;
-      live.n_tok = d.n_tok; live.state = d.state;
-      for (const it of d.items) if (it.m >= 0) live.m.set(it.p, it.m);
-      let got = 0;
-      for (const it of d.items) {
-        if (it.p !== live.next || it.p >= d.final_end) break;
-        live.next++; got++;
-        if (it.p >= live.n_prompt) {
-          const t = it.sp ? tokText(it.b) : live.dec.decode(hexBytes(it.b), { stream: true });
-          live.text.push({ p: it.p, s: t });
-          if (live.text.length > 80) live.text.shift();
-        }
-        if (it.e) liveQ.push(it);
-      }
-      if (got) lastLiveAt = performance.now();
-      if (d.items.length < 64 || !got) break;
-    }
-    srcEl.textContent = `实时：第 ${live.slot + 1} 路，请求 ${live.req}，` +
-      (live.state === 3 ? "已结束" : live.state === 1 ? "预填充中" : "生成中");
-    if (live.state === 3) toDemo("回放录制：上一个请求已结束，发一条消息就会切到实时");
-  } catch (e) {
-    toDemo("回放录制：连不上 API（" + e.message + "）");
-  } finally {
-    polling = false;
+let liveK = K, idleMsg = "回放录制：正在连接 API";
+function onSummary(s) {
+  if (!s.on) { idleMsg = "回放录制：引擎没开 VIZ（service.conf 设 VIZ=1 后重启服务）"; return toDemo(idleMsg); }
+  if (s.topk) liveK = Math.min(s.topk, 10);
+  const act = s.slots.filter(x => x.req >= 0);
+  const pick = act.length ? act.reduce((a, b) => (b.req > a.req ? b : a)) : null;
+  const running = pick && (pick.state === 1 || pick.state === 2);
+  if (!live || !pick || live.req !== pick.req || live.slot !== pick.slot) {
+    if (!running) { idleMsg = "回放录制：引擎空闲，发一条消息就会切到实时"; return toDemo(idleMsg); }
+    live = {
+      slot: pick.slot, req: pick.req, n_prompt: pick.n_prompt, n_tok: pick.n_tok, state: pick.state,
+      next: Math.max(0, pick.n_prompt - 1, pick.n_tok - 24),
+      dec: new TextDecoder("utf-8"), text: [], m: new Map(),
+    };
+    liveQ.length = 0;
+    mode = "live"; syncPlayBtn();
+  } else {
+    live.state = pick.state;
+    if (pick.n_tok > live.n_tok) live.n_tok = pick.n_tok;
   }
+  srcEl.textContent = `实时：第 ${live.slot + 1} 路，请求 ${live.req}，` +
+    (live.state === 3 ? "已结束" : live.state === 1 ? "预填充中" : "生成中");
+  if (live.state === 3) { idleMsg = "回放录制：上一个请求已结束，发一条消息就会切到实时"; toDemo(idleMsg); }
+}
+function onData(d) {
+  if (!live || d.slot !== live.slot || d.req !== live.req) return;
+  if (d.n_tok > live.n_tok) live.n_tok = d.n_tok;
+  live.state = d.state;
+  const kCols = d.k_cols || liveK;
+  for (const it of d.items) if (it.m >= 0) live.m.set(it.p, it.m);
+  let got = 0;
+  for (const it of d.items) {
+    if (it.p < live.next) continue;
+    if (it.p >= d.final_end) break;
+    live.next = it.p + 1; got++;
+    unpackRoute(it, kCols);
+    if (it.p >= live.n_prompt) {
+      const t = it.sp ? tokText(it.b) : live.dec.decode(hexBytes(it.b), { stream: true });
+      live.text.push({ p: it.p, s: t });
+      if (live.text.length > 80) live.text.shift();
+    }
+    if (it.e) liveQ.push(it);
+  }
+  if (got) lastLiveAt = performance.now();
+  srcEl.textContent = `实时：第 ${live.slot + 1} 路，请求 ${live.req}，` +
+    (live.state === 3 ? "已结束" : live.state === 1 ? "预填充中" : "生成中");
+  if (live.state === 3) { idleMsg = "回放录制：上一个请求已结束，发一条消息就会切到实时"; toDemo(idleMsg); }
 }
 if (apiBase === null) srcEl.textContent = "回放录制：本地打开，没有连服务（地址加 #api=主机:端口 可连）";
-else { srcEl.textContent = "回放录制：正在连接 API"; setInterval(poll, 300); poll(); }
+else {
+  srcEl.textContent = idleMsg;
+  const es = new EventSource(apiBase + "/viz/stream");
+  es.addEventListener("summary", ev => { try { onSummary(JSON.parse(ev.data)); } catch {} });
+  es.addEventListener("data", ev => { try { onData(JSON.parse(ev.data)); } catch {} });
+  es.addEventListener("status", ev => {
+    try { const st = JSON.parse(ev.data); if (!st.connected) { idleMsg = "回放录制：引擎未连接（" + (st.error || "重连中") + "）"; toDemo(idleMsg); } } catch {}
+  });
+  es.onerror = () => { idleMsg = "回放录制：连不上 API（正在自动重连…）"; toDemo(idleMsg); };
+  setInterval(() => { if (mode === "live" && live && live.state === 3) toDemo(idleMsg); }, 1000);
+}
 
 // spread each poll's tokens over the poll interval; a backlog (paused, tab
 // in background) is cut to the newest few
@@ -679,7 +705,7 @@ function livePump(t) {
   applyLive(it, t);
 }
 function applyLive(it, t) {
-  setRouting(it.e, it.w);
+  setRouting(it.e, it.w, it.k_cols || liveK);
   // router tint: pale = this layer's routing is undecided (high entropy)
   const hmax = Math.log(512);
   for (let l = 0; l < L; l++) {

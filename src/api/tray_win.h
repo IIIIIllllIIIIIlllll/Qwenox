@@ -21,6 +21,8 @@ struct TrayHooks {
     std::function<svcconf::Conf()> conf_snapshot;
     // ENGINE_HOST/ENGINE_PORT 当前有效值（状态探测 / SNAP 用）
     std::function<std::pair<std::string, int>()> engine_endpoint;
+    // 来自 SUB PERF 长连接的内存最新 P 行（零 socket IO；空串时回退 SNAP 探测）
+    std::function<std::string()> perf_snapshot;
     // 生成诊断包（托盘菜单"导出诊断包"，在 worker 线程调用）：返回 zip 路径，失败空串 + err
     std::function<std::string(std::string*)> make_diag;
 };

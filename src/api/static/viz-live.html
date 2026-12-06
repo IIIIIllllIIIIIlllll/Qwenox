@@ -153,15 +153,16 @@ canvas#rounds { display: block; width: 100%; height: 110px; background: var(--pa
 
 <script>
 "use strict";
-const L = 48, E = 512, K = 10;
+const L = 48, E = 512;
+let K = 10;
 const $ = id => document.getElementById(id);
 const hostEl = $("host"), slotEl = $("slot"), modeBtn = $("mode"), followBtn = $("follow");
 // address: #host:port in the page URL, else the API that served this page,
 // else (opened as a local file) the last one used
 const served = location.protocol.startsWith("http") ? location.host : "";
 hostEl.value = decodeURIComponent(location.hash.slice(1)) || served || localStorage.getItem("qv.host") || "127.0.0.1:8731";
-hostEl.addEventListener("change", () => { localStorage.setItem("qv.host", hostEl.value.trim()); reset(); });
-slotEl.addEventListener("change", () => reset());
+hostEl.addEventListener("change", () => { localStorage.setItem("qv.host", hostEl.value.trim()); reset(); connectStream(); });
+slotEl.addEventListener("change", () => { reset(); if (meta) onSummary(meta, true); });
 let cumulative = localStorage.getItem("qv.mode") === "cum";
 modeBtn.setAttribute("aria-pressed", String(cumulative));
 modeBtn.addEventListener("click", () => {
@@ -193,6 +194,22 @@ function hexBytes(h) {
 function tokText(h) {
   try { return new TextDecoder("utf-8").decode(hexBytes(h || "")); } catch { return "?"; }
 }
+function unpackRoute(it, kCols) {
+  if (!it.r) { it.k_cols = it.e ? Math.round(it.e.length / L) : kCols; return; }
+  const bin = atob(it.r);
+  const buf = new ArrayBuffer(bin.length);
+  const u8 = new Uint8Array(buf);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  const k = kCols || K;
+  const eBytes = L * k * 2, wBytes = L * k, cBytes = L * 2;
+  if (buf.byteLength < eBytes + wBytes + cBytes * 2) return;
+  it.k_cols = k;
+  it.e = new Int16Array(buf, 0, L * k);
+  it.w = new Uint8Array(buf, eBytes, L * k);
+  it.c = new Int16Array(buf, eBytes + wBytes, L);
+  it.h = new Int16Array(buf, eBytes + wBytes + cBytes, L);
+  delete it.r;
+}
 
 function reset() {
   cur = null; items.clear(); finalEnd = nTok = 0; nextFetch = 0; selected = null;
@@ -202,45 +219,84 @@ function reset() {
   followBtn.setAttribute("aria-pressed", "true");
 }
 
-// ---------- polling ----------
-let busy = false;
-async function poll() {
-  if (busy) return;
-  busy = true;
-  try {
-    const r = await fetch(api("/viz"), { cache: "no-store" });
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    meta = await r.json();
-    if (!meta.on) { setMsg("引擎没有开可视化：在 service.conf 里设 VIZ=1，然后重启服务。"); return; }
-    if (meta.qsa) qsa = new Set(meta.qsa);
-    syncSlots();
-    const pick = chooseSlot();
-    if (!pick) { setMsg(""); $("s-state").textContent = "空闲"; return; }
-    if (!cur || cur.slot !== pick.slot || cur.req !== pick.req) {
-      reset();
-      const start = Math.max(0, pick.n_prompt - 256);
-      cur = { slot: pick.slot, req: pick.req, n_prompt: pick.n_prompt, start };
-      nextFetch = start;
-    }
-    state = pick.state;
-    // fetch everything not final yet, 128 positions per call
-    for (let guard = 0; guard < 8; guard++) {
-      const q = await fetch(api(`/viz?slot=${cur.slot}&from=${nextFetch}&n=128`), { cache: "no-store" });
-      if (!q.ok) throw new Error("HTTP " + q.status);
-      const d = await q.json();
-      if (d.req !== cur.req) break;
-      finalEnd = d.final_end; nTok = d.n_tok; state = d.state;
-      ingest(d.items);
-      const last = d.items.length ? d.items[d.items.length - 1].p : nextFetch;
-      if (d.items.length < 128 || last + 1 >= nTok) break;
-    }
-    setMsg("");
-    renderStatus();
-  } catch (e) {
-    setMsg("连不上 " + hostEl.value + "：确认服务在运行、地址和端口正确（" + e.message + "）");
-  } finally {
-    busy = false;
+// ---------- SSE streaming (/viz/stream) ----------
+let es = null;
+async function backfillSlot(slot, req, start) {
+  let from = start;
+  for (let guard = 0; guard < 16; guard++) {
+    if (!cur || cur.slot !== slot || cur.req !== req) return;
+    const q = await fetch(api(`/viz?slot=${slot}&from=${from}&n=128&enc=b64`), { cache: "no-store" });
+    if (!q.ok) return;
+    const d = await q.json();
+    if (!cur || cur.slot !== slot || cur.req !== req || d.req !== req) return;
+    onData(d);
+    const last = d.items.length ? d.items[d.items.length - 1].p : from;
+    if (d.items.length < 128 || last + 1 >= d.n_tok) break;
+    from = last + 1;
   }
+}
+function onSummary(s, forceBackfill) {
+  meta = s;
+  if (!meta.on) { setMsg("引擎没有开可视化：在 service.conf 里设 VIZ=1，然后重启服务。"); return; }
+  if (meta.topk) K = Math.min(meta.topk, 10);
+  if (meta.qsa) qsa = new Set(meta.qsa);
+  syncSlots();
+  const pick = chooseSlot();
+  if (!pick) { setMsg(""); $("s-state").textContent = "空闲"; return; }
+  const switched = !cur || cur.slot !== pick.slot || cur.req !== pick.req;
+  if (switched) {
+    reset();
+    const start = Math.max(0, pick.n_prompt - 256);
+    cur = { slot: pick.slot, req: pick.req, n_prompt: pick.n_prompt, start };
+    nextFetch = start;
+    if (forceBackfill) backfillSlot(cur.slot, cur.req, start).catch(() => {});
+  }
+  state = pick.state;
+  if (pick.n_tok > nTok) nTok = pick.n_tok;
+  setMsg("");
+  renderStatus();
+}
+function onData(d) {
+  if (!cur) {
+    const pick = meta && chooseSlot();
+    if (!pick || pick.slot !== d.slot || pick.req !== d.req) return;
+    const start = Math.max(0, d.n_prompt - 256);
+    cur = { slot: d.slot, req: d.req, n_prompt: d.n_prompt, start };
+    nextFetch = start;
+  }
+  if (d.slot !== cur.slot || d.req !== cur.req) return;
+  const kCols = d.k_cols || K;
+  if (d.final_end > finalEnd) finalEnd = d.final_end;
+  if (d.n_tok > nTok) nTok = d.n_tok;
+  state = d.state;
+  for (const it of d.items) unpackRoute(it, kCols);
+  ingest(d.items);
+  setMsg("");
+  renderStatus();
+}
+function connectStream() {
+  if (es) { es.close(); es = null; }
+  try {
+    es = new EventSource(api("/viz/stream"));
+  } catch (e) {
+    setMsg("连不上 " + hostEl.value + "：" + e.message);
+    return;
+  }
+  es.addEventListener("summary", ev => {
+    try { onSummary(JSON.parse(ev.data), false); } catch {}
+  });
+  es.addEventListener("data", ev => {
+    try { onData(JSON.parse(ev.data)); } catch {}
+  });
+  es.addEventListener("status", ev => {
+    try {
+      const st = JSON.parse(ev.data);
+      if (!st.connected) setMsg("引擎未连接：" + (st.error || "等待重连…"));
+    } catch {}
+  });
+  es.onerror = () => {
+    setMsg("连不上 " + hostEl.value + "：确认服务在运行、地址和端口正确（正在自动重连…）");
+  };
 }
 function chooseSlot() {
   const v = slotEl.value;
@@ -278,7 +334,8 @@ function ingest(list) {
     items.set(it.p, it);
     if (fin && (!old || !old.final)) {
       if (it.e) {
-        for (let i = 0; i < L * K; i++) if (it.e[i] >= 0) cum[Math.floor(i / K) * E + it.e[i]] += it.w[i] / 255;
+        const kk = it.k_cols || K;
+        for (let i = 0; i < L * kk; i++) if (it.e[i] >= 0) cum[Math.floor(i / kk) * E + it.e[i]] += it.w[i] / 255;
         if (it.p >= cur.n_prompt - 1) playQ.push(it.p); // prompt routing only feeds the totals
       }
       if (nextFetch === it.p) nextFetch = it.p + 1;
@@ -482,7 +539,8 @@ function routeOf(p, into) {
   into.fill(0);
   const it = items.get(p);
   if (!it || !it.e) return null;
-  for (let i = 0; i < L * K; i++) if (it.e[i] >= 0) into[Math.floor(i / K) * E + it.e[i]] = it.w[i] / 255;
+  const kk = it.k_cols || K;
+  for (let i = 0; i < L * kk; i++) if (it.e[i] >= 0) into[Math.floor(i / kk) * E + it.e[i]] = it.w[i] / 255;
   return it;
 }
 
@@ -515,7 +573,7 @@ die.addEventListener("mousemove", ev => {
   const p = selected !== null ? selected : latestFinal();
   if (p !== null) {
     const it = items.get(p);
-    if (it && it.e) { const j = it.e.slice(l * K, l * K + K).indexOf(e); if (j >= 0) wnow = `，当前 token 权重 ${(it.w[l * K + j] / 255 * 100).toFixed(0)}%`; }
+    if (it && it.e) { const kk = it.k_cols || K; const j = it.e.subarray ? it.e.subarray(l * kk, l * kk + kk).indexOf(e) : it.e.slice(l * kk, l * kk + kk).indexOf(e); if (j >= 0) wnow = `，当前 token 权重 ${(it.w[l * kk + j] / 255 * 100).toFixed(0)}%`; }
   }
   hover.textContent = `第 ${l} 层${qsa.has(l) ? "（全注意力）" : ""}，专家 ${e}：本次请求承担 ${share}% 的路由${wnow}`;
   hover.style.display = "block";
@@ -539,7 +597,7 @@ function frame(t) {
   while (playQ.length && t >= flashAt) {
     const p = playQ.shift();
     const it = items.get(p);
-    if (it && it.e) for (let i = 0; i < L * K; i++) if (it.e[i] >= 0) { const k = Math.floor(i / K) * E + it.e[i]; glow[k] = Math.max(glow[k], it.w[i] / 255 * 2.2); }
+    if (it && it.e) { const kk = it.k_cols || K; for (let i = 0; i < L * kk; i++) if (it.e[i] >= 0) { const k = Math.floor(i / kk) * E + it.e[i]; glow[k] = Math.max(glow[k], it.w[i] / 255 * 2.2); } }
     if (selected === null) { drawGauge(it); renderInspector(p); }
     lastFlashed = p;
     flashAt = t + per;
@@ -565,8 +623,7 @@ function frame(t) {
 }
 requestAnimationFrame(frame);
 
-setInterval(poll, 300);
-poll();
+connectStream();
 </script>
 </body>
 </html>

@@ -53,17 +53,29 @@ Interactions on the page:
 
 ## Data interface
 
+### Real-time streaming (used by the pages)
+
+- `GET /viz/stream` (SSE, `text/event-stream`): the API opens one dedicated TCP `SUB VIZ` subscription to the engine only while at least one client is connected, multiplexes it to all open pages (`viz-live`, `viz-model`, etc.), and unsubscribes automatically once the last client disconnects.
+- Events:
+  - `event: summary`: per-stream overview (same payload as `GET /viz`).
+  - `event: data`: incremental position records in the compact binary format (`enc: "b64v1"`, with actual column count `k_cols = min(topk, 10)` and no padding to 10). Each finalized position with routing data carries a single Base64 field `r` containing little-endian `e` (`int16[L×k_cols]`), `w` (`uint8[L×k_cols]`), `c` (`int16[L]`), and `h` (`int16[L]`), decoded directly into TypedArrays in the browser.
+  - `event: status`: engine disconnect/reconnect notification.
+
+### On-demand query (compatibility endpoint)
+
 `GET /viz` returns a summary of each stream;
 `GET /viz?slot=S&from=F&n=N` returns the records for positions `[F, F+N)` of
-that stream (N ≤ 256). Field meanings are documented in the comments of
-`src/engine/parts/19_viz.inc`. Main fields:
+that stream (N ≤ 256), and appending `&enc=b64` returns the same compact
+`b64v1` encoding used by `/viz/stream`. Field meanings are documented in the
+comments of `src/engine/parts/19_viz.inc`. Main fields:
 
 | Field | Meaning |
 |---|---|
 | `t` / `b` | token id / its raw bytes (hex) |
 | `m` | emission time of the generated token (ms since request start); -1 for prompt |
-| `e` / `w` | 48×10 expert ids / weights (×255), laid out by layer |
-| `c` / `h` | probability mass of the 10 selected experts per layer / routing entropy (both ×1000) |
+| `r` | compact `b64v1` binary routing blob (Base64, packing `e`/`w`/`c`/`h`) |
+| `e` / `w` | expert ids / weights (×255) in non-compact mode, laid out by layer |
+| `c` / `h` | per-layer selected-expert probability mass / routing entropy (both ×1000) in non-compact mode |
 | `k` / `q` / `kb` | top-5 candidate ids / probabilities (×10000) / bytes for the next token |
 
 ## Validation

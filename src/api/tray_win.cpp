@@ -229,8 +229,9 @@ void probe_worker() {
         if (g_probe_quit) return;
         lk.unlock();
         const auto ep = g_hooks.engine_endpoint();
-        std::string snap;  // 心跳连接顺带取回的 SNAP 行
-        enginesup::Status eng = enginesup::status(ep.first, ep.second, &snap);
+        std::string snap = g_hooks.perf_snapshot ? g_hooks.perf_snapshot() : std::string();
+        enginesup::Status eng =
+            enginesup::status(ep.first, ep.second, snap.empty() ? &snap : nullptr);
         std::wstring perf;
         if (eng.state == "running") perf = perf_text(snap);
         lk.lock();

@@ -126,7 +126,7 @@ class SseStream : public Stream {
 
     bool disconnected() const override { return closed_ || peer_gone(); }
     bool started() const override { return started_; }
-    void set_capture(bool v) { capture_ = v; }
+    void set_capture(bool v) override { capture_ = v; }
     const std::string& captured() const { return captured_; }
 
     std::string header(const std::string& name) const override {

@@ -114,7 +114,8 @@ Service addresses:
 
 - OpenAI-compatible API: `http://127.0.0.1:8731/v1`
 - Web console: `http://127.0.0.1:8731/` (includes Overview, Weights, Usage, Requests, and Sampling pages; the Weights page shows resident weight size, active read per token, per-module/expert precision breakdown, and runtime acceleration switches such as HC Q4, Dense Q6, i4r, W4A4, and MTP)
-- Health check: `http://127.0.0.1:8731/health`
+- Health check: `http://127.0.0.1:8731/health` (includes the current in-memory live inference snapshot `perf`)
+- Live inference performance: `http://127.0.0.1:8731/perf` (in-memory snapshot) and `http://127.0.0.1:8731/perf/stream` (SSE real-time stream fed by the engine's `SUB PERF` push connection)
 - Weights & accelerations status: `http://127.0.0.1:8731/weights`
 
 Connect an OpenAI-compatible client to the API above and send a chat request to confirm that the service can generate a response. The health check confirms that the API is online, but it does not replace an actual inference test. When connecting from another machine, replace `127.0.0.1` with the server IP.

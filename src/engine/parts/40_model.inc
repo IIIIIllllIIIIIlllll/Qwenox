@@ -8892,7 +8892,7 @@ struct GpuModel {
     auto now = std::chrono::steady_clock::now();
     const double siv = std::chrono::duration<double>(now - prog_snap_last).count();
     const double iv = std::chrono::duration<double>(now - prog_last).count();
-    if (siv < 0.2 && iv < 1.0) return;
+    if (siv < 0.05 && iv < 1.0) return;
     int done = -1;
     for (int k = g_cfg.layers - 1; k >= 0; --k)
       if (prog_ev[k] && prog_ev_gen[k] == prog_gen &&
@@ -8904,7 +8904,7 @@ struct GpuModel {
     double frac = double(done + 1) / g_cfg.layers;
     int64_t est = prog_base + (int64_t)(P * frac);
     double el = std::chrono::duration<double>(now - prog_t0).count();
-    if (siv >= 0.2) {
+    if (siv >= 0.05) {
       perfsnap::write_prefill((uint64_t)prog_req, (est - prog_snap_last_est) / siv,
                               (uint64_t)est, (uint64_t)prog_total);
       prog_snap_last = now;

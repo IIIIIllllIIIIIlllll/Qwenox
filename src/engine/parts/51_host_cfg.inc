@@ -3696,8 +3696,9 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
       auto now = std::chrono::steady_clock::now();
       const double el = std::chrono::duration<double>(now - dl_t0).count();
       const double siv = std::chrono::duration<double>(now - dl_snap_last).count();
-      if (siv >= 0.2) {
-        perfsnap::write_decode((uint64_t)g.req, (ngen - dl_snap_last_ngen) / siv,
+      if (siv >= 0.05 || (dl_snap_last_ngen == 0 && ngen > 0)) {
+        const double dt = siv > 1e-4 ? siv : (el > 1e-4 ? el : 0.05);
+        perfsnap::write_decode((uint64_t)g.req, (ngen - dl_snap_last_ngen) / dt,
                                el > 0 ? ngen / el : 0.0,
                                m.live_spec_rounds > 0 && m.live_spec_proposed
                                    ? 100.0 * (m.live_spec_commits - m.live_spec_rounds) /
@@ -4927,33 +4928,163 @@ static void conn_main(GpuModel& m, sockfd_t cfd, const kvsnap::Cfg& kvs) {
       // idle (tests/ops); replies "K <ckpts> <pages> <mtp> <bytes>"
       alive = c.send(kvs.dir.empty() ? std::string("K 0 0 0 0\n") : kvsnap::sync_line());
     } else if (verb == "SNAP") {
-      // 实时性能快照（托盘 tooltip 3s 轮询）：P ts_ms state req pp_toks
+      // 实时性能快照（兼容轮询）：P ts_ms state req pp_toks
       // done total tg_inst tg_avg accept_pct；state 0=idle 1=prefill 2=decode
-      PerfSnap ps = perfsnap::snapshot();
-      char pb[192];
-      snprintf(pb, sizeof pb, "P %llu %u %llu %.1f %llu %llu %.1f %.1f %.1f\n",
-               (unsigned long long)ps.ts_ms, (unsigned)ps.state,
-               (unsigned long long)ps.req_id, ps.pp_toks,
-               (unsigned long long)ps.prompt_done,
-               (unsigned long long)ps.prompt_total, ps.tg_inst, ps.tg_avg,
-               ps.accept_pct);
-      alive = c.send(pb);
+      alive = c.send(perfsnap::format_line(perfsnap::snapshot()));
     } else if (verb == "DIAG") {
       // 在线诊断快照（API 诊断包用）：多行文本，以单独一行 "." 结束
       alive = c.send(crashdiag::live_text() + "\n.\n");
     } else if (verb == "VIZ") {
       // QWENOX_VIZ runtime taps (19_viz.inc), one JSON line:
-      //   VIZ                    -> V {"on":..,"slots":[..]}
-      //   VIZ <slot> <from> <n>  -> V {"items":[per position ..]}
-      int vs = -1, vf = 0, vn = 64;
+      //   VIZ                        -> V {"on":..,"slots":[..]}
+      //   VIZ <slot> <from> <n>      -> V {"items":[per position ..]}
+      //   VIZ BIN <slot> <from> <n>  -> V {"enc":"b64v1","items":[..]}
+      std::string tok1;
       std::string o;
-      if (ss >> vs) {
-        ss >> vf >> vn;
-        o = viz::range_json(vs, vf, vn);
+      if (ss >> tok1) {
+        if (tok1 == "BIN") {
+          int vs = -1, vf = 0, vn = 64;
+          if (ss >> vs) {
+            ss >> vf >> vn;
+            o = viz::range_compact_json(vs, vf, vn);
+          } else {
+            o = viz::summary_json();
+          }
+        } else {
+          int vs = atoi(tok1.c_str()), vf = 0, vn = 64;
+          ss >> vf >> vn;
+          o = viz::range_json(vs, vf, vn);
+        }
       } else {
         o = viz::summary_json();
       }
       alive = c.send("V " + o + "\n");
+    } else if (verb == "SUB") {
+      // Streaming subscription on a dedicated connection:
+      //   SUB VIZ  -> pushes "VS <summary_json>\n" and "VD <compact_range_json>\n"
+      //   SUB PERF -> pushes "P <ts_ms> <state> <req> <pp_toks> <done> <total>
+      //                       <tg_inst> <tg_avg> <accept_pct>\n" on every update
+      std::string topic;
+      if (!(ss >> topic) || (topic != "VIZ" && topic != "PERF")) {
+        alive = c.send("E unsupported SUB topic\n");
+        continue;
+      }
+      auto peer_closed = [](sockfd_t fd) -> bool {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+#ifdef _WIN32
+        FD_SET((SOCKET)fd, &rfds);
+        timeval tv{0, 0};
+        int r = select(0, &rfds, nullptr, nullptr, &tv);
+#else
+        if (fd < 0 || fd >= FD_SETSIZE) return false;
+        FD_SET((int)fd, &rfds);
+        timeval tv{0, 0};
+        int r = select((int)fd + 1, &rfds, nullptr, nullptr, &tv);
+#endif
+        if (r <= 0) return false;
+        char b;
+        int n = (int)recv((
+#ifdef _WIN32
+                              SOCKET
+#else
+                              int
+#endif
+                              )fd,
+                          &b, 1, MSG_PEEK);
+        return n <= 0;
+      };
+      if (topic == "PERF") {
+        uint64_t seq = perfsnap::seq();
+        alive = c.send(perfsnap::format_line(perfsnap::snapshot()));
+        while (alive) {
+          const uint64_t next_seq = perfsnap::wait_update(seq, 250);
+          if (next_seq != seq) {
+            seq = next_seq;
+            if (!c.send(perfsnap::format_line(perfsnap::snapshot()))) {
+              alive = false;
+              break;
+            }
+          } else if (peer_closed(c.fd)) {
+            alive = false;
+            break;
+          }
+        }
+        break;
+      }
+      struct SubCursor {
+        long long req = -1;
+        int state = -1;
+        int n_tok = -1;
+        int sent_pos = 0;
+        int sent_final = 0;
+      };
+      std::vector<SubCursor> cursors;
+      auto send_summary = [&]() -> bool {
+        return c.send("VS " + viz::summary_json() + "\n");
+      };
+      alive = send_summary();
+      uint64_t seq = viz::ev_seq();
+      while (alive) {
+        const auto snaps = viz::slots_snapshot();
+        if (cursors.size() < snaps.size()) cursors.resize(snaps.size());
+        bool summary_dirty = false;
+        for (const auto& sn : snaps) {
+          if (sn.slot < 0) continue;
+          if ((size_t)sn.slot >= cursors.size()) cursors.resize((size_t)sn.slot + 1);
+          auto& cur = cursors[(size_t)sn.slot];
+          if (cur.req != sn.req || cur.state != sn.state || cur.n_tok != sn.n_tok) {
+            summary_dirty = true;
+            if (cur.req != sn.req) {
+              cur.req = sn.req;
+              const int win = std::max(0, sn.n_prompt - 256);
+              cur.sent_pos = win;
+              cur.sent_final = win;
+            }
+            cur.state = sn.state;
+            cur.n_tok = sn.n_tok;
+          }
+        }
+        if (summary_dirty && !send_summary()) {
+          alive = false;
+          break;
+        }
+        bool pushed_any = false;
+        for (const auto& sn : snaps) {
+          if (sn.slot < 0 || sn.req < 0) continue;
+          auto& cur = cursors[(size_t)sn.slot];
+          for (int guard = 0; guard < 16 && alive; guard++) {
+            const int from = std::min(cur.sent_pos, cur.sent_final);
+            const bool need_new = cur.sent_pos < sn.n_tok;
+            const bool need_fin = cur.sent_final < sn.final_end;
+            if (!need_new && !need_fin) break;
+            int next_pos = from, fin_end = sn.final_end;
+            std::string body = viz::range_compact_json(sn.slot, from, 128, &next_pos, &fin_end);
+            if (!c.send("VD " + body + "\n")) {
+              alive = false;
+              break;
+            }
+            pushed_any = true;
+            if (next_pos > cur.sent_pos) cur.sent_pos = next_pos;
+            const int fin_covered = std::min(next_pos, fin_end);
+            if (fin_covered > cur.sent_final) cur.sent_final = fin_covered;
+            if (next_pos <= from) break;
+          }
+        }
+        if (!alive) break;
+        // Brief coalescing window when actively streaming so a multi-token verify
+        // round batches into one VD frame instead of one per token.
+        if (pushed_any) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        const uint64_t next_seq = viz::wait_event(seq, 250);
+        if (next_seq == seq && peer_closed(c.fd)) {
+          alive = false;
+          break;
+        }
+        seq = next_seq;
+      }
+      break;  // dedicated subscription connection ends here
     } else if (verb == "X") {
       int64_t req = 0;
       ss >> req;

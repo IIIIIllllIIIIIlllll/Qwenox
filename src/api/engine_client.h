@@ -113,6 +113,17 @@ class EngineClient {
     bool weights(std::string* line, std::string* err);
     // Send `VIZ[ args]` and return the raw `V {json}` line (QWENOX_VIZ taps).
     bool viz(const std::string& args, std::string* line, std::string* err);
+    // Dedicated subscription connection: sends `SUB VIZ` and invokes `on_msg`
+    // for each `VS <json>` ("summary") and `VD <json>` ("data") line until
+    // `stop` becomes true, `on_msg` returns false, or the connection drops.
+    bool subscribe_viz(
+        const std::function<bool(const std::string& kind, const std::string& json)>& on_msg,
+        const std::atomic<bool>& stop, std::string* err);
+    // Dedicated subscription connection: sends `SUB PERF` and invokes `on_line`
+    // for each `P ...` snapshot line until `stop` becomes true, `on_line`
+    // returns false, or the connection drops.
+    bool subscribe_perf(const std::function<bool(const std::string& line)>& on_line,
+                        const std::atomic<bool>& stop, std::string* err);
 
     // Run one GEN to completion (or until `on_token` asks to stop). Blocks.
     // `on_wait` is called at roughly one-second intervals during prefill and

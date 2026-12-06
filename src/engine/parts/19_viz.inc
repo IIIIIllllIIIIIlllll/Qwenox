@@ -242,6 +242,26 @@ struct SlotLog {
 
 inline std::mutex g_mu;
 inline std::vector<std::unique_ptr<SlotLog>> g_slots;
+inline std::mutex g_ev_mu;
+inline std::condition_variable g_ev_cv;
+inline uint64_t g_ev_seq = 0;
+inline void notify() {
+  {
+    std::lock_guard<std::mutex> lk(g_ev_mu);
+    ++g_ev_seq;
+  }
+  g_ev_cv.notify_all();
+}
+inline uint64_t ev_seq() {
+  std::lock_guard<std::mutex> lk(g_ev_mu);
+  return g_ev_seq;
+}
+inline uint64_t wait_event(uint64_t after_seq, int timeout_ms) {
+  std::unique_lock<std::mutex> lk(g_ev_mu);
+  g_ev_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                   [&] { return g_ev_seq != after_seq; });
+  return g_ev_seq;
+}
 inline std::atomic<uint32_t*> g_block{nullptr};  // [g_nslots][kRing][recs][kRecW]
 inline uint32_t* g_dev = nullptr;                // device mirror, same layout
 inline int g_nslots = 0;
@@ -375,6 +395,7 @@ inline void begin(int s, long long req, const std::vector<int>& ids, int fresh_f
   sl->toks = ids;
   sl->ms.clear();
   sl->t0 = std::chrono::steady_clock::now();
+  notify();
 }
 
 inline void token(int s, int tok) {
@@ -382,18 +403,24 @@ inline void token(int s, int tok) {
   SlotLog* sl = slot(s);
   if (!sl) return;
   const auto now = std::chrono::steady_clock::now();
-  std::lock_guard<std::mutex> lk(sl->mu);
-  sl->state = 2;
-  sl->toks.push_back(tok);
-  sl->ms.push_back(std::chrono::duration<double, std::milli>(now - sl->t0).count());
+  {
+    std::lock_guard<std::mutex> lk(sl->mu);
+    sl->state = 2;
+    sl->toks.push_back(tok);
+    sl->ms.push_back(std::chrono::duration<double, std::milli>(now - sl->t0).count());
+  }
+  notify();
 }
 
 inline void finish(int s) {
   if (!on()) return;
   SlotLog* sl = slot(s);
   if (!sl) return;
-  std::lock_guard<std::mutex> lk(sl->mu);
-  sl->state = 3;
+  {
+    std::lock_guard<std::mutex> lk(sl->mu);
+    sl->state = 3;
+  }
+  notify();
 }
 
 inline void jint(std::string& o, long long v) {
@@ -557,6 +584,192 @@ inline std::string range_json(int s, int from, int maxn) {
           jint(o, have[(size_t)l] ? (long long)lrintf(f * 1000.f) : -1);
         }
         o += ']';
+      }
+      if (read_rec(ring, p, L, rec)) {
+        o += ",\"k\":[";
+        for (int j = 0; j < 5; j++) { if (j) o += ','; jint(o, (int)rec[1 + j]); }
+        o += "],\"q\":[";
+        for (int j = 0; j < 5; j++) {
+          if (j) o += ',';
+          float f;
+          memcpy(&f, &rec[6 + j], 4);
+          jint(o, (long long)lrintf(f * 10000.f));
+        }
+        o += ']';
+      }
+    }
+    o += '}';
+  }
+  o += "]}";
+  return o;
+}
+
+struct SlotSnap {
+  int slot = 0;
+  long long req = -1;
+  int state = 0;
+  int n_prompt = 0;
+  int n_tok = 0;
+  int final_end = 0;
+};
+
+inline std::vector<SlotSnap> slots_snapshot() {
+  std::vector<SlotLog*> v;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    for (auto& p : g_slots) v.push_back(p.get());
+  }
+  std::vector<SlotSnap> out;
+  out.reserve(v.size());
+  for (size_t s = 0; s < v.size(); s++) {
+    if (!v[s]) continue;
+    std::lock_guard<std::mutex> lk(v[s]->mu);
+    const int ntot = v[s]->n_prompt + (int)v[s]->ms.size();
+    const int final_end = !v[s]->ms.empty() ? ntot - 1
+                          : v[s]->state == 1 ? v[s]->fresh_from
+                                             : ntot;
+    out.push_back(SlotSnap{(int)s, v[s]->req, v[s]->state, v[s]->n_prompt, ntot, final_end});
+  }
+  return out;
+}
+
+inline void b64_append(std::string& o, const uint8_t* src, size_t n) {
+  static const char T[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  size_t i = 0;
+  for (; i + 2 < n; i += 3) {
+    const uint32_t v = ((uint32_t)src[i] << 16) | ((uint32_t)src[i + 1] << 8) | src[i + 2];
+    o += T[(v >> 18) & 63];
+    o += T[(v >> 12) & 63];
+    o += T[(v >> 6) & 63];
+    o += T[v & 63];
+  }
+  if (i < n) {
+    const uint32_t v = ((uint32_t)src[i] << 16) | (i + 1 < n ? ((uint32_t)src[i + 1] << 8) : 0u);
+    o += T[(v >> 18) & 63];
+    o += T[(v >> 12) & 63];
+    o += (i + 1 < n) ? T[(v >> 6) & 63] : '=';
+    o += '=';
+  }
+}
+
+// Compact binary-packed routing JSON ("enc":"b64v1") for streaming & low-overhead
+// queries. Per finalized item with routing data, "r" holds little-endian:
+//   e: int16[L * K]  (expert ids, -1 if layer missing)
+//   w: uint8[L * K]  (weights * 255, 0 if layer missing)
+//   c: int16[L]      (top-k mass * 1000, -1 if layer missing)
+//   h: int16[L]      (entropy * 1000, -1 if layer missing)
+// where K = min(g_cfg.topk, 10) ("k_cols") with no padding to 10.
+inline std::string range_compact_json(int s, int from, int maxn, int* out_next = nullptr,
+                                      int* out_final_end = nullptr) {
+  SlotLog* sl = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (s >= 0 && (size_t)s < g_slots.size()) sl = g_slots[(size_t)s].get();
+  }
+  if (!sl) return "{\"error\":\"no such slot\"}";
+  if (maxn < 1) maxn = 1;
+  if (maxn > 256) maxn = 256;
+  std::vector<int> toks;
+  std::vector<double> ms;
+  long long req;
+  int state, n_prompt, fresh_from;
+  uint32_t* ring;
+  {
+    std::lock_guard<std::mutex> lk(sl->mu);
+    req = sl->req;
+    state = sl->state;
+    n_prompt = sl->n_prompt;
+    fresh_from = sl->fresh_from;
+    ring = sl->ring;
+    const int n = (int)sl->toks.size();
+    const int a = std::max(0, std::min(from, n));
+    const int b = std::min(n, a + maxn);
+    toks.assign(sl->toks.begin() + a, sl->toks.begin() + b);
+    ms = sl->ms;
+    from = a;
+  }
+  const int ntot = n_prompt + (int)ms.size();
+  const int final_end = !ms.empty() ? ntot - 1 : state == 1 ? fresh_from : ntot;
+  if (out_next) *out_next = from + (int)toks.size();
+  if (out_final_end) *out_final_end = final_end;
+  const int L = g_cfg.layers, K = std::min(g_cfg.topk, 10);
+  const size_t raw_bytes = (size_t)L * (size_t)(3 * K + 4);
+  std::vector<uint8_t> raw(raw_bytes);
+  std::string o;
+  o.reserve(toks.size() * (raw_bytes * 4 / 3 + 160) + 256);
+  o = "{\"enc\":\"b64v1\",\"k_cols\":"; jint(o, K);
+  o += ",\"slot\":"; jint(o, s);
+  o += ",\"req\":"; jint(o, req);
+  o += ",\"state\":"; jint(o, state);
+  o += ",\"n_prompt\":"; jint(o, n_prompt);
+  o += ",\"n_tok\":"; jint(o, ntot);
+  o += ",\"fresh_from\":"; jint(o, fresh_from);
+  o += ",\"final_end\":"; jint(o, final_end);
+  o += ",\"from\":"; jint(o, from);
+  o += ",\"items\":[";
+  uint32_t rec[kRecW];
+  std::vector<uint32_t> lay((size_t)L * kRecW);
+  std::vector<char> have((size_t)L);
+  char nb[32];
+  auto put_i16 = [](uint8_t* dst, int16_t v) {
+    const uint16_t u = (uint16_t)v;
+    dst[0] = (uint8_t)(u & 0xffu);
+    dst[1] = (uint8_t)(u >> 8);
+  };
+  for (size_t i = 0; i < toks.size(); i++) {
+    const int p = from + (int)i;
+    if (i) o += ',';
+    o += "{\"p\":"; jint(o, p);
+    o += ",\"t\":"; jint(o, toks[i]);
+    o += ",\"m\":";
+    if (p >= n_prompt && p - n_prompt < (int)ms.size()) {
+      snprintf(nb, sizeof nb, "%.2f", ms[(size_t)(p - n_prompt)]);
+      o += nb;
+    } else {
+      o += "-1";
+    }
+    if (ring && p < final_end) {
+      int nh = 0;
+      for (int l = 0; l < L; l++) {
+        have[(size_t)l] = read_rec(ring, p, l, &lay[(size_t)l * kRecW]);
+        nh += have[(size_t)l];
+      }
+      if (nh) {
+        uint8_t* pe = raw.data();
+        uint8_t* pw = pe + (size_t)L * K * 2;
+        uint8_t* pc = pw + (size_t)L * K;
+        uint8_t* ph = pc + (size_t)L * 2;
+        for (int l = 0; l < L; l++) {
+          const bool ok = have[(size_t)l] != 0;
+          for (int j = 0; j < K; j++) {
+            const size_t idx = (size_t)l * K + j;
+            if (!ok) {
+              put_i16(pe + idx * 2, (int16_t)-1);
+              pw[idx] = 0;
+            } else {
+              const uint32_t wid = lay[(size_t)l * kRecW + 1 + j / 2];
+              const uint16_t eid = (uint16_t)((j & 1) ? (wid >> 16) : (wid & 0xffffu));
+              put_i16(pe + idx * 2, eid == 0xffffu ? (int16_t)-1 : (int16_t)eid);
+              const uint32_t ww = lay[(size_t)l * kRecW + 6 + j / 2];
+              const unsigned q = (j & 1) ? (ww >> 16) : (ww & 0xffffu);
+              pw[idx] = (uint8_t)((q * 255 + 32767) / 65535);
+            }
+          }
+          if (!ok) {
+            put_i16(pc + (size_t)l * 2, (int16_t)-1);
+            put_i16(ph + (size_t)l * 2, (int16_t)-1);
+          } else {
+            float fc, fh;
+            memcpy(&fc, &lay[(size_t)l * kRecW + 11], 4);
+            memcpy(&fh, &lay[(size_t)l * kRecW + 12], 4);
+            put_i16(pc + (size_t)l * 2, (int16_t)std::max(-32768L, std::min(32767L, lrintf(fc * 1000.f))));
+            put_i16(ph + (size_t)l * 2, (int16_t)std::max(-32768L, std::min(32767L, lrintf(fh * 1000.f))));
+          }
+        }
+        o += ",\"r\":\"";
+        b64_append(o, raw.data(), raw.size());
+        o += '\"';
       }
       if (read_rec(ring, p, L, rec)) {
         o += ",\"k\":[";

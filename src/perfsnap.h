@@ -7,8 +7,11 @@
 #pragma once
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <mutex>
+#include <string>
 
 struct PerfSnap {
   uint64_t ts_ms = 0;    // 最后一次更新（system_clock 毫秒墙钟）
@@ -38,11 +41,48 @@ inline std::mutex& mtx() {
   return m;
 }
 
+inline std::condition_variable& cv() {
+  static std::condition_variable c;
+  return c;
+}
+
+inline uint64_t& seq_ref() {
+  static uint64_t s = 0;
+  return s;
+}
+
 template <typename F>
 inline void update(F&& f) {
+  {
+    std::lock_guard<std::mutex> lk(mtx());
+    f(&slot());
+    slot().ts_ms = now_ms();
+    ++seq_ref();
+  }
+  cv().notify_all();
+}
+
+inline uint64_t seq() {
   std::lock_guard<std::mutex> lk(mtx());
-  f(&slot());
-  slot().ts_ms = now_ms();
+  return seq_ref();
+}
+
+inline uint64_t wait_update(uint64_t after_seq, int timeout_ms) {
+  std::unique_lock<std::mutex> lk(mtx());
+  cv().wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                [&] { return seq_ref() != after_seq; });
+  return seq_ref();
+}
+
+inline std::string format_line(const PerfSnap& ps) {
+  char pb[192];
+  std::snprintf(pb, sizeof pb, "P %llu %u %llu %.1f %llu %llu %.1f %.1f %.1f\n",
+                (unsigned long long)ps.ts_ms, (unsigned)ps.state,
+                (unsigned long long)ps.req_id, ps.pp_toks,
+                (unsigned long long)ps.prompt_done,
+                (unsigned long long)ps.prompt_total, ps.tg_inst, ps.tg_avg,
+                ps.accept_pct);
+  return std::string(pb);
 }
 
 inline void write_prefill(uint64_t req, double pp_toks, uint64_t done,
