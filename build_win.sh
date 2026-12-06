@@ -501,7 +501,7 @@ build_api() {
     mkres "$(basename "$api_out")" "Qwenox API Server" Qwenox.Tray 1
     echo "[Compiling] $api_out (API + Jinja engine, static WebP)"
     local srcs=(http engine_client tokenizer chat_template jinja_template json_py toolparse vision
-                reqstat reqstat_read power engine_sup tray_win snap_cuts reqlog diagpack main)
+                reqstat reqstat_read power engine_sup tray_win snap_cuts reqlog eventlog diagpack main)
     local jinja_srcs=(third_party/llama/common/unicode.cpp
                       third_party/llama/common/jinja/lexer.cpp
                       third_party/llama/common/jinja/parser.cpp

@@ -115,8 +115,9 @@ For GGUF weights, replace `start_hgn.sh` with `start_gguf.sh` in both commands.
 Service addresses:
 
 - OpenAI-compatible API: `http://127.0.0.1:8731/v1`
-- Web console: `http://127.0.0.1:8731/` (includes Overview, Weights, Usage, Requests, and Sampling pages; the Overview page includes a live performance card fed by `/perf/stream` showing single-stream and concurrent aggregated decode throughput, draft acceptance, and effective prefill rate/progress; the Weights page shows resident weight size, active read per token, per-module/expert precision breakdown, and runtime acceleration switches such as HC Q4, Dense Q6, i4r, W4A4, and MTP)
-- Health check: `http://127.0.0.1:8731/health` (includes the current in-memory live inference snapshot `perf`)
+- Web console: `http://127.0.0.1:8731/` (includes Overview, Weights, Usage, Requests, Logs, and Sampling pages; the Overview page includes a live performance card fed by `/perf/stream` showing single-stream and concurrent aggregated decode throughput, draft acceptance, and effective prefill rate/progress, plus an alert banner when server-side event errors such as chat-template failures are recorded; the Weights page shows resident weight size, active read per token, per-module/expert precision breakdown, and runtime acceleration switches such as HC Q4, Dense Q6, i4r, W4A4, and MTP; the Logs page displays structured events persisted in `logs/api-events.jsonl` with category/level filtering and clear support, distinguishing model chat-template errors from inference engine failures)
+- Health check: `http://127.0.0.1:8731/health` (includes the current in-memory live inference snapshot `perf`, active `chat_template` source, and `events` summary)
+- Event logs: `http://127.0.0.1:8731/logs` (reads `logs/api-events.jsonl`, overridable via `--event-log` or `QWENOX_EVENTLOG_PATH`; clear via `POST /admin/logs/clear`)
 - Live inference performance: `http://127.0.0.1:8731/perf` (in-memory snapshot) and `http://127.0.0.1:8731/perf/stream` (SSE real-time stream fed by the engine's `SUB PERF` push connection; aggregates active decode throughput, effective prefill rate, and active slot counts `prefill_slots`/`decode_slots` across concurrent slots, resetting to idle when no request is active)
 - Weights & accelerations status: `http://127.0.0.1:8731/weights`
 

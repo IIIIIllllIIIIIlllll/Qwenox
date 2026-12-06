@@ -83,6 +83,22 @@
   box-shadow: 0 4px 14px rgba(0, 0, 0, .28); font-variant-numeric: tabular-nums; }
 html[data-theme="light"] .wt-tip { background: #fffdf8; color: #1a1a1a; }
 html[data-theme="dark"] .wt-tip { background: #181a1b; color: #f0f0f0; }
+/* 日志页与告警提示（颜色与边框继承当前皮肤，红标保持醒目） */
+.nav-badge { display: inline-block; margin-left: 5px; padding: 0 5px; min-width: 16px; text-align: center;
+  border-radius: 999px; font-size: 11px; line-height: 16px; font-weight: 700;
+  background: #d93829; color: #fff; font-variant-numeric: tabular-nums; vertical-align: 1px; }
+.ov-alert { margin-bottom: 14px; border-left: 4px solid #d93829 !important; }
+.ov-alert-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.ov-alert-title { font-weight: 700; color: #d93829; }
+html[data-theme="dark"] .ov-alert-title { color: #ff6b5e; }
+.ov-alert-msg { margin: 6px 0 0; font-size: 12px; opacity: .88; white-space: pre-wrap; word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; max-height: 4.8em; overflow: hidden; }
+#log-table td { vertical-align: top; }
+#log-table td.log-detail-cell { white-space: normal; min-width: 280px; max-width: 640px; }
+.log-hint { font-size: 12px; font-weight: 600; margin-bottom: 4px; }
+.log-msg { margin: 0; white-space: pre-wrap; word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.45; opacity: .92; }
+.log-meta { margin-left: auto; font-size: 12px; }
 </style>
 <script>
   // 首帧前定好风格与明暗，避免先按默认皮肤画一帧再跳；按钮状态由 app.js initStyle/initTheme 同步
@@ -170,6 +186,13 @@ html[data-theme="dark"] .wt-tip { background: #181a1b; color: #f0f0f0; }
       <h1 data-i18n="nav.overview">总览</h1>
       <span class="muted" id="overview-stamp"></span>
     </header>
+    <div class="card ov-alert hidden" id="ov-event-alert" data-seq="OVAL0005">
+      <div class="ov-alert-head">
+        <span class="ov-alert-title" id="ov-alert-title"></span>
+        <button class="btn" id="ov-alert-btn" data-i18n="log.alert_btn">查看日志</button>
+      </div>
+      <pre class="ov-alert-msg" id="ov-alert-msg"></pre>
+    </div>
     <div class="grid">
       <div class="card" data-seq="OVST0010">
         <h2 data-i18n="ov.status">服务状态</h2>
@@ -318,6 +341,52 @@ html[data-theme="dark"] .wt-tip { background: #181a1b; color: #f0f0f0; }
           <span id="req-pageinfo" class="muted"></span>
           <button class="btn" id="req-next" data-i18n="req.next_page">下一页</button>
         </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================= 日志 ======================= -->
+  <section class="page fill hidden" id="page-logs">
+    <header class="page-head">
+      <h1 data-i18n="nav.logs">日志</h1>
+      <div class="head-tools">
+        <input id="log-key" type="password" class="hidden"
+               placeholder="管理密钥 (QWENOX_API_ADMIN_KEY)" data-i18n-placeholder="ovr.key_ph">
+        <button class="btn" id="log-refresh" data-i18n="common.refresh">刷新</button>
+        <button class="btn" id="log-clear" data-i18n="log.clear_logs">清空日志</button>
+        <span class="muted" id="log-stamp"></span>
+      </div>
+    </header>
+    <div class="card fill-card" data-seq="LOGS0010">
+      <div class="filters">
+        <label><span data-i18n="log.cat">分类</span> <select id="log-cat">
+          <option value="" data-i18n="common.all">全部</option>
+        </select></label>
+        <label><span data-i18n="log.level">级别</span> <select id="log-level">
+          <option value="" data-i18n="common.all">全部</option>
+          <option value="error">error</option>
+          <option value="warn">warn</option>
+          <option value="info">info</option>
+        </select></label>
+        <button class="btn" id="log-filter-clear" data-i18n="req.clear">清除筛选</button>
+        <span class="muted log-meta" id="log-meta"></span>
+      </div>
+      <p class="note form-err hidden" id="log-err"></p>
+      <div class="table-wrap">
+      <table class="table" id="log-table">
+        <thead><tr>
+          <th data-i18n="log.time">时间</th>
+          <th data-i18n="log.level">级别</th>
+          <th data-i18n="log.cat">分类</th>
+          <th data-i18n="log.source">来源</th>
+          <th data-i18n="log.endpoint">接口</th>
+          <th data-i18n="log.detail">详情</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+      </div>
+      <div class="card-foot">
+        <p class="note muted" id="log-note" data-i18n="log.note"></p>
       </div>
     </div>
   </section>
@@ -530,6 +599,7 @@ html[data-theme="dark"] .wt-tip { background: #181a1b; color: #f0f0f0; }
     <button class="nav-btn" data-route="weights" data-i18n="nav.weights">权重</button>
     <button class="nav-btn" data-route="usage" data-i18n="nav.usage">用量</button>
     <button class="nav-btn" data-route="requests" data-i18n="nav.requests">请求</button>
+    <button class="nav-btn" data-route="logs"><span data-i18n="nav.logs">日志</span><span class="nav-badge hidden" id="nav-log-badge"></span></button>
     <button class="nav-btn" data-route="sample" data-i18n="nav.sample">采样</button>
     <button class="nav-btn" data-route="engine" data-i18n="nav.engine">引擎</button>
     <button class="nav-btn" data-open="/viz-live" data-i18n="nav.viz_live" data-i18n-title="hint.viz_live" title="实时显示每个 token 选了哪些专家（需 service.conf VIZ=1）">运行视图</button>

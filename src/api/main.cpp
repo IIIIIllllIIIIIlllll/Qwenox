@@ -58,6 +58,7 @@
 #include "diagpack.h"
 #include "engine_client.h"
 #include "engine_sup.h"
+#include "eventlog.h"
 #include "http.h"
 #include "json_py.h"
 #include "power.h"
@@ -99,6 +100,9 @@ struct Config {
     //（CWD 的 service.conf，否则 exe 上一级的 service.conf——build/ 里的
     // qwenox-api 直接运行也能找到项目根）。
     std::string service_conf;
+    // 结构化事件/错误日志（JSONL，默认 logs/api-events.jsonl；"" = 仅内存）。
+    std::string eventlog_path = "logs/api-events.jsonl";
+    bool eventlog_explicit = false;
 };
 
 Config g_cfg;
@@ -270,6 +274,28 @@ void refresh_engine_info(qwenox::EngineClient& eng);
 
 bool using_gguf_chat_template() { return g_chat_template_gguf; }
 
+const char* chat_template_source_tag() {
+    return using_gguf_chat_template() ? "gguf" : "internal_hgn";
+}
+
+[[noreturn]] void fail_chat_template(const char* endpoint, const std::string& raw_error) {
+    const char* src = chat_template_source_tag();
+    eventlog::Entry e;
+    e.level = "error";
+    e.category = "chat_template";
+    e.source = src;
+    e.endpoint = endpoint;
+    e.status = 400;
+    e.message = raw_error;
+    eventlog::record(std::move(e));
+    fprintf(stderr, "qwenox-api: [chat_template:%s] %s -> 400: %s\n",
+            src, endpoint, raw_error.c_str());
+    const std::string msg =
+        std::string("[chat_template:") + src + "] " + raw_error +
+        " (raised by the model's chat template, not an inference engine error; see console Logs)";
+    http::fail(400, msg, "invalid_request_error", "chat_template_error");
+}
+
 chat_template::Options make_chat_template_options() {
     chat_template::Options opts;
     if (g_chat_template_gguf) opts.jinja_source = &g_chat_template_source;
@@ -307,6 +333,16 @@ void apply_chat_template_metadata(const std::string& line) {
                 "abnormal. Chat requests are rejected; use a GGUF weight with an embedded "
                 "chat template.";
             fprintf(stderr, "qwenox-api: ERROR: %s\n", g_chat_template_error.c_str());
+            {
+                eventlog::Entry e;
+                e.level = "error";
+                e.category = "chat_template";
+                e.source = "gguf";
+                e.endpoint = "startup";
+                e.status = 503;
+                e.message = g_chat_template_error;
+                eventlog::record(std::move(e));
+            }
             g_chat_template_ready.store(true, std::memory_order_release);
             return;
         }
@@ -3955,6 +3991,58 @@ static void init_web_dir() {
             list.empty() ? "（当前没有）" : "，当前覆盖:", list.c_str());
 }
 
+// GET /logs[?category=...&level=...&limit=100&offset=0]
+void handle_logs_get(const http::Request& q, http::Response* r, http::Stream*) {
+    const auto qp = parse_query(q.query);
+    eventlog::Query eq;
+    auto it = qp.find("category");
+    if (it != qp.end()) eq.category = it->second;
+    it = qp.find("level");
+    if (it != qp.end()) eq.level = it->second;
+    it = qp.find("limit");
+    if (it != qp.end() && !it->second.empty()) {
+        long v = 100;
+        if (svcconf::parse_int(it->second, &v) && v > 0) eq.limit = static_cast<size_t>(v);
+    }
+    it = qp.find("offset");
+    if (it != qp.end() && !it->second.empty()) {
+        long v = 0;
+        if (svcconf::parse_int(it->second, &v) && v >= 0) eq.offset = static_cast<size_t>(v);
+    }
+    const eventlog::QueryResult qr = eventlog::query(eq);
+    json entries = json::array();
+    for (const auto& e : qr.entries) entries.push_back(eventlog::entry_to_json(e));
+    json cats = json::array();
+    for (const auto& c : qr.categories) cats.push_back(c);
+    json j = {
+        {"path", qr.path},
+        {"total", qr.total},
+        {"unfiltered_total", qr.unfiltered_total},
+        {"categories", std::move(cats)},
+        {"summary", eventlog::summary_to_json(qr.summary)},
+        {"entries", std::move(entries)},
+        {"admin_required", !g_cfg.admin_key.empty()},
+    };
+    r->set("Cache-Control", "no-store");
+    r->body = json_py::dumps(j, /*spaced=*/false);
+}
+
+// POST /admin/logs/clear — clears in-memory and on-disk event logs.
+void handle_logs_clear(const http::Request& q, http::Response* r, http::Stream*) {
+    if (!admin_ok(q))
+        http::fail(401, "admin key required (Authorization: Bearer <key> or X-Admin-Key)");
+    std::string err;
+    if (!eventlog::clear(&err))
+        http::fail(500, err.empty() ? "failed to clear event log" : err,
+                   "server_error", "server_error");
+    json j = {
+        {"ok", true},
+        {"summary", eventlog::summary_to_json(eventlog::summary())},
+    };
+    r->set("Cache-Control", "no-store");
+    r->body = json_py::dumps(j, /*spaced=*/false);
+}
+
 void handle_health(const http::Request&, http::Response* r, http::Stream*) {
     json j;
     j["status"] = "ok";
@@ -3964,7 +4052,7 @@ void handle_health(const http::Request&, http::Response* r, http::Stream*) {
     j["tokenizer"] = g_tok_ready.load();  // false = 词表缺失，推理端点 503
     j["endpoints"] = json::array(
         {"/v1/chat/completions", "/v1/completions", "/v1/models", "/v1/responses",
-         "/v1/messages", "/v1/messages/count_tokens", "/v1/tokenize", "/v1/detokenize", "/dashboard", "/reqstat/summary", "/reqstat/usage", "/reqstat/tail", "/reqstat/page"});
+         "/v1/messages", "/v1/messages/count_tokens", "/v1/tokenize", "/v1/detokenize", "/dashboard", "/logs", "/reqstat/summary", "/reqstat/usage", "/reqstat/tail", "/reqstat/page"});
     j["context"] = g_cfg.context;
     if (g_cfg.rope.factor > 1.0) {
         j["rope_scaling"] = {{"type", "yarn"},
@@ -4044,6 +4132,9 @@ void handle_health(const http::Request&, http::Response* r, http::Stream*) {
     j["reasoning_effort_values"] =
         json::array({"none", "off", "minimal", "low", "medium", "high", "xhigh",
                      "max", "ultracode", "extreme"});
+    j["chat_template"] = {{"source", chat_template_source_tag()},
+                          {"ready", g_chat_template_ready.load(std::memory_order_acquire)}};
+    j["events"] = eventlog::summary_to_json(eventlog::summary());
     {
         std::lock_guard<std::mutex> lk(g_ovr_mtx);
         j["server_overrides"] = g_overrides;
@@ -4740,7 +4831,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
 
     const auto prep_t0 = std::chrono::steady_clock::now();
     chat_template::RenderResult rr = chat_template::render_chat_template(&messages, opts);
-    if (!rr.ok) http::fail(400, rr.error);
+    if (!rr.ok) fail_chat_template("/v1/chat/completions", rr.error);
     rr.text += tool_setup.choice.prompt_suffix(rr.thinking_enabled, tool_format);
     const auto prep_t1 = std::chrono::steady_clock::now();
 
@@ -5011,7 +5102,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
     }
 
     chat_template::RenderResult rr = chat_template::render_chat_template(&messages, opts);
-    if (!rr.ok) http::fail(400, rr.error);
+    if (!rr.ok) fail_chat_template("/v1/responses", rr.error);
     rr.text += tool_setup.choice.prompt_suffix(rr.thinking_enabled, tool_format);
 
     GenSpec spec;
@@ -5795,7 +5886,7 @@ void prepare_messages_request(const http::Request& q, http::Response* r, Message
     if (body.contains("add_vision_id")) opts.add_vision_id = &body["add_vision_id"];
 
     chat_template::RenderResult rr = chat_template::render_chat_template(&p->messages, opts);
-    if (!rr.ok) http::fail(400, rr.error);
+    if (!rr.ok) fail_chat_template(count_only ? "/v1/messages/count_tokens" : "/v1/messages", rr.error);
     // Forced tool calls and prefills both close the think block in the prompt
     // (ToolChoice::prompt_suffix does it for the former), so the reply carries
     // no reasoning to split off.
@@ -6479,6 +6570,7 @@ int main(int argc, char** argv) {
         else if (a == "--model") { g_cfg.model = next(); g_cfg.model_explicit = true; }
         else if (a == "--listen") { g_cfg.listen = next(); arg_listen = true; }
         else if (a == "--overrides") g_cfg.overrides_path = next();  // "" = memory only
+        else if (a == "--event-log") { g_cfg.eventlog_path = next(); g_cfg.eventlog_explicit = true; }
         else if (a == "--service-conf") g_cfg.service_conf = next();
         else if (a == "--collect-diag") g_diag_cli.on = true;
         else if (a == "--diag-engine-log") g_diag_cli.engine_log = next();
@@ -6497,7 +6589,7 @@ int main(int argc, char** argv) {
             fprintf(stderr,
                     "usage: %s [--tokenizer DIR] [--engine H:P] [--listen H:P] "
                     "[--port N] [--host H] [--context N] [--model NAME] "
-                    "[--overrides FILE] [--service-conf FILE]\n"
+                    "[--overrides FILE] [--event-log FILE] [--service-conf FILE]\n"
                     "       %s --collect-diag [--diag-engine-log F] [--diag-api-log F] "
                     "[--diag-reason TEXT] [--diag-pid N] [--diag-exit-code N]"
 #ifdef _WIN32
@@ -6598,6 +6690,14 @@ int main(int argc, char** argv) {
             level = 6;
         }
         reqlog::configure(on != "0", dir, static_cast<int>(level));
+    }
+    // 结构化事件/错误日志（默认 logs/api-events.jsonl；--event-log 或 QWENOX_EVENTLOG_PATH 覆盖）
+    {
+        std::string path = g_cfg.eventlog_path;
+        if (!g_cfg.eventlog_explicit) {
+            if (const char* e = std::getenv("QWENOX_EVENTLOG_PATH")) path = e;
+        }
+        eventlog::configure(path);
     }
     // 崩溃报告目录统一为 <项目根>/logs/crash（引擎由本进程拉起时继承同一个值）
     if (!std::getenv("QWENOX_CRASH_DIR")) {
@@ -6794,6 +6894,8 @@ int main(int argc, char** argv) {
     srv.on("GET", "/reqstat/usage", handle_reqstat_usage);
     srv.on("GET", "/reqstat/tail", handle_reqstat_tail);
     srv.on("GET", "/reqstat/page", handle_reqstat_page);
+    srv.on("GET", "/logs", handle_logs_get);
+    srv.on("POST", "/admin/logs/clear", handle_logs_clear);
     srv.on("GET", "/admin/overrides", handle_overrides_get);
     srv.on("POST", "/admin/overrides", handle_overrides_post);
     srv.on("GET", "/admin/presets", handle_presets_get);

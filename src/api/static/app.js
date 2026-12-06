@@ -17,7 +17,7 @@ const I18N = {
     "app.title": "Qwenox 控制台",
     "hint.theme": "切换明暗主题",
     "hint.style": "切换界面风格（卡带 / 打孔机 / 构成主义 / Frutiger Aero / 褪色包装 / 千禧艺术字）",
-    "nav.overview": "总览", "nav.weights": "权重", "nav.usage": "用量", "nav.requests": "请求",
+    "nav.overview": "总览", "nav.weights": "权重", "nav.usage": "用量", "nav.requests": "请求", "nav.logs": "日志",
     "common.loading": "加载中…",
     "common.refresh": "刷新", "common.all": "全部", "common.read_failed": "读取失败",
     "common.close": "关闭",
@@ -48,6 +48,20 @@ const I18N = {
     "health.rope_off": "未启用", "health.tool": "工具调用",
     "health.tool_on": "解析已启用", "health.tool_off": "透传",
     "health.vision": "视觉输入", "health.vision_on": "接受", "health.vision_off": "拒绝",
+    "health.chat_template": "聊天模板",
+    "log.cat": "分类", "log.level": "级别", "log.source": "来源", "log.endpoint": "接口", "log.detail": "详情",
+    "log.time": "时间", "log.clear_logs": "清空日志", "log.confirm_clear": "确认清空所有事件日志（包括磁盘日志文件）？",
+    "log.empty": "暂无事件日志",
+    "log.meta_file": "日志文件：{p}（共 {n} 条）",
+    "log.meta_mem": "仅内存记录（共 {n} 条）",
+    "log.note": "记录服务端感知到的结构化错误与告警（如模型聊天模板渲染失败，非引擎故障）。日志文件以 JSONL 持久化，重启后仍可查看。",
+    "log.cat_chat_template": "聊天模板",
+    "log.src_gguf": "GGUF 内置模板", "log.src_internal_hgn": "HGN 内置模板", "log.src_custom": "自定义模板",
+    "log.hint_chat_template": "此错误由模型聊天模板触发，并非推理引擎故障。",
+    "log.alert_tpl": "检测到 {n} 条聊天模板报错（非引擎故障，来自 {src}）",
+    "log.alert_generic": "检测到 {n} 条服务端错误日志",
+    "log.alert_btn": "查看日志",
+    "log.cleared": "日志已清空", "log.clear_failed": "清空失败：{m}",
     "led.pwr_tip": "电源：控制台页面已加载",
     "led.link_tip": "与 API 的连接：熄灭 = 页面与 API 断开",
     "led.warn_tip": "告警：绿 = 无告警；红 = API 断连或引擎异常退出",
@@ -182,7 +196,7 @@ const I18N = {
     "app.title": "Qwenox console",
     "hint.theme": "toggle light/dark theme",
     "hint.style": "switch UI style (cassette / punch card / constructivist / Frutiger Aero / faded / WordArt)",
-    "nav.overview": "Overview", "nav.weights": "Weights", "nav.usage": "Usage", "nav.requests": "Requests",
+    "nav.overview": "Overview", "nav.weights": "Weights", "nav.usage": "Usage", "nav.requests": "Requests", "nav.logs": "Logs",
     "common.loading": "Loading…",
     "common.refresh": "Refresh", "common.all": "All", "common.read_failed": "read failed",
     "common.close": "Close",
@@ -213,6 +227,20 @@ const I18N = {
     "health.rope_off": "off", "health.tool": "Tool calls",
     "health.tool_on": "parsing enabled", "health.tool_off": "passthrough",
     "health.vision": "Vision input", "health.vision_on": "accepted", "health.vision_off": "rejected",
+    "health.chat_template": "Chat template",
+    "log.cat": "Category", "log.level": "Level", "log.source": "Source", "log.endpoint": "Endpoint", "log.detail": "Detail",
+    "log.time": "Time", "log.clear_logs": "Clear logs", "log.confirm_clear": "Clear all event logs (including the on-disk log file)?",
+    "log.empty": "No event logs yet",
+    "log.meta_file": "Log file: {p} ({n} entries)",
+    "log.meta_mem": "In-memory only ({n} entries)",
+    "log.note": "Structured server-side errors and alerts (e.g. model chat-template failures, which are not engine errors). Persisted as JSONL across restarts.",
+    "log.cat_chat_template": "Chat template",
+    "log.src_gguf": "GGUF embedded", "log.src_internal_hgn": "HGN built-in", "log.src_custom": "Custom template",
+    "log.hint_chat_template": "Raised by the model's chat template, not an inference engine error.",
+    "log.alert_tpl": "{n} chat-template error(s) detected (not an engine error; source: {src})",
+    "log.alert_generic": "{n} server error log(s) detected",
+    "log.alert_btn": "View logs",
+    "log.cleared": "Logs cleared", "log.clear_failed": "Clear failed: {m}",
     "led.pwr_tip": "Power: console page loaded",
     "led.link_tip": "Connection to the API: off = page lost contact with the API",
     "led.warn_tip": "Warning: green = all clear; red = API unreachable or engine exited unexpectedly",
@@ -391,6 +419,7 @@ document.getElementById("lang-btn").addEventListener("click", () => {
   else if (currentPage === "weights") { if (weightsCache) renderWeights(weightsCache); }
   else if (currentPage === "usage") { if (usageCache.buckets.length) renderUsage(); }
   else if (currentPage === "requests") renderRequests();
+  else if (currentPage === "logs") renderLogs();
   else if (currentPage === "sample") syncSampleLang();
   else if (currentPage === "engine") renderEngineAll();
 });
@@ -704,11 +733,11 @@ async function loadReqstat(force) {
 // 引擎页（启停 + service.conf 表单）：配置已统一到启动器（launcher_settings），控制台默认不显示。
 // 改 true 即恢复导航按钮与路由；页面代码保留不动。
 const SHOW_ENGINE_PAGE = false;
-const PAGES = ["overview", "weights", "usage", "requests", "sample"].concat(SHOW_ENGINE_PAGE ? ["engine"] : []);
+const PAGES = ["overview", "weights", "usage", "requests", "logs", "sample"].concat(SHOW_ENGINE_PAGE ? ["engine"] : []);
 if (!SHOW_ENGINE_PAGE) document.querySelector('.nav-btn[data-route="engine"]')?.remove();
 let currentPage = "";
 const onEnter = { overview: enterOverview, weights: enterWeights, usage: enterUsage,
-  requests: enterRequests, sample: enterSample, engine: enterEngine };
+  requests: enterRequests, logs: enterLogs, sample: enterSample, engine: enterEngine };
 
 function showPage(name) {
   if (!PAGES.includes(name)) name = "overview";
@@ -1032,6 +1061,7 @@ function updateEngLed(h) {
   dot.className = "brand-dot " + dotCls;
   dot.title = t("led.eng_tip_" + dotCls) + (h.engine_external ? t("led.eng_external") : "");
   readerCountTick(dotCls);
+  if (h && h.events) updateEventAlert(h.events);
 }
 
 function engLedDown() {
@@ -1169,6 +1199,8 @@ async function refreshHealth() {
     } else rows.push(["RoPE", t("health.rope_off")]);
     if (h.tool_calls) rows.push([t("health.tool"), h.tool_calls.parsed ? t("health.tool_on") : t("health.tool_off")]);
     if (h.vision) rows.push([t("health.vision"), h.vision.accepted ? t("health.vision_on") : t("health.vision_off")]);
+    if (h.chat_template && h.chat_template.source)
+      rows.push([t("health.chat_template"), logSourceLabel(h.chat_template.source)]);
     fillKv(document.getElementById("ov-model"), rows);
     stampNow(document.getElementById("overview-stamp"));
   } catch (e) {
@@ -1312,6 +1344,228 @@ function ovrSetStatus(base) {
   ovrEl("ovr-status").textContent = base + " " +
     new Date().toLocaleTimeString(locale(), { hour12: false });
 }
+// ---------------- 日志与告警 ----------------
+
+let logLastData = null;
+let logLastSeenLatestId = 0;
+
+function getSeenLogId() {
+  try { return Number(localStorage.getItem("qwenox-logs-seen-id") || "0") || 0; }
+  catch (e) { return 0; }
+}
+function setSeenLogId(id) {
+  try { localStorage.setItem("qwenox-logs-seen-id", String(id || 0)); }
+  catch (e) { /* 隐私模式 */ }
+}
+
+function logCategoryLabel(cat) {
+  const k = "log.cat_" + cat;
+  return I18N[LANG][k] || cat || "—";
+}
+function logSourceLabel(src) {
+  const k = "log.src_" + src;
+  return I18N[LANG][k] || src || "—";
+}
+function logLevelPill(lvl) {
+  const cls = lvl === "error" ? "err" : lvl === "warn" ? "busy" : "ok";
+  return pill(lvl || "info", cls);
+}
+
+function updateEventAlert(ev) {
+  const badge = document.getElementById("nav-log-badge");
+  const card = document.getElementById("ov-event-alert");
+  const titleEl = document.getElementById("ov-alert-title");
+  const msgEl = document.getElementById("ov-alert-msg");
+  const errCount = Number(ev?.error_count || 0);
+  const latestId = Number(ev?.latest_id || 0);
+
+  if (currentPage === "logs" && latestId > 0) {
+    setSeenLogId(latestId);
+    if (latestId !== logLastSeenLatestId) {
+      logLastSeenLatestId = latestId;
+      refreshLogs();
+    }
+  }
+  const seenId = getSeenLogId();
+  const hasUnread = errCount > 0 && latestId > seenId;
+  if (badge) {
+    if (hasUnread) {
+      badge.textContent = errCount > 99 ? "99+" : String(errCount);
+      badge.classList.remove("hidden");
+    } else {
+      badge.classList.add("hidden");
+    }
+  }
+  if (card && titleEl && msgEl) {
+    if (errCount > 0) {
+      const tplN = Number(ev.chat_template_errors || 0);
+      titleEl.textContent = tplN > 0
+        ? fmtMsg("log.alert_tpl", { n: fmtInt(tplN), src: logSourceLabel(ev.latest_source || "gguf") })
+        : fmtMsg("log.alert_generic", { n: fmtInt(errCount) });
+      msgEl.textContent = ev.latest_message || "";
+      card.classList.remove("hidden");
+    } else {
+      card.classList.add("hidden");
+    }
+  }
+}
+
+document.getElementById("ov-alert-btn")?.addEventListener("click", () => {
+  location.hash = "#/logs";
+});
+
+function syncLogCatOptions(categories) {
+  const sel = document.getElementById("log-cat");
+  if (!sel) return;
+  const prev = sel.value;
+  const known = new Set(["chat_template", ...(categories || [])]);
+  sel.textContent = "";
+  const allOpt = document.createElement("option");
+  allOpt.value = "";
+  allOpt.textContent = t("common.all");
+  sel.appendChild(allOpt);
+  for (const c of [...known].sort()) {
+    const o = document.createElement("option");
+    o.value = c;
+    o.textContent = logCategoryLabel(c);
+    sel.appendChild(o);
+  }
+  sel.value = known.has(prev) ? prev : "";
+}
+
+function renderLogs() {
+  const tb = document.querySelector("#log-table tbody");
+  const meta = document.getElementById("log-meta");
+  const keyEl = document.getElementById("log-key");
+  if (!tb || !logLastData) return;
+
+  syncLogCatOptions(logLastData.categories);
+  if (keyEl) keyEl.classList.toggle("hidden", !logLastData.admin_required);
+  const sum = logLastData.summary || {};
+  const totalN = Number(sum.total ?? logLastData.unfiltered_total ?? 0);
+  if (meta) {
+    meta.textContent = logLastData.path
+      ? fmtMsg("log.meta_file", { p: logLastData.path, n: fmtInt(totalN) })
+      : fmtMsg("log.meta_mem", { n: fmtInt(totalN) });
+  }
+
+  tb.textContent = "";
+  const entries = logLastData.entries || [];
+  if (!entries.length) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 6;
+    td.className = "muted";
+    td.textContent = t("log.empty");
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
+  for (const e of entries) {
+    const tr = document.createElement("tr");
+    const tdTime = document.createElement("td");
+    tdTime.textContent = e.ts_ms ? fmtTime(e.ts_ms) : "—";
+    const tdLvl = document.createElement("td");
+    tdLvl.appendChild(logLevelPill(e.level));
+    const tdCat = document.createElement("td");
+    tdCat.textContent = logCategoryLabel(e.category);
+    const tdSrc = document.createElement("td");
+    tdSrc.textContent = logSourceLabel(e.source);
+    const tdEp = document.createElement("td");
+    tdEp.textContent = (e.endpoint || "—") + (e.status ? " (" + e.status + ")" : "");
+    const tdDet = document.createElement("td");
+    tdDet.className = "log-detail-cell";
+    if (e.category === "chat_template") {
+      const hint = document.createElement("div");
+      hint.className = "log-hint";
+      hint.textContent = t("log.hint_chat_template");
+      tdDet.appendChild(hint);
+    }
+    const pre = document.createElement("pre");
+    pre.className = "log-msg";
+    pre.textContent = e.message || "";
+    tdDet.appendChild(pre);
+    if (e.detail) {
+      const sub = document.createElement("pre");
+      sub.className = "log-msg muted";
+      sub.textContent = e.detail;
+      tdDet.appendChild(sub);
+    }
+    tr.append(tdTime, tdLvl, tdCat, tdSrc, tdEp, tdDet);
+    tb.appendChild(tr);
+  }
+}
+
+async function refreshLogs() {
+  const errEl = document.getElementById("log-err");
+  const stampEl = document.getElementById("log-stamp");
+  const cat = document.getElementById("log-cat")?.value || "";
+  const level = document.getElementById("log-level")?.value || "";
+  const qs = new URLSearchParams({ limit: "200" });
+  if (cat) qs.set("category", cat);
+  if (level) qs.set("level", level);
+  try {
+    const j = await getJSON("/logs?" + qs.toString());
+    logLastData = j;
+    if (errEl) errEl.classList.add("hidden");
+    const latestId = Number(j.summary?.latest_id || 0);
+    if (latestId > 0) {
+      logLastSeenLatestId = latestId;
+      setSeenLogId(latestId);
+    }
+    updateEventAlert(j.summary || {});
+    renderLogs();
+    if (stampEl) stampNow(stampEl);
+  } catch (e) {
+    if (errEl) {
+      errEl.textContent = t("common.read_failed") + ": " + e.message;
+      errEl.classList.remove("hidden");
+    }
+    if (stampEl) stampErr(stampEl, e);
+  }
+}
+
+function enterLogs() {
+  refreshLogs();
+}
+
+document.getElementById("log-refresh")?.addEventListener("click", refreshLogs);
+document.getElementById("log-cat")?.addEventListener("change", refreshLogs);
+document.getElementById("log-level")?.addEventListener("change", refreshLogs);
+document.getElementById("log-filter-clear")?.addEventListener("click", () => {
+  const c = document.getElementById("log-cat");
+  const l = document.getElementById("log-level");
+  if (c) c.value = "";
+  if (l) l.value = "";
+  refreshLogs();
+});
+document.getElementById("log-clear")?.addEventListener("click", async () => {
+  if (!confirm(t("log.confirm_clear"))) return;
+  const errEl = document.getElementById("log-err");
+  const stampEl = document.getElementById("log-stamp");
+  const headers = {};
+  const key = document.getElementById("log-key")?.value?.trim();
+  if (key) headers["X-Admin-Key"] = key;
+  try {
+    const r = await fetch("/admin/logs/clear", { method: "POST", headers });
+    if (!r.ok) {
+      let msg = "HTTP " + r.status;
+      try { const j = await r.json(); if (j?.error?.message) msg = j.error.message; } catch (e) {}
+      throw new Error(msg);
+    }
+    setSeenLogId(0);
+    logLastSeenLatestId = 0;
+    if (errEl) errEl.classList.add("hidden");
+    await refreshLogs();
+    if (stampEl) stampEl.textContent = t("log.cleared");
+  } catch (e) {
+    if (errEl) {
+      errEl.textContent = fmtMsg("log.clear_failed", { m: e.message });
+      errEl.classList.remove("hidden");
+    }
+  }
+});
+
 function ovrShowErr(msg) {
   const e = ovrEl("ovr-err");
   e.textContent = msg;

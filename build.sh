@@ -505,7 +505,7 @@ build_api() {
     src/api/chat_template.cpp "${JINJA_SRCS[@]}" src/api/json_py.cpp src/api/toolparse.cpp \
     src/api/vision.cpp src/api/reqstat.cpp src/api/reqstat_read.cpp \
     src/api/power.cpp src/api/engine_sup.cpp src/api/snap_cuts.cpp \
-    src/api/reqlog.cpp src/api/diagpack.cpp "$objdir"/miniz.o "$objdir"/miniz_tdef.o \
+    src/api/reqlog.cpp src/api/eventlog.cpp src/api/diagpack.cpp "$objdir"/miniz.o "$objdir"/miniz_tdef.o \
     "$objdir"/miniz_tinfl.o "$objdir"/miniz_zip.o \
     src/api/main.cpp -lpng -ljpeg -lwebp -lpthread || return 1
   compile build/tok_cli 8 120 "$CXX" "${API_FLAGS[@]}" \

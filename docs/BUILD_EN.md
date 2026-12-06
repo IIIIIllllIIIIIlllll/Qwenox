@@ -122,7 +122,7 @@ see the "Reproduction" section of NGRAM_EN.md).
 
 ## GGUF chat-template regression
 
-The template-routing test covers the HGN internal template, GGUF embedded templates, HTTP 503 from chat endpoints when the GGUF template is missing, and unaffected raw completions. Run `bash build.sh api` first, then:
+The template-routing test covers the HGN internal template, GGUF embedded templates, chat-template error attribution and alerting (HTTP 400 `chat_template_error`, `/health` `events` summary, `logs/api-events.jsonl` persistence, `/logs` queries, and `/admin/logs/clear`), HTTP 503 from chat endpoints when the GGUF template is missing, and unaffected raw completions. Run `bash build.sh api` (or `bash build_win.sh api` on Windows) first, then:
 
 ```bash
 python3 tools/api/api_chat_template_test.py --api build/qwenox-api
