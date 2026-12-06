@@ -50,8 +50,9 @@ MTP 层的 KV / indexer keys 是共享页池里的一层（pool layer nqsa，B0�
 - **会合 verify（VerifyPool，D2-S2a）**：各序列起完一轮草稿后提交自己的 verify
   段并交出 GPU，最后提交的人（或首个提交后等满窗口的人）成为 executor，跑**一次**
   多段合批 verify（`verify_segments`）。窗口 = `QWENOX_VR_WAIT_MS`（默认 50 ms，
-  1–5000）。合批行预算 = `kVSnapRows` = 48 行（并发时；单路 9 行）——某段装不下
-  就退回该 worker 的串行 verify（记 `fallbacks`）。判分/发射/回滚仍由各 worker
+  1–5000）。合批行预算 = `kVSnapRows` = 48 行（并发时；单路 9 行；HGN v2 verify 的
+  专家分组去重 `moe_gg`/`moe_gdx`、并行共享专家流 `se_pv` 与 Q8 路由均覆盖至 48 行 /
+  512 槽）——某段装不下就退回该 worker 的串行 verify（记 `fallbacks`）。判分/发射/回滚仍由各 worker
   重新拿到 GPU 后自己完成，取消与中断语义不变。`QWENOX_NO_VR=1` 退回旧的
   单段串行 verify。
 - **会合 draft（DraftPool，D2-S3c）**：同样的会合形状，executor 跑**一次**跨槽

@@ -70,7 +70,9 @@ rounds and plain serial decode do not participate in batching.
   executor and runs **one** multi-segment batched verify
   (`verify_segments`). Window = `QWENOX_VR_WAIT_MS` (default 50 ms, 1–5000).
   Batched row budget = `kVSnapRows` = 48 rows (under concurrency; 9 rows
-  single-stream) — a segment that does not fit falls back to that worker's
+  single-stream; HGN v2 verify expert-grouped `moe_gg`/`moe_gdx`, parallel
+  shared-expert stream `se_pv`, and Q8 router all cover up to 48 rows / 512
+  slots) — a segment that does not fit falls back to that worker's
   serial verify (counted in `fallbacks`). Scoring/emission/rollback are
   still completed by each worker itself after reacquiring the GPU; cancel
   and abort semantics are unchanged. `QWENOX_NO_VR=1` reverts to single-

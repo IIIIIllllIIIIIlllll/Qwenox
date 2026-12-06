@@ -2073,9 +2073,9 @@ struct GpuModel {
     gdnf_init();
     ple_dec_init();
     if (moe_gg_on()) {
-      DALLOC(&d_gx_exp, 256 * 4);
-      DALLOC(&d_gx_n, 256 * 4);
-      DALLOC(&d_gx_sl, 256 * 16 * 4);
+      DALLOC(&d_gx_exp, 512 * 4);
+      DALLOC(&d_gx_n, 512 * 4);
+      DALLOC(&d_gx_sl, 512 * 48 * 4);
       DALLOC(&d_gx_ng, 16);
     }
     fprintf(stderr, "qwenox: state allocated (maxctx=%d)\n", maxctx);
@@ -3599,9 +3599,9 @@ struct GpuModel {
     CK(hipStreamCreateWithFlags(&se_st_, hipStreamNonBlocking));
     CK(hipEventCreateWithFlags(&se_fork_ev_, hipEventDisableTiming));
     CK(hipEventCreateWithFlags(&se_join_ev_, hipEventDisableTiming));
-    DALLOC(&d_se_guvb, 16 * 1280 * 4);
-    DALLOC(&d_se_hidb, 16 * 640 * 4);
-    DALLOC(&d_se_eyb, 16 * 2560 * 4);
+    DALLOC(&d_se_guvb, 48 * 2 * (size_t)g_cfg.shexp_mid * 4);
+    DALLOC(&d_se_hidb, 48 * (size_t)g_cfg.shexp_mid * 4);
+    DALLOC(&d_se_eyb, 48 * (size_t)g_cfg.d * 4);
     DALLOC(&d_se_sgb, 64 * 4);
     fprintf(stderr, "shared expert: parallel stream (P=1 decode)\n");
   }
@@ -7261,14 +7261,19 @@ struct GpuModel {
     float* const acc = direct_output ? d_yb : d_moeaccb;
     snprintf(buf, sizeof buf, "layers.%d.mlp.gate.weight", l);
     const WView rtw = wview(ckpt.at(buf));
-    if (router_q8_on() && P <= 16 && rtw.dtype == 0 &&
+    if (router_q8_on() && P <= 48 && rtw.dtype == 0 &&
         (rtw.rows == 512 || rtw.rows == 256) && (rtw.cols & 15) == 0) {
       const auto rq = ensure_router_q8(l, rtw);
       const int rblk = (int)(rtw.rows / 4);
-      if (P <= 8)
-        launch_k_router_q8_gemm_b_v1(rblk, 1, 1, 128, 0, rq.q, rq.sc, d_xb, d_routerb, (int)rtw.cols, P, g_str);
-      else
-        launch_k_router_q8_gemm_b_v2(rblk, 1, 1, 128, 0, rq.q, rq.sc, d_xb, d_routerb, (int)rtw.cols, P, g_str);
+      for (int r0 = 0; r0 < P; r0 += 16) {
+        const int pr = std::min(16, P - r0);
+        const float* x_in = d_xb + (size_t)r0 * rtw.cols;
+        float* r_out = d_routerb + (size_t)r0 * rtw.rows;
+        if (pr <= 8)
+          launch_k_router_q8_gemm_b_v1(rblk, 1, 1, 128, 0, rq.q, rq.sc, x_in, r_out, (int)rtw.cols, pr, g_str);
+        else
+          launch_k_router_q8_gemm_b_v2(rblk, 1, 1, 128, 0, rq.q, rq.sc, x_in, r_out, (int)rtw.cols, pr, g_str);
+      }
     } else {
       gemm(rtw, d_xb, d_routerb, P);
     }
@@ -7997,7 +8002,7 @@ struct GpuModel {
       const XCodes cg = xcodes(gu), cd = xcodes(dn);
       const bool direct_down = moe_down_topk && (k == 10 || k == 8);
       // QWENOX_SE_PAR (verify): shared expert || routed experts, private buffers.
-      se_pv = se_st_ != nullptr && d_se_guvb && P >= 2 && P <= 16 && !dbg &&
+      se_pv = se_st_ != nullptr && d_se_guvb && P >= 2 && P <= 48 && !dbg &&
                          !env_zero("QWENOX_SE_PAR_V");
       if (se_pv) {
         CK(hipEventRecord(se_fork_ev_, g_str));
@@ -8019,7 +8024,7 @@ struct GpuModel {
       // MOE_SORT only permutes warps (09-28: +0.3%); this removes groups.
       static const bool moe_grp_v2 =
           getenv("QWENOX_MOE_GRP") != nullptr && !env_zero("QWENOX_MOE_GRP");
-      if (moe_gg_on() && d_gx_exp && P >= 2 && P <= 16 && P * k <= 256) {
+      if (moe_gg_on() && d_gx_exp && P >= 2 && P <= 48 && P * k <= 512) {
         if (g_cfg.experts == 512)
           launch_k_moe_group2(1, 1, 1, 256, 0, d_topidsb, P, k, 16, d_gx_exp, d_gx_n, d_gx_sl, d_gx_ng, g_str);
         else
@@ -8043,7 +8048,7 @@ struct GpuModel {
         // expert groups — each distinct expert's down weights are read once
         // (see k_q4cp_gemv_gdx_h16; bit-identical to the fused kernel).
         static const bool moe_gdx = !env_zero("QWENOX_MOE_GDX");
-        if (moe_gdx && moe_gg_on() && d_gx_exp && P >= 2 && P <= 16 && P * k <= 256) {
+        if (moe_gdx && moe_gg_on() && d_gx_exp && P >= 2 && P <= 48 && P * k <= 512) {
           if ((dn.cols % 128) == 0) {
             launch_k_q4cp_gemv_gdx_4l((unsigned)((d + 127) / 128), (unsigned)(P * k), 1, 512, 0, cd.codes, cd.scales, cd.cb, d_hidb, d_guvb, (uint64_t)d, dn.cols, dn.scale_stride, (uint64_t)mid, d_gx_exp, d_gx_n, d_gx_sl, d_gx_ng, g_str, k);
           } else {

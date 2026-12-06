@@ -2571,18 +2571,22 @@ __global__ void k_q4cp_gemv_gg(const uint8_t* __restrict__ codes,
 }
 
 // ---- expert-grouped verify gate_up (QWENOX_MOE_GG) -------------------------
-// k_moe_group: one block. Sort the n = P*k slots by (expert, slot) and cut runs:
-// group g = expert gexp[g] with gn[g] slots gsl[g*16 + 0..gn-1] (ascending slot,
-// hence ascending token; a token's top-k experts are distinct so gn <= P <= 16).
+// Max per-expert slot stride in gsl[] (= kVSnapRows = 48: covers up to 8-lane
+// batched verify; a token's top-k experts are distinct so gn[g] <= P <= 48).
+static constexpr int kMoeGslStride = 48;
+
+// k_moe_group: one block. Sort the n = P*k <= 512 slots by (expert, slot) and
+// cut runs: group g = expert gexp[g] with gn[g] slots gsl[g*kMoeGslStride + 0..gn-1]
+// (ascending slot, hence ascending token; gn <= P <= 48).
 __global__ void k_moe_group(const int* __restrict__ ids, int P, int k, int id_stride,
                             int* __restrict__ gexp, int* __restrict__ gn,
                             int* __restrict__ gsl, int* __restrict__ ngrp) {
-  __shared__ unsigned keys[256];
+  __shared__ unsigned keys[512];
   const int n = P * k, t = threadIdx.x;
   int m = 1;
   while (m < n) m <<= 1;
   for (int i = t; i < m; i += blockDim.x)
-    keys[i] = i < n ? ((unsigned)ids[(i / k) * id_stride + (i % k)] << 8) | (unsigned)i : 0xFFFFFFFFu;
+    keys[i] = i < n ? ((unsigned)ids[(i / k) * id_stride + (i % k)] << 9) | (unsigned)i : 0xFFFFFFFFu;
   __syncthreads();
   for (int size = 2; size <= m; size <<= 1)
     for (int stride = size >> 1; stride > 0; stride >>= 1) {
@@ -2599,9 +2603,9 @@ __global__ void k_moe_group(const int* __restrict__ ids, int P, int k, int id_st
   if (t == 0) {
     int g = -1, last = -1;
     for (int i = 0; i < n; i++) {
-      const int e = (int)(keys[i] >> 8);
+      const int e = (int)(keys[i] >> 9);
       if (e != last) { g++; last = e; gexp[g] = e; gn[g] = 0; }
-      gsl[g * 16 + gn[g]++] = (int)(keys[i] & 0xFFu);
+      gsl[g * kMoeGslStride + gn[g]++] = (int)(keys[i] & 0x1FFu);
     }
     *ngrp = g + 1;
   }
@@ -2610,23 +2614,22 @@ __global__ void k_moe_group(const int* __restrict__ ids, int P, int k, int id_st
 // Same output as k_moe_group (groups by ascending expert, slots ascending),
 // by counting: cnt[e] via LDS atomics, group index = number of present experts
 // below e (block scan of the 512 flags), rank in group = earlier slots with the
-// same expert. blockDim 256, n = P*k <= 256, 512 experts.
+// same expert. blockDim 256, n = P*k <= 512, 512 experts.
 __global__ __launch_bounds__(256) void k_moe_group2(const int* __restrict__ ids, int P, int k,
                                                     int id_stride, int* __restrict__ gexp,
                                                     int* __restrict__ gn, int* __restrict__ gsl,
                                                     int* __restrict__ ngrp) {
   __shared__ int cnt[512];
   __shared__ int gid[512];
-  __shared__ int es[256];
+  __shared__ int es[512];
   __shared__ int wsum[8];
   const int t = threadIdx.x, n = P * k;
   cnt[t] = 0;
   cnt[t + 256] = 0;
   __syncthreads();
-  int e = -1;
-  if (t < n) {
-    e = ids[(t / k) * id_stride + (t % k)] & 511;
-    es[t] = e;
+  for (int i = t; i < n; i += 256) {
+    const int e = ids[(i / k) * id_stride + (i % k)] & 511;
+    es[i] = e;
     atomicAdd(&cnt[e], 1);
   }
   __syncthreads();
@@ -2648,11 +2651,12 @@ __global__ __launch_bounds__(256) void k_moe_group2(const int* __restrict__ ids,
   gid[2 * t + 1] = ex + f0;
   if (t == 255) *ngrp = base + incl;
   __syncthreads();
-  if (t < n) {
+  for (int i = t; i < n; i += 256) {
+    const int e = es[i];
     int rank = 0;
-    for (int j = 0; j < t; j++) rank += es[j] == e;
+    for (int j = 0; j < i; j++) rank += es[j] == e;
     const int g = gid[e];
-    gsl[g * 16 + rank] = t;
+    gsl[g * kMoeGslStride + rank] = i;
     if (rank == 0) { gexp[g] = e; gn[g] = cnt[e]; }
   }
 }
@@ -2683,7 +2687,7 @@ __global__ __launch_bounds__(512) void k_q4cp_gemv_ggx(
   const uint8_t* rc1 = codes + (row0 + 1) * (cols / 2);
   const uint8_t* rs1 = scales + (row0 + 1) * scale_stride;
   const int ns = gnum[g];
-  const int* sl = gsl + g * 16;
+  const int* sl = gsl + g * kMoeGslStride;
   for (int b0 = 0; b0 < ns; b0 += TM) {
     const int nb = min(TM, ns - b0);
     const float* xt[TM];
@@ -2781,7 +2785,7 @@ __global__ __launch_bounds__(512) void k_q4cp_gemv_ggx_16l(
   const uint8_t* rc = codes + row * (cols / 2);
   const uint8_t* rs = scales + row * scale_stride;
   const int ns = gnum[g];
-  const int* sl = gsl + g * 16;
+  const int* sl = gsl + g * kMoeGslStride;
   const uint64_t ng = cols / 32;
   if (ns == 1) {
     const int s0 = sl[0];
@@ -3300,7 +3304,7 @@ __global__ __launch_bounds__(512) void k_q4cp_gemv_gdx_h16(
   const uint8_t* rc = codes + row * (cols / 2);
   const uint8_t* rs = scales + row * scale_stride;
   const int ns = gnum[g];
-  const int* sl = gsl + g * 16;
+  const int* sl = gsl + g * kMoeGslStride;
   for (int b0 = 0; b0 < ns; b0 += TM) {
     const int nb = min(TM, ns - b0);
     float acc[TM];
@@ -3381,7 +3385,7 @@ __global__ __launch_bounds__(512) void k_q4cp_gemv_gdx_4l(
   const uint8_t* rc = codes + row * (cols / 2);
   const uint8_t* rs = scales + row * scale_stride;
   const int ns = gnum[g];
-  const int* sl = gsl + g * 16;
+  const int* sl = gsl + g * kMoeGslStride;
   const uint64_t ng = cols / 32;
   if (ns == 1) {
     const int s0 = sl[0];
