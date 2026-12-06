@@ -1557,7 +1557,6 @@ function fillRequestRows(rows) {
     const cells = [
       fmtTime(r.ts_ms), fmtInt(r.prompt_tokens), prefillCache,
       fmtInt(r.output_tokens), fmtMs(r.ttft_ms),
-      fmtMs(r.prefill_ms), fmtMs(r.decode_ms),
       tokPerS(r.uncached_tokens, r.prefill_ms),
       tokPerS(r.output_tokens, r.decode_ms),
       r.drafter, r.finish,
@@ -1565,12 +1564,12 @@ function fillRequestRows(rows) {
     ];
     cells.forEach((v, i) => {
       const td = document.createElement("td");
-      if (i > 0 && i !== 10 && i !== 11) td.className = "r";
+      if (i > 0 && i !== 8 && i !== 9) td.className = "r";
       td.textContent = String(v);
       if (i === 2) td.title = t("req.uncached") + " " + fmtInt(r.uncached_tokens) +
                               "\n" + t("req.cache") + " " + fmtInt(r.cached_tokens);
-      if (i === 11) td.title = acceptTitle(r);
-      if (i === 12 && r.conc_peak != null) td.title = t("req.conc_title");
+      if (i === 9) td.title = acceptTitle(r);
+      if (i === 10 && r.conc_peak != null) td.title = t("req.conc_title");
       tr.appendChild(td);
     });
     tbody.appendChild(tr);
