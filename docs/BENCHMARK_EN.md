@@ -77,7 +77,7 @@ always governed by `service.conf`:
 
 | Variable | Default | Meaning |
 | --- | ---: | --- |
-| `QWENOX_BENCH_FORMAT` | auto | Force `hgn` or `gguf` (can also be set as `BENCH_FORMAT` in `service.conf`; the environment variable wins) |
+| `QWENOX_BENCH_FORMAT` | auto | Force `hgn` or `gguf` (can also be set as `BENCH_FORMAT` in `service.conf`; the environment variable wins; when unset, follows the launcher's `# start_win: weights=` marker in `service.conf` before falling back to `MODEL_FILE` / `GGUF_FILE` existence) |
 | `BENCH_PREFILL` | `1` | Run the prefill and increment stages (`0` skips both) |
 | `BENCH_PREFILL_REPEATS` | `2` | Samples per prefill prompt |
 | `BENCH_INCREMENT` | `1` | Run the increment prefill stage (`0` disables) |

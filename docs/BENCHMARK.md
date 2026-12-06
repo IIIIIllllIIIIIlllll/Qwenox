@@ -67,7 +67,7 @@ build/qwenox-engine-win.exe --bench
 
 | 变量 | 默认值 | 说明 |
 |---|---:|---|
-| `QWENOX_BENCH_FORMAT` | 自动 | 强制选择 `hgn` 或 `gguf`（也可写在 `service.conf` 的 `BENCH_FORMAT` 里，环境变量优先） |
+| `QWENOX_BENCH_FORMAT` | 自动 | 强制选择 `hgn` 或 `gguf`（也可写在 `service.conf` 的 `BENCH_FORMAT` 里，环境变量优先；均未指定时优先遵循启动器写入 `service.conf` 的 `# start_win: weights=` 权重类型，其次按文件存在性在 `MODEL_FILE` / `GGUF_FILE` 间自动选择） |
 | `BENCH_PREFILL` | `1` | 是否运行 prefill 与增量段（`0` 两段一起跳过） |
 | `BENCH_PREFILL_REPEATS` | `2` | 每个 prefill prompt 的采样次数 |
 | `BENCH_INCREMENT` | `1` | 是否运行增量 prefill 段（`0` 关闭） |

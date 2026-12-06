@@ -91,6 +91,7 @@ static void purge_standby_maybe() {}
 struct BenchConfig {
   std::filesystem::path root;
   std::unordered_map<std::string, std::string> values;
+  std::string launcher_weights;  // from "# start_win: weights=<v1|v2|gguf>"
 };
 
 static std::string trim_copy(std::string text) {
@@ -211,6 +212,17 @@ static BenchConfig read_service_config(const std::filesystem::path& path) {
   config.root = path.parent_path();
   std::string line;
   while (std::getline(file, line)) {
+    const std::string trimmed = trim_copy(line);
+    if (trimmed.rfind("# start_win:", 0) == 0) {
+      std::string rest = trim_copy(trimmed.substr(12));
+      const size_t eq = rest.find('=');
+      if (eq != std::string::npos) {
+        const std::string mk = trim_copy(rest.substr(0, eq));
+        const std::string mv = trim_copy(rest.substr(eq + 1));
+        if (mk == "weights" && !mv.empty()) config.launcher_weights = mv;
+      }
+      continue;
+    }
     line = strip_comment(std::move(line));
     if (line.empty()) continue;
     const size_t eq = line.find('=');
@@ -345,6 +357,15 @@ static std::string choose_format(const BenchConfig& config) {
     if (format == "hgn" || format == "gguf") return format;
     throw std::runtime_error("QWENOX_BENCH_FORMAT must be hgn or gguf");
   }
+  // Follow the weight format selected in the launcher ("# start_win: weights=...")
+  // before falling back to file-existence probing.
+  if (!config.launcher_weights.empty()) {
+    std::string lw = config.launcher_weights;
+    for (char& character : lw)
+      character = (char)std::tolower((unsigned char)character);
+    if (lw == "gguf") return "gguf";
+    if (lw == "hgn" || lw == "v1" || lw == "v2") return "hgn";
+  }
   const auto hgn = rooted_path(config, config_value(config, "MODEL_FILE"));
   const auto gguf = rooted_path(config, config_value(config, "GGUF_FILE"));
   std::error_code ec;
@@ -441,6 +462,17 @@ static ModelPaths configured_model(const BenchConfig& config) {
     require_file(result.base, "GGUF model shard");
     result.mtp = rooted_path(config, config_value(config, "GGUF_MTP_FILE"));
     if (!result.mtp.empty()) require_file(result.mtp, "GGUF MTP weights");
+    const auto ple = rooted_path(config, config_value(config, "GGUF_PLE_FILE"));
+    if (!ple.empty()) {
+      require_file(ple, "GGUF PLE table");
+      set_env_value("QWENOX_GGUF_PLE", ple.string());
+    }
+    const auto i4r = rooted_path(config, config_value(config, "GGUF_I4R_PATCH"));
+    if (!i4r.empty()) {
+      require_file(i4r, "GGUF i4r expert patch");
+      result.overlays.push_back(i4r);
+      set_env_value("QWENOX_GGUF_EXPERTS", "0");
+    }
   }
   return result;
 }
