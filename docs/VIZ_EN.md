@@ -6,8 +6,8 @@ tabs:
 
 | URL | Content |
 |---|---|
-| `http://<host>:8731/viz-live` | Live view: what the model is doing in real time. Which 10 of the 512 experts each token picked in each of the 48 layers (expert map), how hesitant each layer's routing was, the top-5 candidates for the next token, and how many tokens each MTP verify round accepted. |
-| `http://<host>:8731/viz-model` | Model structure: a 3D view covering the 48 layers, GDN/full attention, the four-way Hyper-Connection residual, the 512-expert map, PLE, and MTP. While the engine has VIZ enabled it follows live generation: the expert map shows the current token's routing, a lighter router color means the layer is less certain, the KV cache grows with the context, the output head lists the next-token candidates, and the MTP draft block stretches with the number of tokens accepted per round. With VIZ off or no request running, it replays a recorded routing. Append `#v=3` etc. to open a specific camera angle directly, or `#api=host:port` to point at a different API. |
+| `http://<host>:8731/viz-live` | Live view: what the model is doing in real time. Adapts automatically to the loaded model's layer count, expert count, and top-k (e.g. 48 layers × 512 experts / top-10 for Qwen3.8-Flash-Next, 40 layers × 256 experts / top-8 for Qwen4-35B-A3B), showing the expert map, per-layer routing uncertainty, top-5 next-token candidates, and accepted tokens per verify round. |
+| `http://<host>:8731/viz-model` | Model structure: a 3D view built dynamically from the engine's reported architecture metadata, covering the trunk layers, GDN/full-attention layout, four-way Hyper-Connection residual, expert grid, PLE, and draft head (MTP or DFlash2). While VIZ is enabled it follows live generation: the expert map shows the current token's routing, a lighter router color means the layer is less certain, the KV cache grows with the context, the output head lists the next-token candidates, and the draft block stretches with the number of tokens accepted per round. With VIZ off or no request running, the 48-layer × 512-expert architecture replays a recorded routing while other architectures show a static 3D structure (an architecture selector lets you preview presets offline). Append `#v=3` etc. to open a specific camera angle directly, or `#api=host:port` to point at a different API. |
 
 The page sources live in `src/api/static/` (`viz-live.html`,
 `viz-model.html`) and are embedded into the binary when the API is built. To
@@ -42,7 +42,7 @@ Interactions on the page:
   memory per concurrent stream.
 - Each stream keeps the routing of the most recent 2048 positions. Earlier
   positions show text only, no routing.
-- The taps record the 48 backbone layers. MTP draft layers are not recorded,
+- The taps record all backbone layers (e.g. 48 layers for Qwen3.8-Flash-Next, 40 layers for Qwen4-35B-A3B). MTP / DFlash2 draft layers are not recorded,
   and rows whose draft was rejected are not shown.
 - The last position of a prompt has no candidates: its logits take the
   prefill path and do not pass the recording point.
@@ -57,7 +57,7 @@ Interactions on the page:
 
 - `GET /viz/stream` (SSE, `text/event-stream`): the API opens one dedicated TCP `SUB VIZ` subscription to the engine only while at least one client is connected, multiplexes it to all open pages (`viz-live`, `viz-model`, etc.), and unsubscribes automatically once the last client disconnects.
 - Events:
-  - `event: summary`: per-stream overview (same payload as `GET /viz`).
+  - `event: summary`: per-stream overview (same payload as `GET /viz`), including `layers`/`experts`/`topk`/`qsa`, model geometry `arch` (`d`, `branches`, `vocab`, `ctx`, GDN/QSA head counts, MoE/shared-expert dimensions, PLE config, indexer flag), and draft head metadata `draft` (`none` / `mtp` / `dflash2` with layer/dimension/tap details).
   - `event: data`: incremental position records in the compact binary format (`enc: "b64v1"`, with actual column count `k_cols = min(topk, 10)` and no padding to 10). Each finalized position with routing data carries a single Base64 field `r` containing little-endian `e` (`int16[L×k_cols]`), `w` (`uint8[L×k_cols]`), `c` (`int16[L]`), and `h` (`int16[L]`), decoded directly into TypedArrays in the browser.
   - `event: status`: engine disconnect/reconnect notification.
 

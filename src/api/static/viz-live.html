@@ -100,7 +100,7 @@ canvas#rounds { display: block; width: 100%; height: 110px; background: var(--pa
 <body>
 <div class="wrap">
 <header>
-  <h1>Qwenox 运行时视图<small>48 层 × 512 个专家，每个 token 点亮 10 个</small></h1>
+  <h1>Qwenox 运行时视图<small id="sub-title">48 层 × 512 个专家，每个 token 点亮 10 个</small></h1>
   <div class="controls">
     <label for="host">服务地址</label>
     <input id="host" type="text" spellcheck="false" placeholder="127.0.0.1:8731">
@@ -127,8 +127,8 @@ canvas#rounds { display: block; width: 100%; height: 110px; background: var(--pa
   </div>
   <canvas id="gauge" width="300" height="864" aria-label="逐层路由熵与 top-10 概率质量"></canvas>
   <div></div>
-  <div class="xaxis"><span>专家 0</span><span>128</span><span>256</span><span>384</span><span>511</span></div>
-  <div class="legend"><i style="background:#5b5d72"></i>路由熵（越长越犹豫）<br><i style="background:#d9a531"></i>选中的 10 个专家占的概率</div>
+  <div class="xaxis" id="xaxis"><span>专家 0</span><span>128</span><span>256</span><span>384</span><span>511</span></div>
+  <div class="legend"><i style="background:#5b5d72"></i>路由熵（越长越犹豫）<br><i style="background:#d9a531"></i><span id="legend-k">选中的 10 个专家占的概率</span></div>
 </div>
 
 <div class="lower">
@@ -143,7 +143,7 @@ canvas#rounds { display: block; width: 100%; height: 110px; background: var(--pa
       <div class="note" id="cand-note"></div>
     </section>
     <section>
-      <h2>MTP 每轮收下的 token 数<small>最近 90 轮</small></h2>
+      <h2><span id="rounds-title">MTP 每轮收下的 token 数</span><small>最近 90 轮</small></h2>
       <canvas id="rounds" width="720" height="220"></canvas>
       <div class="note" id="rounds-note"></div>
     </section>
@@ -153,8 +153,7 @@ canvas#rounds { display: block; width: 100%; height: 110px; background: var(--pa
 
 <script>
 "use strict";
-const L = 48, E = 512;
-let K = 10;
+let L = 48, E = 512, K = 10;
 const $ = id => document.getElementById(id);
 const hostEl = $("host"), slotEl = $("slot"), modeBtn = $("mode"), followBtn = $("follow");
 // address: #host:port in the page URL, else the API that served this page,
@@ -179,8 +178,8 @@ let finalEnd = 0, nTok = 0, state = 0;
 let nextFetch = 0;            // lowest position not yet final
 let selected = null;          // pinned position or null
 let qsa = new Set([3,7,11,15,19,23,27,31,35,39,43,47]);
-const glow = new Float32Array(L * E);   // live afterglow
-const cum = new Float32Array(L * E);    // per-request usage
+let glow = new Float32Array(L * E);   // live afterglow
+let cum = new Float32Array(L * E);    // per-request usage
 const playQ = [];                       // finalized positions waiting to flash
 let decoder = new TextDecoder("utf-8");
 let lastDecoded = -1;
@@ -235,11 +234,46 @@ async function backfillSlot(slot, req, start) {
     from = last + 1;
   }
 }
+function configureModel(s) {
+  const nextL = (s.layers && s.layers > 0) ? s.layers : L;
+  const nextE = (s.experts && s.experts > 0) ? s.experts : E;
+  const nextK = (s.topk && s.topk > 0) ? Math.min(s.topk, 10) : K;
+  const qsaChanged = Array.isArray(s.qsa) &&
+    (s.qsa.length !== qsa.size || s.qsa.some(l => !qsa.has(l)));
+  if (Array.isArray(s.qsa)) qsa = new Set(s.qsa);
+  const dimsChanged = nextL !== L || nextE !== E || nextK !== K;
+  if (dimsChanged) {
+    L = nextL; E = nextE; K = nextK;
+    glow = new Float32Array(L * E);
+    cum = new Float32Array(L * E);
+    single = new Float32Array(L * E);
+    CW = Math.max(1, Math.round(1024 / E));
+    W = E * CW;
+    RH = Math.max(4, Math.round(384 / L));
+    H = L * RH;
+    die.width = W;
+    die.height = H;
+    img = dx.createImageData(W, H);
+    reset();
+  }
+  if (dimsChanged || qsaChanged) {
+    $("sub-title").textContent = `${L} 层 × ${E} 个专家，每个 token 点亮 ${K} 个`;
+    $("legend-k").textContent = `选中的 ${K} 个专家占的概率`;
+    die.setAttribute("aria-label", `专家路由版图：横轴 ${E} 个专家，纵轴 ${L} 层`);
+    gauge.setAttribute("aria-label", `逐层路由熵与 top-${K} 概率质量`);
+    const q1 = Math.round(E / 4), q2 = Math.round(E / 2), q3 = Math.round((3 * E) / 4);
+    $("xaxis").innerHTML = `<span>专家 0</span><span>${q1}</span><span>${q2}</span><span>${q3}</span><span>${E - 1}</span>`;
+    buildTicks();
+  }
+  const dt = s.draft && s.draft.type;
+  $("rounds-title").textContent = dt === "dflash2"
+    ? "DFlash2 每轮收下的 token 数"
+    : dt === "mtp" ? "MTP 每轮收下的 token 数" : "每轮 verify 收下的 token 数";
+}
 function onSummary(s, forceBackfill) {
   meta = s;
+  configureModel(s);
   if (!meta.on) { setMsg("引擎没有开可视化：在 service.conf 里设 VIZ=1，然后重启服务。"); return; }
-  if (meta.topk) K = Math.min(meta.topk, 10);
-  if (meta.qsa) qsa = new Set(meta.qsa);
   syncSlots();
   const pick = chooseSlot();
   if (!pick) { setMsg(""); $("s-state").textContent = "空闲"; return; }
@@ -485,8 +519,8 @@ function drawRounds(rs) {
 
 // ---------- the die ----------
 const die = $("die"), dx = die.getContext("2d");
-const W = die.width, H = die.height, CW = W / E, RH = H / L;   // 2 x 8 px cells
-const img = dx.createImageData(W, H);
+let W = die.width, H = die.height, CW = W / E, RH = H / L;   // 2 x 8 px cells for 48x512
+let img = dx.createImageData(W, H);
 const lut = new Uint8ClampedArray(256 * 3);
 (function buildLut() {
   // thin-film interference ramp: unlit die -> oxide blue -> magenta -> gold -> near white
@@ -530,11 +564,12 @@ function drawDie(src, scale) {
   }
   dx.putImageData(img, 0, 0);
   dx.fillStyle = "#c7c3d4";                // streets between 64-expert blocks
-  for (let b = 1; b < 8; b++) dx.fillRect(b * 64 * CW - 1, 0, 2, H);
+  const blockStep = E >= 256 ? 64 : 32;
+  for (let b = 1; b * blockStep < E; b++) dx.fillRect(b * blockStep * CW - 1, 0, 2, H);
   dx.fillStyle = "rgba(44,75,160,.55)";    // full-attention layers: a mark on the die edge
   for (const l of qsa) dx.fillRect(0, l * RH, 2, RH - 1);
 }
-const single = new Float32Array(L * E);
+let single = new Float32Array(L * E);
 function routeOf(p, into) {
   into.fill(0);
   const it = items.get(p);
@@ -550,7 +585,7 @@ function drawGauge(it) {
   const w = gauge.width, h = gauge.height, rh = h / L;
   gx.clearRect(0, 0, w, h);
   if (!it || !it.h) return;
-  const hmax = Math.log(512);
+  const hmax = Math.log(Math.max(2, E));
   for (let l = 0; l < L; l++) {
     const y = l * rh;
     const ent = it.h[l] / 1000, mass = it.c[l] / 1000;

@@ -2045,6 +2045,20 @@ struct GpuModel {
       DALLOC(&d_iproj_snap, (size_t)(g_cfg.layers / 4) * kVSnapRows * 128 * 4);
     }
     df2_init();  // no-op unless QWENOX_DFLASH2 is set
+    viz::g_meta.has_indexer = !qsa_dense;
+    viz::g_meta.ple_on = ple_on;
+    viz::g_meta.mtp_on = mtp_avail;
+    viz::g_meta.df2_on = df2.on;
+    if (df2.on) {
+      viz::g_meta.df2_layers = kDf2Layers;
+      viz::g_meta.df2_h = df2.H;
+      viz::g_meta.df2_nh = df2.NH;
+      viz::g_meta.df2_nkv = df2.NKV;
+      viz::g_meta.df2_ff = df2.FF;
+      viz::g_meta.df2_causal = df2.causal;
+      viz::g_meta.df2_hc_mixed = df2.use_hc_mixed;
+      for (int i = 0; i < kDf2Layers; i++) viz::g_meta.df2_trunk[i] = df2.trunk_layer[i];
+    }
     dense_shadow_init();  // no-op unless QWENOX_DENSE_SHADOW=1
     // 控制向量（33_cvec.inc）：启动期固定；必须在 build_graphs 之前加载。
     // 配置/文件错误直接退出（不静默降级），与其它启动期致命错误一致。

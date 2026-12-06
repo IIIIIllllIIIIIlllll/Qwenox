@@ -266,6 +266,22 @@ inline std::atomic<uint32_t*> g_block{nullptr};  // [g_nslots][kRing][recs][kRec
 inline uint32_t* g_dev = nullptr;                // device mirror, same layout
 inline int g_nslots = 0;
 inline bool g_alloc_tried = false;
+
+struct ModelMeta {
+  bool has_indexer = true;
+  bool ple_on = true;
+  bool mtp_on = false;
+  bool df2_on = false;
+  int df2_layers = 0;
+  int df2_h = 0;
+  int df2_nh = 0;
+  int df2_nkv = 0;
+  int df2_ff = 0;
+  bool df2_causal = false;
+  bool df2_hc_mixed = false;
+  int df2_trunk[5] = {0, 0, 0, 0, 0};
+};
+inline ModelMeta g_meta;
 constexpr int kTabs = 4, kTabRows = 128;
 inline int* g_rowtab = nullptr;  // [kTabs][kTabRows] pinned, device-visible
 inline int g_tab_next = 0;
@@ -441,7 +457,45 @@ inline std::string summary_json() {
   bool first = true;
   for (int l = 0; l < g_cfg.layers; l++)
     if (is_qsa(l)) { if (!first) o += ','; first = false; jint(o, l); }
-  o += "],\"slots\":[";
+  o += "],\"arch\":{\"d\":"; jint(o, g_cfg.d);
+  o += ",\"branches\":"; jint(o, g_cfg.branches);
+  o += ",\"vocab\":"; jint(o, g_cfg.vocab);
+  o += ",\"ctx\":"; jint(o, g_cfg.context_length);
+  o += ",\"full_attn_interval\":"; jint(o, g_cfg.full_attn_interval);
+  o += ",\"gdn_hk\":"; jint(o, g_cfg.gdn_hk);
+  o += ",\"gdn_hv\":"; jint(o, g_cfg.gdn_hv);
+  o += ",\"gdn_dk\":"; jint(o, g_cfg.gdn_dk);
+  o += ",\"gdn_conv\":"; jint(o, g_cfg.gdn_conv);
+  o += ",\"qsa_hq\":"; jint(o, g_cfg.qsa_hq);
+  o += ",\"qsa_hkv\":"; jint(o, g_cfg.qsa_hkv);
+  o += ",\"qsa_dh\":"; jint(o, g_cfg.qsa_dh);
+  o += ",\"has_indexer\":"; o += g_meta.has_indexer ? "true" : "false";
+  o += ",\"moe_mid\":"; jint(o, g_cfg.moe_mid);
+  o += ",\"shexp_mid\":"; jint(o, g_cfg.shexp_mid);
+  o += ",\"ple_on\":"; o += g_meta.ple_on ? "true" : "false";
+  o += ",\"ple_layer\":"; jint(o, g_cfg.ple_layer);
+  o += ",\"ple_row\":"; jint(o, g_cfg.ple_row);
+  o += ",\"ple_heads\":"; jint(o, g_cfg.ple_heads);
+  o += "},\"draft\":{\"type\":\"";
+  o += g_meta.df2_on ? "dflash2" : (g_meta.mtp_on ? "mtp" : "none");
+  o += "\"";
+  if (g_meta.mtp_on) o += ",\"mtp\":true";
+  if (g_meta.df2_on) {
+    o += ",\"layers\":"; jint(o, g_meta.df2_layers);
+    o += ",\"h\":"; jint(o, g_meta.df2_h);
+    o += ",\"nh\":"; jint(o, g_meta.df2_nh);
+    o += ",\"nkv\":"; jint(o, g_meta.df2_nkv);
+    o += ",\"ff\":"; jint(o, g_meta.df2_ff);
+    o += ",\"causal\":"; o += g_meta.df2_causal ? "true" : "false";
+    o += ",\"hc_mixed\":"; o += g_meta.df2_hc_mixed ? "true" : "false";
+    o += ",\"trunk_layers\":[";
+    for (int i = 0; i < g_meta.df2_layers && i < 5; i++) {
+      if (i) o += ',';
+      jint(o, g_meta.df2_trunk[i]);
+    }
+    o += ']';
+  }
+  o += "},\"slots\":[";
   std::vector<SlotLog*> v;
   {
     std::lock_guard<std::mutex> lk(g_mu);
