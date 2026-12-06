@@ -22,8 +22,8 @@
 - BF16 与 FP16 分配全上下文的转置 V 缓存（BTV），默认开启 WMMA 稀疏 prefill：
   单层 KV 在单个 32 MiB MALL 分区以内（默认 `<= 32K` token）时走 query 块并集
   （`hq/hkv == 12` 为 4-query 并集，`hq/hkv == 8` 可由 `QWENOX_QSA_UNION8` 控制 8-query
-  并集）；超过单分区容量（默认 `> 32K` token，`b_zone = 8192` 块 = 32 MiB/KV 头）时默认走
-  `QWENOX_QSA_ZONE` 按 KV 分区逐趟归并并在 FP32 输出缓冲区上按 online softmax 原地合成
+  并集）；超过 32K 上下文（`nb_max > 8192` 块）时默认走
+  `QWENOX_QSA_ZONE`（默认 `b_zone = 4096` 块 = 16 MiB/KV 头，为 Q 与输出留出一半 MALL 空间）按 KV 分区逐趟归并并在 FP32 输出缓冲区上按 online softmax 原地合成
   （保持各趟 KV 分区常驻 MALL；`QWENOX_QSA_WMMA=0`、`QWENOX_QSA_UNION=0`、`QWENOX_QSA_UNION8=0`、
   `QWENOX_QSA_ZONE=0` 可分别关闭对应路径，`QWENOX_QSA_ZONE>=512` 指定分区块宽）。
   Q8 不常驻全上下文转置孪生，普通大块 prefill 按单层工作区展开为 BF16 K 与转置 V 并复用同一路径。

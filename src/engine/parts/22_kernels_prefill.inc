@@ -3144,7 +3144,7 @@ __global__ void __launch_bounds__(256)
 
 // --- MALL zone-split sparse QSA (G=1, 4-warp, zero extra arena memory) -------
 // 长上下文 (>32K) 下单层 KV 超出 32 MiB Infinity Cache (MALL)，跨 query 组单遍扫描会反复冲刷
-// LPDDR5X。按 (kvh, [blo, bhi)) 分区逐趟归并（默认 B_zone=8192 块 = 32 MiB/kvh）：每趟 KV 子区间
+// LPDDR5X。按 (kvh, [blo, bhi)) 分区逐趟归并（默认 B_zone=4096 块 = 16 MiB/kvh，留出一半 MALL 给 Q/out）：每趟 KV 子区间
 // 常驻 MALL；单 query 4-warp 直接读取升序 sel[q]（消除多 query 并集膨胀与归并开销），跨分区在
 // FP32 d_attnb 上按 online softmax 精确原地合成。
 template <class KVT = uint16_t>

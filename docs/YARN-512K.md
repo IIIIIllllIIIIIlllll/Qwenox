@@ -142,8 +142,8 @@ budget-1/25 请求精确生成了各自剩余的上下文预算。
   rope original（例如 Qwen4-35B-A3B 为 1048576），启动脚本的 YaRN 校验
   也按该值计算，无需手动设置。
 - `QWENOX_QSA_UNION` 使用 32 位块号（`uint32_t`），在 256K 及 512K+ 上下文下
-  保持默认启用，并在 `> 32K` 上下文下默认配合 `QWENOX_QSA_ZONE`（默认每 KV 头 8192 块 =
-  32 MiB 分区）保持 KV 分区常驻 MALL（`QWENOX_QSA_ZONE=0` 回退至 `QWENOX_QSA_UNION8` /
+  保持默认启用，并在 `> 32K` 上下文下默认配合 `QWENOX_QSA_ZONE`（默认每 KV 头 4096 块 =
+  16 MiB 分区，为 Q 与输出留出一半 MALL 空间）保持 KV 分区常驻 MALL（`QWENOX_QSA_ZONE=0` 回退至 `QWENOX_QSA_UNION8` /
   `QWENOX_QSA_UNION` 并集路径）。
 
 ## 内存预期

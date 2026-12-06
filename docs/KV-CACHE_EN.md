@@ -30,9 +30,9 @@ precisions, selected at engine start:
   sparse prefill enabled by default: within a single 32 MiB MALL zone (`<= 32K`
   tokens by default) sparse prefill uses query-group block union (`4-query`
   union when `hq/hkv == 12`, `8-query` union controlled by `QWENOX_QSA_UNION8`
-  when `hq/hkv == 8`), and beyond one zone (`> 32K` tokens by default,
-  `b_zone = 8192` blocks = 32 MiB per KV head) it uses `QWENOX_QSA_ZONE`
-  MALL-pinned zone-split reduction with in-place FP32 online-softmax
+  when `hq/hkv == 8`), and above 32K context (`nb_max > 8192` blocks by default)
+  it uses `QWENOX_QSA_ZONE` (default `b_zone = 4096` blocks = 16 MiB per KV head,
+  leaving half of MALL for Q and output traffic) for MALL-pinned zone-split reduction with in-place FP32 online-softmax
   accumulation (`QWENOX_QSA_WMMA=0`, `QWENOX_QSA_UNION=0`,
   `QWENOX_QSA_UNION8=0`, and `QWENOX_QSA_ZONE=0` disable the respective paths;
   `QWENOX_QSA_ZONE>=512` sets the zone width in blocks). Q8 keeps row-major K/V

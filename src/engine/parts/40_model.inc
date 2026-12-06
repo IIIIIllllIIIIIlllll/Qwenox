@@ -6275,10 +6275,11 @@ struct GpuModel {
               qsa_wmma_st(true, false, false, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, P, 256, hkv, hq, es, f, base, nullptr, nullptr, 0, n, hkv, g_str);
           };
           const int nb_max = (base + P + 3) >> 2;
-          const int b_zone = qsa_zone >= 512 ? qsa_zone : 8192;
+          const int b_zone = qsa_zone >= 512 ? qsa_zone : 4096;
+          const int z_trig = qsa_zone >= 512 ? b_zone : 8192;
           if (qsa_zone > 0 && !dvb && first_abs >= 2048 && nsparse >= 64 &&
               hkv == 2 && (hq / hkv == 8 || hq / hkv == 12) && d_xbf16b &&
-              d_kbb && (qsa_zone == 2 || nb_max > b_zone)) {
+              d_kbb && (qsa_zone == 2 || nb_max > z_trig)) {
             const size_t sp_off = (size_t)(first_abs - base);
             uint16_t* const q16_ws = d_xbf16b + (size_t)row0 * qq;
             float2* const ml_ws =
