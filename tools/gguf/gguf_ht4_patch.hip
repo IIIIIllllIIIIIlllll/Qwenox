@@ -23,12 +23,14 @@
 #include <omp.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -288,6 +290,360 @@ struct GpuEncoder {
   }
 };
 
+// Build full KxK rotated-domain Block-16 LDLQ feedback matrix M[K][K] in-place
+// from full KxK input Hessian H_in[K][K] and pure +-1 su[K].
+// H_rot = Q^T H_in Q where Q = diag(su) * block_diag(H128 / sqrt(128)).
+// Cholesky H_rot/mean_diag + damp*I = L * L^T; for each 16-col block g,
+// M[i, g*16..g*16+15] = L[i, g*16..g*16+15] * inv(L[g, g]) for i >= (g+1)*16.
+static void build_full_k_block16_ldlq(const float* H_in, int K, const float* su, double damp,
+                                      std::vector<float>& M_out) {
+  const int ntx = K / 128;
+  const int ng = K / 16;
+  const float inv_s128 = 1.0f / sqrtf(128.0f);
+  M_out.resize((size_t)K * (size_t)K);
+
+  // 1. Copy H_in with su sign flips and apply block-128 FWHT on rows
+  #pragma omp parallel for schedule(static)
+  for (int r = 0; r < K; r++) {
+    const float sr = su[r];
+    const float* src = H_in + (size_t)r * K;
+    float* dst = M_out.data() + (size_t)r * K;
+    for (int c = 0; c < K; c++) dst[c] = src[c] * sr * su[c];
+    for (int tx = 0; tx < ntx; tx++) {
+      fwht128(dst + tx * 128, 1);
+      for (int i = 0; i < 128; i++) dst[tx * 128 + i] *= inv_s128;
+    }
+  }
+  // 2. Apply block-128 FWHT on columns
+  #pragma omp parallel for schedule(static)
+  for (int c = 0; c < K; c++) {
+    float* col = M_out.data() + c;
+    for (int tx = 0; tx < ntx; tx++) {
+      fwht128(col + (size_t)tx * 128 * K, K);
+      for (int i = 0; i < 128; i++) col[(size_t)(tx * 128 + i) * K] *= inv_s128;
+    }
+  }
+  // 3. Symmetrize, normalize by mean diagonal, and add relative damping
+  double diag_sum = 0.0;
+  for (int i = 0; i < K; i++) diag_sum += (double)M_out[(size_t)i * K + i];
+  const double mean_diag = (diag_sum > 0.0) ? (diag_sum / (double)K) : 1.0;
+  const float inv_md = (float)(1.0 / mean_diag);
+  #pragma omp parallel for schedule(static)
+  for (int i = 0; i < K; i++) {
+    for (int j = 0; j <= i; j++) {
+      float v = 0.5f * (M_out[(size_t)i * K + j] + M_out[(size_t)j * K + i]) * inv_md;
+      if (i == j) v += (float)damp;
+      M_out[(size_t)i * K + j] = v;
+    }
+  }
+  // 4. Lower-triangular Cholesky H_rot = L * L^T (right-looking blocked-style, OpenMP on trailing cols)
+  // Using column-by-column left/right-looking Cholesky in float (fast & accurate with damp>=1e-3)
+  for (int j = 0; j < K; j++) {
+    float diag = M_out[(size_t)j * K + j];
+    float ljj = sqrtf(diag > 1e-8f ? diag : 1e-8f);
+    M_out[(size_t)j * K + j] = ljj;
+    const float inv_ljj = 1.0f / ljj;
+    for (int i = j + 1; i < K; i++) M_out[(size_t)i * K + j] *= inv_ljj;
+    #pragma omp parallel for schedule(static) if (K - j > 128)
+    for (int i = j + 1; i < K; i++) {
+      const float lij = M_out[(size_t)i * K + j];
+      float* row_i = M_out.data() + (size_t)i * K;
+      for (int k = j + 1; k <= i; k++) row_i[k] -= lij * M_out[(size_t)k * K + j];
+    }
+  }
+  // 5. Convert lower-block triangle of L into M[i, g] = L[i, g] * inv(L[g, g]) in-place
+  float max_abs_m = 0.0f;
+  for (int g = 0; g < ng - 1; g++) {
+    double Linv[16][16];
+    memset(Linv, 0, sizeof(Linv));
+    for (int c = 0; c < 16; c++) {
+      Linv[c][c] = 1.0 / (double)M_out[(size_t)(g * 16 + c) * K + (g * 16 + c)];
+      for (int m = c + 1; m < 16; m++) {
+        double s = 0.0;
+        for (int p = c; p < m; p++)
+          s += (double)M_out[(size_t)(g * 16 + m) * K + (g * 16 + p)] * Linv[p][c];
+        Linv[m][c] = -s / (double)M_out[(size_t)(g * 16 + m) * K + (g * 16 + m)];
+      }
+    }
+    #pragma omp parallel for schedule(static) reduction(max : max_abs_m)
+    for (int i = (g + 1) * 16; i < K; i++) {
+      float* row = M_out.data() + (size_t)i * K + g * 16;
+      float tmp[16];
+      for (int c = 0; c < 16; c++) {
+        double s = 0.0;
+        for (int m = c; m < 16; m++) s += (double)row[m] * Linv[m][c];
+        tmp[c] = (float)s;
+        float av = fabsf(tmp[c]);
+        if (av > max_abs_m) max_abs_m = av;
+      }
+      memcpy(row, tmp, 16 * sizeof(float));
+    }
+  }
+  // Guard against ill-conditioned Hessians (e.g. rank-deficient lm_head): if M
+  // has exploding feedback coefficients, clear M_out to fall back cleanly.
+  if (!std::isfinite(max_abs_m) || max_abs_m > 4.0f) {
+    fprintf(stderr, "[ht4r] WARN: ill-conditioned Hessian (max|M|=%.2f, damp=%.4f), skipping LDLQ\n",
+            max_abs_m, damp);
+    M_out.clear();
+  }
+}
+
+// Rotate W[O, K] and quantize with full-K Block-16 LDLQ (G = K/16 - 1 down to 0).
+static void encode_matrix_full_ldlq(const float* W, int O, int K, const float* su, const float* sv,
+                                    const std::vector<float>& M, GpuEncoder& enc,
+                                    std::vector<uint32_t>& out_words) {
+  const int nty = O / 128, ntx = K / 128;
+  const int ng = K / 16;
+  out_words.resize((size_t)nty * (size_t)ntx * 64 * 32);
+
+  // Rotate W into R_orig[O, K] (row-major)
+  std::vector<float> R_orig((size_t)O * (size_t)K);
+  #pragma omp parallel for schedule(static)
+  for (int ty = 0; ty < nty; ty++) {
+    float tile[16384];
+    for (int tx = 0; tx < ntx; tx++) {
+      for (int r = 0; r < 128; r++) {
+        const int Rrow = ty * 128 + r;
+        const float isv = 1.0f / sv[Rrow];
+        const float* wrow = W + (size_t)Rrow * K + tx * 128;
+        float* trow = tile + r * 128;
+        for (int c = 0; c < 128; c++) trow[c] = wrow[c] * isv * su[tx * 128 + c];
+      }
+      for (int c = 0; c < 128; c++) fwht128(tile + c, 128);
+      for (int r = 0; r < 128; r++) {
+        fwht128(tile + r * 128, 1);
+        float* dst = R_orig.data() + (size_t)(ty * 128 + r) * K + tx * 128;
+        for (int c = 0; c < 128; c++) dst[c] = tile[r * 128 + c] * (1.0f / 128.0f);
+      }
+    }
+  }
+
+  std::vector<float> R_cur = R_orig;
+  std::vector<float> h_rings_G((size_t)nty * 8 * 256);
+  std::vector<uint32_t> out_G;
+  std::vector<float> E_G((size_t)O * 16);
+  const float* lut = enc.h_lut.data();
+
+  for (int G = ng - 1; G >= 0; G--) {
+    const int tx = G >> 3, g = G & 7;
+    const int c_base = G * 16;
+
+    // 1. Pack granule G across all nty row-tiles into GPU ring buffer
+    #pragma omp parallel for schedule(static)
+    for (int ty = 0; ty < nty; ty++) {
+      for (int q = 0; q < 8; q++) {
+        float* dst = h_rings_G.data() + (size_t)(ty * 8 + q) * 256;
+        for (int lane = 0; lane < 32; lane++) {
+          const int r = ty * 128 + q * 16 + (lane & 15);
+          const int c0 = c_base + (lane >> 4) * 8;
+          const float* src = R_cur.data() + (size_t)r * K + c0;
+          for (int ee = 0; ee < 8; ee++) dst[lane * 8 + ee] = src[ee];
+        }
+      }
+    }
+
+    // 2. GPU Viterbi encode granule G
+    enc.encode(h_rings_G, out_G);
+
+    // 3. Store codewords and compute error E_G = Q_G - R_orig_G
+    #pragma omp parallel for schedule(static)
+    for (int ty = 0; ty < nty; ty++) {
+      const int tile_idx = ty * ntx + tx;
+      for (int q = 0; q < 8; q++) {
+        const uint32_t* wsrc = out_G.data() + (size_t)(ty * 8 + q) * 32;
+        uint32_t* wdst = out_words.data() + (size_t)(tile_idx * 64 + g * 8 + q) * 32;
+        memcpy(wdst, wsrc, 32 * sizeof(uint32_t));
+        for (int lane = 0; lane < 32; lane++) {
+          const uint64_t comb = ((uint64_t)wsrc[(lane - 1) & 31] << 32) | wsrc[lane];
+          const int r = ty * 128 + q * 16 + (lane & 15);
+          const int c0 = (lane >> 4) * 8;
+          const float* rptr = R_orig.data() + (size_t)r * K + c_base + c0;
+          float* eptr = E_G.data() + (size_t)r * 16 + c0;
+          for (int ee = 0; ee < 8; ee++) {
+            float qv = lut[(comb >> (28 - 4 * ee)) & kMask14];
+            eptr[ee] = qv - rptr[ee];
+          }
+        }
+      }
+    }
+
+    // 4. Propagate error E_G into all remaining columns c < c_base via M[c_base..c_base+15, 0..c_base-1]
+    if (c_base > 0) {
+      #pragma omp parallel for schedule(static)
+      for (int r = 0; r < O; r++) {
+        const float* er = E_G.data() + (size_t)r * 16;
+        float* rc = R_cur.data() + (size_t)r * K;
+        for (int k = 0; k < 16; k++) {
+          const float ek = er[k];
+          const float* mk = M.data() + (size_t)(c_base + k) * K;
+          for (int c = 0; c < c_base; c++) rc[c] -= ek * mk[c];
+        }
+      }
+    }
+  }
+}
+
+// Build Block-16 LDLQ feedback matrices M[j][g][16][16] (j > g) from 128-col imatrix in_sum2.
+// Rotated Hessian H_rot = H128 * diag(d) * H128 / 128 has exact entry H_rot[a,b] = fwht(d)[a^b]/128.
+// Cholesky H_rot + damp*I = L * L^T (lower triangular); M[j][g] = L[j,g] * inv(L[g,g]).
+static void build_block16_ldlq(const float* d128, double damp, float M_out[8][8][16][16]) {
+  memset(M_out, 0, sizeof(float) * 8 * 8 * 16 * 16);
+  double fw[128];
+  double sum = 0.0;
+  for (int i = 0; i < 128; i++) {
+    double v = (d128[i] > 0.f) ? (double)d128[i] : 0.0;
+    fw[i] = v;
+    sum += v;
+  }
+  if (sum <= 0.0) return;
+  const double inv_mean = 128.0 / sum;
+  for (int i = 0; i < 128; i++) fw[i] *= inv_mean;
+  // 128-point FWHT in double
+  for (int h = 1; h < 128; h <<= 1) {
+    for (int i = 0; i < 128; i += h << 1) {
+      for (int j = i; j < i + h; j++) {
+        double x = fw[j], y = fw[j + h];
+        fw[j] = x + y;
+        fw[j + h] = x - y;
+      }
+    }
+  }
+  double L[128][128];
+  for (int i = 0; i < 128; i++) {
+    for (int j = 0; j < 128; j++) L[i][j] = 0.0;
+    for (int j = 0; j <= i; j++) {
+      double s = fw[i ^ j] * (1.0 / 128.0) + (i == j ? damp : 0.0);
+      for (int k = 0; k < j; k++) s -= L[i][k] * L[j][k];
+      L[i][j] = (i == j) ? sqrt(std::max(s, 1e-12)) : (s / L[j][j]);
+    }
+  }
+  for (int g = 0; g < 7; g++) {
+    // Invert 16x16 lower-triangular L[g, g]
+    double Linv[16][16];
+    memset(Linv, 0, sizeof(Linv));
+    for (int c = 0; c < 16; c++) {
+      Linv[c][c] = 1.0 / L[g * 16 + c][g * 16 + c];
+      for (int m = c + 1; m < 16; m++) {
+        double s = 0.0;
+        for (int p = c; p < m; p++) s += L[g * 16 + m][g * 16 + p] * Linv[p][c];
+        Linv[m][c] = -s / L[g * 16 + m][g * 16 + m];
+      }
+    }
+    for (int j = g + 1; j < 8; j++) {
+      for (int k = 0; k < 16; k++) {
+        for (int c = 0; c < 16; c++) {
+          double s = 0.0;
+          for (int m = c; m < 16; m++) s += L[j * 16 + k][g * 16 + m] * Linv[m][c];
+          M_out[j][g][k][c] = (float)s;
+        }
+      }
+    }
+  }
+}
+
+// Rotate W[O, K] into rotated tiles R[nty*ntx][128*128] and quantize with Block-16 LDLQ (g=7..0).
+static void encode_matrix_ldlq(const float* W, int O, int K, const float* su, const float* sv,
+                               const float* imp_K, double damp, GpuEncoder& enc,
+                               std::vector<uint32_t>& out_words) {
+  const int nty = O / 128, ntx = K / 128;
+  const int ntiles = nty * ntx;
+  out_words.resize((size_t)ntiles * 64 * 32);
+
+  // Precompute Block-16 LDLQ matrices per tx
+  std::vector<std::array<float, 8 * 8 * 16 * 16>> M_tx(ntx);
+  #pragma omp parallel for schedule(static)
+  for (int tx = 0; tx < ntx; tx++) {
+    build_block16_ldlq(imp_K + tx * 128, damp,
+                       reinterpret_cast<float (&)[8][8][16][16]>(M_tx[tx][0]));
+  }
+
+  // Rotate all tiles into R[ntiles][128*128]
+  std::vector<float> R((size_t)ntiles * 16384);
+  #pragma omp parallel for schedule(static)
+  for (int ti = 0; ti < ntiles; ti++) {
+    const int ty = ti / ntx, tx = ti - ty * ntx;
+    float* tile = R.data() + (size_t)ti * 16384;
+    for (int r = 0; r < 128; r++) {
+      const int Rrow = ty * 128 + r;
+      const float isv = 1.0f / sv[Rrow];
+      const float* wrow = W + (size_t)Rrow * K + tx * 128;
+      float* trow = tile + r * 128;
+      for (int c = 0; c < 128; c++) trow[c] = wrow[c] * isv * su[tx * 128 + c];
+    }
+    for (int c = 0; c < 128; c++) fwht128(tile + c, 128);
+    for (int r = 0; r < 128; r++) {
+      fwht128(tile + r * 128, 1);
+      for (int c = 0; c < 128; c++) tile[r * 128 + c] *= (1.0f / 128.0f);
+    }
+  }
+
+  // Quantization error buffer E[ntiles][8][128][16]
+  std::vector<float> E((size_t)ntiles * 16384, 0.0f);
+  std::vector<float> h_rings_g((size_t)ntiles * 8 * 256);
+  std::vector<uint32_t> out_g;
+
+  for (int g = 7; g >= 0; g--) {
+    // 1. Apply LDLQ feedback from already-quantized granules j = g+1..7 and pack rings for granule g
+    #pragma omp parallel for schedule(static)
+    for (int ti = 0; ti < ntiles; ti++) {
+      const int tx = ti % ntx;
+      const float (*M)[8][16][16] =
+          reinterpret_cast<const float (*)[8][16][16]>(M_tx[tx].data());
+      const float* tile = R.data() + (size_t)ti * 16384;
+      const float* etile = E.data() + (size_t)ti * 16384;
+      float adj[128 * 16];
+      for (int r = 0; r < 128; r++) {
+        const float* rptr = tile + r * 128 + g * 16;
+        float* aptr = adj + r * 16;
+        for (int c = 0; c < 16; c++) aptr[c] = rptr[c];
+        for (int j = g + 1; j < 8; j++) {
+          const float* eptr = etile + j * 2048 + r * 16;
+          for (int k = 0; k < 16; k++) {
+            const float ek = eptr[k];
+            const float* mk = M[j][g][k];
+            for (int c = 0; c < 16; c++) aptr[c] -= ek * mk[c];
+          }
+        }
+      }
+      for (int q = 0; q < 8; q++) {
+        float* dst = h_rings_g.data() + (size_t)(ti * 8 + q) * 256;
+        for (int lane = 0; lane < 32; lane++) {
+          const int r = q * 16 + (lane & 15);
+          const int c0 = (lane >> 4) * 8;
+          for (int ee = 0; ee < 8; ee++) dst[lane * 8 + ee] = adj[r * 16 + c0 + ee];
+        }
+      }
+    }
+
+    // 2. GPU Viterbi encode granule g for all tiles
+    enc.encode(h_rings_g, out_g);
+
+    // 3. Copy codewords into out_words and decode Q_g -> record E = Q_g - R_orig
+    const float* lut = enc.h_lut.data();
+    #pragma omp parallel for schedule(static)
+    for (int ti = 0; ti < ntiles; ti++) {
+      const float* tile = R.data() + (size_t)ti * 16384;
+      float* etile = E.data() + (size_t)ti * 16384 + g * 2048;
+      for (int q = 0; q < 8; q++) {
+        const uint32_t* wsrc = out_g.data() + (size_t)(ti * 8 + q) * 32;
+        uint32_t* wdst = out_words.data() + (size_t)(ti * 64 + g * 8 + q) * 32;
+        memcpy(wdst, wsrc, 32 * sizeof(uint32_t));
+        for (int lane = 0; lane < 32; lane++) {
+          const uint64_t comb = ((uint64_t)wsrc[(lane - 1) & 31] << 32) | wsrc[lane];
+          const int r = q * 16 + (lane & 15);
+          const int c0 = (lane >> 4) * 8;
+          const float* rptr = tile + r * 128 + g * 16 + c0;
+          float* eptr = etile + r * 16 + c0;
+          for (int ee = 0; ee < 8; ee++) {
+            float qv = lut[(comb >> (28 - 4 * ee)) & kMask14];
+            eptr[ee] = qv - rptr[ee];
+          }
+        }
+      }
+    }
+  }
+}
+
 // Rotate one expert matrix W[O, K] into ring buffer [nty*ntx*64][256] using su[K], sv[O].
 static void rotate_expert_to_rings(const float* W, int O, int K, const float* su, const float* sv,
                                    float* rings_out) {
@@ -375,18 +731,22 @@ static void write_at(FILE* f, uint64_t off, const void* ptr, size_t n) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string gguf_path, out_path;
+  std::string gguf_path, out_path, imatrix_path, hessian_path;
   std::string mode = "experts";  // experts | dense | full
   uint64_t seed = 20261207;
   int max_layers = -1;
   bool verify = false;
   bool include_lm_head = true;
+  float imatrix_damp = 0.01f;
 
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     if (a == "--gguf" && i + 1 < argc) gguf_path = argv[++i];
     else if (a == "--out" && i + 1 < argc) out_path = argv[++i];
     else if (a == "--mode" && i + 1 < argc) mode = argv[++i];
+    else if (a == "--imatrix" && i + 1 < argc) imatrix_path = argv[++i];
+    else if (a == "--hessian" && i + 1 < argc) hessian_path = argv[++i];
+    else if (a == "--imatrix-damp" && i + 1 < argc) imatrix_damp = std::stof(argv[++i]);
     else if (a == "--seed" && i + 1 < argc) seed = std::stoull(argv[++i]);
     else if (a == "--layers" && i + 1 < argc) max_layers = std::stoi(argv[++i]);
     else if (a == "--verify") verify = true;
@@ -394,6 +754,7 @@ int main(int argc, char** argv) {
     else {
       fprintf(stderr,
               "Usage: %s --gguf <shard1.gguf> --out <out.hgn> [--mode experts|dense|full] "
+              "[--hessian <hessian.hgn>] [--imatrix <imatrix.gguf>] [--imatrix-damp D] "
               "[--no-lm-head] [--seed S] [--layers N] [--verify]\n",
               argv[0]);
       return 2;
@@ -411,6 +772,18 @@ int main(int argc, char** argv) {
   }
 
   gguf::File gf(gguf_path);
+  std::unique_ptr<gguf::File> imf;
+  if (!imatrix_path.empty()) {
+    imf = std::make_unique<gguf::File>(imatrix_path);
+    fprintf(stderr, "[ht4r] imatrix=%s (Block-16 LDLQ, damp=%.4f)\n", imatrix_path.c_str(),
+            imatrix_damp);
+  }
+  std::unique_ptr<hgn::Checkpoint> hckpt;
+  if (!hessian_path.empty()) {
+    hckpt = std::make_unique<hgn::Checkpoint>(hessian_path.c_str());
+    fprintf(stderr, "[ht4r] hessian=%s (%zu matrices, full-K Block-16 LDLQ, damp=%.4f)\n",
+            hessian_path.c_str(), hckpt->tensor_count(), imatrix_damp);
+  }
   const std::string arch = gf.arch();
   const int n_mtp = (int)gf.kv_i(arch + ".nextn_predict_layers", 0);
   const int total_blocks = (int)gf.kv_i(arch + ".block_count", 0);
@@ -447,6 +820,7 @@ int main(int argc, char** argv) {
   struct DenseJob {
     std::string hgn_base;  // without ".weight"
     std::string cat;       // gdn | qsa | shared | lm_head
+    std::string hess_name; // key in hessian.hgn
     int O = 0, K = 0;
     enum Kind { DIRECT, QKV_MERGED, Z_MERGED, GDN_QKV, GDN_Z, GDN_OUT, INDEX_QK } kind = DIRECT;
     std::string g_name1, g_name2;
@@ -455,7 +829,7 @@ int main(int argc, char** argv) {
   std::vector<DenseJob> djobs;
   if (do_dense) {
     auto push_direct = [&](const std::string& hbase, const std::string& cat,
-                           const std::string& gname) {
+                           const std::string& gname, const std::string& hname) {
       const auto& t = gf.at(gname);
       const int K = (int)t.ne[0], O = (int)t.rows();
       if (O % 128 != 0 || K % 128 != 0)
@@ -463,6 +837,7 @@ int main(int argc, char** argv) {
       DenseJob j;
       j.hgn_base = hbase;
       j.cat = cat;
+      j.hess_name = hname;
       j.O = O;
       j.K = K;
       j.kind = DenseJob::DIRECT;
@@ -473,21 +848,25 @@ int main(int argc, char** argv) {
       const std::string lp = "layers." + std::to_string(l) + ".";
       const std::string bp = "blk." + std::to_string(l) + ".";
       // Shared expert
-      push_direct(lp + "mlp.shared_expert.gate_proj", "shared", bp + "ffn_gate_shexp.weight");
-      push_direct(lp + "mlp.shared_expert.up_proj", "shared", bp + "ffn_up_shexp.weight");
-      push_direct(lp + "mlp.shared_expert.down_proj", "shared", bp + "ffn_down_shexp.weight");
+      push_direct(lp + "mlp.shared_expert.gate_proj", "shared", bp + "ffn_gate_shexp.weight",
+                  lp + "mlp_in");
+      push_direct(lp + "mlp.shared_expert.up_proj", "shared", bp + "ffn_up_shexp.weight",
+                  lp + "mlp_in");
+      push_direct(lp + "mlp.shared_expert.down_proj", "shared", bp + "ffn_down_shexp.weight",
+                  lp + "se_down");
       if (l % 4 == 3) {
         // QSA
-        push_direct(lp + "self_attn.q_proj", "qsa", bp + "attn_q.weight");
-        push_direct(lp + "self_attn.k_proj", "qsa", bp + "attn_k.weight");
-        push_direct(lp + "self_attn.v_proj", "qsa", bp + "attn_v.weight");
-        push_direct(lp + "self_attn.o_proj", "qsa", bp + "attn_output.weight");
+        push_direct(lp + "self_attn.q_proj", "qsa", bp + "attn_q.weight", lp + "attn_in");
+        push_direct(lp + "self_attn.k_proj", "qsa", bp + "attn_k.weight", lp + "attn_in");
+        push_direct(lp + "self_attn.v_proj", "qsa", bp + "attn_v.weight", lp + "attn_in");
+        push_direct(lp + "self_attn.o_proj", "qsa", bp + "attn_output.weight", lp + "attn_out");
         if (gf.find(bp + "indexer.q_proj.weight") && gf.find(bp + "indexer.k_proj.weight")) {
           const auto& iq = gf.at(bp + "indexer.q_proj.weight");
           const auto& ik = gf.at(bp + "indexer.k_proj.weight");
           DenseJob j;
           j.hgn_base = lp + "self_attn.indexer.index_qk_proj";
           j.cat = "qsa";
+          j.hess_name = lp + "attn_in";
           j.O = (int)(iq.rows() + ik.rows());
           j.K = (int)iq.ne[0];
           j.kind = DenseJob::INDEX_QK;
@@ -501,6 +880,7 @@ int main(int argc, char** argv) {
           DenseJob jq;
           jq.hgn_base = lp + "linear_attn.in_proj_qkv";
           jq.cat = "gdn";
+          jq.hess_name = lp + "attn_in";
           jq.O = (int)gdn_nqkv;
           jq.K = D;
           jq.kind = DenseJob::QKV_MERGED;
@@ -510,6 +890,7 @@ int main(int argc, char** argv) {
           DenseJob jz;
           jz.hgn_base = lp + "linear_attn.in_proj_z";
           jz.cat = "gdn";
+          jz.hess_name = lp + "attn_in";
           jz.O = (int)gdn_v;
           jz.K = D;
           jz.kind = DenseJob::Z_MERGED;
@@ -519,6 +900,7 @@ int main(int argc, char** argv) {
           DenseJob jq;
           jq.hgn_base = lp + "linear_attn.in_proj_qkv";
           jq.cat = "gdn";
+          jq.hess_name = lp + "attn_in";
           jq.O = (int)gdn_nqkv;
           jq.K = D;
           jq.kind = DenseJob::GDN_QKV;
@@ -528,6 +910,7 @@ int main(int argc, char** argv) {
           DenseJob jz;
           jz.hgn_base = lp + "linear_attn.in_proj_z";
           jz.cat = "gdn";
+          jz.hess_name = lp + "attn_in";
           jz.O = (int)gdn_v;
           jz.K = D;
           jz.kind = DenseJob::GDN_Z;
@@ -537,6 +920,7 @@ int main(int argc, char** argv) {
         DenseJob jo;
         jo.hgn_base = lp + "linear_attn.out_proj";
         jo.cat = "gdn";
+        jo.hess_name = lp + "attn_out";
         jo.O = D;
         jo.K = (int)gdn_v;
         jo.kind = DenseJob::GDN_OUT;
@@ -545,7 +929,7 @@ int main(int argc, char** argv) {
       }
     }
     if (include_lm_head && gf.find("output.weight")) {
-      push_direct("lm_head", "lm_head", "output.weight");
+      push_direct("lm_head", "lm_head", "output.weight", "lm_head");
     }
   }
 
@@ -660,7 +1044,7 @@ int main(int argc, char** argv) {
     const auto& tu = gf.at(bp + "ffn_up_exps.weight");
     const auto& td = gf.at(bp + "ffn_down_exps.weight");
 
-    // Deterministic Rademacher sidecars per layer
+    // Deterministic Rademacher +-1 sidecars per layer
     std::mt19937_64 rng(seed ^ ((uint64_t)(l + 1) * 0x9e3779b97f4a7c15ull));
     std::vector<float> su_f32(D);
     std::vector<uint16_t> su_f16(D);
@@ -720,7 +1104,10 @@ int main(int argc, char** argv) {
         for (int r = 0; r < 2 * M; r++) {
           double s2 = 0;
           const float* row = Wgu.data() + (size_t)r * D;
-          for (int c = 0; c < D; c++) s2 += (double)row[c] * row[c];
+          for (int c = 0; c < D; c++) {
+            double v = (double)row[c] / (double)su_f32[c];
+            s2 += v * v;
+          }
           float rms = sqrtf((float)(s2 / D));
           if (rms < 1e-8f) rms = 1e-8f;
           uint16_t hbits = f32_to_f16_bits((float)gu_sgn[(size_t)e * 2 * M + r] * rms);
@@ -740,7 +1127,11 @@ int main(int argc, char** argv) {
         for (int r = 0; r < D; r++) {
           double s2 = 0;
           const float* row = Wdn.data() + (size_t)r * M;
-          for (int c = 0; c < M; c++) s2 += (double)row[c] * row[c];
+          const float* esu = dsu_f32.data() + (size_t)e * M;
+          for (int c = 0; c < M; c++) {
+            double v = (double)row[c] / (double)esu[c];
+            s2 += v * v;
+          }
           float rms = sqrtf((float)(s2 / M));
           if (rms < 1e-8f) rms = 1e-8f;
           uint16_t hbits = f32_to_f16_bits((float)dn_sgn[(size_t)e * D + r] * rms);
@@ -814,7 +1205,7 @@ int main(int argc, char** argv) {
       const RecSpec& r_sv = recs[j.rec_sv];
       const RecSpec& r_w = recs[j.rec_w];
 
-      // Deterministic Rademacher sidecars per dense matrix
+      // Deterministic Rademacher +-1 sidecars per dense matrix
       std::mt19937_64 rng(seed ^ ((uint64_t)(ji + 10001) * 0xbf58476d1ce4e5b9ull));
       std::vector<float> su_f32(K);
       std::vector<uint16_t> su_f16(K);
@@ -822,10 +1213,36 @@ int main(int argc, char** argv) {
         su_f32[c] = (rng() & 1) ? 1.0f : -1.0f;
         su_f16[c] = f32_to_f16_bits(su_f32[c]);
       }
+      std::vector<float> imp;
+      if (imf) {
+        const gguf::Tensor* it = imf->find(j.g_name1 + ".in_sum2");
+        if (it && it->type == gguf::F32 && (int)it->ne[0] == K) {
+          imp.resize(K);
+          const float* src = (const float*)it->data;
+          if (j.kind == DenseJob::GDN_OUT) {
+            for (uint32_t h = 0; h < gdn_hv; h++)
+              memcpy(imp.data() + (size_t)h * gdn_dv, src + (size_t)vhead(h) * gdn_dv,
+                     gdn_dv * sizeof(float));
+          } else {
+            memcpy(imp.data(), src, (size_t)K * sizeof(float));
+          }
+        }
+      }
       std::vector<float> sv_f32(O);
       std::vector<uint16_t> sv_f16(O);
       std::vector<int8_t> sv_sgn(O);
       for (int r = 0; r < O; r++) sv_sgn[r] = (rng() & 1) ? 1 : -1;
+
+      // Optional full-K Hessian Block-16 LDLQ feedback matrix M (shared across chunks of j)
+      std::vector<float> M_full;
+      if (hckpt && !j.hess_name.empty()) {
+        const hgn::Tensor* ht = hckpt->find(j.hess_name);
+        if (ht && ht->dtype == 1 && ht->ndims == 2 && (int)ht->dims[0] == K &&
+            (int)ht->dims[1] == K) {
+          build_full_k_block16_ldlq((const float*)ht->data, K, su_f32.data(),
+                                    (double)imatrix_damp, M_full);
+        }
+      }
 
       // Chunk rows (multiple of 128) so lm_head [248320, 2048] stays within ~134 MB
       const int chunk_rows = 8192;
@@ -895,12 +1312,15 @@ int main(int argc, char** argv) {
           }
         }
 
-        // Per-row RMS scale in svh
+        // Per-row RMS scale in svh (computed in su-weighted domain)
         #pragma omp parallel for schedule(static)
         for (int r = 0; r < rc; r++) {
           double s2 = 0;
           const float* row = W.data() + (size_t)r * K;
-          for (int c = 0; c < K; c++) s2 += (double)row[c] * row[c];
+          for (int c = 0; c < K; c++) {
+            double v = (double)row[c] / (double)su_f32[c];
+            s2 += v * v;
+          }
           float rms = sqrtf((float)(s2 / K));
           if (rms < 1e-8f) rms = 1e-8f;
           uint16_t hbits = f32_to_f16_bits((float)sv_sgn[r0 + r] * rms);
@@ -908,11 +1328,18 @@ int main(int argc, char** argv) {
           sv_f32[r0 + r] = f16_bits_to_f32(hbits);
         }
 
-        const size_t n_rings = (size_t)(rc / 128) * (K / 128) * 64;
-        h_rings_d.resize(n_rings * 256);
-        rotate_expert_to_rings(W.data(), rc, K, su_f32.data(), sv_f32.data() + r0, h_rings_d.data());
-
-        enc.encode(h_rings_d, out_d);
+        if (!M_full.empty()) {
+          encode_matrix_full_ldlq(W.data(), rc, K, su_f32.data(), sv_f32.data() + r0, M_full, enc,
+                                  out_d);
+        } else if (!imp.empty()) {
+          encode_matrix_ldlq(W.data(), rc, K, su_f32.data(), sv_f32.data() + r0, imp.data(),
+                             (double)imatrix_damp, enc, out_d);
+        } else {
+          const size_t n_rings = (size_t)(rc / 128) * (K / 128) * 64;
+          h_rings_d.resize(n_rings * 256);
+          rotate_expert_to_rings(W.data(), rc, K, su_f32.data(), sv_f32.data() + r0, h_rings_d.data());
+          enc.encode(h_rings_d, out_d);
+        }
         write_at(fout, r_w.data_offset + (uint64_t)r0 * (uint64_t)K / 2, out_d.data(),
                  out_d.size() * 4);
 

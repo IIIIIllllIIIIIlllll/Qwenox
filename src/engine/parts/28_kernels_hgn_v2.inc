@@ -41,8 +41,8 @@ __device__ __forceinline__ void ht_val2(uint32_t a0, uint32_t a1, float& v0, flo
 __device__ __forceinline__ uint32_t ht4r_h2(uint32_t a0, uint32_t a1) {
   const uint32_t w0 = a0 & 0x3fffu;
   const uint32_t w1 = a1 & 0x3fffu;
-  const uint32_t p0 = ((w0 * 0x6ef9u) & 0xffffu) | (((w0 * 0x690du) & 0xffffu) << 16);
-  const uint32_t p1 = ((w1 * 0x6ef9u) & 0xffffu) | (((w1 * 0x690du) & 0xffffu) << 16);
+  const uint32_t p0 = __builtin_amdgcn_perm(w0 * 0x690du, w0 * 0x6ef9u, 0x05040100u);
+  const uint32_t p1 = __builtin_amdgcn_perm(w1 * 0x690du, w1 * 0x6ef9u, 0x05040100u);
   const uint32_t s0 = __builtin_amdgcn_sad_u8(p0, 0u, 0x6400u);
   const uint32_t s1 = __builtin_amdgcn_sad_u8(p1, 0u, 0x6400u);
   const uint32_t hp = s0 | (s1 << 16);

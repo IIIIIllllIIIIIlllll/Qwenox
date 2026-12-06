@@ -242,11 +242,14 @@ build/gguf_ht4_patch \
   --gguf models/<shard1>.gguf \
   --out models/<model>-ht4r-patch.hgn
 
-# 2D Dense + lm_head 独立补丁（可与专家补丁叠加加载）
+# 2D Dense + lm_head 独立补丁（可选 --hessian 全宽 Block-16 LDLQ 校准）
+QWENOX_HESSIAN_OUT=models/<model>-hessian.hgn \
+  build/qwenox-engine models/<shard1>.gguf --kld-base data/kld/bf16_c512.kld --kld-chunks 64
+
 build/gguf_ht4_patch \
   --gguf models/<shard1>.gguf \
   --out models/<model>-ht4r-dense.hgn \
-  --mode dense --verify
+  --mode dense --hessian models/<model>-hessian.hgn --imatrix-damp 0.01 --verify
 ```
 
 - **判定标准**：进程退出码为 `0`，末尾打印 `done: <path> (<bytes>, <GiB>)`；启用 `--verify` 时，Q8/BF16 来源的路由专家与 GDN/QSA/SharedExp 往返 SQNR 应 ≥ 22.0 dB（`lm_head` ≥ 21.5 dB）。
@@ -255,7 +258,7 @@ build/gguf_ht4_patch \
 ### 运行方式
 
 设置 `QWENOX_GGUF_EXPERTS=0`，并将一个或多个 `ht4r` 补丁作为位置参数传入引擎（例如同时传入专家补丁与 Dense 补丁）。`gguf_dense_apply` 自动保留 overlay 中的 `dtype=26` 权重不被 GGUF 覆盖。引擎自动识别 `dtype=26`：
-- 3D 路由专家：decode 走旋转域融合 GEMV（`k_ht4r_moe_gu` / `k_ht4r_mid_rot` / `k_ht4r_moe_dn`），`P > 16` prefill 自动走分桶 64-slot FP16 WMMA（`k_ht4r_wmma_gu` / `k_ht4r_mid_rot_h` / `k_ht4r_wmma_dn`）。
+- 3D 路由专家：decode 走旋转域融合 GEMV（`k_ht4r_moe_gu` / `k_ht4r_mid_rot` / `k_ht4r_moe_dn`），`P > 16` prefill 自动走 `BN=128/64` 混合分桶 FP16 WMMA（`k_ht4r_wmma_gu` / `k_ht4r_mid_rot_h` / `k_ht4r_wmma_dn` + 融合共享专家门控的 `k_ht4r_reduce_f16`）。
 - 2D Dense 与 `lm_head`：P=1 decode 走 `k_ht_gemv<..., true>`，P≥2 verify / 小批次走 `k_ht_wmma<..., true>`（含 SharedExp `ht_wmma_pair` 融合），大 prefill 走 `k_ht_deq_bf16_h<true>` + hipBLASLt。`ht4r` 不使用 `QWENOX_MOE_A4`。
 
 ### 实测对照（Qwen4-35B-A3B，`gfx1151`，Linux / TheRock 10.1.0）
@@ -270,8 +273,9 @@ build/gguf_ht4_patch \
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `UD-Q8_K_XL`（基线） | — | 6.0562 | 0.0000 | 100.00% | 48.1 / 47.7 / 48.0 tok/s | 70.6 tok/s | 2728 / 2917 / 2912 tok/s |
 | `i4r`（专家, A4=3） | 15.47 GiB | 6.0928 | 0.0799 | 89.65% | 52.3 / 52.0 / 52.4 tok/s | 89.6 tok/s | 3085 / 3689 / 3362 tok/s |
-| `ht4r`（仅专家） | 15.07 GiB | 6.0086 | 0.0589 | 90.81% | 53.7 / 52.8 / 52.7 tok/s | 77.8 tok/s | 1879 / 1901 / 1568 tok/s |
-| **`ht4r`（专家 + Dense + `lm_head`）** | **15.97 GiB** | **6.2182** | **0.1131** | **85.85%** | **67.3 / 67.4 / 66.6 tok/s** | **91.4 tok/s** | **1701 / 1790 / 1545 tok/s** |
+| `ht4r`（仅专家） | 15.07 GiB | 6.0444 | 0.0597 | 90.72% | 53.7 / 52.8 / 52.7 tok/s | 77.8 tok/s | — |
+| `ht4r`（专家 + Dense + `lm_head`, data-free） | 15.97 GiB | 6.2109 | 0.1128 | 85.80% | 69.0 / 68.8 / 68.8 tok/s | 91.4 tok/s | 2874 / 3264 / 3106 tok/s（16K 3281） |
+| **`ht4r`（专家 + Hessian LDLQ Dense + `lm_head`）** | **15.97 GiB** | **6.1047** | **0.0811** | **88.06%** | **69.0 / 68.8 / 68.8 tok/s** | **91.4 tok/s** | **2874 / 3264 / 3106 tok/s**（16K **3281**） |
 
 - 16-chunk 单模块 KLD 消融（仅该模块为 data-free `ht4r`，其余 Q8）：`idx = 0.0000`、`lm_head = 0.0145`、`shared = 0.0295`、`qsa = 0.0457`、`gdn = 0.0497`。
 - 仅支持外挂 `.hgn` 补丁，单文件 GGUF 内嵌打包目前仅针对 `i4r`；Windows 平台尚未实机验证。

@@ -17,8 +17,8 @@ static constexpr uint32_t kMask14 = 0x3fffu;
 __device__ __forceinline__ uint32_t h2(uint32_t a0, uint32_t a1) {
   const uint32_t w0 = a0 & kMask14;
   const uint32_t w1 = a1 & kMask14;
-  const uint32_t p0 = ((w0 * kM0) & 0xffffu) | (((w0 * kM1) & 0xffffu) << 16);
-  const uint32_t p1 = ((w1 * kM0) & 0xffffu) | (((w1 * kM1) & 0xffffu) << 16);
+  const uint32_t p0 = __builtin_amdgcn_perm(w0 * kM1, w0 * kM0, 0x05040100u);
+  const uint32_t p1 = __builtin_amdgcn_perm(w1 * kM1, w1 * kM0, 0x05040100u);
   const uint32_t s0 = __builtin_amdgcn_sad_u8(p0, 0u, 0x6400u);
   const uint32_t s1 = __builtin_amdgcn_sad_u8(p1, 0u, 0x6400u);
   const uint32_t hp = s0 | (s1 << 16);
@@ -245,18 +245,26 @@ QWENOX_TU_API void launch_k_ht4r_moe_dn(const uint8_t* codes, const float* svh, 
 
 // ---- Bucketed FP16 WMMA Prefill Kernels for ht4r (P > 16) ------------------
 
-// Bucketed 64-slot FP16 WMMA gate_up_proj (reads each active expert's weights once per 64 slots).
-// Grid: (max_tiles, 2 * mid / 128), Block: 256 (8 waves = 128 output rows).
+// Bucketed BN-slot (64 or 128) FP16 WMMA gate_up_proj -> __half guv16[slot][2*mid].
+// Grid: (2 * mid / 128, max_tiles) — blockIdx.x = ty so all ty blocks of tile ti
+// execute together and hit L2 on x16. Stages 64 K-cols/half-tile with stride 72
+// halves (144 B) for zero LDS bank conflicts.
+template <int BN>
 __global__ __launch_bounds__(256) void k_ht4r_wmma_gu(
     const uint8_t* __restrict__ codes, const float* __restrict__ svh,
     const __half* __restrict__ x16, const int* __restrict__ tokidx,
     const MoeTile* __restrict__ tiles, const int* __restrict__ ntiles,
-    float* __restrict__ guv, int d, int mid) {
-  const int ti = (int)blockIdx.x;
+    __half* __restrict__ guv16, int d, int mid) {
+  static_assert(BN == 64 || BN == 128, "BN must be 64 or 128");
+  constexpr int NPT = BN / 16;
+  constexpr int kXStride = 72;   // 64 + 8 halves (144 B, zero bank conflicts)
+  constexpr int kZStride = 132;  // 128 + 4 floats (528 B, zero bank conflicts)
+
+  const int ti = (int)blockIdx.y;
   if (ti >= *ntiles) return;
   const MoeTile mt = tiles[ti];
   const int e = mt.expert, first = mt.first, count = mt.count;
-  const int ty = (int)blockIdx.y;
+  const int ty = (int)blockIdx.x;
   const int nty = (2 * mid) >> 7;
   const int ntx = d >> 7;
   const int tid = (int)threadIdx.x;
@@ -264,75 +272,97 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_gu(
   const int w = tid >> 5;
   const int qrowA = lane & 15;
 
+  __shared__ int s_tok[BN];
   __shared__ union {
-    __half x[64 * 128];
-    float z[32 * 128];
+    __half x[BN * kXStride];
+    float z[32 * kZStride];
   } smem;
+
+  if (tid < count) s_tok[tid] = tokidx[first + tid];
+  __syncthreads();
 
   const uint8_t* row_tiles =
       codes + ((size_t)e * (size_t)nty + (size_t)ty) * (size_t)ntx * 8192u;
+  const int grp = tid >> 3;  // 0..31 (32 rows/iter)
+  const int sub = tid & 7;   // 0..7  (8 uint4 = 64 halves/row)
 
-  htw_v8f acc[4];
+  htw_v8f acc[NPT];
 #pragma unroll
-  for (int pt = 0; pt < 4; pt++) acc[pt] = (htw_v8f)(0.0f);
+  for (int pt = 0; pt < NPT; pt++) acc[pt] = (htw_v8f)(0.0f);
+
+  // Double-buffered weight codewords: preload first half-tile (tx=0, gh=0)
+  uint32_t nxt[4];
+  {
+    const uint8_t* tb0 = row_tiles + w * 128 + lane * 4;
+#pragma unroll
+    for (int gi = 0; gi < 4; gi++) nxt[gi] = *(const uint32_t*)(tb0 + gi * 1024);
+  }
 
   for (int tx = 0; tx < ntx; tx++) {
-    // Cooperative load of up to 64 slots x 128 fp16s (32 halfs/thread = 4 uint4/thread)
-    for (int r = w; r < count; r += 8) {
-      const int tok = tokidx[first + r];
-      const uint32_t* src = (const uint32_t*)(x16 + (size_t)tok * (size_t)d + tx * 128);
-      uint32_t* dst = (uint32_t*)(smem.x + r * 128);
-      dst[lane] = src[lane];
-      dst[32 + lane] = src[32 + lane];
-    }
-    __syncthreads();
-
-    const uint8_t* tb = row_tiles + (size_t)tx * 8192u + w * 128 + lane * 4;
 #pragma unroll
-    for (int g = 0; g < 8; g++) {
-      const uint32_t cur = *(const uint32_t*)(tb + g * 1024);
-      const uint32_t rr = (uint32_t)__builtin_amdgcn_mov_dpp((int)cur, 0x121, 0xf, 0xf, false);
-      const uint32_t xx = (uint32_t)__builtin_amdgcn_permlanex16((int)rr, (int)rr, 0x76543210,
-                                                                 (int)0xfedcba98, false, false);
-      const uint32_t prev = (lane & 15) ? rr : xx;
-      uint32_t own[4], oth[4];
-#pragma unroll
-      for (int j = 0; j < 4; j++)
-        own[j] = ht4r::h2(__builtin_amdgcn_alignbit(prev, cur, 28 - 8 * j),
-                          __builtin_amdgcn_alignbit(prev, cur, 24 - 8 * j));
-#pragma unroll
-      for (int j = 0; j < 4; j++)
-        oth[j] = (uint32_t)__builtin_amdgcn_permlanex16((int)own[j], (int)own[j], 0x76543210,
-                                                        (int)0xfedcba98, false, false);
-      const bool hi = lane >= 16;
-      uint32_t bw[8];
-#pragma unroll
-      for (int j = 0; j < 4; j++) {
-        bw[j] = hi ? oth[j] : own[j];
-        bw[4 + j] = hi ? own[j] : oth[j];
-      }
-      htw_v16h bf;
-      memcpy(&bf, bw, 32);
-#pragma unroll
-      for (int pt = 0; pt < 4; pt++) {
-        if (pt * 16 >= count) break;
-        htw_v8u av = (htw_v8u)(0u);
-        const int sr = pt * 16 + qrowA;
-        if (sr < count) {
-          const __half* ap = smem.x + sr * 128 + g * 16;
-          const uint4 lo = *(const uint4*)ap, hi4 = *(const uint4*)(ap + 8);
-          av = (htw_v8u){lo.x, lo.y, lo.z, lo.w, hi4.x, hi4.y, hi4.z, hi4.w};
+    for (int gh = 0; gh < 2; gh++) {
+      const int k_off = tx * 128 + gh * 64;
+      for (int r = grp; r < BN; r += 32) {
+        uint4* dst = (uint4*)(smem.x + r * kXStride);
+        if (r < count) {
+          const uint4* src = (const uint4*)(x16 + (size_t)s_tok[r] * (size_t)d + k_off);
+          dst[sub] = src[sub];
+        } else {
+          dst[sub] = make_uint4(0u, 0u, 0u, 0u);
         }
-        acc[pt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32((htw_v16h)av, bf, acc[pt]);
       }
+      uint32_t cw[4];
+#pragma unroll
+      for (int gi = 0; gi < 4; gi++) cw[gi] = nxt[gi];
+      const int next_half = tx * 2 + gh + 1;
+      if (next_half < ntx * 2) {
+        const uint8_t* tbn = row_tiles + (size_t)next_half * 4096u + w * 128 + lane * 4;
+#pragma unroll
+        for (int gi = 0; gi < 4; gi++) nxt[gi] = *(const uint32_t*)(tbn + gi * 1024);
+      }
+      __syncthreads();
+
+#pragma unroll
+      for (int gi = 0; gi < 4; gi++) {
+        const uint32_t cur = cw[gi];
+        const uint32_t rr = (uint32_t)__builtin_amdgcn_mov_dpp((int)cur, 0x121, 0xf, 0xf, false);
+        const uint32_t xx = (uint32_t)__builtin_amdgcn_permlanex16((int)rr, (int)rr, 0x76543210,
+                                                                   (int)0xfedcba98, false, false);
+        const uint32_t prev = (lane & 15) ? rr : xx;
+        uint32_t own[4], oth[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+          own[j] = ht4r::h2(__builtin_amdgcn_alignbit(prev, cur, 28 - 8 * j),
+                            __builtin_amdgcn_alignbit(prev, cur, 24 - 8 * j));
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+          oth[j] = (uint32_t)__builtin_amdgcn_permlanex16((int)own[j], (int)own[j], 0x76543210,
+                                                          (int)0xfedcba98, false, false);
+        const bool hi = lane >= 16;
+        uint32_t bw[8];
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+          bw[j] = hi ? oth[j] : own[j];
+          bw[4 + j] = hi ? own[j] : oth[j];
+        }
+        htw_v16h bf;
+        memcpy(&bf, bw, 32);
+#pragma unroll
+        for (int pt = 0; pt < NPT; pt++) {
+          if (pt * 16 >= count) break;
+          const __half* ap = smem.x + (pt * 16 + qrowA) * kXStride + gi * 16;
+          const uint4 lo = *(const uint4*)ap, hi4 = *(const uint4*)(ap + 8);
+          const htw_v8u av = (htw_v8u){lo.x, lo.y, lo.z, lo.w, hi4.x, hi4.y, hi4.z, hi4.w};
+          acc[pt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32((htw_v16h)av, bf, acc[pt]);
+        }
+      }
+      __syncthreads();
     }
-    __syncthreads();
   }
 
   const float* sv = svh + (size_t)e * (size_t)(2 * mid) + (size_t)ty * 128u;
-  // Flush 2 halves of 32 slots each (reusing 16 KiB LDS as float[32][128])
-  for (int half = 0; half < 2; half++) {
-    const int s0 = half * 32;
+  for (int chunk = 0; chunk < NPT / 2; chunk++) {
+    const int s0 = chunk * 32;
     if (s0 >= count) break;
     const int ns = min(32, count - s0);
 #pragma unroll
@@ -340,52 +370,55 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_gu(
 #pragma unroll
       for (int ee = 0; ee < 8; ee++) {
         const int loc = pt * 16 + ee * 2 + (lane >> 4);
-        if (loc < ns) smem.z[loc * 128 + w * 16 + (lane & 15)] = acc[half * 2 + pt][ee];
+        if (loc < ns) smem.z[loc * kZStride + w * 16 + (lane & 15)] = acc[chunk * 2 + pt][ee];
       }
     }
     __syncthreads();
     for (int loc = w; loc < ns; loc += 8) {
       float v[4];
 #pragma unroll
-      for (int j = 0; j < 4; j++) v[j] = smem.z[loc * 128 + j * 32 + lane];
+      for (int j = 0; j < 4; j++) v[j] = smem.z[loc * kZStride + j * 32 + lane];
       hv2::fwht128(v[0], v[1], v[2], v[3], lane);
-      float* dst = guv + (size_t)(first + s0 + loc) * (size_t)(2 * mid) + (size_t)ty * 128u;
+      __half* dst = guv16 + (size_t)(first + s0 + loc) * (size_t)(2 * mid) + (size_t)ty * 128u;
 #pragma unroll
       for (int j = 0; j < 4; j++) {
         const int r = j * 32 + lane;
-        dst[r] = v[j] * hv2::kRs128 * sv[r];
+        dst[r] = __float2half(v[j] * hv2::kRs128 * sv[r]);
       }
     }
     __syncthreads();
   }
 }
 
-// Bucketed mid activation: iterates over MoeTile (exact expert id from tile),
-// reads contiguous guv[slot][2*mid], applies SiLU(gate)*up * dn_suh[e] -> FWHT-128 / sqrt(128) -> __half hid16[slot][mid].
+// Bucketed mid activation: reads __half guv16[slot][2*mid], writes __half hid16[slot][mid].
 __global__ __launch_bounds__(256) void k_ht4r_mid_rot_h(
-    const float* __restrict__ guv, const float* __restrict__ dn_suh,
+    const __half* __restrict__ guv16, const float* __restrict__ dn_suh,
     const MoeTile* __restrict__ tiles, const int* __restrict__ ntiles,
     __half* __restrict__ hid16, int mid) {
   const int ti = (int)blockIdx.x;
   if (ti >= *ntiles) return;
   const MoeTile mt = tiles[ti];
   const int e = mt.expert, first = mt.first, count = mt.count;
+  const int nb = mid >> 7;
   const int lane = (int)threadIdx.x & 31;
-  const int b = (int)threadIdx.x >> 5;
-  if (b >= (mid >> 7)) return;
+  const int wid = (int)threadIdx.x >> 5;
+  const int rows_per_blk = 8 / nb;
+  const int r_off = wid / nb;
+  const int b = wid - r_off * nb;
+  if (r_off >= rows_per_blk) return;
 
   const float* su = dn_suh + (size_t)e * (size_t)mid + (size_t)b * 128u;
-  for (int r = 0; r < count; r++) {
+  for (int r = r_off; r < count; r += rows_per_blk) {
     const int slot = first + r;
-    const float* g_ptr = guv + (size_t)slot * (size_t)(2 * mid) + (size_t)b * 128u;
-    const float* u_ptr = g_ptr + mid;
+    const __half* g_ptr = guv16 + (size_t)slot * (size_t)(2 * mid) + (size_t)b * 128u;
+    const __half* u_ptr = g_ptr + mid;
     float v[4];
 #pragma unroll
     for (int j = 0; j < 4; j++) {
       const int i = j * 32 + lane;
-      const float g = g_ptr[i];
+      const float g = __half2float(g_ptr[i]);
       const float silu = g / (1.0f + __expf(-g));
-      v[j] = silu * u_ptr[i] * su[i];
+      v[j] = silu * __half2float(u_ptr[i]) * su[i];
     }
     hv2::fwht128(v[0], v[1], v[2], v[3], lane);
     __half* dst = hid16 + (size_t)slot * (size_t)mid + (size_t)b * 128u;
@@ -394,18 +427,24 @@ __global__ __launch_bounds__(256) void k_ht4r_mid_rot_h(
   }
 }
 
-// Bucketed 64-slot FP16 WMMA down_proj (reads contiguous hid16[slot][mid], writes weighted atomicAdd to acc[tok][d]).
-// Grid: (max_tiles, d / 128), Block: 256.
+// Bucketed BN-slot (64 or 128) FP16 WMMA down_proj -> contiguous __half pairs16[slot][d] (no atomics).
+// Grid: (d / 128, max_tiles) — blockIdx.x = ty so all ty blocks of tile ti hit L2 on hid16.
+template <int BN>
 __global__ __launch_bounds__(256) void k_ht4r_wmma_dn(
     const uint8_t* __restrict__ codes, const float* __restrict__ svh,
-    const __half* __restrict__ hid16, const int* __restrict__ tokidx,
-    const float* __restrict__ pweight, const MoeTile* __restrict__ tiles,
-    const int* __restrict__ ntiles, float* __restrict__ acc_out, int d, int mid) {
-  const int ti = (int)blockIdx.x;
+    const __half* __restrict__ hid16, const float* __restrict__ pweight,
+    const MoeTile* __restrict__ tiles, const int* __restrict__ ntiles,
+    __half* __restrict__ pairs16, int d, int mid) {
+  static_assert(BN == 64 || BN == 128, "BN must be 64 or 128");
+  constexpr int NPT = BN / 16;
+  constexpr int kXStride = 72;
+  constexpr int kZStride = 132;
+
+  const int ti = (int)blockIdx.y;
   if (ti >= *ntiles) return;
   const MoeTile mt = tiles[ti];
   const int e = mt.expert, first = mt.first, count = mt.count;
-  const int ty = (int)blockIdx.y;
+  const int ty = (int)blockIdx.x;
   const int nty = d >> 7;
   const int ntx = mid >> 7;
   const int tid = (int)threadIdx.x;
@@ -414,71 +453,91 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_dn(
   const int qrowA = lane & 15;
 
   __shared__ union {
-    __half x[64 * 128];
-    float z[32 * 128];
+    __half x[BN * kXStride];
+    float z[32 * kZStride];
   } smem;
 
   const uint8_t* row_tiles =
       codes + ((size_t)e * (size_t)nty + (size_t)ty) * (size_t)ntx * 8192u;
+  const int grp = tid >> 3;
+  const int sub = tid & 7;
 
-  htw_v8f acc[4];
+  htw_v8f acc[NPT];
 #pragma unroll
-  for (int pt = 0; pt < 4; pt++) acc[pt] = (htw_v8f)(0.0f);
+  for (int pt = 0; pt < NPT; pt++) acc[pt] = (htw_v8f)(0.0f);
+
+  uint32_t nxt[4];
+  {
+    const uint8_t* tb0 = row_tiles + w * 128 + lane * 4;
+#pragma unroll
+    for (int gi = 0; gi < 4; gi++) nxt[gi] = *(const uint32_t*)(tb0 + gi * 1024);
+  }
 
   for (int tx = 0; tx < ntx; tx++) {
-    for (int r = w; r < count; r += 8) {
-      const uint32_t* src = (const uint32_t*)(hid16 + (size_t)(first + r) * (size_t)mid + tx * 128);
-      uint32_t* dst = (uint32_t*)(smem.x + r * 128);
-      dst[lane] = src[lane];
-      dst[32 + lane] = src[32 + lane];
-    }
-    __syncthreads();
-
-    const uint8_t* tb = row_tiles + (size_t)tx * 8192u + w * 128 + lane * 4;
 #pragma unroll
-    for (int g = 0; g < 8; g++) {
-      const uint32_t cur = *(const uint32_t*)(tb + g * 1024);
-      const uint32_t rr = (uint32_t)__builtin_amdgcn_mov_dpp((int)cur, 0x121, 0xf, 0xf, false);
-      const uint32_t xx = (uint32_t)__builtin_amdgcn_permlanex16((int)rr, (int)rr, 0x76543210,
-                                                                 (int)0xfedcba98, false, false);
-      const uint32_t prev = (lane & 15) ? rr : xx;
-      uint32_t own[4], oth[4];
-#pragma unroll
-      for (int j = 0; j < 4; j++)
-        own[j] = ht4r::h2(__builtin_amdgcn_alignbit(prev, cur, 28 - 8 * j),
-                          __builtin_amdgcn_alignbit(prev, cur, 24 - 8 * j));
-#pragma unroll
-      for (int j = 0; j < 4; j++)
-        oth[j] = (uint32_t)__builtin_amdgcn_permlanex16((int)own[j], (int)own[j], 0x76543210,
-                                                        (int)0xfedcba98, false, false);
-      const bool hi = lane >= 16;
-      uint32_t bw[8];
-#pragma unroll
-      for (int j = 0; j < 4; j++) {
-        bw[j] = hi ? oth[j] : own[j];
-        bw[4 + j] = hi ? own[j] : oth[j];
-      }
-      htw_v16h bf;
-      memcpy(&bf, bw, 32);
-#pragma unroll
-      for (int pt = 0; pt < 4; pt++) {
-        if (pt * 16 >= count) break;
-        htw_v8u av = (htw_v8u)(0u);
-        const int sr = pt * 16 + qrowA;
-        if (sr < count) {
-          const __half* ap = smem.x + sr * 128 + g * 16;
-          const uint4 lo = *(const uint4*)ap, hi4 = *(const uint4*)(ap + 8);
-          av = (htw_v8u){lo.x, lo.y, lo.z, lo.w, hi4.x, hi4.y, hi4.z, hi4.w};
+    for (int gh = 0; gh < 2; gh++) {
+      const int k_off = tx * 128 + gh * 64;
+      for (int r = grp; r < BN; r += 32) {
+        uint4* dst = (uint4*)(smem.x + r * kXStride);
+        if (r < count) {
+          const uint4* src = (const uint4*)(hid16 + (size_t)(first + r) * (size_t)mid + k_off);
+          dst[sub] = src[sub];
+        } else {
+          dst[sub] = make_uint4(0u, 0u, 0u, 0u);
         }
-        acc[pt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32((htw_v16h)av, bf, acc[pt]);
       }
+      uint32_t cw[4];
+#pragma unroll
+      for (int gi = 0; gi < 4; gi++) cw[gi] = nxt[gi];
+      const int next_half = tx * 2 + gh + 1;
+      if (next_half < ntx * 2) {
+        const uint8_t* tbn = row_tiles + (size_t)next_half * 4096u + w * 128 + lane * 4;
+#pragma unroll
+        for (int gi = 0; gi < 4; gi++) nxt[gi] = *(const uint32_t*)(tbn + gi * 1024);
+      }
+      __syncthreads();
+
+#pragma unroll
+      for (int gi = 0; gi < 4; gi++) {
+        const uint32_t cur = cw[gi];
+        const uint32_t rr = (uint32_t)__builtin_amdgcn_mov_dpp((int)cur, 0x121, 0xf, 0xf, false);
+        const uint32_t xx = (uint32_t)__builtin_amdgcn_permlanex16((int)rr, (int)rr, 0x76543210,
+                                                                   (int)0xfedcba98, false, false);
+        const uint32_t prev = (lane & 15) ? rr : xx;
+        uint32_t own[4], oth[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+          own[j] = ht4r::h2(__builtin_amdgcn_alignbit(prev, cur, 28 - 8 * j),
+                            __builtin_amdgcn_alignbit(prev, cur, 24 - 8 * j));
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+          oth[j] = (uint32_t)__builtin_amdgcn_permlanex16((int)own[j], (int)own[j], 0x76543210,
+                                                          (int)0xfedcba98, false, false);
+        const bool hi = lane >= 16;
+        uint32_t bw[8];
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+          bw[j] = hi ? oth[j] : own[j];
+          bw[4 + j] = hi ? own[j] : oth[j];
+        }
+        htw_v16h bf;
+        memcpy(&bf, bw, 32);
+#pragma unroll
+        for (int pt = 0; pt < NPT; pt++) {
+          if (pt * 16 >= count) break;
+          const __half* ap = smem.x + (pt * 16 + qrowA) * kXStride + gi * 16;
+          const uint4 lo = *(const uint4*)ap, hi4 = *(const uint4*)(ap + 8);
+          const htw_v8u av = (htw_v8u){lo.x, lo.y, lo.z, lo.w, hi4.x, hi4.y, hi4.z, hi4.w};
+          acc[pt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32((htw_v16h)av, bf, acc[pt]);
+        }
+      }
+      __syncthreads();
     }
-    __syncthreads();
   }
 
   const float* sv = svh + (size_t)e * (size_t)d + (size_t)ty * 128u;
-  for (int half = 0; half < 2; half++) {
-    const int s0 = half * 32;
+  for (int chunk = 0; chunk < NPT / 2; chunk++) {
+    const int s0 = chunk * 32;
     if (s0 >= count) break;
     const int ns = min(32, count - s0);
 #pragma unroll
@@ -486,49 +545,134 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_dn(
 #pragma unroll
       for (int ee = 0; ee < 8; ee++) {
         const int loc = pt * 16 + ee * 2 + (lane >> 4);
-        if (loc < ns) smem.z[loc * 128 + w * 16 + (lane & 15)] = acc[half * 2 + pt][ee];
+        if (loc < ns) smem.z[loc * kZStride + w * 16 + (lane & 15)] = acc[chunk * 2 + pt][ee];
       }
     }
     __syncthreads();
     for (int loc = w; loc < ns; loc += 8) {
       float v[4];
 #pragma unroll
-      for (int j = 0; j < 4; j++) v[j] = smem.z[loc * 128 + j * 32 + lane];
+      for (int j = 0; j < 4; j++) v[j] = smem.z[loc * kZStride + j * 32 + lane];
       hv2::fwht128(v[0], v[1], v[2], v[3], lane);
       const int sl = first + s0 + loc;
-      const int tok = tokidx[sl];
       const float scale = hv2::kRs128 * pweight[sl];
-      float* dst = acc_out + (size_t)tok * (size_t)d + (size_t)ty * 128u;
+      __half* dst = pairs16 + (size_t)sl * (size_t)d + (size_t)ty * 128u;
 #pragma unroll
       for (int j = 0; j < 4; j++) {
         const int r = j * 32 + lane;
-        atomicAdd(&dst[r], v[j] * scale * sv[r]);
+        dst[r] = __float2half(v[j] * scale * sv[r]);
       }
     }
     __syncthreads();
   }
 }
 
-QWENOX_TU_API void launch_k_ht4r_wmma_gu(int max_tiles, const uint8_t* codes, const float* svh,
-                                         const __half* x16, const int* tokidx,
-                                         const MoeTile* tiles, const int* ntiles, float* guv,
-                                         int d, int mid, hipStream_t st_) {
-  k_ht4r_wmma_gu<<<dim3((unsigned)max_tiles, (unsigned)((2 * mid) / 128), 1), 256, 0, st_>>>(
-      codes, svh, x16, tokidx, tiles, ntiles, guv, d, mid);
+// Contiguous reduce: sums k weighted __half pairs16[pairids[p*k + s]][d],
+// optionally fused with shared expert (ey * sg[p]), -> float or bf16 acc_out[p][d].
+template <bool EyBf16, bool OutBf16>
+__global__ __launch_bounds__(256) void k_ht4r_reduce_f16(
+    const __half* __restrict__ pairs16, const int* __restrict__ pairids,
+    const void* __restrict__ ey, const float* __restrict__ sg,
+    void* __restrict__ acc_out, int P, int d, int k) {
+  const int p = (int)blockIdx.y;
+  if (p >= P) return;
+  const int col = ((int)blockIdx.x * 256 + (int)threadIdx.x) * 8;
+  if (col >= d) return;
+
+  float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f, s4 = 0.f, s5 = 0.f, s6 = 0.f, s7 = 0.f;
+  const int* pids = pairids + (size_t)p * (size_t)k;
+  for (int s = 0; s < k; s++) {
+    const int sl = pids[s];
+    const uint4 raw = *(const uint4*)(pairs16 + (size_t)sl * (size_t)d + col);
+    const __half2 h0 = *(const __half2*)&raw.x;
+    const __half2 h1 = *(const __half2*)&raw.y;
+    const __half2 h2 = *(const __half2*)&raw.z;
+    const __half2 h3 = *(const __half2*)&raw.w;
+    s0 += __low2float(h0); s1 += __high2float(h0);
+    s2 += __low2float(h1); s3 += __high2float(h1);
+    s4 += __low2float(h2); s5 += __high2float(h2);
+    s6 += __low2float(h3); s7 += __high2float(h3);
+  }
+  if (ey && sg) {
+    const float g = 1.0f / (1.0f + __expf(-sg[p]));
+    if constexpr (EyBf16) {
+      const uint4 raw = *(const uint4*)((const uint16_t*)ey + (size_t)p * (size_t)d + col);
+      s0 = fmaf(bf2f((uint16_t)(raw.x & 0xffffu)), g, s0);
+      s1 = fmaf(bf2f((uint16_t)(raw.x >> 16)), g, s1);
+      s2 = fmaf(bf2f((uint16_t)(raw.y & 0xffffu)), g, s2);
+      s3 = fmaf(bf2f((uint16_t)(raw.y >> 16)), g, s3);
+      s4 = fmaf(bf2f((uint16_t)(raw.z & 0xffffu)), g, s4);
+      s5 = fmaf(bf2f((uint16_t)(raw.z >> 16)), g, s5);
+      s6 = fmaf(bf2f((uint16_t)(raw.w & 0xffffu)), g, s6);
+      s7 = fmaf(bf2f((uint16_t)(raw.w >> 16)), g, s7);
+    } else {
+      const float* ep = (const float*)ey + (size_t)p * (size_t)d + col;
+      const float4 e0 = *(const float4*)(ep);
+      const float4 e1 = *(const float4*)(ep + 4);
+      s0 = fmaf(e0.x, g, s0); s1 = fmaf(e0.y, g, s1);
+      s2 = fmaf(e0.z, g, s2); s3 = fmaf(e0.w, g, s3);
+      s4 = fmaf(e1.x, g, s4); s5 = fmaf(e1.y, g, s5);
+      s6 = fmaf(e1.z, g, s6); s7 = fmaf(e1.w, g, s7);
+    }
+  }
+  if constexpr (OutBf16) {
+    uint4 out;
+    out.x = (uint32_t)f2bf(s0) | ((uint32_t)f2bf(s1) << 16);
+    out.y = (uint32_t)f2bf(s2) | ((uint32_t)f2bf(s3) << 16);
+    out.z = (uint32_t)f2bf(s4) | ((uint32_t)f2bf(s5) << 16);
+    out.w = (uint32_t)f2bf(s6) | ((uint32_t)f2bf(s7) << 16);
+    *(uint4*)((uint16_t*)acc_out + (size_t)p * (size_t)d + col) = out;
+  } else {
+    float* dst = (float*)acc_out + (size_t)p * (size_t)d + col;
+    *(float4*)(dst) = make_float4(s0, s1, s2, s3);
+    *(float4*)(dst + 4) = make_float4(s4, s5, s6, s7);
+  }
 }
 
-QWENOX_TU_API void launch_k_ht4r_mid_rot_h(int max_tiles, const float* guv, const float* dn_suh,
+QWENOX_TU_API void launch_k_ht4r_wmma_gu(int bn, int max_tiles, const uint8_t* codes,
+                                         const float* svh, const __half* x16, const int* tokidx,
+                                         const MoeTile* tiles, const int* ntiles, __half* guv16,
+                                         int d, int mid, hipStream_t st_) {
+  const dim3 grid((unsigned)((2 * mid) / 128), (unsigned)max_tiles, 1);
+  if (bn == 128)
+    k_ht4r_wmma_gu<128><<<grid, 256, 0, st_>>>(codes, svh, x16, tokidx, tiles, ntiles, guv16, d, mid);
+  else
+    k_ht4r_wmma_gu<64><<<grid, 256, 0, st_>>>(codes, svh, x16, tokidx, tiles, ntiles, guv16, d, mid);
+}
+
+QWENOX_TU_API void launch_k_ht4r_mid_rot_h(int max_tiles, const __half* guv16, const float* dn_suh,
                                            const MoeTile* tiles, const int* ntiles, __half* hid16,
                                            int mid, hipStream_t st_) {
-  k_ht4r_mid_rot_h<<<dim3((unsigned)max_tiles, 1, 1), (unsigned)((mid / 128) * 32), 0, st_>>>(
-      guv, dn_suh, tiles, ntiles, hid16, mid);
+  k_ht4r_mid_rot_h<<<dim3((unsigned)max_tiles, 1, 1), 256, 0, st_>>>(
+      guv16, dn_suh, tiles, ntiles, hid16, mid);
 }
 
-QWENOX_TU_API void launch_k_ht4r_wmma_dn(int max_tiles, const uint8_t* codes, const float* svh,
-                                         const __half* hid16, const int* tokidx,
+QWENOX_TU_API void launch_k_ht4r_wmma_dn(int bn, int max_tiles, const uint8_t* codes,
+                                         const float* svh, const __half* hid16,
                                          const float* pweight, const MoeTile* tiles,
-                                         const int* ntiles, float* acc_out, int d, int mid,
+                                         const int* ntiles, __half* pairs16, int d, int mid,
                                          hipStream_t st_) {
-  k_ht4r_wmma_dn<<<dim3((unsigned)max_tiles, (unsigned)(d / 128), 1), 256, 0, st_>>>(
-      codes, svh, hid16, tokidx, pweight, tiles, ntiles, acc_out, d, mid);
+  const dim3 grid((unsigned)(d / 128), (unsigned)max_tiles, 1);
+  if (bn == 128)
+    k_ht4r_wmma_dn<128><<<grid, 256, 0, st_>>>(
+        codes, svh, hid16, pweight, tiles, ntiles, pairs16, d, mid);
+  else
+    k_ht4r_wmma_dn<64><<<grid, 256, 0, st_>>>(
+        codes, svh, hid16, pweight, tiles, ntiles, pairs16, d, mid);
+}
+
+QWENOX_TU_API void launch_k_ht4r_reduce_f16(const __half* pairs16, const int* pairids,
+                                            const void* ey, bool ey_bf16, const float* sg,
+                                            void* acc_out, bool out_bf16, int P, int d, int k,
+                                            hipStream_t st_) {
+  const unsigned gx = (unsigned)((d / 8 + 255) / 256);
+  const dim3 grid(gx, (unsigned)P, 1);
+  if (ey_bf16 && out_bf16)
+    k_ht4r_reduce_f16<true, true><<<grid, 256, 0, st_>>>(pairs16, pairids, ey, sg, acc_out, P, d, k);
+  else if (ey_bf16)
+    k_ht4r_reduce_f16<true, false><<<grid, 256, 0, st_>>>(pairs16, pairids, ey, sg, acc_out, P, d, k);
+  else if (out_bf16)
+    k_ht4r_reduce_f16<false, true><<<grid, 256, 0, st_>>>(pairs16, pairids, ey, sg, acc_out, P, d, k);
+  else
+    k_ht4r_reduce_f16<false, false><<<grid, 256, 0, st_>>>(pairs16, pairids, ey, sg, acc_out, P, d, k);
 }

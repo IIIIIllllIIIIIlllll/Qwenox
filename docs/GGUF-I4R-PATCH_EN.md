@@ -270,11 +270,14 @@ build/gguf_ht4_patch \
   --gguf models/<shard1>.gguf \
   --out models/<model>-ht4r-patch.hgn
 
-# Standalone 2D dense + lm_head patch (stackable with the experts patch)
+# Standalone 2D dense + lm_head patch (optional --hessian full-K Block-16 LDLQ calibration)
+QWENOX_HESSIAN_OUT=models/<model>-hessian.hgn \
+  build/qwenox-engine models/<shard1>.gguf --kld-base data/kld/bf16_c512.kld --kld-chunks 64
+
 build/gguf_ht4_patch \
   --gguf models/<shard1>.gguf \
   --out models/<model>-ht4r-dense.hgn \
-  --mode dense --verify
+  --mode dense --hessian models/<model>-hessian.hgn --imatrix-damp 0.01 --verify
 ```
 
 - **Acceptance criteria**: Exit code `0`, final `done: <path> (<bytes>, <GiB>)` line; with `--verify` on Q8/BF16 sources, round-trip SQNR ≥ 22.0 dB for routed experts and GDN/QSA/SharedExp (`lm_head` ≥ 21.5 dB).
@@ -283,7 +286,7 @@ build/gguf_ht4_patch \
 ### Runtime Usage
 
 Set `QWENOX_GGUF_EXPERTS=0` and pass one or more `ht4r` patches as positional arguments (e.g. both the experts patch and dense patch). `gguf_dense_apply` preserves any `dtype=26` tensors already loaded from overlays. The engine auto-detects `dtype=26`:
-- 3D routed experts: decode runs rotated-domain fused GEMV (`k_ht4r_moe_gu` / `k_ht4r_mid_rot` / `k_ht4r_moe_dn`), and prefill (`P > 16`) runs bucketed 64-slot FP16 WMMA (`k_ht4r_wmma_gu` / `k_ht4r_mid_rot_h` / `k_ht4r_wmma_dn`).
+- 3D routed experts: decode runs rotated-domain fused GEMV (`k_ht4r_moe_gu` / `k_ht4r_mid_rot` / `k_ht4r_moe_dn`), and prefill (`P > 16`) runs hybrid `BN=128/64` bucketed FP16 WMMA (`k_ht4r_wmma_gu` / `k_ht4r_mid_rot_h` / `k_ht4r_wmma_dn` + shared-expert fused `k_ht4r_reduce_f16`).
 - 2D dense and `lm_head`: P=1 decode runs `k_ht_gemv<..., true>`, P≥2 verify / small batches run `k_ht_wmma<..., true>` (including fused `ht_wmma_pair` for SharedExp), and large prefill runs `k_ht_deq_bf16_h<true>` + hipBLASLt. `ht4r` does not use `QWENOX_MOE_A4`.
 
 ### Measured Comparison (Qwen4-35B-A3B, `gfx1151`, Linux / TheRock 10.1.0)
@@ -298,8 +301,9 @@ Set `QWENOX_GGUF_EXPERTS=0` and pass one or more `ht4r` patches as positional ar
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `UD-Q8_K_XL` (baseline) | — | 6.0562 | 0.0000 | 100.00% | 48.1 / 47.7 / 48.0 tok/s | 70.6 tok/s | 2728 / 2917 / 2912 tok/s |
 | `i4r` (experts, A4=3) | 15.47 GiB | 6.0928 | 0.0799 | 89.65% | 52.3 / 52.0 / 52.4 tok/s | 89.6 tok/s | 3085 / 3689 / 3362 tok/s |
-| `ht4r` (experts only) | 15.07 GiB | 6.0086 | 0.0589 | 90.81% | 53.7 / 52.8 / 52.7 tok/s | 77.8 tok/s | 1879 / 1901 / 1568 tok/s |
-| **`ht4r` (experts + dense + `lm_head`)** | **15.97 GiB** | **6.2182** | **0.1131** | **85.85%** | **67.3 / 67.4 / 66.6 tok/s** | **91.4 tok/s** | **1701 / 1790 / 1545 tok/s** |
+| `ht4r` (experts only) | 15.07 GiB | 6.0444 | 0.0597 | 90.72% | 53.7 / 52.8 / 52.7 tok/s | 77.8 tok/s | — |
+| `ht4r` (experts + dense + `lm_head`, data-free) | 15.97 GiB | 6.2109 | 0.1128 | 85.80% | 69.0 / 68.8 / 68.8 tok/s | 91.4 tok/s | 2874 / 3264 / 3106 tok/s (16K 3281) |
+| **`ht4r` (experts + Hessian LDLQ dense + `lm_head`)** | **15.97 GiB** | **6.1047** | **0.0811** | **88.06%** | **69.0 / 68.8 / 68.8 tok/s** | **91.4 tok/s** | **2874 / 3264 / 3106 tok/s** (16K **3281**) |
 
 - 16-chunk per-module KLD ablation (single module in data-free `ht4r`, rest Q8): `idx = 0.0000`, `lm_head = 0.0145`, `shared = 0.0295`, `qsa = 0.0457`, `gdn = 0.0497`.
 - External `.hgn` patch only (single-file GGUF embedding currently covers `i4r` only); Windows has not yet been tested on hardware.

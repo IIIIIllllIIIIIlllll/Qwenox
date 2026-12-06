@@ -2105,6 +2105,7 @@ struct GpuModel {
   }
 
   ~GpuModel() {
+    hess_save();
     ple_dec_stop();
     ple_drop_all();  // no joinable PLE worker may outlive the model
     if (cvec_.on()) {
@@ -2124,6 +2125,132 @@ struct GpuModel {
     // Windows 下 d_Rhatbf16 来自 devarena bump 分配，不能单独 hipFree
     if (d_Rhatbf16) CK(hipFree(d_Rhatbf16));
 #endif
+  }
+
+  // ---- Full KxK Hessian collector (QWENOX_HESSIAN_OUT=<path.hgn>) ---------
+  // Opt-in calibration hook: accumulates H = (1/N) sum x_t x_t^T on GPU via
+  // rocblas_sgemm during prefill (f32 activations) and saves as HGN1 (dtype=1).
+  struct HessSlot {
+    float* d_H = nullptr;
+    int K = 0;
+    uint64_t ntok = 0;
+  };
+  std::string hess_out_path_ = [] {
+    const char* e = getenv("QWENOX_HESSIAN_OUT");
+    return (e && *e) ? std::string(e) : std::string();
+  }();
+  std::unordered_map<std::string, HessSlot> hess_map_;
+  float* d_hess_f32_ = nullptr;
+  size_t d_hess_f32_cap_ = 0;
+
+  void hess_acc(const std::string& name, const float* x, int P, int K, int xstride = 0) {
+    if (hess_out_path_.empty() || !x || P <= 0 || K <= 0 || !rbh) return;
+    HessSlot& s = hess_map_[name];
+    if (!s.d_H) {
+      s.K = K;
+      CK(hipMalloc(&s.d_H, (size_t)K * (size_t)K * sizeof(float)));
+      CK(hipMemsetAsync(s.d_H, 0, (size_t)K * (size_t)K * sizeof(float), g_str));
+    }
+    const float one = 1.0f;
+    const int ld = xstride ? xstride : K;
+    if (rocblas_sgemm(rbh, rocblas_operation_none, rocblas_operation_transpose, K, K, P, &one,
+                      x, ld, x, ld, &one, s.d_H, K) != rocblas_status_success) {
+      throw std::runtime_error("hess_acc: rocblas_sgemm failed on " + name);
+    }
+    s.ntok += (uint64_t)P;
+  }
+  void hess_acc_bf16(const std::string& name, const uint16_t* x16, int P, int K) {
+    if (hess_out_path_.empty() || !x16 || P <= 0 || K <= 0 || !rbh) return;
+    const size_t need = (size_t)P * (size_t)K;
+    if (need > d_hess_f32_cap_) {
+      if (d_hess_f32_) CK(hipFree(d_hess_f32_));
+      CK(hipMalloc(&d_hess_f32_, need * sizeof(float)));
+      d_hess_f32_cap_ = need;
+    }
+    launch_k_bf16_to_f32((unsigned)((need + 255) / 256), 1, 1, 256, 0, x16, d_hess_f32_, need, g_str);
+    hess_acc(name, d_hess_f32_, P, K, K);
+  }
+  void hess_acc_l(int l, const char* tag, const float* x, int P, int K, int xstride = 0) {
+    if (hess_out_path_.empty()) return;
+    char nm[96];
+    snprintf(nm, sizeof nm, "layers.%d.%s", l, tag);
+    hess_acc(nm, x, P, K, xstride);
+  }
+  void hess_acc_bf16_l(int l, const char* tag, const uint16_t* x16, int P, int K) {
+    if (hess_out_path_.empty()) return;
+    char nm[96];
+    snprintf(nm, sizeof nm, "layers.%d.%s", l, tag);
+    hess_acc_bf16(nm, x16, P, K);
+  }
+  void hess_save() {
+    if (hess_out_path_.empty() || hess_map_.empty()) return;
+    CK(hipStreamSynchronize(g_str));
+    std::vector<std::string> keys;
+    keys.reserve(hess_map_.size());
+    for (const auto& kv : hess_map_) keys.push_back(kv.first);
+    std::sort(keys.begin(), keys.end());
+
+    auto align64 = [](uint64_t v) { return (v + 63ull) & ~63ull; };
+    const uint64_t roff = sizeof(hgn::Header);
+    uint64_t cur = align64(roff + (uint64_t)keys.size() * sizeof(hgn::Record));
+    std::vector<hgn::Record> recs(keys.size());
+    for (size_t i = 0; i < keys.size(); i++) {
+      const HessSlot& s = hess_map_[keys[i]];
+      memset(&recs[i], 0, sizeof(hgn::Record));
+      strncpy(recs[i].name, keys[i].c_str(), sizeof(recs[i].name) - 1);
+      recs[i].dtype = 1;  // F32
+      recs[i].ndims = 2;
+      recs[i].dims[0] = (uint64_t)s.K;
+      recs[i].dims[1] = (uint64_t)s.K;
+      recs[i].data_offset = cur;
+      recs[i].data_size = (uint64_t)s.K * (uint64_t)s.K * sizeof(float);
+      cur = align64(cur + recs[i].data_size);
+    }
+    const std::string tmp = hess_out_path_ + ".partial";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) throw std::runtime_error("hess_save: cannot open " + tmp);
+    hgn::Header hdr{};
+    memcpy(hdr.magic, "HGN1", 4);
+    hdr.version = 2;
+    hdr.tensor_count = (uint32_t)recs.size();
+    hdr.records_offset = roff;
+    hdr.data_offset = align64(roff + (uint64_t)recs.size() * sizeof(hgn::Record));
+    hdr.file_size = cur;
+    snprintf(hdr.model_name, sizeof(hdr.model_name), "qwenox-hessian");
+    fwrite(&hdr, 1, sizeof(hdr), f);
+    fwrite(recs.data(), sizeof(hgn::Record), recs.size(), f);
+    std::vector<float> hbuf;
+    for (size_t i = 0; i < keys.size(); i++) {
+      HessSlot& s = hess_map_[keys[i]];
+      const size_t n = (size_t)s.K * (size_t)s.K;
+      hbuf.resize(n);
+      CK(hipMemcpy(hbuf.data(), s.d_H, n * sizeof(float), hipMemcpyDeviceToHost));
+      CK(hipFree(s.d_H));
+      s.d_H = nullptr;
+      const float inv = s.ntok ? (float)(1.0 / (double)s.ntok) : 1.0f;
+      for (size_t j = 0; j < n; j++) hbuf[j] *= inv;
+#ifdef _WIN32
+      _fseeki64(f, (int64_t)recs[i].data_offset, SEEK_SET);
+#else
+      fseeko(f, (off_t)recs[i].data_offset, SEEK_SET);
+#endif
+      fwrite(hbuf.data(), sizeof(float), n, f);
+    }
+    if (cur > 0) {
+      uint8_t z = 0;
+#ifdef _WIN32
+      _fseeki64(f, (int64_t)(cur - 1), SEEK_SET);
+#else
+      fseeko(f, (off_t)(cur - 1), SEEK_SET);
+#endif
+      fwrite(&z, 1, 1, f);
+    }
+    fclose(f);
+    rename(tmp.c_str(), hess_out_path_.c_str());
+    fprintf(stderr, "[hessian] saved %zu matrices (%.2f GiB) to %s\n",
+            keys.size(), cur / 1073741824.0, hess_out_path_.c_str());
+    hess_map_.clear();
+    if (d_hess_f32_) { CK(hipFree(d_hess_f32_)); d_hess_f32_ = nullptr; d_hess_f32_cap_ = 0; }
   }
 
   // ---- decode prefetch (QWENOX_DECODE_PF, default on; =0 off) -------------
@@ -5721,6 +5848,7 @@ struct GpuModel {
                      bool bf16_io = false) {
     char buf[128];
     KP_SUB("gdn:proj");
+    if (!bf16_io) hess_acc_l(l, "attn_in", xb, P, g_cfg.d);
     int npu_z_nr = 0;  // M3：NPU 覆盖的 z 行数（0 = 全 GPU）
 #ifdef QWENOX_NPU
     npu_z_nr = npu_z_submit(l, P, xb);  // 先提交，NPU 与下面三个 GEMM 重叠
@@ -5843,6 +5971,8 @@ struct GpuModel {
   void gdn_proj_out_b(int l, int P, float* convb, float* yb, uint16_t* xbf16b) {
     char buf[128];
     KP_SUB("gdn:oproj");
+    if (xbf16b) hess_acc_bf16_l(l, "attn_out", xbf16b, P, g_cfg.gdn_v());
+    else hess_acc_l(l, "attn_out", convb + 4096, P, g_cfg.gdn_v(), g_cfg.gdn_nqkv());
     snprintf(buf, sizeof buf, "layers.%d.linear_attn.out_proj.weight", l);
     const bool direct_yb16 = P >= 1024 && lt_bf16_on(1) && gr_bf16 && inj_fuse_on() &&
                              yb == d_yb && !getenv("QWENOX_GEMM_RB");
@@ -7033,6 +7163,7 @@ struct GpuModel {
     float* const gsb = d_gsb + (size_t)r0 * qq;
     float* const attnb = d_attnb + (size_t)r0 * qq;
     float* const yb = d_yb + (size_t)r0 * gd;
+    if (!vseg) hess_acc_l(l, "attn_in", xb, P, gd);
     uint16_t* const xbf16b = d_xbf16b + (size_t)r0 * qq;
     int* const iselb = d_iselected + (size_t)r0 * g_index_budget;
     float2* const ropecs = d_ropecs + (size_t)r0 * 32;
@@ -7354,6 +7485,8 @@ struct GpuModel {
         throw std::runtime_error("qsa_main_b: state_only needs fp32 gate path");
     } else {
     KP_SUB("qsa:oproj");
+    if (attn_bf) hess_acc_bf16_l(l, "attn_out", attn_bf, P, qq);
+    else hess_acc_l(l, "attn_out", attnb, P, qq);
     snprintf(buf, sizeof buf, "layers.%d.self_attn.o_proj.weight", l);
     const bool direct_yb16 = P >= 1024 && lt_bf16_on(1) && gr_bf16 && inj_fuse_on() &&
                              !vseg && yb == d_yb && !getenv("QWENOX_GEMM_RB");
@@ -8031,30 +8164,84 @@ struct GpuModel {
       throw std::runtime_error("moe_b_ht4r: unexpected ht4r expert shapes");
     const bool use_wmma = !vseg && !moe_naive && P > 16 && P <= maxbatch_cap &&
                           !moe_host_route && !moe_ordered && d_moetiles && d_moentiles;
-    CK(hipMemsetAsync(acc, 0, (size_t)P * d * 4, g_str));
+    if (!use_wmma) CK(hipMemsetAsync(acc, 0, (size_t)P * d * 4, g_str));
     if (use_wmma) {
       static bool logged = false;
       if (!logged) {
         logged = true;
         fprintf(stderr, "moe prefill: Qwenox ht4r bucketed FP16 WMMA\n");
       }
+      KP("moe:shared");
+      moe_b_shared_ey(l, P, !dbg);
+      KP("moe:route");
       moe_routing.run(d_topidsb, d_topwb, d_tokidx, d_pweight, d_eoff, d_pairids, P, k, E);
-      launch_k_moe_tiles(1, 512, 0, g_str, d_eoff, d_moetiles, d_moentiles, E, 64);
-      const int max_tiles = (P * k + 63) / 64 + E;
+      const bool use_hyb = d_moetilesA != nullptr && d_moentilesA != nullptr && (int64_t)P * k >= 32 * E;
+      int max_tiles = 0;
+      const int max_tiles_a = std::min(E, P * k);
+      if (use_hyb) {
+        launch_k_moe_tiles_hyb(1, 512, 0, g_str, d_eoff, d_moetiles, d_moentiles, d_moetilesA,
+                               d_moentilesA, E);
+        max_tiles = std::min((P * k) / 65 + 1, (P * k + 127) / 128 + E);
+      } else {
+        launch_k_moe_tiles(1, 512, 0, g_str, d_eoff, d_moetiles, d_moentiles, E, 64);
+        max_tiles = (P * k + 63) / 64 + E;
+      }
       __half* x16 = (__half*)d_xbf16b;
+      __half* guv16 = (__half*)d_guvb;
       __half* hid16 = (__half*)d_hidb;
-      v2_rot(d_xb, d, x16, d, gu.suh, nullptr, d, P, true);
-      launch_k_ht4r_wmma_gu(max_tiles, gu.data, gu.svh, x16, d_tokidx, d_moetiles, d_moentiles,
-                            d_guvb, d, mid, g_str);
-      launch_k_ht4r_mid_rot_h(max_tiles, d_guvb, dn.suh, d_moetiles, d_moentiles, hid16, mid, g_str);
-      launch_k_ht4r_wmma_dn(max_tiles, dn.data, dn.svh, hid16, d_tokidx, d_pweight, d_moetiles,
-                            d_moentiles, acc, d, mid, g_str);
+      KP("moe:rot_in");
+      const bool x16_in = xb_bf16_only_;
+      xb_bf16_only_ = false;
+      if (x16_in) {
+        const unsigned waves = (unsigned)P * (d / 128);
+        launch_k_v2_rot_v3((waves + 7) / 8, 1, 1, 256, 0, d_xbf16, d, x16, d, gu.suh, nullptr, d, P, g_str);
+      } else {
+        v2_rot(d_xb, d, x16, d, gu.suh, nullptr, d, P, true);
+      }
+      KP("moe:up");
+      if (use_hyb) {
+        launch_k_ht4r_wmma_gu(128, max_tiles, gu.data, gu.svh, x16, d_tokidx, d_moetiles,
+                              d_moentiles, guv16, d, mid, g_str);
+        launch_k_ht4r_wmma_gu(64, max_tiles_a, gu.data, gu.svh, x16, d_tokidx, d_moetilesA,
+                              d_moentilesA, guv16, d, mid, g_str);
+      } else {
+        launch_k_ht4r_wmma_gu(64, max_tiles, gu.data, gu.svh, x16, d_tokidx, d_moetiles, d_moentiles,
+                              guv16, d, mid, g_str);
+      }
+      KP("moe:mid");
+      if (use_hyb) {
+        launch_k_ht4r_mid_rot_h(max_tiles, guv16, dn.suh, d_moetiles, d_moentiles, hid16, mid, g_str);
+        launch_k_ht4r_mid_rot_h(max_tiles_a, guv16, dn.suh, d_moetilesA, d_moentilesA, hid16, mid, g_str);
+      } else {
+        launch_k_ht4r_mid_rot_h(max_tiles, guv16, dn.suh, d_moetiles, d_moentiles, hid16, mid, g_str);
+      }
+      KP("moe:down");
+      if (use_hyb) {
+        launch_k_ht4r_wmma_dn(128, max_tiles, dn.data, dn.svh, hid16, d_pweight,
+                              d_moetiles, d_moentiles, guv16, d, mid, g_str);
+        launch_k_ht4r_wmma_dn(64, max_tiles_a, dn.data, dn.svh, hid16, d_pweight,
+                              d_moetilesA, d_moentilesA, guv16, d, mid, g_str);
+      } else {
+        launch_k_ht4r_wmma_dn(64, max_tiles, dn.data, dn.svh, hid16, d_pweight,
+                              d_moetiles, d_moentiles, guv16, d, mid, g_str);
+      }
+      KP("moe:reduce");
+      const bool ey16 = ey_bf16_;
+      ey_bf16_ = false;
+      const bool out16 = lt_bf16_on(3) && direct_output && gr_bf16 && prefill_fused && !dbg &&
+                         P >= 1024 && (!gr_scatter_norm || inj_fuse_on());
+      launch_k_ht4r_reduce_f16(guv16, d_pairids, d_eyb, ey16, d_sgb, acc, out16, P, d, k, g_str);
+      if (out16) yb_bf16_ = true;
+      if (!direct_output)
+        CK(hipMemcpyAsync(d_yb, acc, (size_t)P * d * 4, hipMemcpyDeviceToDevice, g_str));
+      return false;
     } else {
       v2_rot(d_xb, d, d_eyb, d, gu.suh, nullptr, d, P);  // d_eyb: free until shared expert
       launch_k_ht4r_moe_gu(gu.data, gu.svh, d_eyb, d_topidsb, d_guvb, P, k, d, mid, 16, g_str);
       launch_k_ht4r_mid_rot(d_guvb, dn.suh, d_topidsb, d_hidb, P, k, mid, 16, g_str);
       launch_k_ht4r_moe_dn(dn.data, dn.svh, d_hidb, d_topidsb, d_topwb, acc, P, k, d, mid, 16, g_str);
     }
+    KP("moe:shared");
     moe_b_shared(l, P, acc, direct_output);
     return false;
   }
@@ -8899,6 +9086,7 @@ struct GpuModel {
     gemm(wview(ckpt.at(buf)), d_xb, sg, P);
   }
   void moe_b_shared_ey(int l, int P, bool allow_bf16 = false) {
+    hess_acc_l(l, "mlp_in", d_xb, P, g_cfg.d);
     ey_bf16_ = false;
     char buf[128];
     bool se_bf16 = false;
@@ -8944,6 +9132,7 @@ struct GpuModel {
 #endif
     }
     snprintf(buf, sizeof buf, "layers.%d.mlp.shared_expert.down_proj.weight", l);
+    if (!se_bf16) hess_acc_l(l, "se_down", d_hidb, P, sm);
     if (se_bf16) {
       gemm(wview(ckpt.at(buf)), d_hidb, d_eyb, P, 0, d_xbf16b, reinterpret_cast<uint16_t*>(d_eyb));
       ey_bf16_ = true;
@@ -11383,6 +11572,7 @@ struct GpuModel {
   }
   void batch_logits_device_(int P) {
     gr_read_b("hyper_connection_mixer", P);
+    hess_acc("lm_head", d_xb, P, g_cfg.d);
     const WView& lw = wview(ckpt.at("lm_head.weight"));
     const int d = g_cfg.d;
     // QWENOX_DENSE_WMMA: k_ht_wmma takes all P <= 48 rows in one weight
@@ -11453,6 +11643,7 @@ struct GpuModel {
     host.resize((size_t)n * g_cfg.vocab);
     if (!n) return;
     gr_read_b("hyper_connection_mixer", P);
+    hess_acc("lm_head", d_xb, P, g_cfg.d);
     const WView& lw = wview(ckpt.at("lm_head.weight"));
     const int d = g_cfg.d;
     for (int off = first; off < first + n; off += 64) {
