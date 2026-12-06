@@ -212,6 +212,29 @@ QWENOX_TU_API bool q8g32_gemv_brow_st(int P, const int8_t* q, const __half* s,
 #undef QWENOX_Q8B
 }
 
+QWENOX_TU_API bool q8g32_gemv_brow_f32_st(int P, const int8_t* q, const __half* s,
+                                          const void* x, float* y, uint64_t rows,
+                                          uint64_t cols, uint64_t xstride, hipStream_t st) {
+#define QWENOX_Q8BF(PP)                                                               \
+  case PP:                                                                            \
+    k_q8g32_gemv_brow<PP, false, 128><<<(unsigned)rows, 128, 0, st>>>(                \
+        q, s, x, y, rows, cols, xstride);                                             \
+    return true;
+  switch (P) {
+    QWENOX_Q8BF(1)
+    QWENOX_Q8BF(2)
+    QWENOX_Q8BF(3)
+    QWENOX_Q8BF(4)
+    QWENOX_Q8BF(5)
+    QWENOX_Q8BF(6)
+    QWENOX_Q8BF(7)
+    QWENOX_Q8BF(8)
+    default:
+      return false;
+  }
+#undef QWENOX_Q8BF
+}
+
 QWENOX_TU_API bool q8g32_gemv_brow_silu_st(int P, bool use_brow_r, const int8_t* q,
                                            const __half* s, const void* x, float* y,
                                            uint64_t rows, uint64_t cols, uint64_t xstride,

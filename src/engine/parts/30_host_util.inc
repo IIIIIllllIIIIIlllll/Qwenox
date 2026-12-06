@@ -2504,6 +2504,13 @@ static bool gemv_multi_q4cp_le8(const WView& w, const void* x, float* y, int P,
       }
       return q8g32_gemv_brow_st(P, q, s, x, y, w.rows, w.cols, xstride, g_str);
     }
+    static const bool brow_f32 = [] {
+      const char* e = getenv("QWENOX_BROW_F32");
+      return !e || e[0] != '0';
+    }();
+    if (!xbf16 && brow_f32 && w.cols >= 4096 && w.rows <= 4096) {
+      return q8g32_gemv_brow_f32_st(P, q, s, x, y, w.rows, w.cols, xstride, g_str);
+    }
     q8g32_gemv_multi_st(P, xbf16, lpr, q, s, x, y, w.rows, w.cols, xstride, g_str);
     return true;
   }

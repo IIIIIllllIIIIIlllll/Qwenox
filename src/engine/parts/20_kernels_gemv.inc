@@ -627,40 +627,57 @@ __global__ void k_q8g32_gemv_mlpr(const int8_t* __restrict__ q, const __half* __
   float acc[P];
 #pragma unroll
   for (int p = 0; p < P; p++) acc[p] = 0.f;
-  for (uint64_t g = ll; g < gpr; g += LPR) {
-    const uint4* c = (const uint4*)(qr + g * 32);
-    const uint4 a0 = c[0], a1 = c[1];
-    const uint32_t w[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
-    const float sc = __half2float(sr[g]);
-    float wf[32];
+  if (ll < gpr) {
+    const uint4* c0 = (const uint4*)(qr + (uint64_t)ll * 32);
+    uint4 a0 = c0[0], a1 = c0[1];
+    __half sc_h = sr[ll];
+    for (uint64_t g = ll; g < gpr; g += LPR) {
+      uint4 n0, n1;
+      __half nsc_h;
+      const uint64_t gn = g + LPR;
+      if (gn < gpr) {
+        const uint4* cn = (const uint4*)(qr + gn * 32);
+        n0 = cn[0];
+        n1 = cn[1];
+        nsc_h = sr[gn];
+      }
+      const uint32_t w[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+      const float sc = __half2float(sc_h);
+      float wf[32];
 #pragma unroll
-    for (int i = 0; i < 8; i++)
+      for (int i = 0; i < 8; i++)
 #pragma unroll
-      for (int k = 0; k < 4; k++) wf[i * 4 + k] = q8_b(w[i], k);
+        for (int k = 0; k < 4; k++) wf[i * 4 + k] = q8_b(w[i], k);
 #pragma unroll
-    for (int p = 0; p < P; p++) {
-      float d = 0.f;
-      if (XBF16) {
-        const uint16_t* xg = (const uint16_t*)x + (size_t)p * xstride + g * 32;
+      for (int p = 0; p < P; p++) {
+        float d = 0.f;
+        if (XBF16) {
+          const uint16_t* xg = (const uint16_t*)x + (size_t)p * xstride + g * 32;
 #pragma unroll
-        for (int i = 0; i < 4; i++) {
-          const uint4 t = *(const uint4*)(xg + i * 8);
-          const uint32_t tv[4] = {t.x, t.y, t.z, t.w};
+          for (int i = 0; i < 4; i++) {
+            const uint4 t = *(const uint4*)(xg + i * 8);
+            const uint32_t tv[4] = {t.x, t.y, t.z, t.w};
 #pragma unroll
-          for (int j = 0; j < 4; j++) {
-            d += wf[i * 8 + 2 * j] * __uint_as_float(tv[j] << 16);
-            d += wf[i * 8 + 2 * j + 1] * __uint_as_float(tv[j] & 0xFFFF0000u);
+            for (int j = 0; j < 4; j++) {
+              d += wf[i * 8 + 2 * j] * __uint_as_float(tv[j] << 16);
+              d += wf[i * 8 + 2 * j + 1] * __uint_as_float(tv[j] & 0xFFFF0000u);
+            }
+          }
+        } else {
+          const float* xg = (const float*)x + (size_t)p * xstride + g * 32;
+#pragma unroll
+          for (int i = 0; i < 8; i++) {
+            const float4 t = *(const float4*)(xg + i * 4);
+            d += wf[i * 4] * t.x + wf[i * 4 + 1] * t.y + wf[i * 4 + 2] * t.z + wf[i * 4 + 3] * t.w;
           }
         }
-      } else {
-        const float* xg = (const float*)x + (size_t)p * xstride + g * 32;
-#pragma unroll
-        for (int i = 0; i < 8; i++) {
-          const float4 t = *(const float4*)(xg + i * 4);
-          d += wf[i * 4] * t.x + wf[i * 4 + 1] * t.y + wf[i * 4 + 2] * t.z + wf[i * 4 + 3] * t.w;
-        }
+        acc[p] += sc * d;
       }
-      acc[p] += sc * d;
+      if (gn < gpr) {
+        a0 = n0;
+        a1 = n1;
+        sc_h = nsc_h;
+      }
     }
   }
 #pragma unroll
@@ -853,40 +870,57 @@ __global__ void k_q8g32_gemv_fused4(Q8Mat4 m, const void* __restrict__ x,
       acc[0] += __half2float(sr[g]) * d;
     }
   } else {
-    for (uint64_t g = ll; g < gpr; g += LPR) {
-      const uint4* c = (const uint4*)(qr + g * 32);
-      const uint4 a0 = c[0], a1 = c[1];
-      const uint32_t w[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
-      const float sc = __half2float(sr[g]);
-      float wf[32];
+    if (ll < gpr) {
+      const uint4* c0 = (const uint4*)(qr + (uint64_t)ll * 32);
+      uint4 a0 = c0[0], a1 = c0[1];
+      __half sc_h = sr[ll];
+      for (uint64_t g = ll; g < gpr; g += LPR) {
+        uint4 n0, n1;
+        __half nsc_h;
+        const uint64_t gn = g + LPR;
+        if (gn < gpr) {
+          const uint4* cn = (const uint4*)(qr + gn * 32);
+          n0 = cn[0];
+          n1 = cn[1];
+          nsc_h = sr[gn];
+        }
+        const uint32_t w[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+        const float sc = __half2float(sc_h);
+        float wf[32];
 #pragma unroll
-      for (int i = 0; i < 8; i++)
+        for (int i = 0; i < 8; i++)
 #pragma unroll
-        for (int k = 0; k < 4; k++) wf[i * 4 + k] = q8_b(w[i], k);
+          for (int k = 0; k < 4; k++) wf[i * 4 + k] = q8_b(w[i], k);
 #pragma unroll
-      for (int p = 0; p < P; p++) {
-        float d = 0.f;
-        if (XBF16) {
-          const uint16_t* xg = (const uint16_t*)x + (size_t)p * xstride + g * 32;
+        for (int p = 0; p < P; p++) {
+          float d = 0.f;
+          if (XBF16) {
+            const uint16_t* xg = (const uint16_t*)x + (size_t)p * xstride + g * 32;
 #pragma unroll
-          for (int i = 0; i < 4; i++) {
-            const uint4 t = *(const uint4*)(xg + i * 8);
-            const uint32_t tv[4] = {t.x, t.y, t.z, t.w};
+            for (int i = 0; i < 4; i++) {
+              const uint4 t = *(const uint4*)(xg + i * 8);
+              const uint32_t tv[4] = {t.x, t.y, t.z, t.w};
 #pragma unroll
-            for (int j = 0; j < 4; j++) {
-              d += wf[i * 8 + 2 * j] * __uint_as_float(tv[j] << 16);
-              d += wf[i * 8 + 2 * j + 1] * __uint_as_float(tv[j] & 0xFFFF0000u);
+              for (int j = 0; j < 4; j++) {
+                d += wf[i * 8 + 2 * j] * __uint_as_float(tv[j] << 16);
+                d += wf[i * 8 + 2 * j + 1] * __uint_as_float(tv[j] & 0xFFFF0000u);
+              }
+            }
+          } else {
+            const float* xg = (const float*)x + (size_t)p * xstride + g * 32;
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+              const float4 t = *(const float4*)(xg + i * 4);
+              d += wf[i * 4] * t.x + wf[i * 4 + 1] * t.y + wf[i * 4 + 2] * t.z + wf[i * 4 + 3] * t.w;
             }
           }
-        } else {
-          const float* xg = (const float*)x + (size_t)p * xstride + g * 32;
-#pragma unroll
-          for (int i = 0; i < 8; i++) {
-            const float4 t = *(const float4*)(xg + i * 4);
-            d += wf[i * 4] * t.x + wf[i * 4 + 1] * t.y + wf[i * 4 + 2] * t.z + wf[i * 4 + 3] * t.w;
-          }
+          acc[p] += sc * d;
         }
-        acc[p] += sc * d;
+        if (gn < gpr) {
+          a0 = n0;
+          a1 = n1;
+          sc_h = nsc_h;
+        }
       }
     }
   }

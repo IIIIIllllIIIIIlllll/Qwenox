@@ -26,6 +26,12 @@ GGUF + MTP 部署默认从 GGUF 内嵌词表自动构建高频子词表（`98,30
 - `QWENOX_DRAFT_VOCAB_PREFIX=<N>`：指定自动构建 GGUF 子词表时的前缀高频区行数（默认 `98304`）。
 - `QWENOX_DRAFT_LM_Q8=1`：当 `lm_head` 为 `q8g32` 时保留草稿子表的 `q8g32` 编码，不做 `IQ4_NL` 量化。
 
+### 验证阶段小批量优化
+
+- **并行共享专家流（`QWENOX_SE_PAR_V`）**：验证批次 `P = 2..48` 在 HGN v2 与 GGUF 路径下均默认使用独立流与私有缓冲区并行执行共享专家与路由专家（设 `QWENOX_SE_PAR_V=0` 可退回串行）。
+- **`q8g32` 小批量投影（`QWENOX_BROW_F32`）**：验证批次 `P = 2..8` 的 `q8g32` 多行 GEMV（`k_q8g32_gemv_mlpr`、`k_q8g32_gemv_fused4`）启用下一组权重软件预取；FP32 输入的长行矩阵（`cols >= 4096` 且 `rows <= 4096`，如 QSA `o_proj`）默认走 `k_q8g32_gemv_brow`（设 `QWENOX_BROW_F32=0` 可关闭）。
+- **4-branch `d=2048, gr=256` 单发射验证 HC 融合（`QWENOX_VHC_Q8_FUSED`）**：对于 `q8g32` 权重的 `d=2048, gr=256` 4-branch HC 模型，`P = 1..8` 在设备可同时驻留 40 个 256 线程 block 时默认启用 40-block 单发射网格同步融合算子 `k_vhc_q8_d2048_fused`（合并 `scatter_norm_inj`、`hc_down + silu` 与 `hc_up + sigmoid combine`；设 `QWENOX_VHC_Q8_FUSED=0` 可退回 3-launch 路径）。
+
 ## 草稿长度 γ
 
 `service.conf` 的 `MTP_GAMMA`（默认 0）控制每轮最多起草多少个 token：

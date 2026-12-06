@@ -768,6 +768,15 @@ void vhc_up_q8_wmma_st(const uint8_t* w, const float* x, uint64_t xs, int R, int
                        uint16_t* xo16, hipStream_t st_);
 // hipOccupancyMaxActiveBlocksPerMultiprocessor for k_vhc_fused<XP_DN, DO_SCAT>.
 int vhc_fused_occupancy(int xp_dn, bool do_scat);
+int vhc_q8_d2048_occupancy(int P, bool do_scat);
+void launch_k_vhc_q8_d2048_fused(bool do_scat, int P,
+                                 const float* pfull, const float* pin,
+                                 uint16_t* R_res, const float* y_in,
+                                 const float* hw, const uint16_t* winj,
+                                 float* pout, float eps,
+                                 const uint8_t* w_dn, const uint8_t* w_up,
+                                 uint16_t* rhat, float* tout, uint64_t* bar,
+                                 float* xo, uint16_t* xo16, hipStream_t st_);
 // tu_moe_gguf.hip
 bool moe_gg_up(int type, const uint8_t* gate, const uint8_t* up, const __half* x,
                const int* tokidx, const MoeTile* tiles, const int* ntiles, int max_tiles,
@@ -962,6 +971,9 @@ void q8g32_gemv_brow_r_st(int P, const int8_t* q, const __half* s,
 bool q8g32_gemv_brow_st(int P, const int8_t* q, const __half* s,
                         const void* x, float* y, uint64_t rows,
                         uint64_t cols, uint64_t xstride, hipStream_t st);
+bool q8g32_gemv_brow_f32_st(int P, const int8_t* q, const __half* s,
+                            const void* x, float* y, uint64_t rows,
+                            uint64_t cols, uint64_t xstride, hipStream_t st);
 bool q8g32_gemv_brow_silu_st(int P, bool use_brow_r, const int8_t* q,
                              const __half* s, const void* x, float* y,
                              uint64_t rows, uint64_t cols, uint64_t xstride,

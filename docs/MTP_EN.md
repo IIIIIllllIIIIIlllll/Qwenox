@@ -26,6 +26,12 @@ GGUF + MTP deployments automatically build a high-frequency shortlist vocabulary
 - `QWENOX_DRAFT_VOCAB_PREFIX=<N>`: set the prefix row count included in the auto-built GGUF shortlist (default `98304`).
 - `QWENOX_DRAFT_LM_Q8=1`: keep the gathered draft shortlist in `q8g32` when `lm_head` is `q8g32`, skipping `IQ4_NL` quantization.
 
+### Small-batch verification execution
+
+- **Parallel shared-expert stream (`QWENOX_SE_PAR_V`)**: for verify batches `P = 2..48`, both HGN v2 and GGUF paths run the shared expert concurrently with routed MoE on a dedicated side stream with private buffers by default (set `QWENOX_SE_PAR_V=0` to serialize).
+- **`q8g32` small-batch projections (`QWENOX_BROW_F32`)**: multi-row `q8g32` GEMVs (`k_q8g32_gemv_mlpr`, `k_q8g32_gemv_fused4`) prefetch the next weight group for `P = 2..8`; FP32-input long-row shapes (`cols >= 4096` and `rows <= 4096`, e.g., QSA `o_proj`) dispatch to `k_q8g32_gemv_brow` by default (set `QWENOX_BROW_F32=0` to disable).
+- **1-launch verify HC fusion for `d=2048, gr=256` (`QWENOX_VHC_Q8_FUSED`)**: for 4-branch `q8g32` HC models with `d=2048, gr=256`, `P = 1..8` uses the 40-block single-launch grid-barrier fused kernel `k_vhc_q8_d2048_fused` (combining `scatter_norm_inj`, `hc_down + silu`, and `hc_up + sigmoid combine`) whenever the device can co-reside 40 blocks of 256 threads (set `QWENOX_VHC_Q8_FUSED=0` to fall back to the 3-launch path).
+
 ## Draft length γ
 
 `MTP_GAMMA` in `service.conf` (default 0) controls how many tokens are drafted per round:

@@ -4051,6 +4051,7 @@ struct GpuModel {
   // + combine, i.e. the default dense-WMMA HC config.
   bool vhc_on_ = false;
   bool vhc_fused_on_ = false;
+  bool vhc_q8_d2048_on_ = false;
   int vhc_dtype_ = 0;  // 24 (q6g64) or 8 (q8g32)
   float* vhc_part_ = nullptr;
   int* vhc_cnt_ = nullptr;
@@ -4071,8 +4072,49 @@ struct GpuModel {
     return true;
   }
   void vhc_init() {
-    if (g_cfg.d != 2560 || g_cfg.branches != 4) return;
+    if (g_cfg.branches != 4) return;
     if (env_zero("QWENOX_VHC")) return;
+    if (g_cfg.d == 2048 && g_cfg.gr_rank == 256) {
+      if (env_zero("QWENOX_VHC_Q8_FUSED")) return;
+      auto chk2048 = [&](const char* prefix) -> bool {
+        char b[160];
+        const char* sfx[2] = {"input_mix_weight_down", "input_mix_weight_up"};
+        const uint64_t rr[2] = {256, 8192}, cc[2] = {8192, 256};
+        for (int k = 0; k < 2; k++) {
+          snprintf(b, sizeof b, "%s.%s.weight", prefix, sfx[k]);
+          const Tensor* t = ckpt.find(b);
+          if (!t || t->dtype != 8) return false;
+          const WView w = wview(*t);
+          if (w.rows != rr[k] || w.cols != cc[k]) return false;
+        }
+        return true;
+      };
+      char p[128];
+      bool ok = true;
+      for (int l = 0; ok && l < g_cfg.layers; l++) {
+        snprintf(p, sizeof p, "layers.%d.attn_hyper_connection", l);
+        ok = chk2048(p);
+        snprintf(p, sizeof p, "layers.%d.mlp_hyper_connection", l);
+        ok = ok && chk2048(p);
+      }
+      if (!ok) return;
+      int cu_cnt = 0;
+      CK(hipDeviceGetAttribute(&cu_cnt, hipDeviceAttributeMultiprocessorCount, 0));
+      int min_act = 99;
+      for (int pp = 1; pp <= 8; pp++) {
+        min_act = std::min(min_act, vhc_q8_d2048_occupancy(pp, true));
+        min_act = std::min(min_act, vhc_q8_d2048_occupancy(pp, false));
+      }
+      if (min_act * cu_cnt >= 40) {
+        DALLOC(&vhc_bar_, 64);
+        CK(hipMemset(vhc_bar_, 0, 64));
+        vhc_q8_d2048_on_ = true;
+        fprintf(stderr, "verify HC fusion: on (q8g32 d=2048 gr=256, 1 launch, P<=8, cu=%d, active=%d)\n",
+                cu_cnt, min_act);
+      }
+      return;
+    }
+    if (g_cfg.d != 2560) return;
     char p[128];
     int dt = 0;
     bool ok = vhc_wq_ok("hyper_connection_mixer", dt);
@@ -5271,6 +5313,15 @@ struct GpuModel {
         snprintf(buf, sizeof buf, "%s.input_mix_weight_up.weight", prefix.c_str());
         const WView wup = wview(ckpt.at(buf));
         if (wup.dtype == 8 && wup.rows == (uint64_t)rb && wup.cols == (uint64_t)gr) {
+          if (vhc_q8_d2048_on_ && gd == 2048 && gr == 256 && P >= 1 && P <= 8) {
+            launch_k_vhc_q8_d2048_fused(false, P, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                        nullptr, nullptr, 0.f, wdn.data, wup.data, d_Rhatbf16,
+                                        d_t320b, vhc_bar_, d_xb, d_xbf16, g_str);
+            xf16_src = d_xb;
+            xf16_xs = xf16_K = gd;
+            xf16_P = P;
+            return;
+          }
           static const bool brow_r = !env_zero("QWENOX_BROW_R");
           const bool use_br = brow_r && P >= 3 && P <= 5;
           q8g32_gemv_brow_silu_st(P, use_br, (const int8_t*)wdn.data,
@@ -5471,6 +5522,31 @@ struct GpuModel {
       // B2-2: Rhat 不落盘，scatter 只写 P×4 inv scales（gr_read_b 站除外——
       // 那里的 Rhat 还要喂后续 inject GEMM，维持旧路，见 gr_read_b）。
       const bool nr = hc_norhat(P);
+      if (vhc_q8_d2048_on_ && prefill_fused && gr_bf16 && !write_done && !cvec_p && !nr &&
+          P >= 1 && P <= 8 && P <= gemvmr_maxp() && g_cfg.d == 2048 && g_cfg.gr_rank == 256 &&
+          ((((uintptr_t)d_Rhatbf16 | (uintptr_t)d_xb | (uintptr_t)d_xbf16) & 15) == 0)) {
+        char b_dn[160], b_up[160];
+        snprintf(b_dn, sizeof b_dn, "%s.input_mix_weight_down.weight", read_prefix.c_str());
+        const Tensor* td = ckpt.find(b_dn);
+        snprintf(b_up, sizeof b_up, "%s.input_mix_weight_up.weight", read_prefix.c_str());
+        const Tensor* tu = ckpt.find(b_up);
+        if (td && tu && td->dtype == 8 && tu->dtype == 8) {
+          const WView dn = wview(*td), up = wview(*tu);
+          if (dn.rows == 256 && dn.cols == 8192 && up.rows == 8192 && up.cols == 256) {
+            launch_k_vhc_q8_d2048_fused(true, P, pfull, pin, (uint16_t*)d_Rb, y, hw, wn,
+                                        d_injp[nxt], g_cfg.norm_eps, dn.data, up.data, d_Rhatbf16,
+                                        d_t320b, vhc_bar_, d_xb, d_xbf16, g_str);
+            injp_cur = nxt;
+            injp_for = read_prefix;
+            xf16_src = d_xb;
+            xf16_xs = xf16_K = g_cfg.d;
+            xf16_P = P;
+            df2_hc_capture(read_prefix, P);
+            df2_hc_capture(write_prefix, P);
+            return;
+          }
+        }
+      }
       if (vhc_fused_on_ && prefill_fused && gr_bf16 && !write_done && !cvec_p && !nr &&
           P >= 1 && P <= 16 && P <= gemvmr_maxp() &&
           ((((uintptr_t)d_Rhatbf16 | (uintptr_t)d_xb | (uintptr_t)d_xbf16) & 15) == 0)) {
@@ -7310,14 +7386,34 @@ struct GpuModel {
         KP("moe:shared");
         const bool gg_bf16_io = !dbg && P >= 1024 && gr_bf16 && lt_bf16_on(1) &&
                                 !getenv("QWENOX_GEMM_RB") && !env_zero("QWENOX_GG_PAIRS_F16");
-        moe_b_shared_ey(l, P, gg_bf16_io);
-        const bool se_ey16 = ey_bf16_;
-        ey_bf16_ = false;
-        if (!moe_gguf(g_ggx.at(l), d_xb, d_topidsb, d_topwb, d_yb, P, d_eyb, d_sgb,
-                      nullptr, se_ey16, gg_bf16_io, l)) {
-          // Non-dedup GEMV path (P=1): shared add runs separately on d_yb.
+        // QWENOX_SE_PAR_V (verify): run shared expert concurrently on se_st_
+        // with private buffers while routed MoE executes on g_str (matches moe_b_v2).
+        const bool se_pv = se_st_ != nullptr && d_se_guvb && P >= 2 && P <= 48 && !dbg &&
+                           !gg_bf16_io && !env_zero("QWENOX_SE_PAR_V");
+        float* se_ey = d_eyb;
+        float* se_sg = d_sgb;
+        bool se_ey16 = false;
+        if (se_pv) {
+          CK(hipEventRecord(se_fork_ev_, g_str));
+          CK(hipStreamWaitEvent(se_st_, se_fork_ev_, 0));
+          hipStream_t m = g_str;
+          g_str = se_st_;
+          se_chain_b(l, P, d_se_guvb, d_se_hidb, d_se_eyb, d_se_sgb);
+          CK(hipEventRecord(se_join_ev_, se_st_));
+          g_str = m;
+          se_ey = d_se_eyb;
+          se_sg = d_se_sgb;
+        } else {
+          moe_b_shared_ey(l, P, gg_bf16_io);
+          se_ey16 = ey_bf16_;
+          ey_bf16_ = false;
+        }
+        if (!moe_gguf(g_ggx.at(l), d_xb, d_topidsb, d_topwb, d_yb, P, se_ey, se_sg,
+                      se_pv ? se_join_ev_ : nullptr, se_ey16, gg_bf16_io, l)) {
+          // Non-dedup GEMV path (P=1 or QWENOX_GG_UQ=0): shared add runs separately on d_yb.
+          if (se_pv) CK(hipStreamWaitEvent(g_str, se_join_ev_, 0));
           launch_k_axpy_sg((P * g_cfg.d + 255) / 256, 1, 1, 256, 0, d_yb,
-                           d_eyb, d_sgb, g_cfg.d, P * g_cfg.d, g_str);
+                           se_ey, se_sg, g_cfg.d, P * g_cfg.d, g_str);
         }
       } else {
         moe_gguf(g_ggx.at(l), d_xb, d_topidsb, d_topwb, acc, P, nullptr, nullptr, nullptr, false, false, l);

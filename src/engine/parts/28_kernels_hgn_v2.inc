@@ -2535,6 +2535,282 @@ __device__ __forceinline__ void vhc_grid_barrier(uint64_t* bar, int nblocks) {
   __threadfence();
 }
 
+// Single-kernel 40-block grid-barrier fused verify HC for d == 2048, gr == 256,
+// 4 branches, q8g32 weights (Qwen4-35B-A3B, P = 1..8):
+//   grid = 40 blocks (1 block/CU on gfx1151), block = 256 threads (8 waves).
+//   Phase 0 (DO_SCAT): scatter + rmsnorm + next inject partials -> grid barrier
+//   Phase 1: hc_down (256 x 8192 q8g32, 256 threads = 256 groups, 0 K-loop,
+//            rhat loaded once per block for all 6-7 rows) + silu(0.25*v) -> grid barrier
+//   Phase 2: tout[P][256] staged once in LDS (4-8 KB) + hc_up (8192 x 256 q8g32,
+//            4 branches with b+1 weight prefetch) + sigmoid combine -> xo / xo16
+__device__ __forceinline__ float vhc_q8_b(uint32_t v, int k) {
+  return (float)(int8_t)((v >> (k * 8)) & 0xFFu);
+}
+
+template <int P, bool DO_SCAT>
+__global__ __launch_bounds__(256, 1) void k_vhc_q8_d2048_fused(
+    const float* __restrict__ pfull, const float* __restrict__ pin,
+    uint16_t* __restrict__ R_res, const float* __restrict__ y_in,
+    const float* __restrict__ hw, const uint16_t* __restrict__ winj,
+    float* __restrict__ pout, float eps,
+    const uint8_t* __restrict__ w_dn, const uint8_t* __restrict__ w_up,
+    uint16_t* __restrict__ rhat, float* __restrict__ tout, uint64_t* __restrict__ bar,
+    float* __restrict__ xo, uint16_t* __restrict__ xo16) {
+  constexpr int NBLOCKS = 40;
+  constexpr int DD = 2048, GR = 256, C_DN = 8192;
+  __shared__ float ts[P][GR];  // 4 KB (P=4) .. 8 KB (P=8); reused for Phase 0/1 reductions
+
+  const int bid = blockIdx.x;
+  const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+
+  // ---- Phase 0: scatter + rmsnorm + next inject partials ----
+  if constexpr (DO_SCAT) {
+    for (int idx = bid; idx < 4 * P; idx += NBLOCKS) {
+      const int b = idx & 3;
+      const int t = idx >> 2;
+      const float x = pin ? inj_psum(pin + (size_t)t * 16 + b) : pfull[(size_t)t * 4 + b];
+      const float inject = 2.f / (1.f + expf(-x * 0.25f));
+      uint16_t* Rg = R_res + ((size_t)t * 4 + b) * DD;
+      const float* yg = y_in + (size_t)t * DD;
+      uint16_t* og = rhat + ((size_t)t * 4 + b) * DD;
+      const float* wg = hw + (size_t)b * DD;
+      float values[8];
+      float ss = 0.f;
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        const int c = tid + j * 256;
+        const uint16_t r16 = f2bf(bf2f(Rg[c]) + inject * yg[c]);
+        Rg[c] = r16;
+        const float rounded = bf2f(r16);
+        ss += rounded * rounded;
+        values[j] = rounded;
+      }
+#pragma unroll
+      for (int o = 16; o; o >>= 1) ss += __shfl_xor(ss, o, 32);
+      if (lane == 0) ts[0][w] = ss;
+      __syncthreads();
+      if (tid == 0) {
+        float tot = ts[0][0];
+#pragma unroll
+        for (int wv = 1; wv < 8; wv++) tot += ts[0][wv];
+        ts[0][0] = rsqrtf(tot / DD + eps);
+      }
+      __syncthreads();
+      const float inv = ts[0][0];
+      float a[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        const int c = tid + j * 256;
+        const uint16_t o = f2bf(values[j] * inv * (1.f + wg[c]));
+        og[c] = o;
+        const float of = bf2f(o);
+#pragma unroll
+        for (int k = 0; k < 4; k++)
+          a[k] += of * bf2f(winj[(size_t)k * 4 * DD + (size_t)b * DD + c]);
+      }
+#pragma unroll
+      for (int k = 0; k < 4; k++)
+#pragma unroll
+        for (int o = 16; o; o >>= 1) a[k] += __shfl_xor(a[k], o, 32);
+      if (lane == 0) {
+#pragma unroll
+        for (int k = 0; k < 4; k++) ts[0][w * 4 + k] = a[k];
+      }
+      __syncthreads();
+      if (tid < 4) {
+        float s = ts[0][tid];
+#pragma unroll
+        for (int wv = 1; wv < 8; wv++) s += ts[0][wv * 4 + tid];
+        pout[((size_t)t * 4 + b) * 4 + tid] = s;
+      }
+      if (idx + NBLOCKS < 4 * P) __syncthreads();
+    }
+    vhc_grid_barrier(bar, NBLOCKS);
+  }
+
+  // ---- Phase 1: hc_down (256 x 8192 q8g32) + silu(0.25*v) ----
+  // 256 threads == 256 groups (g = tid): zero K-loop, 8192B contiguous per row.
+  {
+    const int8_t* q_dn = (const int8_t*)w_dn;
+    const __half* s_dn = (const __half*)(w_dn + (size_t)GR * C_DN);
+    typedef uint32_t vhc_u4 __attribute__((ext_vector_type(4)));
+    vhc_u4 xv[P <= 4 ? P : 1][4];
+    if constexpr (P <= 4) {
+#pragma unroll
+      for (int p = 0; p < P; p++) {
+        const uint16_t* xg = rhat + (size_t)p * C_DN + tid * 32;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+          if constexpr (DO_SCAT)
+            xv[p][i] = __builtin_nontemporal_load((const vhc_u4*)(xg + i * 8));
+          else
+            xv[p][i] = *(const vhc_u4*)(xg + i * 8);
+        }
+      }
+    }
+    if (bid < GR) {
+      const uint4* c0 = (const uint4*)(q_dn + (size_t)bid * C_DN + tid * 32);
+      uint4 a0 = c0[0], a1 = c0[1];
+      __half sc_h = s_dn[(size_t)bid * GR + tid];
+      for (int row = bid; row < GR; row += NBLOCKS) {
+        uint4 n0, n1;
+        __half nsc_h;
+        const int nrow = row + NBLOCKS;
+        if (nrow < GR) {
+          const uint4* cn = (const uint4*)(q_dn + (size_t)nrow * C_DN + tid * 32);
+          n0 = cn[0];
+          n1 = cn[1];
+          nsc_h = s_dn[(size_t)nrow * GR + tid];
+        }
+        const uint32_t ww[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+        const float sc = __half2float(sc_h);
+        float wf[32];
+#pragma unroll
+        for (int i = 0; i < 8; i++)
+#pragma unroll
+          for (int k = 0; k < 4; k++) wf[i * 4 + k] = vhc_q8_b(ww[i], k);
+        float acc[P];
+#pragma unroll
+        for (int p = 0; p < P; p++) {
+          float d = 0.f;
+          vhc_u4 lx[4];
+          if constexpr (P <= 4) {
+#pragma unroll
+            for (int i = 0; i < 4; i++) lx[i] = xv[p][i];
+          } else {
+            const uint16_t* xg = rhat + (size_t)p * C_DN + tid * 32;
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+              if constexpr (DO_SCAT)
+                lx[i] = __builtin_nontemporal_load((const vhc_u4*)(xg + i * 8));
+              else
+                lx[i] = *(const vhc_u4*)(xg + i * 8);
+            }
+          }
+          const uint32_t* tv = (const uint32_t*)lx;
+#pragma unroll
+          for (int i = 0; i < 4; i++) {
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+              d += wf[i * 8 + 2 * j] * __uint_as_float(tv[i * 4 + j] << 16);
+              d += wf[i * 8 + 2 * j + 1] * __uint_as_float(tv[i * 4 + j] & 0xFFFF0000u);
+            }
+          }
+          acc[p] = sc * d;
+        }
+#pragma unroll
+        for (int p = 0; p < P; p++) {
+#pragma unroll
+          for (int off = 16; off > 0; off >>= 1) acc[p] += __shfl_down_sync(~0ull, acc[p], off);
+          if (lane == 0) ts[p][w] = acc[p];
+        }
+        __syncthreads();
+        if (tid < P) {
+          float v = ts[tid][0];
+#pragma unroll
+          for (int wv = 1; wv < 8; wv++) v += ts[tid][wv];
+          const float z = v * 0.25f;
+          tout[(size_t)tid * GR + row] = z / (1.f + expf(-z));
+        }
+        if (nrow < GR) {
+          a0 = n0;
+          a1 = n1;
+          sc_h = nsc_h;
+          __syncthreads();
+        }
+      }
+    }
+    vhc_grid_barrier(bar, NBLOCKS);
+  }
+
+  // ---- Phase 2: hc_up (8192 x 256 q8g32) + sigmoid combine ----
+  {
+    const int8_t* q_up = (const int8_t*)w_up;
+    const __half* s_up = (const __half*)(w_up + (size_t)C_DN * GR);
+    for (int i = tid; i < P * GR; i += 256) {
+      const int p = i >> 8, c = i & 255;
+      ts[p][c] = __builtin_nontemporal_load(tout + (size_t)p * GR + c);
+    }
+    __syncthreads();
+
+    const int ll = lane & 7;
+    const int cw = lane >> 3;
+    // Warp-interleaved distribution across all 40 CUs: 512 4-col warp-tiles
+    // (DD/4) spread as w*40+bid -> 100% of 40 CUs active in both rounds.
+    for (int wt = w * NBLOCKS + bid; wt < DD / 4; wt += 8 * NBLOCKS) {
+      const int j = wt * 4 + cw;
+      float acc[4][P];
+      const uint4* c0 = (const uint4*)(q_up + (size_t)j * GR + ll * 32);
+      uint4 a0 = c0[0], a1 = c0[1];
+      __half sc_h = s_up[(size_t)j * 8 + ll];
+#pragma unroll
+      for (int b = 0; b < 4; b++) {
+        uint4 n0, n1;
+        __half nsc_h;
+        if (b < 3) {
+          const uint64_t nrow = (uint64_t)(b + 1) * DD + j;
+          const uint4* cn = (const uint4*)(q_up + nrow * GR + ll * 32);
+          n0 = cn[0];
+          n1 = cn[1];
+          nsc_h = s_up[nrow * 8 + ll];
+        }
+        const uint32_t ww[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+        const float sc = __half2float(sc_h);
+        float wf[32];
+#pragma unroll
+        for (int i = 0; i < 8; i++)
+#pragma unroll
+          for (int k = 0; k < 4; k++) wf[i * 4 + k] = vhc_q8_b(ww[i], k);
+#pragma unroll
+        for (int p = 0; p < P; p++) {
+          const float* tg = ts[p] + ll * 32;
+          float dp = 0.f;
+#pragma unroll
+          for (int i = 0; i < 8; i++) {
+            const float4 tv = *(const float4*)(tg + i * 4);
+            dp += wf[i * 4] * tv.x + wf[i * 4 + 1] * tv.y + wf[i * 4 + 2] * tv.z +
+                  wf[i * 4 + 3] * tv.w;
+          }
+          acc[b][p] = sc * dp;
+        }
+        if (b < 3) {
+          a0 = n0;
+          a1 = n1;
+          sc_h = nsc_h;
+        }
+      }
+#pragma unroll
+      for (int b = 0; b < 4; b++)
+#pragma unroll
+        for (int p = 0; p < P; p++)
+#pragma unroll
+          for (int off = 4; off > 0; off >>= 1)
+            acc[b][p] += __shfl_down_sync(~0ull, acc[b][p], off, 8);
+
+      if (ll == 0) {
+#pragma unroll
+        for (int p = 0; p < P; p++) {
+          const uint16_t* Rt = rhat + (size_t)p * 4 * DD;
+          float sum = 0.f;
+#pragma unroll
+          for (int b = 0; b < 4; b++) {
+            const float gate = 1.f / (1.f + expf(-acc[b][p]));
+            uint16_t rh16;
+            if constexpr (DO_SCAT)
+              rh16 = __builtin_nontemporal_load(Rt + (size_t)b * DD + j);
+            else
+              rh16 = Rt[(size_t)b * DD + j];
+            sum += gate * bf2f(rh16);
+          }
+          const float val = sum * 0.25f;
+          xo[(size_t)p * DD + j] = val;
+          if (xo16) xo16[(size_t)p * DD + j] = f2bf(val);
+        }
+      }
+    }
+  }
+}
+
 // Single-kernel grid-barrier fused verify HC (P <= 16, d == 2560, 4 branches):
 // grid = 80 blocks (40 CU x 2 blocks/CU), block = 256 threads.
 //   Phase 0 (DO_SCAT): scatter_norm_inj_bf16 on first 4*P blocks -> grid barrier
@@ -4564,5 +4840,76 @@ QWENOX_TU_API int vhc_fused_occupancy(int xp_dn, bool do_scat) {
     e = do_scat ? hipOccupancyMaxActiveBlocksPerMultiprocessor(&n, k_vhc_fused<0, true>, 256, 0)
                 : hipOccupancyMaxActiveBlocksPerMultiprocessor(&n, k_vhc_fused<0, false>, 256, 0);
   return e == hipSuccess ? n : 0;
+}
+
+QWENOX_TU_API int vhc_q8_d2048_occupancy(int P, bool do_scat) {
+  int n = 0;
+  hipError_t e = hipErrorInvalidValue;
+#define QWENOX_VHCQ8_OCC(PP)                                                                   \
+  case PP:                                                                                     \
+    e = do_scat                                                                                \
+            ? hipOccupancyMaxActiveBlocksPerMultiprocessor(&n, k_vhc_q8_d2048_fused<PP, true>, \
+                                                           256, 0)                             \
+            : hipOccupancyMaxActiveBlocksPerMultiprocessor(&n, k_vhc_q8_d2048_fused<PP, false>,\
+                                                           256, 0);                            \
+    break;
+  switch (P) {
+    QWENOX_VHCQ8_OCC(1)
+    QWENOX_VHCQ8_OCC(2)
+    QWENOX_VHCQ8_OCC(3)
+    QWENOX_VHCQ8_OCC(4)
+    QWENOX_VHCQ8_OCC(5)
+    QWENOX_VHCQ8_OCC(6)
+    QWENOX_VHCQ8_OCC(7)
+    QWENOX_VHCQ8_OCC(8)
+    default:
+      return 0;
+  }
+#undef QWENOX_VHCQ8_OCC
+  return e == hipSuccess ? n : 0;
+}
+
+QWENOX_TU_API void launch_k_vhc_q8_d2048_fused(bool do_scat, int P,
+                                               const float* pfull, const float* pin,
+                                               uint16_t* R_res, const float* y_in,
+                                               const float* hw, const uint16_t* winj,
+                                               float* pout, float eps,
+                                               const uint8_t* w_dn, const uint8_t* w_up,
+                                               uint16_t* rhat, float* tout, uint64_t* bar,
+                                               float* xo, uint16_t* xo16, hipStream_t st_) {
+#define QWENOX_VHCQ8_RUN(PP, DS)                                                               \
+  case PP:                                                                                     \
+    k_vhc_q8_d2048_fused<PP, DS><<<40, 256, 0, st_>>>(pfull, pin, R_res, y_in, hw, winj, pout, \
+                                                      eps, w_dn, w_up, rhat, tout, bar, xo,    \
+                                                      xo16);                                   \
+    break;
+  if (do_scat) {
+    switch (P) {
+      QWENOX_VHCQ8_RUN(1, true)
+      QWENOX_VHCQ8_RUN(2, true)
+      QWENOX_VHCQ8_RUN(3, true)
+      QWENOX_VHCQ8_RUN(4, true)
+      QWENOX_VHCQ8_RUN(5, true)
+      QWENOX_VHCQ8_RUN(6, true)
+      QWENOX_VHCQ8_RUN(7, true)
+      QWENOX_VHCQ8_RUN(8, true)
+      default:
+        break;
+    }
+  } else {
+    switch (P) {
+      QWENOX_VHCQ8_RUN(1, false)
+      QWENOX_VHCQ8_RUN(2, false)
+      QWENOX_VHCQ8_RUN(3, false)
+      QWENOX_VHCQ8_RUN(4, false)
+      QWENOX_VHCQ8_RUN(5, false)
+      QWENOX_VHCQ8_RUN(6, false)
+      QWENOX_VHCQ8_RUN(7, false)
+      QWENOX_VHCQ8_RUN(8, false)
+      default:
+        break;
+    }
+  }
+#undef QWENOX_VHCQ8_RUN
 }
 #endif  // !QWENOX_HGN_V2_Q6_ONLY && !QWENOX_HGN_V2_Q8_ONLY
