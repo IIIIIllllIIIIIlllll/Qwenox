@@ -785,6 +785,25 @@ void launch_k_vhc_q8_d2048_fused(bool do_scat, int P,
                                  const uint8_t* w_dn, const uint8_t* w_up,
                                  uint16_t* rhat, float* tout, uint64_t* bar,
                                  float* xo, uint16_t* xo16, hipStream_t st_);
+// Deadlock-free 2-kernel WMMA q6g64 verify HC fusion (d=2560, C=10240, LR=320, P<=8).
+void launch_k_vhc_q6_d2560_2k(bool do_scat, int P,
+                              const float* pfull, const float* pin,
+                              uint16_t* R_res, const float* y_in,
+                              const float* hw, const uint16_t* winj,
+                              float* pout, float eps,
+                              const uint8_t* w_dn, int st_dn,
+                              const uint8_t* w_up, int st_up,
+                              uint16_t* rhat, float* part, float* tout, int* cnt,
+                              float* xo, uint16_t* xo16, hipStream_t st_);
+// Deadlock-free 2-kernel WMMA q8g32 verify HC fusion (d=2560, C=10240, LR=320, P<=8).
+void launch_k_vhc_q8_d2560_2k(bool do_scat, int P,
+                              const float* pfull, const float* pin,
+                              uint16_t* R_res, const float* y_in,
+                              const float* hw, const uint16_t* winj,
+                              float* pout, float eps,
+                              const uint8_t* w_dn, const uint8_t* w_up,
+                              uint16_t* rhat, float* part, float* tout, int* cnt,
+                              float* xo, uint16_t* xo16, hipStream_t st_);
 // tu_moe_gguf.hip
 bool moe_gg_up(int type, const uint8_t* gate, const uint8_t* up, const __half* x,
                const int* tokidx, const MoeTile* tiles, const int* ntiles, int max_tiles,

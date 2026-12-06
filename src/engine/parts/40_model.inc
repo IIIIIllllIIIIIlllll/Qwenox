@@ -4193,6 +4193,16 @@ struct GpuModel {
     const int R = 320, C = 10240, dd = 2560;
     const uint16_t* xr = d_Rhatbf16;
     if (vhc_dtype_ == 8) {
+      static const bool vhc_2k_on = !env_zero("QWENOX_VHC_2K");
+      if (vhc_2k_on && P <= 8) {
+        launch_k_vhc_q8_d2560_2k(false, P, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                 nullptr, 0.f, dn.data, up.data, d_Rhatbf16, vhc_part_, d_t320b,
+                                 vhc_cnt_, d_xb, d_xbf16, g_str);
+        xf16_src = d_xb;
+        xf16_xs = xf16_K = g_cfg.d;
+        xf16_P = P;
+        return true;
+      }
       vhc_dn_q8_wmma_st(dn.data, xr, (uint64_t)C, vhc_part_, R, C, 107, P, d_t320b, vhc_cnt_,
                         g_str);
       vhc_up_q8_wmma_st(up.data, d_t320b, (uint64_t)320, (int)up.rows, 320, 10, P, xr, dd, d_xb,
@@ -4224,6 +4234,17 @@ struct GpuModel {
       } else {
         launch_k_vhc_fused_v2(80, 1, 1, 256, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0.f, dn.data, (int)dn.scale_stride, up.data, (int)up.scale_stride, d_Rhatbf16, vhc_part_, d_t320b, vhc_cnt_, vhc_bar_, P, d_xb, d_xbf16, g_str);
       }
+      xf16_src = d_xb;
+      xf16_xs = xf16_K = g_cfg.d;
+      xf16_P = P;
+      return true;
+    }
+    static const bool vhc_2k_on = !env_zero("QWENOX_VHC_2K");
+    if (vhc_2k_on && P <= 8) {
+      launch_k_vhc_q6_d2560_2k(false, P, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                               nullptr, 0.f, dn.data, (int)dn.scale_stride, up.data,
+                               (int)up.scale_stride, d_Rhatbf16, vhc_part_, d_t320b, vhc_cnt_,
+                               d_xb, d_xbf16, g_str);
       xf16_src = d_xb;
       xf16_xs = xf16_K = g_cfg.d;
       xf16_P = P;
@@ -5573,6 +5594,39 @@ struct GpuModel {
               launch_k_vhc_fused_v3(80, 1, 1, 256, 0, pfull, pin, (uint16_t*)d_Rb, y, hw, wn, d_injp[nxt], g_cfg.norm_eps, dn.data, (int)dn.scale_stride, up.data, (int)up.scale_stride, d_Rhatbf16, vhc_part_, d_t320b, vhc_cnt_, vhc_bar_, P, d_xb, d_xbf16, g_str);
             } else {
               launch_k_vhc_fused_v4(80, 1, 1, 256, 0, pfull, pin, (uint16_t*)d_Rb, y, hw, wn, d_injp[nxt], g_cfg.norm_eps, dn.data, (int)dn.scale_stride, up.data, (int)up.scale_stride, d_Rhatbf16, vhc_part_, d_t320b, vhc_cnt_, vhc_bar_, P, d_xb, d_xbf16, g_str);
+            }
+            injp_cur = nxt;
+            injp_for = read_prefix;
+            xf16_src = d_xb;
+            xf16_xs = xf16_K = g_cfg.d;
+            xf16_P = P;
+            df2_hc_capture(read_prefix, P);
+            df2_hc_capture(write_prefix, P);
+            return;
+          }
+        }
+      }
+      static const bool vhc_2k_on = !env_zero("QWENOX_VHC_2K");
+      if (vhc_2k_on && vhc_on_ && !hc_q4_on() && prefill_fused && gr_bf16 && !write_done &&
+          !cvec_p && !nr && !y16 && P >= 1 && P <= 8 && P <= gemvmr_maxp() &&
+          ((((uintptr_t)d_Rhatbf16 | (uintptr_t)d_xb | (uintptr_t)d_xbf16) & 15) == 0)) {
+        char b_dn[160], b_up[160];
+        snprintf(b_dn, sizeof b_dn, "%s.input_mix_weight_down.weight", read_prefix.c_str());
+        const Tensor* td = ckpt.find(b_dn);
+        snprintf(b_up, sizeof b_up, "%s.input_mix_weight_up.weight", read_prefix.c_str());
+        const Tensor* tu = ckpt.find(b_up);
+        if (td && tu && ((td->dtype == 24 && tu->dtype == 24) || (td->dtype == 8 && tu->dtype == 8))) {
+          const WView dn = wview(*td), up = wview(*tu);
+          if (dn.rows == 320 && dn.cols == 10240 && up.rows == 10240 && up.cols == 320) {
+            if (td->dtype == 8) {
+              launch_k_vhc_q8_d2560_2k(true, P, pfull, pin, (uint16_t*)d_Rb, y, hw, wn,
+                                       d_injp[nxt], g_cfg.norm_eps, dn.data, up.data, d_Rhatbf16,
+                                       vhc_part_, d_t320b, vhc_cnt_, d_xb, d_xbf16, g_str);
+            } else {
+              launch_k_vhc_q6_d2560_2k(true, P, pfull, pin, (uint16_t*)d_Rb, y, hw, wn,
+                                       d_injp[nxt], g_cfg.norm_eps, dn.data, (int)dn.scale_stride,
+                                       up.data, (int)up.scale_stride, d_Rhatbf16, vhc_part_,
+                                       d_t320b, vhc_cnt_, d_xb, d_xbf16, g_str);
             }
             injp_cur = nxt;
             injp_for = read_prefix;
