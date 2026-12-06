@@ -350,6 +350,7 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
       for (auto& kv : ck.tensors()) {
         const Tensor& t = kv.second;
         if (!(t.dtype == 5 || t.dtype == 7 || t.dtype == 8 || t.dtype == 16 || t.dtype == 24 ||
+              t.dtype == 26 ||
               (t.dtype >= 100 && ggd::type_ok((int)t.dtype - ggd::kDtypeBase))))
           continue;
         if (kv.first.rfind("layers.", 0) != 0) continue;
@@ -882,6 +883,14 @@ static void gguf_dense_apply(Checkpoint& ck) {
     };
     fprintf(stderr, "gguf dense: filter %s\n", f);
   }
+  // Preserve any ht4r (dtype 26) tensors already loaded from an .hgn overlay.
+  {
+    auto prev_keep = gguf_map::g_keep;
+    gguf_map::g_keep = [&ck, prev_keep](const std::string& nm) {
+      if (const Tensor* cur = ck.find(nm); cur && cur->dtype == 26) return false;
+      return prev_keep ? prev_keep(nm) : true;
+    };
+  }
   // QWENOX_GGUF_NATIVE=0: every non-Q8_0 dense matrix is requantized to q8g32
   // (the earlier layout). Default: K-quant / IQ4 matrices stay native.
   {
@@ -933,6 +942,7 @@ static void gguf_dense_apply(Checkpoint& ck) {
   }
   const bool ple = (pe && !strcmp(pe, "1")) || !ck.find("layers.1.ple.ngram_embedding.weight");
   if (ple) gguf_map::add_ple_table(ck, *g_gguf, g_cfg.ple_row);
+  gguf_map::g_keep = nullptr;
   size_t bytes = 0, nbytes = 0;
   int n8 = 0, nn = 0, n24 = 0;
   for (auto& kv : ck.tensors()) {
@@ -1459,7 +1469,7 @@ static void v2_init(const Checkpoint& ck) {
   CK(hipMemset(g_ht_zs, 0, kHtZs * 4));
   CK(hipMalloc(&g_ht_cnt, 4096 * 4));
   CK(hipMemset(g_ht_cnt, 0, 4096 * 4));
-  fprintf(stderr, "hgn v2: %d ht dense, %d i4r experts, %d ht4r experts, %d q6g64 HC, %zu sidecars (f32)\n",
+  fprintf(stderr, "hgn v2: %d ht dense, %d i4r experts, %d ht4r, %d q6g64 HC, %zu sidecars (f32)\n",
           n16, n23, n26, n24, up.size());
 }
 
@@ -1521,14 +1531,25 @@ static void ht_gemv_p(const WView& w, const void* x, bool xbf16, uint64_t xs, fl
     throw std::runtime_error("ht gemv: split-K scratch too small");
   const size_t lds = (size_t)std::max(P * tpc, 8 * P) * 128 * 4;
   const dim3 grid((unsigned)nty, (unsigned)ks);
-  if (xbf16)
-    k_ht_gemv<P, uint16_t><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const uint16_t*)x, xs,
-                                                       y, ys, nty * 128, K, (int)nrows, tpb,
-                                                       tpc, g_ht_zs, g_ht_cnt);
-  else
-    k_ht_gemv<P, float><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const float*)x, xs, y,
-                                                    ys, nty * 128, K, (int)nrows, tpb, tpc,
-                                                    g_ht_zs, g_ht_cnt);
+  if (w.dtype == 26) {
+    if (xbf16)
+      k_ht_gemv<P, uint16_t, true><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const uint16_t*)x, xs,
+                                                              y, ys, nty * 128, K, (int)nrows, tpb,
+                                                              tpc, g_ht_zs, g_ht_cnt);
+    else
+      k_ht_gemv<P, float, true><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const float*)x, xs, y,
+                                                           ys, nty * 128, K, (int)nrows, tpb, tpc,
+                                                           g_ht_zs, g_ht_cnt);
+  } else {
+    if (xbf16)
+      k_ht_gemv<P, uint16_t, false><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const uint16_t*)x, xs,
+                                                               y, ys, nty * 128, K, (int)nrows, tpb,
+                                                               tpc, g_ht_zs, g_ht_cnt);
+    else
+      k_ht_gemv<P, float, false><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const float*)x, xs, y,
+                                                            ys, nty * 128, K, (int)nrows, tpb, tpc,
+                                                            g_ht_zs, g_ht_cnt);
+  }
 }
 #endif  // !QWENOX_SPLIT_TU
 static bool ht_gemv(const WView& w, const void* x, bool xbf16, uint64_t xs, float* y,
@@ -1592,14 +1613,25 @@ static void ht_wmma_p(const WView& w, const void* x, bool xbf16, uint64_t xs, fl
   const int tpc = std::max(1, std::min(tpb, ldskb * 1024 / (P * 128 * 2)));
   const size_t lds = std::max((size_t)P * (tpc * 128 + 8) * 2, (size_t)P * 128 * 4);
   const dim3 grid((unsigned)nty, (unsigned)ks);
-  if (xbf16)
-    k_ht_wmma<NPT, uint16_t><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const uint16_t*)x,
-                                                        xs, y, ys, nty * 128, K, (int)nrows,
-                                                        tpb, tpc, P, g_ht_zs, g_ht_cnt);
-  else
-    k_ht_wmma<NPT, float><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const float*)x, xs, y,
-                                                     ys, nty * 128, K, (int)nrows, tpb, tpc, P,
-                                                     g_ht_zs, g_ht_cnt);
+  if (w.dtype == 26) {
+    if (xbf16)
+      k_ht_wmma<NPT, uint16_t, true><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const uint16_t*)x,
+                                                                xs, y, ys, nty * 128, K, (int)nrows,
+                                                                tpb, tpc, P, g_ht_zs, g_ht_cnt);
+    else
+      k_ht_wmma<NPT, float, true><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const float*)x, xs, y,
+                                                             ys, nty * 128, K, (int)nrows, tpb, tpc, P,
+                                                             g_ht_zs, g_ht_cnt);
+  } else {
+    if (xbf16)
+      k_ht_wmma<NPT, uint16_t, false><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const uint16_t*)x,
+                                                                 xs, y, ys, nty * 128, K, (int)nrows,
+                                                                 tpb, tpc, P, g_ht_zs, g_ht_cnt);
+    else
+      k_ht_wmma<NPT, float, false><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const float*)x, xs, y,
+                                                              ys, nty * 128, K, (int)nrows, tpb, tpc, P,
+                                                              g_ht_zs, g_ht_cnt);
+  }
 }
 #endif  // !QWENOX_SPLIT_TU
 // QWENOX_DENSE_WMMA (default on; =0 restores the fp32 k_ht_gemv path): every
@@ -1648,7 +1680,8 @@ static bool ht_wmma_pair(const WView& a, const WView& b, const void* x, bool xbf
 #ifdef QWENOX_SPLIT_TU
   return ht_wmma_pair_st(a, b, x, xbf16, xs, ya, yb, ys, P, g_str);
 #else
-  if (P < 1 || P > kHtWmmaMaxP || a.dtype != 16 || b.dtype != 16 || a.cols != b.cols)
+  const bool ok_dt = (a.dtype == 16 && b.dtype == 16) || (a.dtype == 26 && b.dtype == 26);
+  if (P < 1 || P > kHtWmmaMaxP || !ok_dt || a.cols != b.cols)
     return false;
   if (a.rows % 128 || b.rows % 128) return false;
   if (((uintptr_t)x | (uintptr_t)ya | (uintptr_t)yb) & 15) return false;
@@ -1666,14 +1699,25 @@ static bool ht_wmma_pair(const WView& a, const WView& b, const void* x, bool xbf
   const dim3 grid((unsigned)nty, (unsigned)ks);
 #define QWENOX_HTP(NPT)                                                                       \
   do {                                                                                        \
-    if (xbf16)                                                                                \
-      k_ht_wmma<NPT, uint16_t><<<grid, 256, lds, g_str>>>(                                    \
-          a.data, a.suh, a.svh, (const uint16_t*)x, xs, ya, ys, nty * 128, K, (int)a.rows,     \
-          tpb, tpc, P, g_ht_zs, g_ht_cnt, na, b.data, b.suh, b.svh, yb, (int)b.rows);         \
-    else                                                                                      \
-      k_ht_wmma<NPT, float><<<grid, 256, lds, g_str>>>(                                       \
-          a.data, a.suh, a.svh, (const float*)x, xs, ya, ys, nty * 128, K, (int)a.rows, tpb,   \
-          tpc, P, g_ht_zs, g_ht_cnt, na, b.data, b.suh, b.svh, yb, (int)b.rows);              \
+    if (a.dtype == 26) {                                                                      \
+      if (xbf16)                                                                              \
+        k_ht_wmma<NPT, uint16_t, true><<<grid, 256, lds, g_str>>>(                            \
+            a.data, a.suh, a.svh, (const uint16_t*)x, xs, ya, ys, nty * 128, K, (int)a.rows,  \
+            tpb, tpc, P, g_ht_zs, g_ht_cnt, na, b.data, b.suh, b.svh, yb, (int)b.rows);       \
+      else                                                                                    \
+        k_ht_wmma<NPT, float, true><<<grid, 256, lds, g_str>>>(                               \
+            a.data, a.suh, a.svh, (const float*)x, xs, ya, ys, nty * 128, K, (int)a.rows,     \
+            tpb, tpc, P, g_ht_zs, g_ht_cnt, na, b.data, b.suh, b.svh, yb, (int)b.rows);       \
+    } else {                                                                                  \
+      if (xbf16)                                                                              \
+        k_ht_wmma<NPT, uint16_t, false><<<grid, 256, lds, g_str>>>(                           \
+            a.data, a.suh, a.svh, (const uint16_t*)x, xs, ya, ys, nty * 128, K, (int)a.rows,  \
+            tpb, tpc, P, g_ht_zs, g_ht_cnt, na, b.data, b.suh, b.svh, yb, (int)b.rows);       \
+      else                                                                                    \
+        k_ht_wmma<NPT, float, false><<<grid, 256, lds, g_str>>>(                              \
+            a.data, a.suh, a.svh, (const float*)x, xs, ya, ys, nty * 128, K, (int)a.rows,     \
+            tpb, tpc, P, g_ht_zs, g_ht_cnt, na, b.data, b.suh, b.svh, yb, (int)b.rows);       \
+    }                                                                                         \
   } while (0)
   if (P <= 16) QWENOX_HTP(1);
   else if (P <= 32) QWENOX_HTP(2);
@@ -2390,6 +2434,12 @@ static void v2_deq_bf16(const WView& w, uint16_t* out, hipStream_t st, int fast 
       launch_k_ht_deq_bf16_h(tiles, 1, 1, 256, 0, w.data, w.suh, w.svh, out, (int)w.cols, st);
     else
       launch_k_ht_deq_bf16(tiles, 1, 1, 256, 0, w.data, w.suh, w.svh, out, (int)w.cols, st);
+  } else if (w.dtype == 26) {
+    const unsigned tiles = (unsigned)((w.rows / 128) * (w.cols / 128));
+    if (f)
+      launch_k_ht4r_deq_bf16_h(tiles, 1, 1, 256, 0, w.data, w.suh, w.svh, out, (int)w.cols, st);
+    else
+      launch_k_ht4r_deq_bf16(tiles, 1, 1, 256, 0, w.data, w.suh, w.svh, out, (int)w.cols, st);
   } else if (f) {
     const uint64_t n8 = w.rows * (w.cols / 8);
     launch_k_q6g64_deq_bf16_c8((unsigned)((n8 + 255) / 256), 1, 1, 256, 0, w.data, out, (int)w.rows, (int)w.cols, (int)w.scale_stride, st);
@@ -2440,7 +2490,7 @@ static void gemv(const WView& w, const float* x, float* y, uint64_t row_off = 0,
     q8g32_gemv_small_st(w.cols < 1024 ? 8 : 32, false, q, s, x, y, rows,
 
                              w.cols, g_str);
-  } else if (w.dtype == 16) {
+  } else if (w.dtype == 16 || w.dtype == 26) {
     // This entry is the P = 1 path (AR decode forward / MTP draft step). A
     // single row is bandwidth-bound, so the WMMA tile idles 15/16 of its lanes
     // while still paying for x^ staging in LDS and the lower occupancy:
@@ -2543,7 +2593,7 @@ static int gemvmr_maxp() {
 static bool gemv_multi_q4cp_le8(const WView& w, const void* x, float* y, int P,
                                 uint64_t xstride, bool xbf16) {
   if (P < 1 || P > 8) return false;
-  if (w.dtype == 16) return ht_gemv(w, x, xbf16, xstride, y, w.rows, P, 0, w.rows);
+  if (w.dtype == 16 || w.dtype == 26) return ht_gemv(w, x, xbf16, xstride, y, w.rows, P, 0, w.rows);
   if (w.dtype == 24) return q6g64_gemv(w, x, xbf16, xstride, y, w.rows, P, 0, w.rows);
   int threads = 512;
   uint64_t wpb = threads / 32;
@@ -2639,7 +2689,7 @@ static bool gemv_multi_q4cp(const WView& w, const void* x, float* y, int P,
     if (xstride % 8 || (((uintptr_t)x | (uintptr_t)y) & 15)) return false;
   } else if (xstride % 4 || (((uintptr_t)x | (uintptr_t)y) & 15))
     return false;
-  if (w.dtype == 16 && dense_wmma_on())
+  if ((w.dtype == 16 || w.dtype == 26) && dense_wmma_on())
     return ht_wmma(w, x, xbf16, xstride, y, w.rows, P, 0, w.rows);
   if (w.dtype == 24 && dense_wmma_hc_on() &&
       q6g64_wmma(w, x, xbf16, xstride, y, w.rows, P, 0, w.rows))

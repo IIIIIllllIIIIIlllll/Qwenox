@@ -376,19 +376,25 @@ static void write_at(FILE* f, uint64_t off, const void* ptr, size_t n) {
 
 int main(int argc, char** argv) {
   std::string gguf_path, out_path;
+  std::string mode = "experts";  // experts | dense | full
   uint64_t seed = 20261207;
   int max_layers = -1;
   bool verify = false;
+  bool include_lm_head = true;
 
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     if (a == "--gguf" && i + 1 < argc) gguf_path = argv[++i];
     else if (a == "--out" && i + 1 < argc) out_path = argv[++i];
+    else if (a == "--mode" && i + 1 < argc) mode = argv[++i];
     else if (a == "--seed" && i + 1 < argc) seed = std::stoull(argv[++i]);
     else if (a == "--layers" && i + 1 < argc) max_layers = std::stoi(argv[++i]);
     else if (a == "--verify") verify = true;
+    else if (a == "--no-lm-head") include_lm_head = false;
     else {
-      fprintf(stderr, "Usage: %s --gguf <shard1.gguf> --out <out.hgn> [--seed S] [--layers N] [--verify]\n",
+      fprintf(stderr,
+              "Usage: %s --gguf <shard1.gguf> --out <out.hgn> [--mode experts|dense|full] "
+              "[--no-lm-head] [--seed S] [--layers N] [--verify]\n",
               argv[0]);
       return 2;
     }
@@ -397,12 +403,21 @@ int main(int argc, char** argv) {
     fprintf(stderr, "Missing --gguf or --out\n");
     return 2;
   }
+  const bool do_experts = (mode == "experts" || mode == "full");
+  const bool do_dense = (mode == "dense" || mode == "full");
+  if (!do_experts && !do_dense) {
+    fprintf(stderr, "Invalid --mode '%s' (expected experts, dense, or full)\n", mode.c_str());
+    return 2;
+  }
 
   gguf::File gf(gguf_path);
   const std::string arch = gf.arch();
   const int n_mtp = (int)gf.kv_i(arch + ".nextn_predict_layers", 0);
   const int total_blocks = (int)gf.kv_i(arch + ".block_count", 0);
-  const int trunk_layers = total_blocks - n_mtp;
+  int trunk_layers = total_blocks - n_mtp;
+  while (trunk_layers > 0 &&
+         gf.find("blk." + std::to_string(trunk_layers - 1) + ".nextn.eh_proj.weight") != nullptr)
+    trunk_layers--;
   const int n_layers = (max_layers > 0 && max_layers < trunk_layers) ? max_layers : trunk_layers;
 
   const auto& t0_g = gf.at("blk.0.ffn_gate_exps.weight");
@@ -416,19 +431,140 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  // Dense geometry (qwen4exp)
+  const uint32_t gdn_hk = (uint32_t)gf.kv_i(arch + ".ssm.group_count", 16);
+  const uint32_t gdn_hv = (uint32_t)gf.kv_i(arch + ".ssm.time_step_rank", 32);
+  const uint32_t gdn_dk = (uint32_t)gf.kv_i(arch + ".ssm.state_size", 128);
+  const uint32_t gdn_v = (uint32_t)gf.kv_i(arch + ".ssm.inner_size", 4096);
+  const uint32_t gdn_dv = gdn_v / gdn_hv;
+  const uint32_t gdn_qk = gdn_hk * gdn_dk;
+  const uint32_t gdn_nqkv = 2 * gdn_qk + gdn_v;
+  auto vhead = [&](uint32_t h) -> uint32_t {
+    const uint32_t r = gdn_hv / gdn_hk;
+    return (h % r) * gdn_hk + h / r;
+  };
+
+  struct DenseJob {
+    std::string hgn_base;  // without ".weight"
+    std::string cat;       // gdn | qsa | shared | lm_head
+    int O = 0, K = 0;
+    enum Kind { DIRECT, QKV_MERGED, Z_MERGED, GDN_QKV, GDN_Z, GDN_OUT, INDEX_QK } kind = DIRECT;
+    std::string g_name1, g_name2;
+    size_t rec_su = 0, rec_sv = 0, rec_w = 0;
+  };
+  std::vector<DenseJob> djobs;
+  if (do_dense) {
+    auto push_direct = [&](const std::string& hbase, const std::string& cat,
+                           const std::string& gname) {
+      const auto& t = gf.at(gname);
+      const int K = (int)t.ne[0], O = (int)t.rows();
+      if (O % 128 != 0 || K % 128 != 0)
+        throw std::runtime_error("dense tensor off 128 grid: " + hbase);
+      DenseJob j;
+      j.hgn_base = hbase;
+      j.cat = cat;
+      j.O = O;
+      j.K = K;
+      j.kind = DenseJob::DIRECT;
+      j.g_name1 = gname;
+      djobs.push_back(j);
+    };
+    for (int l = 0; l < n_layers; l++) {
+      const std::string lp = "layers." + std::to_string(l) + ".";
+      const std::string bp = "blk." + std::to_string(l) + ".";
+      // Shared expert
+      push_direct(lp + "mlp.shared_expert.gate_proj", "shared", bp + "ffn_gate_shexp.weight");
+      push_direct(lp + "mlp.shared_expert.up_proj", "shared", bp + "ffn_up_shexp.weight");
+      push_direct(lp + "mlp.shared_expert.down_proj", "shared", bp + "ffn_down_shexp.weight");
+      if (l % 4 == 3) {
+        // QSA
+        push_direct(lp + "self_attn.q_proj", "qsa", bp + "attn_q.weight");
+        push_direct(lp + "self_attn.k_proj", "qsa", bp + "attn_k.weight");
+        push_direct(lp + "self_attn.v_proj", "qsa", bp + "attn_v.weight");
+        push_direct(lp + "self_attn.o_proj", "qsa", bp + "attn_output.weight");
+        if (gf.find(bp + "indexer.q_proj.weight") && gf.find(bp + "indexer.k_proj.weight")) {
+          const auto& iq = gf.at(bp + "indexer.q_proj.weight");
+          const auto& ik = gf.at(bp + "indexer.k_proj.weight");
+          DenseJob j;
+          j.hgn_base = lp + "self_attn.indexer.index_qk_proj";
+          j.cat = "qsa";
+          j.O = (int)(iq.rows() + ik.rows());
+          j.K = (int)iq.ne[0];
+          j.kind = DenseJob::INDEX_QK;
+          j.g_name1 = bp + "indexer.q_proj.weight";
+          j.g_name2 = bp + "indexer.k_proj.weight";
+          djobs.push_back(j);
+        }
+      } else {
+        // GDN
+        if (gf.find(bp + "attn_qkv_gate.weight")) {
+          DenseJob jq;
+          jq.hgn_base = lp + "linear_attn.in_proj_qkv";
+          jq.cat = "gdn";
+          jq.O = (int)gdn_nqkv;
+          jq.K = D;
+          jq.kind = DenseJob::QKV_MERGED;
+          jq.g_name1 = bp + "attn_qkv_gate.weight";
+          djobs.push_back(jq);
+
+          DenseJob jz;
+          jz.hgn_base = lp + "linear_attn.in_proj_z";
+          jz.cat = "gdn";
+          jz.O = (int)gdn_v;
+          jz.K = D;
+          jz.kind = DenseJob::Z_MERGED;
+          jz.g_name1 = bp + "attn_qkv_gate.weight";
+          djobs.push_back(jz);
+        } else {
+          DenseJob jq;
+          jq.hgn_base = lp + "linear_attn.in_proj_qkv";
+          jq.cat = "gdn";
+          jq.O = (int)gdn_nqkv;
+          jq.K = D;
+          jq.kind = DenseJob::GDN_QKV;
+          jq.g_name1 = bp + "attn_qkv.weight";
+          djobs.push_back(jq);
+
+          DenseJob jz;
+          jz.hgn_base = lp + "linear_attn.in_proj_z";
+          jz.cat = "gdn";
+          jz.O = (int)gdn_v;
+          jz.K = D;
+          jz.kind = DenseJob::GDN_Z;
+          jz.g_name1 = bp + "attn_gate.weight";
+          djobs.push_back(jz);
+        }
+        DenseJob jo;
+        jo.hgn_base = lp + "linear_attn.out_proj";
+        jo.cat = "gdn";
+        jo.O = D;
+        jo.K = (int)gdn_v;
+        jo.kind = DenseJob::GDN_OUT;
+        jo.g_name1 = bp + "ssm_out.weight";
+        djobs.push_back(jo);
+      }
+    }
+    if (include_lm_head && gf.find("output.weight")) {
+      push_direct("lm_head", "lm_head", "output.weight");
+    }
+  }
+
   fprintf(stderr,
-          "[ht4r] source=%s arch=%s layers=%d/%d E=%d D=%d M=%d (dtype=%u, L=14 1024-state GPU Viterbi)\n",
-          gguf_path.c_str(), arch.c_str(), n_layers, trunk_layers, E, D, M, kDtypeHt4r);
+          "[ht4r] source=%s arch=%s mode=%s layers=%d/%d E=%d D=%d M=%d dense_mats=%zu "
+          "(dtype=%u, L=14 1024-state GPU Viterbi)\n",
+          gguf_path.c_str(), arch.c_str(), mode.c_str(), n_layers, trunk_layers, E, D, M,
+          djobs.size(), kDtypeHt4r);
 
   // Build HGN1 record table layout upfront
+  const size_t total_recs = (do_experts ? (size_t)n_layers * 6 : 0) + djobs.size() * 3;
   std::vector<RecSpec> recs;
-  recs.reserve((size_t)n_layers * 6);
+  recs.reserve(total_recs);
   const uint64_t recs_off = sizeof(hgn::Header);
-  const uint64_t data_off_base = align64(recs_off + (uint64_t)n_layers * 6 * sizeof(hgn::Record));
+  const uint64_t data_off_base = align64(recs_off + (uint64_t)total_recs * sizeof(hgn::Record));
   uint64_t cur_off = data_off_base;
 
   auto add_rec = [&](const std::string& nm, uint32_t dt, std::initializer_list<uint64_t> ds,
-                     uint64_t nbytes) {
+                     uint64_t nbytes) -> size_t {
     RecSpec r{};
     r.name = nm;
     r.dtype = dt;
@@ -438,19 +574,29 @@ int main(int argc, char** argv) {
     r.data_offset = cur_off;
     r.data_size = nbytes;
     cur_off = align64(cur_off + nbytes);
+    size_t pos = recs.size();
     recs.push_back(r);
+    return pos;
   };
 
-  for (int l = 0; l < n_layers; l++) {
-    std::string lp = "layers." + std::to_string(l) + ".mlp.experts.";
-    add_rec(lp + "su", 2, {(uint64_t)D}, (uint64_t)D * 2);
-    add_rec(lp + "gate_up_proj.svh", 2, {(uint64_t)E, (uint64_t)(2 * M)}, (uint64_t)E * 2 * M * 2);
-    add_rec(lp + "gate_up_proj.weight", kDtypeHt4r, {(uint64_t)E, (uint64_t)(2 * M), (uint64_t)D},
-            (uint64_t)E * (2 * M) * D / 2);
-    add_rec(lp + "down_proj.suh", 2, {(uint64_t)E, (uint64_t)M}, (uint64_t)E * M * 2);
-    add_rec(lp + "down_proj.svh", 2, {(uint64_t)E, (uint64_t)D}, (uint64_t)E * D * 2);
-    add_rec(lp + "down_proj.weight", kDtypeHt4r, {(uint64_t)E, (uint64_t)D, (uint64_t)M},
-            (uint64_t)E * D * M / 2);
+  if (do_experts) {
+    for (int l = 0; l < n_layers; l++) {
+      std::string lp = "layers." + std::to_string(l) + ".mlp.experts.";
+      add_rec(lp + "su", 2, {(uint64_t)D}, (uint64_t)D * 2);
+      add_rec(lp + "gate_up_proj.svh", 2, {(uint64_t)E, (uint64_t)(2 * M)}, (uint64_t)E * 2 * M * 2);
+      add_rec(lp + "gate_up_proj.weight", kDtypeHt4r, {(uint64_t)E, (uint64_t)(2 * M), (uint64_t)D},
+              (uint64_t)E * (2 * M) * D / 2);
+      add_rec(lp + "down_proj.suh", 2, {(uint64_t)E, (uint64_t)M}, (uint64_t)E * M * 2);
+      add_rec(lp + "down_proj.svh", 2, {(uint64_t)E, (uint64_t)D}, (uint64_t)E * D * 2);
+      add_rec(lp + "down_proj.weight", kDtypeHt4r, {(uint64_t)E, (uint64_t)D, (uint64_t)M},
+              (uint64_t)E * D * M / 2);
+    }
+  }
+  for (auto& j : djobs) {
+    j.rec_su = add_rec(j.hgn_base + ".suh", 2, {(uint64_t)j.K}, (uint64_t)j.K * 2);
+    j.rec_sv = add_rec(j.hgn_base + ".svh", 2, {(uint64_t)j.O}, (uint64_t)j.O * 2);
+    j.rec_w = add_rec(j.hgn_base + ".weight", kDtypeHt4r, {(uint64_t)j.O, (uint64_t)j.K},
+                      (uint64_t)j.O * (uint64_t)j.K / 2);
   }
   const uint64_t file_size = cur_off;
 
@@ -498,13 +644,15 @@ int main(int argc, char** argv) {
   const size_t gu_rings_per_e = (size_t)(2 * M / 128) * (D / 128) * 64;
   const size_t dn_rings_per_e = (size_t)(D / 128) * (M / 128) * 64;
 
-  std::vector<float> h_rings_gu((size_t)chunk_e * gu_rings_per_e * 256);
-  std::vector<float> h_rings_dn((size_t)chunk_e * dn_rings_per_e * 256);
+  std::vector<float> h_rings_gu, h_rings_dn;
   std::vector<uint32_t> out_gu, out_dn;
 
   double total_gu_ref2 = 0, total_gu_err2 = 0;
   double total_dn_ref2 = 0, total_dn_err2 = 0;
 
+  if (do_experts) {
+  h_rings_gu.resize((size_t)chunk_e * gu_rings_per_e * 256);
+  h_rings_dn.resize((size_t)chunk_e * dn_rings_per_e * 256);
   for (int l = 0; l < n_layers; l++) {
     auto tl0 = std::chrono::steady_clock::now();
     std::string bp = "blk." + std::to_string(l) + ".";
@@ -649,6 +797,146 @@ int main(int argc, char** argv) {
       fprintf(stderr, "[ht4r] layer %2d/%d done in %.2fs\n", l + 1, n_layers, ls);
     }
   }
+  }  // if (do_experts)
+
+  // Per-category dense verification stats: 0=gdn, 1=qsa, 2=shared, 3=lm_head
+  const char* cat_names[4] = {"gdn", "qsa", "shared", "lm_head"};
+  double d_ref2[4] = {0, 0, 0, 0}, d_err2[4] = {0, 0, 0, 0};
+
+  if (do_dense) {
+    auto td0 = std::chrono::steady_clock::now();
+    std::vector<float> h_rings_d;
+    std::vector<uint32_t> out_d;
+    for (size_t ji = 0; ji < djobs.size(); ji++) {
+      const DenseJob& j = djobs[ji];
+      const int O = j.O, K = j.K;
+      const RecSpec& r_su = recs[j.rec_su];
+      const RecSpec& r_sv = recs[j.rec_sv];
+      const RecSpec& r_w = recs[j.rec_w];
+
+      // Deterministic Rademacher sidecars per dense matrix
+      std::mt19937_64 rng(seed ^ ((uint64_t)(ji + 10001) * 0xbf58476d1ce4e5b9ull));
+      std::vector<float> su_f32(K);
+      std::vector<uint16_t> su_f16(K);
+      for (int c = 0; c < K; c++) {
+        su_f32[c] = (rng() & 1) ? 1.0f : -1.0f;
+        su_f16[c] = f32_to_f16_bits(su_f32[c]);
+      }
+      std::vector<float> sv_f32(O);
+      std::vector<uint16_t> sv_f16(O);
+      std::vector<int8_t> sv_sgn(O);
+      for (int r = 0; r < O; r++) sv_sgn[r] = (rng() & 1) ? 1 : -1;
+
+      // Chunk rows (multiple of 128) so lm_head [248320, 2048] stays within ~134 MB
+      const int chunk_rows = 8192;
+      double j_ref2 = 0, j_err2 = 0;
+
+      for (int r0 = 0; r0 < O; r0 += chunk_rows) {
+        const int rc = std::min(chunk_rows, O - r0);
+        std::vector<float> W((size_t)rc * K);
+
+        if (j.kind == DenseJob::DIRECT) {
+          const auto& t = gf.at(j.g_name1);
+          const size_t rb = t.row_bytes();
+          #pragma omp parallel for schedule(static)
+          for (int r = 0; r < rc; r++) {
+            gguf::dequant_row(t.type, t.data + (size_t)(r0 + r) * rb, W.data() + (size_t)r * K, K);
+          }
+        } else if (j.kind == DenseJob::INDEX_QK) {
+          const auto& tq = gf.at(j.g_name1);
+          const auto& tk = gf.at(j.g_name2);
+          const int nq = (int)tq.rows();
+          const size_t rbq = tq.row_bytes(), rbk = tk.row_bytes();
+          #pragma omp parallel for schedule(static)
+          for (int r = 0; r < rc; r++) {
+            const int gr = r0 + r;
+            if (gr < nq)
+              gguf::dequant_row(tq.type, tq.data + (size_t)gr * rbq, W.data() + (size_t)r * K, K);
+            else
+              gguf::dequant_row(tk.type, tk.data + (size_t)(gr - nq) * rbk,
+                                W.data() + (size_t)r * K, K);
+          }
+        } else if (j.kind == DenseJob::QKV_MERGED || j.kind == DenseJob::GDN_QKV) {
+          const auto& t = gf.at(j.g_name1);
+          const size_t rb = t.row_bytes();
+          const uint32_t qk2 = 2 * gdn_qk;
+          #pragma omp parallel for schedule(static)
+          for (int r = 0; r < rc; r++) {
+            const uint32_t gr = (uint32_t)(r0 + r);
+            uint32_t src_r = gr;
+            if (gr >= qk2) {
+              const uint32_t vr = gr - qk2;
+              src_r = qk2 + vhead(vr / gdn_dv) * gdn_dv + (vr % gdn_dv);
+            }
+            gguf::dequant_row(t.type, t.data + (size_t)src_r * rb, W.data() + (size_t)r * K, K);
+          }
+        } else if (j.kind == DenseJob::Z_MERGED || j.kind == DenseJob::GDN_Z) {
+          const auto& t = gf.at(j.g_name1);
+          const size_t rb = t.row_bytes();
+          const uint32_t base_r = (j.kind == DenseJob::Z_MERGED) ? gdn_nqkv : 0u;
+          #pragma omp parallel for schedule(static)
+          for (int r = 0; r < rc; r++) {
+            const uint32_t gr = (uint32_t)(r0 + r);
+            const uint32_t src_r = base_r + vhead(gr / gdn_dv) * gdn_dv + (gr % gdn_dv);
+            gguf::dequant_row(t.type, t.data + (size_t)src_r * rb, W.data() + (size_t)r * K, K);
+          }
+        } else if (j.kind == DenseJob::GDN_OUT) {
+          const auto& t = gf.at(j.g_name1);
+          const size_t rb = t.row_bytes();
+          #pragma omp parallel for schedule(static)
+          for (int r = 0; r < rc; r++) {
+            std::vector<float> tmp(K);
+            gguf::dequant_row(t.type, t.data + (size_t)(r0 + r) * rb, tmp.data(), K);
+            float* dst = W.data() + (size_t)r * K;
+            for (uint32_t h = 0; h < gdn_hv; h++) {
+              memcpy(dst + (size_t)h * gdn_dv, tmp.data() + (size_t)vhead(h) * gdn_dv,
+                     gdn_dv * sizeof(float));
+            }
+          }
+        }
+
+        // Per-row RMS scale in svh
+        #pragma omp parallel for schedule(static)
+        for (int r = 0; r < rc; r++) {
+          double s2 = 0;
+          const float* row = W.data() + (size_t)r * K;
+          for (int c = 0; c < K; c++) s2 += (double)row[c] * row[c];
+          float rms = sqrtf((float)(s2 / K));
+          if (rms < 1e-8f) rms = 1e-8f;
+          uint16_t hbits = f32_to_f16_bits((float)sv_sgn[r0 + r] * rms);
+          sv_f16[r0 + r] = hbits;
+          sv_f32[r0 + r] = f16_bits_to_f32(hbits);
+        }
+
+        const size_t n_rings = (size_t)(rc / 128) * (K / 128) * 64;
+        h_rings_d.resize(n_rings * 256);
+        rotate_expert_to_rings(W.data(), rc, K, su_f32.data(), sv_f32.data() + r0, h_rings_d.data());
+
+        enc.encode(h_rings_d, out_d);
+        write_at(fout, r_w.data_offset + (uint64_t)r0 * (uint64_t)K / 2, out_d.data(),
+                 out_d.size() * 4);
+
+        if (verify) {
+          verify_expert(W.data(), rc, K, su_f32.data(), sv_f32.data() + r0, out_d.data(),
+                        enc.h_lut, j_ref2, j_err2);
+        }
+      }
+
+      write_at(fout, r_su.data_offset, su_f16.data(), su_f16.size() * 2);
+      write_at(fout, r_sv.data_offset, sv_f16.data(), sv_f16.size() * 2);
+
+      if (verify) {
+        int ci = (j.cat == "gdn") ? 0 : (j.cat == "qsa") ? 1 : (j.cat == "shared") ? 2 : 3;
+        d_ref2[ci] += j_ref2;
+        d_err2[ci] += j_err2;
+      }
+      if ((ji + 1) % 32 == 0 || ji + 1 == djobs.size()) {
+        double ds = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
+        fprintf(stderr, "[ht4r] dense %3zu/%zu (%s %dx%d) elapsed=%.1fs\n", ji + 1, djobs.size(),
+                j.hgn_base.c_str(), O, K, ds);
+      }
+    }
+  }  // if (do_dense)
 
   fclose(fout);
   if (rename(tmp_path.c_str(), out_path.c_str()) != 0) {
@@ -659,11 +947,22 @@ int main(int argc, char** argv) {
   fprintf(stderr, "done: %s (%llu bytes, %.2f GiB) in %.1fs\n", out_path.c_str(),
           (unsigned long long)file_size, file_size / 1073741824.0, tot_s);
   if (verify) {
-    fprintf(stderr, "verify summary: gate_up SQNR=%.2f dB (relL2=%.2f%%), down SQNR=%.2f dB (relL2=%.2f%%)\n",
-            10.0 * log10(total_gu_ref2 / total_gu_err2),
-            100.0 * sqrt(total_gu_err2 / total_gu_ref2),
-            10.0 * log10(total_dn_ref2 / total_dn_err2),
-            100.0 * sqrt(total_dn_err2 / total_dn_ref2));
+    if (do_experts) {
+      fprintf(stderr,
+              "verify experts: gate_up SQNR=%.2f dB (relL2=%.2f%%), down SQNR=%.2f dB (relL2=%.2f%%)\n",
+              10.0 * log10(total_gu_ref2 / total_gu_err2),
+              100.0 * sqrt(total_gu_err2 / total_gu_ref2),
+              10.0 * log10(total_dn_ref2 / total_dn_err2),
+              100.0 * sqrt(total_dn_err2 / total_dn_ref2));
+    }
+    if (do_dense) {
+      for (int ci = 0; ci < 4; ci++) {
+        if (d_ref2[ci] > 0) {
+          fprintf(stderr, "verify dense %-7s: SQNR=%.2f dB (relL2=%.2f%%)\n", cat_names[ci],
+                  10.0 * log10(d_ref2[ci] / d_err2[ci]), 100.0 * sqrt(d_err2[ci] / d_ref2[ci]));
+        }
+      }
+    }
   }
   return 0;
 }

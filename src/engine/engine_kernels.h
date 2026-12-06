@@ -1133,6 +1133,8 @@ void launch_k_hcf_wn_moe_v2(int gx, int gy, int gz, int nb, int lds, const uint8
 void launch_k_hcf_wn_moe_v1(int gx, int gy, int gz, int nb, int lds, const uint8_t* wq, int C, int st, int gps, int ns, const float* rh_old, float* R, const float* moe_acc, const float* dn_svh, const float* se_ey, const float* se_sg, const float* nw, float* rh_new, float* w4, int d, float eps, hipStream_t st_);
 void launch_k_ht_deq_bf16(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K, hipStream_t st_);
 void launch_k_ht_deq_bf16_h(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K, hipStream_t st_);
+void launch_k_ht4r_deq_bf16(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K, hipStream_t st_);
+void launch_k_ht4r_deq_bf16_h(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K, hipStream_t st_);
 void launch_k_ht4r_moe_gu(const uint8_t* codes, const float* svh, const float* x_rot, const int* topids, float* out, int P, int k, int d, int mid, int id_stride, hipStream_t st_);
 void launch_k_ht4r_mid_rot(const float* guv, const float* dn_suh, const int* topids, float* hid, int P, int k, int mid, int id_stride, hipStream_t st_);
 void launch_k_ht4r_moe_dn(const uint8_t* codes, const float* svh, const float* hid, const int* topids, const float* topw, float* acc_out, int P, int k, int d, int mid, int id_stride, hipStream_t st_);

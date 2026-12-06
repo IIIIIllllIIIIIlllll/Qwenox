@@ -1822,7 +1822,7 @@ struct GpuModel {
     std::vector<float> tmp;
     auto upload = [&](const char* name, float* dst, size_t n) {
       const Tensor& t = ckpt.at(name);
-      if (t.dtype == 16 || t.dtype == 24) {  // hgn v2 (fp32 indexer projection): decode on GPU
+      if (t.dtype == 16 || t.dtype == 24 || t.dtype == 26) {  // hgn v2 / ht4r (fp32 indexer projection): decode on GPU
         uint16_t* bf;
         CK(hipMalloc(&bf, n * 2));
         v2_deq_bf16(wview(t), bf, g_str);
@@ -4640,7 +4640,7 @@ struct GpuModel {
       launch_k_dequant_q8g32_g4_bf16((unsigned)((tot + 255) / 256), 1, 1, 256, 0, w.data, d_wbf16, N, K, g_str);
       KP_SUB_END();
       wp = d_wbf16;
-    } else if (w.dtype == 16 || w.dtype == 24) {  // hgn v2 ht / q6g64
+    } else if (w.dtype == 16 || w.dtype == 24 || w.dtype == 26) {  // hgn v2 ht / q6g64 / ht4r
       if (N * K * 2 > ((size_t)64 << 20))
         throw std::runtime_error("gemm: weight too big for d_wbf16");
       KP_SUB("ht_deq");
@@ -11388,7 +11388,7 @@ struct GpuModel {
     // QWENOX_DENSE_WMMA: k_ht_wmma takes all P <= 48 rows in one weight
     // stream (rows are independent, so == the 8-row groups bit for bit).
     // GGUF native lm_head does the same through k_ggd_wmma (QWENOX_GG_WMMA).
-    if (((lw.dtype == 16 && dense_wmma_on()) || (lw.dtype == 24 && dense_wmma_hc_on()) ||
+    if ((((lw.dtype == 16 || lw.dtype == 26) && dense_wmma_on()) || (lw.dtype == 24 && dense_wmma_hc_on()) ||
          (lw.dtype == 8 && dense_wmma_q8_on()) ||
          (ggd_dtype(lw.dtype) && dense_wmma_gg_on())) &&
         gemv_multi_q4cp(lw, d_xb, d_logits_b, P, d))

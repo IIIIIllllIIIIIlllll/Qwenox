@@ -222,14 +222,14 @@ BF16 来源与量化来源的 rel-L2 几乎相同，但 KLD 差异很大；rel-L
 
 ## GGUF → ht4r 专家补丁（Trellis-4，`dtype=26`）
 
-`ht4r` 是基于公开 QTIP（*Quantization with Trellises and Incoherence Processing*, Apache 2.0）算法的 Qwenox 原生 4.00 bpw 格状矢量量化专家补丁格式，与 `i4r`（`dtype=23`）并行共存。相比 `i4r` 的标量均匀 4-bit（4.125 bpw），`ht4r` 采用 128×128 Sylvester Hadamard 旋转、2D per-expert `.suh/.svh` sidecar、14-bit 格状窗口（`L=14`，1024 状态精确闭环 GPU Viterbi）以及 Qwenox 自有 16-bit 哈希乘子（`0x6ef9` / `0x690d`），在更小体积下提供更高的权重保真度。
+`ht4r` 是基于公开 QTIP（*Quantization with Trellises and Incoherence Processing*, Apache 2.0）算法的 Qwenox 原生 4.00 bpw 格状矢量量化补丁格式，同时支持 3D 路由专家与 2D Dense / `lm_head` 权重，与 `i4r`（`dtype=23`）并行共存。相比 `i4r` 的标量均匀 4-bit（4.125 bpw），`ht4r` 采用 128×128 Sylvester Hadamard 旋转、per-expert / 1D `.suh/.svh` sidecar、14-bit 格状窗口（`L=14`，1024 状态精确闭环 GPU Viterbi）以及 Qwenox 自有 16-bit 哈希乘子（`0x6ef9` / `0x690d`），在更小体积下提供更高的权重保真度。
 
 ### 工具与编译
 
 - **工具路径**：`tools/gguf/gguf_ht4_patch.hip`
-- **测试/转换目的**：将 GGUF 中的路由专家无损反量化后在 `gfx1151` GPU 上编码为 `ht4r`（`dtype=26`）外挂 `.hgn` 补丁，并可选通过 `--verify` 逐层往返解码核对 SQNR 与 rel-L2。
-- **适用场景**：支持自动识别 `qwen4exp` 主干层数、专家数与维度（如 Qwen4-35B-A3B 的 40 层 × 256 专家与 Qwen3.8-Flash-Next 的 48 层 × 512 专家），要求 `D % 128 == 0` 且 `mid % 128 == 0`。
-- **前置依赖**：可用 `gfx1151` GPU、ROCm/TheRock 10.1.0 `hipcc`（带 OpenMP）、输入 GGUF 权重及约 15–56 GiB 磁盘空间。
+- **测试/转换目的**：将 GGUF 中的路由专家和/或 2D Dense（GDN、QSA 含 `index_qk_proj`、SharedExp）与 `lm_head` 无损反量化后在 `gfx1151` GPU 上编码为 `ht4r`（`dtype=26`）外挂 `.hgn` 补丁，并可选通过 `--verify` 往返解码核对 SQNR 与 rel-L2。
+- **适用场景**：支持 `--mode experts|dense|full`（默认 `experts`，`--no-lm-head` 可跳过 `lm_head`），自动识别 `qwen4exp` 主干层数、专家数、GDN value-head 置换与维度，要求输出与输入维均为 128 的倍数。
+- **前置依赖**：可用 `gfx1151` GPU、ROCm/TheRock 10.1.0 `hipcc`（带 OpenMP）、输入 GGUF 权重及约 1–56 GiB 磁盘空间（取决于模式与模型规模）。
 
 编译与运行（仓库根目录）：
 
@@ -237,35 +237,41 @@ BF16 来源与量化来源的 rel-L2 几乎相同，但 KLD 差异很大；rel-L
 hipcc -O3 -Werror -fopenmp -std=c++17 --offload-arch=gfx1151 \
   -Isrc/engine -Isrc tools/gguf/gguf_ht4_patch.hip -o build/gguf_ht4_patch
 
-# 单层烟测并校对 SQNR
-build/gguf_ht4_patch \
-  --gguf models/<shard1>.gguf \
-  --out build/tmp/layer0_ht4r.hgn \
-  --layers 1 --verify
-
-# 全量转换（支持任意精度 GGUF 来源，如 UD-Q8_K_XL / BF16）
+# 路由专家补丁（--mode experts，默认）
 build/gguf_ht4_patch \
   --gguf models/<shard1>.gguf \
   --out models/<model>-ht4r-patch.hgn
+
+# 2D Dense + lm_head 独立补丁（可与专家补丁叠加加载）
+build/gguf_ht4_patch \
+  --gguf models/<shard1>.gguf \
+  --out models/<model>-ht4r-dense.hgn \
+  --mode dense --verify
 ```
 
-- **判定标准**：进程退出码为 `0`，末尾打印 `done: <path> (<bytes>, <GiB>)`；启用 `--verify` 时，Q8/BF16 来源的 `gate_up` 与 `down` 往返 SQNR 应 ≥ 22.0 dB（rel-L2 ≤ 7.9%）。
+- **判定标准**：进程退出码为 `0`，末尾打印 `done: <path> (<bytes>, <GiB>)`；启用 `--verify` 时，Q8/BF16 来源的路由专家与 GDN/QSA/SharedExp 往返 SQNR 应 ≥ 22.0 dB（`lm_head` ≥ 21.5 dB）。
 - **产物与清理**：写入期间先生成 `<out>.partial`，完成后原子重命名为 `<out>`；输入 GGUF 只读。单层烟测产物用完自行删除；全量 `.hgn` 补丁保留在模型目录供引擎复用。
 
 ### 运行方式
 
-与 `i4r` 外挂补丁完全一致：设置 `QWENOX_GGUF_EXPERTS=0`，并将 `ht4r` 补丁作为第二个位置参数传入引擎（或写入 `service.conf` 的 `GGUF_I4R_PATCH`）。引擎自动识别 `dtype=26`，decode 走旋转域融合 GEMV（`k_ht4r_moe_gu` / `k_ht4r_mid_rot` / `k_ht4r_moe_dn`），`P > 16` prefill 自动走分桶 64-slot FP16 WMMA（`k_ht4r_wmma_gu` / `k_ht4r_mid_rot_h` / `k_ht4r_wmma_dn`）。`ht4r` 不使用 `QWENOX_MOE_A4`。
+设置 `QWENOX_GGUF_EXPERTS=0`，并将一个或多个 `ht4r` 补丁作为位置参数传入引擎（例如同时传入专家补丁与 Dense 补丁）。`gguf_dense_apply` 自动保留 overlay 中的 `dtype=26` 权重不被 GGUF 覆盖。引擎自动识别 `dtype=26`：
+- 3D 路由专家：decode 走旋转域融合 GEMV（`k_ht4r_moe_gu` / `k_ht4r_mid_rot` / `k_ht4r_moe_dn`），`P > 16` prefill 自动走分桶 64-slot FP16 WMMA（`k_ht4r_wmma_gu` / `k_ht4r_mid_rot_h` / `k_ht4r_wmma_dn`）。
+- 2D Dense 与 `lm_head`：P=1 decode 走 `k_ht_gemv<..., true>`，P≥2 verify / 小批次走 `k_ht_wmma<..., true>`（含 SharedExp `ht_wmma_pair` 融合），大 prefill 走 `k_ht_deq_bf16_h<true>` + hipBLASLt。`ht4r` 不使用 `QWENOX_MOE_A4`。
 
 ### 实测对照（Qwen4-35B-A3B，`gfx1151`，Linux / TheRock 10.1.0）
 
 - **硬件与模型**：AMD Ryzen AI MAX+ 395 / Radeon 8060S（`gfx1151`），`Qwen4-35B-A3B-UD-Q8_K_XL`（Q8_0 PLE）。
-- **转换实测**：40 层 × 256 专家全量转换耗时 `895.6 s`（14.9 min），产物 `16,179,730,048 B`（`15.07 GiB`）；第 0 层 `--verify` 往返 `gate_up SQNR = 22.53 dB (relL2 7.48%)`、`down SQNR = 22.54 dB (relL2 7.46%)`。
-- **KLD / PPL 与速度**：WikiText-2 test 32 chunks × 512（8,160 计分位置，以 `UD-Q8_K_XL` 为基准）；速度取 512/1024/2048-token prompt 与 greedy `--gen 256`。
+- **转换实测**：
+  - 路由专家（40 层 × 256 专家）：`895.6 s`，`15.07 GiB`；`gate_up` `22.53 dB`、`down` `22.54 dB`。
+  - 2D Dense + `lm_head`（261 矩阵）：`101.8 s`（含 `--verify`），`0.90 GiB`；`gdn` `22.29 dB`、`qsa` `22.07 dB`、`shared` `22.50 dB`、`lm_head` `21.70 dB`。
+- **KLD / PPL 与速度**：WikiText-2 test 32 chunks × 512（8,160 计分位置，以 `UD-Q8_K_XL` 为基准）；串行速度取 2K / 8K / 32K prompt + `--gen 128`；MTP 取 77-tok C++ 代码任务 `--spec-gen 256 --gamma 0`。
 
-| 路由专家方案 | 补丁体积 | Mean PPL(Q) | Mean KLD | 99.9% KLD | Median KLD | Same Top-1 | Decode | Prefill (512 / 1024 / 2048) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `UD-Q8_K_XL`（基线） | 31.9 GiB | 6.0562 | 0.0000 | 0.000 | 0.0000 | 100.00% | 49.7 tok/s | 1314 / 2400 / — tok/s |
-| `i4r`（`dtype=23`, 4.125 bpw） | 15.47 GiB | 6.0928 | 0.0799 | 2.455 | 0.0231 | 89.65% | 54.0 tok/s | 1355 / 2417 / 2808 tok/s |
-| **`ht4r`（`dtype=26`, 4.00 bpw）** | **15.07 GiB** | **6.0086** | **0.0589** | **1.924** | **0.0179** | **90.81%** | **55.0 tok/s** | **1349 / 1678 / 1872 tok/s** |
+| 方案 | 补丁体积 | Mean PPL(Q) | Mean KLD | Same Top-1 | Decode (2K / 8K / 32K) | MTP 代码 | Prefill (2K / 8K / 32K) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `UD-Q8_K_XL`（基线） | — | 6.0562 | 0.0000 | 100.00% | 48.1 / 47.7 / 48.0 tok/s | 70.6 tok/s | 2728 / 2917 / 2912 tok/s |
+| `i4r`（专家, A4=3） | 15.47 GiB | 6.0928 | 0.0799 | 89.65% | 52.3 / 52.0 / 52.4 tok/s | 89.6 tok/s | 3085 / 3689 / 3362 tok/s |
+| `ht4r`（仅专家） | 15.07 GiB | 6.0086 | 0.0589 | 90.81% | 53.7 / 52.8 / 52.7 tok/s | 77.8 tok/s | 1879 / 1901 / 1568 tok/s |
+| **`ht4r`（专家 + Dense + `lm_head`）** | **15.97 GiB** | **6.2182** | **0.1131** | **85.85%** | **67.3 / 67.4 / 66.6 tok/s** | **91.4 tok/s** | **1701 / 1790 / 1545 tok/s** |
 
+- 16-chunk 单模块 KLD 消融（仅该模块为 data-free `ht4r`，其余 Q8）：`idx = 0.0000`、`lm_head = 0.0145`、`shared = 0.0295`、`qsa = 0.0457`、`gdn = 0.0497`。
 - 仅支持外挂 `.hgn` 补丁，单文件 GGUF 内嵌打包目前仅针对 `i4r`；Windows 平台尚未实机验证。
