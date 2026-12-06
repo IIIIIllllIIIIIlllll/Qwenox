@@ -372,7 +372,9 @@ zh:{
       TOKENIZER_JSON:"tokenizer.json",api:"API 程序",engine:"引擎程序",kernel_db:"kernel 库",
       scripts:"启动脚本",eport:"引擎端口",aport:"API 端口",mem:"显存预估"},
   ck_off:"未启用", ck_empty:"未填写", ck_free:"空闲", ck_busy:"被占用", ck_missing:"缺少",
-  mem_title:"显存预估", mem_free:"剩余 {v} GiB", mem_over:"超出 {v} GiB",
+  mem_title:"启动后显存预估", mem_free:"启动后余量 {v} GiB", mem_over:"超出上限 {v} GiB",
+  mem_pill_free:"预计 {t}/{c}G · 启动后余量 {v}G", mem_pill_over:"预计 {t}/{c}G · 超出 {v}G",
+  mem_sys_avail:"当前系统可用 {v} GiB",
   mem_w:"权重", mem_kv:"KV 缓存", mem_ws:"Prefill 工作区", mem_v:"视觉塔", mem_st:"状态/杂项",
   mem_vpeak:"含视觉峰值 +{v}G", mem_cap:"超过 MEMORY_CAP_GB ({c}G)",
   mem_danger:"余量不足，启动或发图极易 OOM / 卡死",
@@ -461,7 +463,9 @@ en:{
       TOKENIZER_JSON:"tokenizer.json",api:"API binary",engine:"engine binary",kernel_db:"kernel db",
       scripts:"launch scripts",eport:"engine port",aport:"API port",mem:"GPU memory"},
   ck_off:"disabled", ck_empty:"empty", ck_free:"free", ck_busy:"in use", ck_missing:"missing",
-  mem_title:"GPU Memory Estimate", mem_free:"{v} GiB free", mem_over:"over by {v} GiB",
+  mem_title:"Post-start GPU Memory", mem_free:"{v} GiB headroom after start", mem_over:"over by {v} GiB",
+  mem_pill_free:"Est {t}/{c}G · {v}G headroom", mem_pill_over:"Est {t}/{c}G · over {v}G",
+  mem_sys_avail:"host free now {v} GiB",
   mem_w:"Weights", mem_kv:"KV cache", mem_ws:"Prefill WS", mem_v:"Vision", mem_st:"State/misc",
   mem_vpeak:"+ {v}G vision peak", mem_cap:"exceeds MEMORY_CAP_GB ({c}G)",
   mem_danger:"Insufficient headroom; startup or image requests may OOM / hang",
@@ -1183,7 +1187,7 @@ function renderMemCard(m){
   const freeTxt = free >= 0 ? t("mem_free", {v:free.toFixed(1)}) : t("mem_over", {v:(-free).toFixed(1)});
   const box = el("div", {class:"membox"});
   box.append(el("div", {class:"memhd"}, [
-    el("span", {style:"color:var(--dim);font-weight:600", text:t("mem_title")}),
+    el("span", {style:"color:var(--dim);font-weight:600", text:t("mem_title") + (m.ram_avail_gib > 0 ? "（" + t("mem_sys_avail", {v:m.ram_avail_gib.toFixed(1)}) + "）" : "")}),
     el("span", {class:"mv " + (m.level || "ok"),
       text:`${tot.toFixed(1)} / ${cap.toFixed(1)} GiB · ${freeTxt}`})
   ]));
@@ -1235,10 +1239,12 @@ function renderSavebar(){
   bar.append(el("div", {class:"msg"}, msg));
   const me = S.memEst || S.cfg?.mem_estimate;
   if (me && me.gpu_total_gib){
-    const freeTxt = me.free_gib >= 0 ? t("mem_free", {v:me.free_gib.toFixed(1)}) : t("mem_over", {v:(-me.free_gib).toFixed(1)});
+    const pillTxt = me.free_gib >= 0
+      ? t("mem_pill_free", {t:me.total_gib.toFixed(1), c:me.gpu_total_gib.toFixed(0), v:me.free_gib.toFixed(1)})
+      : t("mem_pill_over", {t:me.total_gib.toFixed(1), c:me.gpu_total_gib.toFixed(0), v:(-me.free_gib).toFixed(1)});
     bar.append(el("span", {class:"mempill " + (me.level || "ok"),
       title:(me.hints || []).map(fmtMemHint).filter(Boolean).join("\n"),
-      text:`VRAM ${me.total_gib.toFixed(1)}/${me.gpu_total_gib.toFixed(0)}G · ${freeTxt}`}));
+      text:pillTxt}));
   }
   bar.append(el("button", {class:"btn ghost", text:t("revert"), disabled:!dk.length, onclick:doRevert}));
   bar.append(el("button", {class:"btn ghost", text:t("save_as"), disabled:!!nErr, onclick:doNew}));
