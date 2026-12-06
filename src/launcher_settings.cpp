@@ -195,7 +195,7 @@ const std::pair<const char*, const char*> kDefaults[] = {
     {"PREFILL_CHUNK", "0"}, {"CONC_PREFILL_CHUNK", "8192"},
     {"ROPE_FACTOR", "1"}, {"QSA_INDEXER_BUDGET", "0"},
     {"KVSNAP_MAX_GB", "20"}, {"KVSNAP_DIR", ""}, {"RCKPT_MAX", "8"},
-    {"MTP_GAMMA", "0"}, {"MOE_A4", "0"}, {"MAX_IMAGES", "32"}, {"MTP", "1"}, {"NGRAM", "0"},
+    {"MTP_GAMMA", "0"}, {"MOE_A4", "0"}, {"GGUF_DENSE_Q6", "0"}, {"MAX_IMAGES", "32"}, {"MTP", "1"}, {"NGRAM", "0"},
     {"CVEC", ""}, {"CVEC_MODE", "project"}, {"CVEC_SCALE", "1.0"}, {"CVEC_LAYERS", "4 44"},
     {"VIZ", "0"}, {"AFFINITY", ""}, {"PLE_URING", "1"},
     {"MEMORY_CAP_GB", "86"}, {"MIN_AVAILABLE_GB", "100"},
@@ -1279,7 +1279,7 @@ const char* kProfileKeys[] = {
     // 推理设置
     "MAX_CONTEXT", "PARALLEL", "KV_PAGED", "KV_POOL_TOKENS", "KV_TYPE", "PREFILL_CHUNK",
     "CONC_PREFILL_CHUNK", "QSA_INDEXER_BUDGET", "KVSNAP_MAX_GB", "KVSNAP_DIR",
-    "MOE_A4", "MTP", "NGRAM", "MAX_IMAGES", "VIZ", "AFFINITY", "PLE_URING", "MEMORY_CAP_GB",
+    "MOE_A4", "GGUF_DENSE_Q6", "MTP", "NGRAM", "MAX_IMAGES", "VIZ", "AFFINITY", "PLE_URING", "MEMORY_CAP_GB",
     "MIN_AVAILABLE_GB", "START_TIMEOUT", "STALL_TIMEOUT",
     "CVEC", "CVEC_MODE", "CVEC_SCALE", "CVEC_LAYERS",
 };
@@ -1796,6 +1796,7 @@ bool extra_validate(const svcconf::Conf& conf, std::string* err) {
     if (!int_range("MTP", "1", 0, 1)) return false;
     if (!int_range("NGRAM", "0", 0, 1)) return false;
     if (!int_range("MOE_A4", "0", 0, 3)) return false;
+    if (!int_range("GGUF_DENSE_Q6", "0", 0, 1)) return false;
     if (!int_range("MAX_IMAGES", "8", 1, 256)) return false;
     if (!int_range("VIZ", "0", 0, 1)) return false;
     if (!int_range("PLE_URING", "1", 0, 1)) return false;
@@ -1883,6 +1884,8 @@ void handle_config_post(const http::Request& q, http::Response* r, http::Stream*
         if (wv == "v2") vals["MTP_FILE"] = "";
         // MOE_A4 对 hgn v2 与带 i4r 专家的 GGUF（外挂补丁或内嵌）有效；v1 无此路径
         if (wv == "v1") vals["MOE_A4"] = "0";
+        // GGUF_DENSE_Q6 仅 GGUF 权重的加载期重压缩有效
+        if (wv != "gguf") vals["GGUF_DENSE_Q6"] = "0";
     }
     if (is_qwen4_35b && saving_cfg) {
         // 未对外暴露 GGUF_I4R_PATCH，Qwen4-35B 仅走标准 GGUF，MOE_A4 无效；

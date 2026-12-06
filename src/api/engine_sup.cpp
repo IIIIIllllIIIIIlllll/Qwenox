@@ -529,6 +529,9 @@ bool start(const std::string& root, const svcconf::Conf& conf, std::string* err)
         const bool on = a4 == "1" || a4 == "2" || a4 == "3";
         SetEnvironmentVariableA("QWENOX_MOE_A4", on ? a4.c_str() : nullptr);
     }
+    // GGUF_DENSE_Q6=1（见 service.conf）：GGUF 加载时 dense 权重重压缩为 q6g64
+    SetEnvironmentVariableA("QWENOX_GGUF_DENSE_Q6",
+                            svcconf::cfg(conf, "GGUF_DENSE_Q6", "0") == "1" ? "1" : nullptr);
     // MAX_IMAGES 同时被本进程（API 的 vision::max_images）读取：
     // SetEnvironmentVariableA 只改 Win32 环境块，本进程 CRT 的 getenv 看不到，
     // 必须用 _putenv（CRT 缓存与 Win32 块一起更新，子进程照常继承）。

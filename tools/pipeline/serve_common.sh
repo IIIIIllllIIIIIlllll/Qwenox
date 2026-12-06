@@ -109,6 +109,7 @@ serve_init() {
   [[ "$NGRAM" =~ ^[01]$ ]] || fail 'NGRAM 必须为 0 或 1'
   [[ "$PARALLEL" =~ ^[1-8]$ ]] || fail 'PARALLEL 范围为 1–8'
   [[ "${MOE_A4:-0}" =~ ^[0-3]$ ]] || fail 'MOE_A4 范围为 0–3'
+  [[ "${GGUF_DENSE_Q6:-0}" =~ ^[01]$ ]] || fail 'GGUF_DENSE_Q6 必须为 0 或 1'
   [[ "$MAX_IMAGES" =~ ^[1-9][0-9]*$ && "$MAX_IMAGES" -le 256 ]] || fail 'MAX_IMAGES 范围为 1–256'
   [[ "$ROPE_FACTOR" =~ ^[0-9]+([.][0-9]+)?$ ]] || fail 'ROPE_FACTOR 必须为非负小数'
   [[ "$ROPE_BETA_FAST" =~ ^[0-9]+([.][0-9]+)?$ ]] || fail 'ROPE_BETA_FAST 必须为非负小数'
@@ -140,7 +141,7 @@ serve_init() {
   systemctl --user show-environment >/dev/null || fail 'systemd 用户会话不可用，请通过普通用户 SSH 登录运行'
   [[ -x build/qwenox-engine && -x build/qwenox-api ]] || fail '缺少编译产物，请先运行 bash build.sh'
   # 权重格式只由启动器决定：外部残留的 QWENOX_GGUF* 一律清掉，GGUF 启动器再按 service.conf 导出。
-  unset QWENOX_GGUF QWENOX_GGUF_DENSE QWENOX_GGUF_MTP QWENOX_GGUF_MTP_EXPERTS QWENOX_GGUF_PLE QWENOX_GGUF_DENSE_FILTER
+  unset QWENOX_GGUF QWENOX_GGUF_DENSE QWENOX_GGUF_MTP QWENOX_GGUF_MTP_EXPERTS QWENOX_GGUF_PLE QWENOX_GGUF_DENSE_FILTER QWENOX_GGUF_DENSE_Q6
 }
 
 serve_run() {
@@ -216,6 +217,8 @@ serve_run() {
   if (( ${VIZ:-0} )); then export QWENOX_VIZ=1; else unset QWENOX_VIZ; fi
   # MOE_A4=1–3：prefill MoE 4-bit 激活（int4 WMMA，见 service.conf）
   if (( ${MOE_A4:-0} )); then export QWENOX_MOE_A4="$MOE_A4"; else unset QWENOX_MOE_A4; fi
+  # GGUF_DENSE_Q6=1：GGUF 加载时 dense 权重重压缩为 q6g64（见 service.conf）
+  if (( ${GGUF_DENSE_Q6:-0} )); then export QWENOX_GGUF_DENSE_Q6=1; else unset QWENOX_GGUF_DENSE_Q6; fi
   export QWENOX_API_MAX_IMAGES="$MAX_IMAGES"
   export QWENOX_ROPE_FACTOR="$ROPE_FACTOR"
   export QWENOX_ROPE_ORIGINAL_CTX="$ROPE_ORIGINAL_CTX"

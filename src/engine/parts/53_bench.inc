@@ -385,6 +385,8 @@ static void configure_runtime(const BenchConfig& config) {
   else unset_env_value("QWENOX_PLE_URING");
   // MOE_A4=1–3：prefill MoE 4-bit 激活位掩码（0/未设 = 关，与引擎侧语义一致）
   set_if_configured("QWENOX_MOE_A4", "MOE_A4");
+  // GGUF_DENSE_Q6=1：GGUF dense 加载期重压缩 q6g64（0/未设 = 关，与引擎侧语义一致）
+  set_if_configured("QWENOX_GGUF_DENSE_Q6", "GGUF_DENSE_Q6");
   // 控制向量（CVEC，见 docs/CVEC.md）：空 = 关闭。
   set_if_configured("QWENOX_CVEC", "CVEC");
   set_if_configured("QWENOX_CVEC_MODE", "CVEC_MODE");
