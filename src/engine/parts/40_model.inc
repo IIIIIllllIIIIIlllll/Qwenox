@@ -11149,27 +11149,28 @@ struct GpuModel {
     return sms_bias_ok(s);
   }
 
-  // Effective sparse-k for the serial sampled path: an explicit top_k is
-  // honored up to the candidate-buffer cap; unset (<=0) or larger values use
-  // a 256-wide prefilter, which still covers the temperature/top_p/min_p
-  // nucleus in practice and avoids the dense 993 KB D2H + full-vocab host
-  // scan. (Approximation vs the dense path only when the nucleus would
-  // extend past the prefilter; same accept rule as the spec sparse rows.)
+  // Effective sparse-k for the serial sampled path: only use the GPU top-k
+  // fast path when the requested top_k is exact and fits the candidate buffer
+  // (1 <= top_k <= min(SMS_TCAP, vocab - 1)). top_k <= 0 (full vocab),
+  // top_k >= vocab, and top_k > SMS_TCAP return 0 so callers fall back to the
+  // exact dense path instead of silently truncating the support.
   template <typename Sampler>
   int sms_serial_k(const Sampler& s) const {
+    if (s.top_k <= 0 || s.top_k >= g_cfg.vocab || s.top_k > SMS_TCAP) return 0;
     if (!sms_bias_ok(s)) return 0;
-    if (s.top_k > 0 && s.top_k < g_cfg.vocab)
-      return std::min(s.top_k, SMS_TCAP);
-    return std::min(256, g_cfg.vocab);
+    return s.top_k;
   }
 
   // Upload the round-shared correction lists (bias, then hist penalties).
-  // False when the active penalty window overflows the buffer: dense fallback.
+  // False when top_k exceeds the sparse buffer cap or the active penalty
+  // window overflows the buffer: dense fallback.
   template <typename Sampler>
   bool sms_round_shared(const Sampler& s) {
-    if ((int)sms_out_ids.size() < SMS_ROWS * s.top_k) {
-      sms_out_ids.resize((size_t)SMS_ROWS * s.top_k);
-      sms_out_vals.resize((size_t)SMS_ROWS * s.top_k);
+    if (s.top_k <= 0 || s.top_k > SMS_TCAP) return false;
+    const size_t need = (size_t)SMS_ROWS * (size_t)s.top_k;
+    if (sms_out_ids.size() < need) {
+      sms_out_ids.resize(need);
+      sms_out_vals.resize(need);
     }
     sm_nb = (int)s.bias.size();
     sm_nh = 0;

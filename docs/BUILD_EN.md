@@ -170,6 +170,19 @@ clang++ -std=c++17 -O2 tools/repeat_penalty_test.cpp -o build/repeat_penalty_tes
 build/repeat_penalty_test
 ```
 
+Host-only `HostSampler` regression covering `llama.cpp` chain order (`logit_bias -> penalties -> top_k -> top_p -> min_p -> temperature`), `top_k`/`top_p`/`min_p` boundaries, dense vs sparse equivalence, greedy `logit_bias`, and residual sampling (no GPU or model needed; expects `sampler_test: ALL PASS`; writes only `build/sampler_test`):
+
+```bash
+clang++ -std=c++17 -O2 tools/sampler_test.cpp -o build/sampler_test
+build/sampler_test
+```
+
+HTTP API sampling validation regression covering greedy `logit_bias`, unified `presence_penalty` `REPEAT` wiring, `top_p=0` pass-through, and HTTP 400 rejection of active unsupported `llama.cpp` fields vs acceptance of disabled defaults (requires built API binary and Python 3 stdlib only, no GPU/model; on Windows use `--api build/qwenox-win.exe`; expects `RESULT PASS`, auto-stops fake engine and cleans temporary directory):
+
+```bash
+python3 tools/api/api_sampling_test.py --api build/qwenox-api
+```
+
 Qwenox-specific GGUF i4r embed/loader round-trip (no GPU or model needed):
 
 ```bash

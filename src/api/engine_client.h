@@ -42,7 +42,7 @@ struct GenParams {
     float repeat_penalty = 1.0f;
     bool llama_penalties = false;            // explicit repeat_*: shared prompt+accepted window
     std::vector<std::pair<int, float>> bias;   // <= 20480, tid < 248320
-    bool logprobs = false;               // sampler-only, like PENALTY/BIAS
+    bool logprobs = false;               // sampler-only
     std::vector<std::array<int, 3>> mrope_grids;  // MROPE k t h w ...
     std::vector<std::vector<float>> patches;      // VIMG: one (P*1536) fp32 per grid
     long long snap = -1;                 // -1 = omit

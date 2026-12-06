@@ -120,3 +120,22 @@ GGUF 权重将两条命令中的 `start_hgn.sh` 换成 `start_gguf.sh`。
 默认 `API_HOST="0.0.0.0"` 会监听所有网卡；只允许本机访问时，在 `service.conf` 中改为 `API_HOST="127.0.0.1"`。
 
 通过网页启动器启动的服务，在 8729 端口页面点击“停止服务”；通过脚本启动时，在启动终端按 **Ctrl+C**，同时停止本次启动的 API 和引擎。启动失败时，根据页面或终端提示检查缺失文件和配置，并查看发行包 `logs/` 目录中的日志。
+
+## 5. 采样参数与 `llama.cpp` 语义
+
+引擎采用与 `llama.cpp` 默认链一致的固定采样顺序：`logit_bias → penalties → top_k → top_p → min_p → temperature → dist`。其中 `top_p` 与 `min_p` 作用在未缩放（`T=1.0`）的 logits 上，最后再应用 `temperature`。
+
+| 参数 | 本引擎默认值 | `llama.cpp` 默认值 | 禁用值 / 语义 |
+|---|---:|---:|---|
+| `temperature` | `1.0` | `0.8` | 范围 `0..2`；`0` = 贪心（贪心模式不支持 `logprobs`） |
+| `top_k` | `20` | `40` | 范围 `0..INT_MAX`；`0` 或 `>= vocab` = 不限（全词表） |
+| `top_p` | `0.95` | `0.95` | 范围 `0..1`；`1.0` = 禁用，`0.0` = 仅保留最高概率候选 |
+| `min_p` | `0.0` | `0.05` | 范围 `0..1`；`0.0` = 禁用，`1.0` = 仅保留最大 logit 候选 |
+| `repeat_last_n` | `64` | `64` | 范围 `-1..INT_MAX`；`0` = 禁用整组 penalties，`-1` = 本请求全历史（prompt + 已生成 token 共享窗口） |
+| `repeat_penalty` | `1.0` | `1.0` | 必须 `> 0`（兼容 `repetition_penalty` 别名）；`1.0` = 禁用 |
+| `presence_penalty` | `0.0` | `0.0` | 范围 `-2..2`；`0.0` = 禁用，与 `repeat_penalty` 共用 `repeat_last_n` 窗口 |
+| `frequency_penalty` | `0.0` | `0.0` | 范围 `-2..2`；`0.0` = 禁用，与 `repeat_penalty` 共用 `repeat_last_n` 窗口 |
+| `logit_bias` | 空 | 空 | `{token_id: bias}`（`-100..100`）；贪心与采样模式均生效 |
+| `seed` | 随机 | 随机 | 初始化引擎 `splitmix64` 随机流（跨引擎不保证逐 token 一致） |
+
+未实现的 `llama.cpp` 采样字段（`typical_p`/`typ_p`、`mirostat`、`dry_multiplier`、`dynatemp_range`、`xtc_probability`、`top_n_sigma`、`adaptive_target`、`min_keep` 以及自定义重排的 `samplers`）：传入生效值时 API 返回 `400`，传入禁用默认值时正常放行。

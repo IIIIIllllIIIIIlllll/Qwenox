@@ -121,3 +121,22 @@ Connect an OpenAI-compatible client to the API above and send a chat request to 
 By default, `API_HOST="0.0.0.0"` listens on all network interfaces. To allow local access only, change it to `API_HOST="127.0.0.1"` in `service.conf`.
 
 For a service started through the web launcher, click **Stop** on the page at port 8729. For a service started through a script, press **Ctrl+C** in its terminal to stop both the API and the engine started by that script. If startup fails, follow the page or terminal instructions to check missing files and settings, then inspect the logs in the package's `logs/` directory.
+
+## 5. Sampling Parameters and `llama.cpp` Semantics
+
+The engine uses a fixed sampling chain matching `llama.cpp`'s default order: `logit_bias → penalties → top_k → top_p → min_p → temperature → dist`. Both `top_p` and `min_p` operate on unscaled (`T=1.0`) logits before `temperature` scaling.
+
+| Parameter | Engine Default | `llama.cpp` Default | Disabled Value / Semantics |
+|---|---:|---:|---|
+| `temperature` | `1.0` | `0.8` | Range `0..2`; `0` = greedy (`logprobs` is not supported in greedy mode) |
+| `top_k` | `20` | `40` | Range `0..INT_MAX`; `0` or `>= vocab` = unlimited (full vocabulary) |
+| `top_p` | `0.95` | `0.95` | Range `0..1`; `1.0` = disabled, `0.0` = keep top-1 candidate only |
+| `min_p` | `0.0` | `0.05` | Range `0..1`; `0.0` = disabled, `1.0` = keep max-logit candidate(s) only |
+| `repeat_last_n` | `64` | `64` | Range `-1..INT_MAX`; `0` = disables all penalties, `-1` = full request history (shared prompt + accepted-token window) |
+| `repeat_penalty` | `1.0` | `1.0` | Must be `> 0` (also accepts `repetition_penalty` alias); `1.0` = disabled |
+| `presence_penalty` | `0.0` | `0.0` | Range `-2..2`; `0.0` = disabled, shares the `repeat_last_n` window with `repeat_penalty` |
+| `frequency_penalty` | `0.0` | `0.0` | Range `-2..2`; `0.0` = disabled, shares the `repeat_last_n` window with `repeat_penalty` |
+| `logit_bias` | empty | empty | `{token_id: bias}` (`-100..100`); active in both greedy and sampled modes |
+| `seed` | random | random | Seeds the engine's `splitmix64` RNG (cross-engine token-by-token identity is not guaranteed) |
+
+Unsupported `llama.cpp` sampling fields (`typical_p`/`typ_p`, `mirostat`, `dry_multiplier`, `dynatemp_range`, `xtc_probability`, `top_n_sigma`, `adaptive_target`, `min_keep`, and custom-ordered `samplers`) return HTTP `400` when given an active value, while disabled default values are accepted.

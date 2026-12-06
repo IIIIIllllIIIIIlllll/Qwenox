@@ -1216,8 +1216,84 @@ bool request_wants_logprobs(const json& body) {
     http::fail(400, "logprobs must be a boolean or integer");
 }
 
+// Rejects unsupported llama.cpp sampling fields when given an active
+// (non-disabled) value; disabled defaults are accepted so clients that
+// always emit full llama.cpp payloads continue to work without silent drift.
+void reject_unsupported_llama_samplers(const json& body) {
+    auto active_num = [&](const char* key, double disabled_val, bool ge_disables,
+                          bool lt_disables, const char* hint) {
+        if (!body.contains(key) || body[key].is_null()) return;
+        const double v = number_field(body, key, disabled_val);
+        const bool disabled =
+            (ge_disables && v >= disabled_val) ||
+            (lt_disables && v < disabled_val) ||
+            (!ge_disables && !lt_disables && v == disabled_val);
+        if (!disabled) {
+            http::fail(400, std::string("unsupported sampling parameter '") + key +
+                                "': " + hint);
+        }
+    };
+
+    active_num("typical_p", 1.0, true, false,
+               "locally typical sampling is not implemented (omit or set to 1.0)");
+    active_num("typ_p", 1.0, true, false,
+               "locally typical sampling is not implemented (omit or set to 1.0)");
+    if (body.contains("mirostat") && !body["mirostat"].is_null()) {
+        const long long m = integer_field(body, "mirostat", 0);
+        if (m != 0)
+            http::fail(400, "unsupported sampling parameter 'mirostat': mirostat is not implemented (omit or set to 0)");
+    }
+    active_num("dry_multiplier", 0.0, false, false,
+               "DRY repetition penalty is not implemented (omit or set to 0)");
+    active_num("dynatemp_range", 0.0, false, false,
+               "dynamic temperature is not implemented (omit or set to 0)");
+    active_num("xtc_probability", 0.0, false, false,
+               "XTC sampling is not implemented (omit or set to 0)");
+    active_num("top_n_sigma", 0.0, false, true,
+               "top_n_sigma is not implemented (omit or set < 0)");
+    active_num("adaptive_target", 0.0, false, true,
+               "adaptive-p sampling is not implemented (omit or set < 0)");
+    if (body.contains("min_keep") && !body["min_keep"].is_null()) {
+        const long long mk = integer_field(body, "min_keep", 0);
+        if (mk != 0)
+            http::fail(400, "unsupported sampling parameter 'min_keep': custom min_keep is not implemented (omit or set to 0)");
+    }
+    if (body.contains("samplers") && !body["samplers"].is_null()) {
+        const json& s = body["samplers"];
+        if (!s.is_array() || s.empty())
+            http::fail(400, "samplers must be a non-empty array of sampler names");
+        // Accept llama.cpp's fixed default chain order (ignoring inactive
+        // no-op entries validated above); reject custom reordering or
+        // unsupported active sampler names.
+        int stage = -1;
+        for (const auto& item : s) {
+            if (!item.is_string())
+                http::fail(400, "samplers entries must be strings");
+            const std::string& name = item.get_ref<const std::string&>();
+            int next_stage = -1;
+            if (name == "penalties") next_stage = 0;
+            else if (name == "dry" || name == "top_n_sigma" ||
+                     name == "typ_p" || name == "typical_p" || name == "xtc")
+                continue;  // already verified disabled above
+            else if (name == "top_k") next_stage = 1;
+            else if (name == "top_p") next_stage = 2;
+            else if (name == "min_p") next_stage = 3;
+            else if (name == "temperature") next_stage = 4;
+            else
+                http::fail(400, "unsupported sampler '" + name +
+                                    "' in 'samplers'; fixed chain is "
+                                    "[penalties, top_k, top_p, min_p, temperature]");
+            if (next_stage <= stage)
+                http::fail(400, "custom 'samplers' ordering is not supported; "
+                                    "fixed chain is [penalties, top_k, top_p, min_p, temperature]");
+            stage = next_stage;
+        }
+    }
+}
+
 // Fills the shared sampling / budget fields of a GenSpec.
 void apply_sampling(const json& body, GenSpec* spec) {
+    reject_unsupported_llama_samplers(body);
     // temperature omitted => the checkpoint's Qwen defaults (sampled);
     // explicit 0 => greedy.
     const double temp = number_field(body, "temperature", 1.0);
@@ -2379,8 +2455,9 @@ ToolSetup parse_tool_setup(const json& body) {
 // answered with a tool call and the client showed "<tool_call>" as the session
 // title. Sampled requests get OpenAI's ban value (-100) on both tokens, except
 // one the client biased itself. Text that spells the tags out is not touched
-// (a prompt may ask for it). Greedy requests are left alone: the engine's bias
-// is sampler-only and it rejects a greedy request that carries one.
+// (a prompt may ask for it). Greedy requests skip this auto-ban so plain
+// greedy decoding keeps its speculative fast path; explicit client logit_bias
+// is still honored in greedy mode.
 // QWENOX_NOTOOLS_BAN=0 turns this off.
 void ban_tool_call_without_tools(const ToolSetup& tools, GenSpec* spec) {
     static const bool off = [] {
@@ -3813,9 +3890,7 @@ GenOutcome run_generation_guarded(GenSpec& spec, const ThinkGuardCtx& g,
     // stored exemplar few-shots the model into ending early again
     // (dev-docs/BUG-FINISH-LENGTH.md). Resume on the same slot with EOS banned
     // so the call body actually gets written, stopping at </tool_call>; a stop
-    // hit withholds the closer text, so it is put back afterwards. Greedy
-    // cannot ban (engine BIAS is sampler-only): its single attempt replays the
-    // early EOS and fails — same tolerance as A/B.
+    // hit withholds the closer text, so it is put back afterwards.
     bool partial_call = false;
     if (!is_blank_text(answer) && g.tools != nullptr && g.tools->enabled()) {
         const size_t last_open = answer.rfind("<tool_call>");
@@ -3868,13 +3943,11 @@ GenOutcome run_generation_guarded(GenSpec& spec, const ThinkGuardCtx& g,
         const bool cap_binds = max_tokens <= 0 || call_resume_max < max_tokens - out.n_gen;
         spec.max_tokens = static_cast<int>(budget);
         const size_t bias_before = spec.bias.size();
-        if (spec.sample) {
-            for (int id : {im_end_id, endoftext_id}) {
-                if (id < 0) continue;
-                bool client = false;
-                for (const auto& b : spec.bias) client = client || b.first == id;
-                if (!client) spec.bias.emplace_back(id, -100.0f);  // no early EOS again
-            }
+        for (int id : {im_end_id, endoftext_id}) {
+            if (id < 0) continue;
+            bool client = false;
+            for (const auto& b : spec.bias) client = client || b.first == id;
+            if (!client) spec.bias.emplace_back(id, -100.0f);  // no early EOS again
         }
         const size_t stop_before = spec.stop.size();
         spec.stop.push_back("</tool_call>");
