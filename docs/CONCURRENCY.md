@@ -81,7 +81,8 @@ MTP 层的 KV / indexer keys 是共享页池里的一层（pool layer nqsa，B0�
   FIFO 票据锁（Turnstile）持有，有人在排队就在让出点交出。
 - **层间借出（D1b）**：长 prompt 分段逐层入队期间，若有 decode 小轮次（light，
   下一轮 GPU 工作 ≤ 48 行）在等，层间每累计 ≥ 300 ms GPU-busy 出让一次，借给
-  它们各一轮（borrower 跑在独立的小工作区上，互不干扰）。量子 =
+  它们各一轮（borrower 跑在独立的小工作区上，借出期间同时隔离跨层流水状态如
+  HC inject 部分和、BF16 延迟写回标志 `yb_bf16_` 与融合写回标记，互不干扰）。量子 =
   `QWENOX_CONC_PREFILL_QUANTUM_MS`（默认 300），借用行上限 =
   `QWENOX_CONC_RMAX`（默认 48），`QWENOX_CONC_PREFILL=0` 整体关闭。
 - **多条长 prompt（SRPT）**：默认只在两种情况下把 GPU 让给别的 prompt：

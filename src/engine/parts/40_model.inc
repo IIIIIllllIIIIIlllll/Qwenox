@@ -9613,7 +9613,7 @@ struct GpuModel {
   bool prefill_chunk_vseg(const VSeg* segs, int nseg) {
     if (!segs || nseg < 1 || nseg > 8) return false;
     if (gdn_loop || qsa_loop || ple_loop || qsa_dense) return false;
-    if (vg_capturing_ || injp_cur >= 0 || !hcw_site_.empty()) return false;
+    if (vg_capturing_ || injp_cur >= 0 || !hcw_site_.empty() || yb_bf16_) return false;
     int Ps[8], bases[8], sl[8], voffs[8], R = 0;
     for (int s = 0; s < nseg; s++) {
       if (!segs[s].toks) return false;
@@ -14127,7 +14127,7 @@ struct GpuModel {
     // d_ptab, d_R, d_S, ...). When concurrent peers are active, let the
     // rendezvous batched verify (vseg_pool_fn) take them instead.
     if (vseg_active_fn && vseg_active_fn() > 1) return false;
-    if (injp_cur >= 0 || !hcw_site_.empty()) return false;
+    if (injp_cur >= 0 || !hcw_site_.empty() || yb_bf16_) return false;
     if (cvec_.probe_on()) return false;
     // D1b mid-chunk GPU lending is not part of the graphs (production has
     // moe_lt on, which already makes the yield a no-op).
@@ -14471,14 +14471,22 @@ struct GpuModel {
     fprintf(stderr, "%s [conc] prefill lends GPU at L%d (base=%d, %.0f ms since last)\n",
             log_ts(), layer, base, (double)gpu_ms);
     conc_lends_++;
-    // HC inject partials pipeline (injp_cur/injp_for -> big d_injp[]) is live
-    // across this layer boundary: park it, hand the borrower an empty
-    // pipeline, restore on return. The partial sums themselves sit in the
-    // big d_injp buffers, which the borrower never touches (small set).
+    // Cross-layer deferred pipeline state is live across this layer boundary:
+    // - injp_cur/injp_for -> big d_injp[] (HC inject partials)
+    // - yb_bf16_ -> big d_yb holding BF16 MLP output (gr_scatter_norm deferred write)
+    // - hcw_site_ -> big d_Rb already written by fused moe reduce (QWENOX_HC_FUSE_WRITE)
+    // Park all three, hand the borrower a clean FP32/empty pipeline, and restore
+    // on return (both normal and exception paths). Without parking yb_bf16_, a
+    // borrower's L0 FP32 d_yb is misread as BF16 and the owner's L+1 BF16 d_yb
+    // is misread as FP32.
     const int saved_injp_cur = injp_cur;
     const std::string saved_injp_for = injp_for;
+    const bool saved_yb_bf16 = yb_bf16_;
+    const std::string saved_hcw_site = hcw_site_;
     injp_cur = -1;
     injp_for.clear();
+    yb_bf16_ = false;
+    hcw_site_.clear();
     ws_lend();
     // queue back as heavy (rest of this prompt) so the lend's borrowers see it
     heavy_rem_ = pf_end > 0 ? std::max(pf_end - base, P) : P;
@@ -14488,11 +14496,15 @@ struct GpuModel {
       ws_takeback();  // aborted mid-chunk: never leave members on the small set
       injp_cur = saved_injp_cur;
       injp_for = saved_injp_for;
+      yb_bf16_ = saved_yb_bf16;
+      hcw_site_ = saved_hcw_site;
       throw;
     }
     ws_takeback();
     injp_cur = saved_injp_cur;
     injp_for = saved_injp_for;
+    yb_bf16_ = saved_yb_bf16;
+    hcw_site_ = saved_hcw_site;
     set_vbase(base);    // the borrower's set_vbase rotated the ring
     ropecs_base_ = -1;  // rope table and bf16 cache below are the borrower's
     xf16_src = nullptr;

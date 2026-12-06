@@ -117,8 +117,10 @@ rounds and plain serial decode do not participate in batching.
 - **Inter-layer lending (D1b)**: while a long prompt's segment is enqueued
   layer by layer, if decode light rounds (light = next GPU work ≤ 48 rows)
   are waiting, the GPU is lent once per accumulated ≥ 300 ms of GPU-busy
-  time, one round each (borrowers run on their own small workspaces without
-  interfering). Quantum = `QWENOX_CONC_PREFILL_QUANTUM_MS` (default 300),
+  time, one round each (borrowers run on their own small workspaces while
+  cross-layer deferred pipeline flags — HC inject partials, BF16 `d_yb`
+  write-back flag `yb_bf16_`, and fused write-back markers — are parked and
+  restored across the lend without interfering). Quantum = `QWENOX_CONC_PREFILL_QUANTUM_MS` (default 300),
   borrow row cap = `QWENOX_CONC_RMAX` (default 48),
   `QWENOX_CONC_PREFILL=0` disables the whole thing.
 - **Multiple long prompts (SRPT)**: by default the GPU is yielded to another
