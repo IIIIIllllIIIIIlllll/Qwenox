@@ -304,7 +304,7 @@ pre#log{background:var(--card2);border:1px solid var(--line);border-radius:8px;
   <span class="spacer"></span>
   <span class="restart-hint" id="restartHint" style="display:none"></span>
   <span id="hdrBtns" style="display:flex;gap:8px"></span>
-  <span id="consoleLink"></span>
+  <span id="consoleLink" style="display:flex;gap:8px;flex-wrap:wrap"></span>
   <button class="btn ghost" id="langBtn">EN</button>
 </header>
 <main>
@@ -361,6 +361,8 @@ zh:{
   sb_note_m:"（含本机设置）",
   start:"启动", save_start:"保存并启动", stop:"停止", restart:"重启", restart_apply:"重启以应用",
   restart_hint:"配置已改，重启后生效", console:"控制台 →", cleanup:"清理残留",
+  viz_live:"运行视图", viz_live_tip:"实时显示每个 token 选了哪些专家（需开启运行时可视化 VIZ=1）",
+  viz_model:"模型结构", viz_model_tip:"模型结构的 3D 视图",
   st:{idle:"未启动",spawning:"启动中",waiting_engine:"引擎加载中",waiting_api:"等待 API",
       running:"运行中",stopping:"停止中",exited:"已退出",failed:"启动失败"},
   ext_engine:"引擎由外部启动", ext_api:"API 为外部进程",
@@ -452,6 +454,8 @@ en:{
   sb_note_m:" (incl. machine settings)",
   start:"Start", save_start:"Save & start", stop:"Stop", restart:"Restart", restart_apply:"Restart to apply",
   restart_hint:"Config changed; applies after restart", console:"Console →", cleanup:"Clean up",
+  viz_live:"Live view", viz_live_tip:"Show which experts each token activates in real time (requires VIZ=1)",
+  viz_model:"Model", viz_model_tip:"3D view of the model structure",
   st:{idle:"idle",spawning:"starting",waiting_engine:"engine loading",waiting_api:"waiting for API",
       running:"running",stopping:"stopping",exited:"exited",failed:"failed"},
   ext_engine:"engine started externally", ext_api:"API is external",
@@ -1300,7 +1304,16 @@ function renderHeader(){
       text: t("pw_btn", {n: nm}), onclick:doPowerHigh}));
   }
   $("#consoleLink").innerHTML = "";
-  if (consoleUrl) $("#consoleLink").append(el("a", {class:"btn ghost", href:consoleUrl, target:"_blank", text:t("console")}));
+  if (consoleUrl) {
+    const base = consoleUrl.replace(/\/+$/, "");
+    $("#consoleLink").append(
+      el("a", {class:"btn ghost", href:consoleUrl, target:"_blank", rel:"noopener", text:t("console")}),
+      el("a", {class:"btn ghost", href:base + "/viz-live", target:"_blank", rel:"noopener",
+        title:t("viz_live_tip"), text:t("viz_live")}),
+      el("a", {class:"btn ghost", href:base + "/viz-model", target:"_blank", rel:"noopener",
+        title:t("viz_model_tip"), text:t("viz_model")})
+    );
+  }
 }
 
 // ============================================================================

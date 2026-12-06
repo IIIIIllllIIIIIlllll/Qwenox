@@ -1,8 +1,6 @@
 # Live View and Model Structure
 
-The API ships with two visualization pages; the "Live view" and "Model
-structure" entries in the console's bottom navigation bar open them in new
-tabs:
+The API ships with two visualization pages. Once the service is running, click "Live view" or "Model" in the web launcher's top bar (port 8729) to open them in a new tab, or visit their URLs directly:
 
 | URL | Content |
 |---|---|
