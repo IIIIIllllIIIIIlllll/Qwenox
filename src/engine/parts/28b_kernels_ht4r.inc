@@ -21,7 +21,7 @@ __device__ __forceinline__ uint32_t h2(uint32_t a0, uint32_t a1) {
   const uint32_t p1 = __builtin_amdgcn_perm(w1 * kM1, w1 * kM0, 0x05040100u);
   const uint32_t s0 = __builtin_amdgcn_sad_u8(p0, 0u, 0x6400u);
   const uint32_t s1 = __builtin_amdgcn_sad_u8(p1, 0u, 0x6400u);
-  const uint32_t hp = s0 | (s1 << 16);
+  const uint32_t hp = __builtin_amdgcn_perm(s1, s0, 0x05040100u);
   const __half2 r = __hfma2(*(const __half2*)&hp,
                             __half2half2(__ushort_as_half(0x1eeeu)),
                             __half2half2(__ushort_as_half(0xc931u)));
@@ -361,6 +361,9 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_gu(
   }
 
   const float* sv = svh + (size_t)e * (size_t)(2 * mid) + (size_t)ty * 128u;
+  float svr[4];
+#pragma unroll
+  for (int j = 0; j < 4; j++) svr[j] = hv2::kRs128 * sv[j * 32 + lane];
   for (int chunk = 0; chunk < NPT / 2; chunk++) {
     const int s0 = chunk * 32;
     if (s0 >= count) break;
@@ -381,10 +384,7 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_gu(
       hv2::fwht128(v[0], v[1], v[2], v[3], lane);
       __half* dst = guv16 + (size_t)(first + s0 + loc) * (size_t)(2 * mid) + (size_t)ty * 128u;
 #pragma unroll
-      for (int j = 0; j < 4; j++) {
-        const int r = j * 32 + lane;
-        dst[r] = __float2half(v[j] * hv2::kRs128 * sv[r]);
-      }
+      for (int j = 0; j < 4; j++) dst[j * 32 + lane] = __float2half(v[j] * svr[j]);
     }
     __syncthreads();
   }
@@ -536,6 +536,9 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_dn(
   }
 
   const float* sv = svh + (size_t)e * (size_t)d + (size_t)ty * 128u;
+  float svr[4];
+#pragma unroll
+  for (int j = 0; j < 4; j++) svr[j] = hv2::kRs128 * sv[j * 32 + lane];
   for (int chunk = 0; chunk < NPT / 2; chunk++) {
     const int s0 = chunk * 32;
     if (s0 >= count) break;
@@ -555,25 +558,24 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_dn(
       for (int j = 0; j < 4; j++) v[j] = smem.z[loc * kZStride + j * 32 + lane];
       hv2::fwht128(v[0], v[1], v[2], v[3], lane);
       const int sl = first + s0 + loc;
-      const float scale = hv2::kRs128 * pweight[sl];
+      const float pw = pweight[sl];
       __half* dst = pairs16 + (size_t)sl * (size_t)d + (size_t)ty * 128u;
 #pragma unroll
-      for (int j = 0; j < 4; j++) {
-        const int r = j * 32 + lane;
-        dst[r] = __float2half(v[j] * scale * sv[r]);
-      }
+      for (int j = 0; j < 4; j++) dst[j * 32 + lane] = __float2half(v[j] * pw * svr[j]);
     }
     __syncthreads();
   }
 }
 
 // Contiguous reduce: sums k weighted __half pairs16[pairids[p*k + s]][d],
-// optionally fused with shared expert (ey * sg[p]), -> float or bf16 acc_out[p][d].
-template <bool EyBf16, bool OutBf16>
+// optionally fused with shared expert (ey * sigmoid(sg[p])) and Hyper-Connection
+// write-back (R[p][b2][col] += 2*sigmoid(w4[p][b2]*0.25) * o), -> float/bf16 acc_out or Rhc.
+template <bool EyBf16, bool OutBf16, bool HcFuse>
 __global__ __launch_bounds__(256) void k_ht4r_reduce_f16(
     const __half* __restrict__ pairs16, const int* __restrict__ pairids,
     const void* __restrict__ ey, const float* __restrict__ sg,
-    void* __restrict__ acc_out, int P, int d, int k) {
+    void* __restrict__ acc_out, const float* __restrict__ w4hc,
+    uint16_t* __restrict__ Rhc, int P, int d, int k) {
   const int p = (int)blockIdx.y;
   if (p >= P) return;
   const int col = ((int)blockIdx.x * 256 + (int)threadIdx.x) * 8;
@@ -615,7 +617,26 @@ __global__ __launch_bounds__(256) void k_ht4r_reduce_f16(
       s6 = fmaf(e1.z, g, s6); s7 = fmaf(e1.w, g, s7);
     }
   }
-  if constexpr (OutBf16) {
+  if constexpr (HcFuse) {
+    const float* wt = w4hc + (size_t)p * 4u;
+    uint16_t* Rt = Rhc + (size_t)p * 4u * (size_t)d + col;
+#pragma unroll
+    for (int b2 = 0; b2 < 4; b2++) {
+      const float inj = 2.0f / (1.0f + __expf(-wt[b2] * 0.25f));
+      uint4* rp = (uint4*)(Rt + (size_t)b2 * (size_t)d);
+      const uint4 cur = *rp;
+      uint4 out;
+      out.x = (uint32_t)f2bf(fmaf(inj, s0, bf2f((uint16_t)(cur.x & 0xffffu)))) |
+              ((uint32_t)f2bf(fmaf(inj, s1, bf2f((uint16_t)(cur.x >> 16)))) << 16);
+      out.y = (uint32_t)f2bf(fmaf(inj, s2, bf2f((uint16_t)(cur.y & 0xffffu)))) |
+              ((uint32_t)f2bf(fmaf(inj, s3, bf2f((uint16_t)(cur.y >> 16)))) << 16);
+      out.z = (uint32_t)f2bf(fmaf(inj, s4, bf2f((uint16_t)(cur.z & 0xffffu)))) |
+              ((uint32_t)f2bf(fmaf(inj, s5, bf2f((uint16_t)(cur.z >> 16)))) << 16);
+      out.w = (uint32_t)f2bf(fmaf(inj, s6, bf2f((uint16_t)(cur.w & 0xffffu)))) |
+              ((uint32_t)f2bf(fmaf(inj, s7, bf2f((uint16_t)(cur.w >> 16)))) << 16);
+      *rp = out;
+    }
+  } else if constexpr (OutBf16) {
     uint4 out;
     out.x = (uint32_t)f2bf(s0) | ((uint32_t)f2bf(s1) << 16);
     out.y = (uint32_t)f2bf(s2) | ((uint32_t)f2bf(s3) << 16);
@@ -663,16 +684,28 @@ QWENOX_TU_API void launch_k_ht4r_wmma_dn(int bn, int max_tiles, const uint8_t* c
 
 QWENOX_TU_API void launch_k_ht4r_reduce_f16(const __half* pairs16, const int* pairids,
                                             const void* ey, bool ey_bf16, const float* sg,
-                                            void* acc_out, bool out_bf16, int P, int d, int k,
-                                            hipStream_t st_) {
+                                            void* acc_out, bool out_bf16, const float* w4hc,
+                                            uint16_t* Rhc, int P, int d, int k, hipStream_t st_) {
   const unsigned gx = (unsigned)((d / 8 + 255) / 256);
   const dim3 grid(gx, (unsigned)P, 1);
-  if (ey_bf16 && out_bf16)
-    k_ht4r_reduce_f16<true, true><<<grid, 256, 0, st_>>>(pairs16, pairids, ey, sg, acc_out, P, d, k);
-  else if (ey_bf16)
-    k_ht4r_reduce_f16<true, false><<<grid, 256, 0, st_>>>(pairs16, pairids, ey, sg, acc_out, P, d, k);
-  else if (out_bf16)
-    k_ht4r_reduce_f16<false, true><<<grid, 256, 0, st_>>>(pairs16, pairids, ey, sg, acc_out, P, d, k);
-  else
-    k_ht4r_reduce_f16<false, false><<<grid, 256, 0, st_>>>(pairs16, pairids, ey, sg, acc_out, P, d, k);
+  if (Rhc && w4hc) {
+    if (ey_bf16)
+      k_ht4r_reduce_f16<true, false, true><<<grid, 256, 0, st_>>>(
+          pairs16, pairids, ey, sg, acc_out, w4hc, Rhc, P, d, k);
+    else
+      k_ht4r_reduce_f16<false, false, true><<<grid, 256, 0, st_>>>(
+          pairs16, pairids, ey, sg, acc_out, w4hc, Rhc, P, d, k);
+  } else if (ey_bf16 && out_bf16) {
+    k_ht4r_reduce_f16<true, true, false><<<grid, 256, 0, st_>>>(
+        pairs16, pairids, ey, sg, acc_out, nullptr, nullptr, P, d, k);
+  } else if (ey_bf16) {
+    k_ht4r_reduce_f16<true, false, false><<<grid, 256, 0, st_>>>(
+        pairs16, pairids, ey, sg, acc_out, nullptr, nullptr, P, d, k);
+  } else if (out_bf16) {
+    k_ht4r_reduce_f16<false, true, false><<<grid, 256, 0, st_>>>(
+        pairs16, pairids, ey, sg, acc_out, nullptr, nullptr, P, d, k);
+  } else {
+    k_ht4r_reduce_f16<false, false, false><<<grid, 256, 0, st_>>>(
+        pairs16, pairids, ey, sg, acc_out, nullptr, nullptr, P, d, k);
+  }
 }

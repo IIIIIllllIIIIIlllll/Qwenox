@@ -7713,7 +7713,8 @@ struct GpuModel {
                       try_hcw ? (uint16_t*)d_Rb : nullptr, vseg);
     }
     if (gu.dtype == 26) {  // Qwenox native ht4r (dtype=26) 3D routed experts
-      return moe_b_ht4r(l, gu, dn, acc, P, direct_output, vseg);
+      return moe_b_ht4r(l, gu, dn, acc, P, direct_output, try_hcw ? d_w4b : nullptr,
+                        try_hcw ? (uint16_t*)d_Rb : nullptr, vseg);
     }
     // Shared expert first (its scratch d_guvb/d_hidb/d_xbf16b is dead before
     // the routed experts reuse it), so its add folds into the routed reduce.
@@ -8157,7 +8158,7 @@ struct GpuModel {
   // w4hc/Rhc: fuse the HC write-back into k_v2_reduce_rot_hc (B2-1) and
   // return true; only on the LUT sg_fuse path.
   bool moe_b_ht4r(int l, const WView& gu, const WView& dn, float* acc, int P, bool direct_output,
-                  bool vseg = false) {
+                  const float* w4hc = nullptr, uint16_t* Rhc = nullptr, bool vseg = false) {
     const int k = g_cfg.topk, E = g_cfg.experts, d = g_cfg.d, mid = g_cfg.moe_mid;
     if (gu.cols != (uint64_t)d || gu.rows != (uint64_t)E * 2 * mid || dn.dtype != 26 ||
         dn.cols != (uint64_t)mid || dn.rows != (uint64_t)E * d || mid % 128 || d % 128)
@@ -8228,9 +8229,15 @@ struct GpuModel {
       KP("moe:reduce");
       const bool ey16 = ey_bf16_;
       ey_bf16_ = false;
+      if (Rhc && w4hc) {
+        launch_k_ht4r_reduce_f16(guv16, d_pairids, d_eyb, ey16, d_sgb, acc, false, w4hc, Rhc,
+                                 P, d, k, g_str);
+        return true;
+      }
       const bool out16 = lt_bf16_on(3) && direct_output && gr_bf16 && prefill_fused && !dbg &&
                          P >= 1024 && (!gr_scatter_norm || inj_fuse_on());
-      launch_k_ht4r_reduce_f16(guv16, d_pairids, d_eyb, ey16, d_sgb, acc, out16, P, d, k, g_str);
+      launch_k_ht4r_reduce_f16(guv16, d_pairids, d_eyb, ey16, d_sgb, acc, out16, nullptr, nullptr,
+                               P, d, k, g_str);
       if (out16) yb_bf16_ = true;
       if (!direct_output)
         CK(hipMemcpyAsync(d_yb, acc, (size_t)P * d * 4, hipMemcpyDeviceToDevice, g_str));
@@ -9259,7 +9266,7 @@ struct GpuModel {
     const Tensor* gu_t = ckpt.find("layers.0.mlp.experts.gate_up_proj.weight");
     const bool hc2_skip_xb = hc_noxb2 && !dbg && P >= 1024 && P <= maxbatch_cap &&
                              !(spec_row_invariant && (spec_snap || ngram_verify_active)) &&
-                             ((gu_t && gu_t->dtype == 23 && !gg_on() && moe_q4w && !moe_naive &&
+                             ((gu_t && (gu_t->dtype == 23 || gu_t->dtype == 26) && !gg_on() && moe_q4w && !moe_naive &&
                                P > moe_naive_max && (g_cfg.topk == 10 || g_cfg.topk == 8) && moe_deterministic &&
                                !moe_host_route && !moe_ordered && !moe_untiled &&
                                g_cfg.moe_mid % 64 == 0) ||
