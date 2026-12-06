@@ -2795,11 +2795,12 @@ static void vr_execute(GpuModel& m) {
         if (!run[i]->post)
           memcpy(run[i]->vout, v.data() + off, (size_t)P * sizeof(int));
         if (run[i]->post) (*run[i]->post)(off);  // rows still in d_logits_b
-        // 10-13: save this segment's shared row window before the turn is
-        // released (see GpuModel::vr_rows_each).
+        // Lazy save: windows stay live in shared scratch until either the
+        // worker claims them in vseg_pool (0 copies in steady state) or
+        // another prefill/verify/ws_lend flushes remaining windows first.
         if (vr_restore_on()) {
           run[i]->win_row0 = off;
-          run[i]->saved = m.vr_rows_save(segs[i].slot, off, P);
+          m.vr_defer_save(segs[i].slot, off, P, &run[i]->saved);
         }
         off += P;
       }
@@ -2886,7 +2887,8 @@ static bool vseg_pool(GpuModel& m, const GpuModel::VSeg& self, int* vout,
   if (am_exec) vr_execute(m);
   g_turn.acquire();
   m.bind(tl_slot);
-  if (!req.dropped && req.win_row0 >= 0 && vr_restore_on() && req.saved) {
+  const bool still_live = !req.dropped && m.vr_claim_pending(self.slot);
+  if (!req.dropped && !still_live && req.win_row0 >= 0 && vr_restore_on() && req.saved) {
     m.vr_rows_load(self.slot, req.win_row0, (int)self.toks->size());
     g_vrc_restored++;
   }

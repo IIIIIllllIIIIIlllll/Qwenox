@@ -1298,7 +1298,13 @@ struct GpuModel {
   void bind(int s) {
     if (s == bound_) return;
     gdn_s_to_f32();
-    CK(hipDeviceSynchronize());  // nothing of the outgoing slot still in flight
+    // All slots execute on the same stream g_str (se_st_ joins g_str before
+    // moe returns), so GPU stream ordering already serializes outgoing vs
+    // incoming slot work without a full-device stall. QWENOX_BIND_SYNC=1
+    // restores the legacy hipDeviceSynchronize() for diagnostics.
+    static const bool bind_sync =
+        getenv("QWENOX_BIND_SYNC") && !env_zero("QWENOX_BIND_SYNC");
+    if (bind_sync) CK(hipDeviceSynchronize());
     swap_slot(slots_[(size_t)bound_]);  // members <- placeholder
     swap_slot(slots_[(size_t)s]);       // members <- slot s
     bound_ = s;
@@ -9329,6 +9335,7 @@ struct GpuModel {
               "(maxctx=%d maxbatch_cap=%d)\n", base, P, maxctx, maxbatch_cap);
       exit(1);
     }
+    vr_flush_pending();  // save any unconsumed verify-pool windows before overwriting d_Rb/d_grow/d_csnap
     if (prog_total > 0) prog_gen++;  // 本 chunk 的进度事件属新世代（见 prog_ev_gen）
     kv_prepare(base, base + P);  // A2/A3: back (and unshare) rows [base, base+P)
     set_vbase(base);  // P3-A: all base-reading batch kernels this chunk read d_vbase
@@ -9637,6 +9644,7 @@ struct GpuModel {
       Ps[s] = P; bases[s] = b; sl[s] = t; voffs[s] = R; R += P;
     }
     if (R > kVSnapRows || R > maxbatch_cap) return false;
+    vr_flush_pending();  // save any unconsumed verify-pool windows before overwriting shared scratch
     xf16_src = nullptr;  // a new batch invalidates the bf16 conversion cache
     for (int s = 0; s < nseg; s++)  // back (and unshare) each segment's rows
       kv_prepare_seq(slot_kv_seq(sl[s]), slot_d_ptab(sl[s]), bases[s],
@@ -9838,6 +9846,40 @@ struct GpuModel {
   // γ+1 <= 9 rows). Allocated by slots_init (devarena_estimate counts it).
   static constexpr int kVrSaveRows = 9;
   std::vector<char*> vr_save_;
+  // Lazy save/load for vr_rows: after batched verify_segments, each member's
+  // row window [row0, row0+P) is already live in d_Rb/d_grow/d_csnap/d_iproj_snap.
+  // Register pending windows here and only D2D-save them (vr_flush_pending) if
+  // another prefill/verify/ws_lend/ws_takeback runs before the member resumes.
+  // In steady-state multi-lane decode, all members claim their windows before
+  // the next batch -> 0 saves and 0 loads (saving ~240 MB D2D/round at B=4).
+  struct VrPending {
+    int slot = -1;
+    int row0 = 0;
+    int P = 0;
+    bool* saved_flag = nullptr;
+  };
+  std::vector<VrPending> vr_pending_;
+  void vr_defer_save(int slot, int row0, int P, bool* saved_flag) {
+    if (saved_flag) *saved_flag = false;
+    vr_pending_.push_back(VrPending{slot, row0, P, saved_flag});
+  }
+  bool vr_claim_pending(int slot) {
+    for (size_t i = 0; i < vr_pending_.size(); i++) {
+      if (vr_pending_[i].slot == slot) {
+        vr_pending_.erase(vr_pending_.begin() + (ptrdiff_t)i);
+        return true;
+      }
+    }
+    return false;
+  }
+  void vr_flush_pending() {
+    if (vr_pending_.empty()) return;
+    for (const auto& p : vr_pending_) {
+      const bool ok = vr_rows_save(p.slot, p.row0, p.P);
+      if (p.saved_flag) *p.saved_flag = ok;
+    }
+    vr_pending_.clear();
+  }
   size_t vr_save_bytes(int P) {
     size_t n = 0;
     vr_rows_each(0, P, [&](int, char*, size_t b) { n += b; });
@@ -14218,6 +14260,7 @@ struct GpuModel {
   // batch_argmax.
   void vgraph_run(const std::vector<int>& tokens, int base, int* vout,
                   bool dense_mode) {
+    vr_flush_pending();
     const int P = (int)tokens.size();
     VGraph& G = dense_mode ? vgd_[P - 2] : vg_[P - 2];
     if (d_S_bf16 && gdn_state_bf16_on() && !s_bf16_valid) gdn_s_to_bf16(g_str);
@@ -14419,6 +14462,7 @@ struct GpuModel {
   }
 
   void ws_lend() {  // members -> small set; big pointers saved in ws_saved_
+    vr_flush_pending();
 #define QWENOX_WS_SAVE(f) \
     ws_saved_.f = f;    \
     if (ws_small_.f) f = ws_small_.f;
@@ -14439,6 +14483,7 @@ struct GpuModel {
     ws_lent_ = true;
   }
   void ws_takeback() {  // members -> big set (exact inverse of ws_lend)
+    vr_flush_pending();
 #define QWENOX_WS_REST(f) \
     if (ws_small_.f) f = ws_saved_.f;
     QWENOX_WS_FIELDS(QWENOX_WS_REST)

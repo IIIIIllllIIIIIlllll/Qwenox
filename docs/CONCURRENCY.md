@@ -184,8 +184,12 @@ embedding 分配中途失败也会清理部分分配、返回请求级错误，�
 - **会合 verify 的行窗口备份**（`QWENOX_VR_RESTORE`，默认开）：多条序列的 MTP
   verify 合成一批跑完后 GPU 会先交出去，各序列再依次回来提交/回滚，期间别的
   请求（prefill、ngram verify、单段 verify）可能已经改写了共享缓冲里它们那几行。
-  引擎在交出前按槽备份这些行，回来时先拷回（每槽 9 行 ≈ 50 MB，每成员每轮
-  约 0.3 ms）。`=0` 关掉后并发输出会与单跑分叉。
+  引擎在交出后采用懒保存/懒恢复：稳态并发 decode 下若共享行窗口未被其他请求
+  覆盖，成员回来时直接复用（0 次 D2D 拷贝）；仅在有 prefill、下一批 verify 或
+  层间借用切换即将覆写共享缓冲前才对尚未消费的槽位做按槽备份，并在该成员回来时
+  拷回（每槽预留 9 行 ≈ 50 MB）。`=0` 关掉后并发输出会与单跑分叉。槽位切换默认
+  依赖单流 `g_str` 顺序保证串行可见性（`QWENOX_BIND_SYNC=1` 可恢复每槽
+  `hipDeviceSynchronize()` 供诊断）。
 - **投机验证的行不变性**（`QWENOX_SPEC_ROW_INVARIANT`，默认开）：投机验证与拒绝
   后的前缀重放固定使用逐行等价的 FP32 indexer 评分，并禁用该路径上的提前 BF16
   gate、MoE LUT 和 QSA union，避免动态 γ 或并发调度改变 greedy / fixed-seed 输出。

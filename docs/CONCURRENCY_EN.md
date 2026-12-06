@@ -260,10 +260,15 @@ lowering the KV pool, context, or image size.
   after several sequences' MTP verifies run as one batch, the GPU is handed
   over first and the sequences come back one by one to commit/roll back — in
   between, other requests (prefill, ngram verify, single-segment verify) may
-  have overwritten their rows in the shared buffer. The engine backs up
-  these rows per slot before handing over and copies them back on return
-  (9 rows ≈ 50 MB per slot, ~0.3 ms per member per round). With `=0`,
-  concurrent output diverges from solo runs.
+  have overwritten their rows in the shared buffer. The engine uses lazy
+  save/restore: in steady-state concurrent decode when nothing overwrites the
+  shared row windows, returning members reuse them in place (zero D2D copies);
+  only when a prefill, another verify batch, or an inter-layer borrow switch is
+  about to overwrite the shared buffers are unconsumed slots backed up per slot
+  and restored on return (9 rows ≈ 50 MB reserved per slot). With `=0`,
+  concurrent output diverges from solo runs. Slot switching relies on
+  single-stream `g_str` ordering by default (`QWENOX_BIND_SYNC=1` restores
+  per-switch `hipDeviceSynchronize()` for diagnostics).
 - **Speculative-verify row invariance** (`QWENOX_SPEC_ROW_INVARIANT`,
   default on): speculative verify and the prefix replay after rejection
   always use row-wise-equivalent FP32 indexer scoring, and the early BF16
