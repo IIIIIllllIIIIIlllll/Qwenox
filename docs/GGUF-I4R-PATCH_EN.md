@@ -245,3 +245,55 @@ trade-off. Both the source and A4 comparisons above use 8 chunks. Run the full
 - On Linux the patch experts are read directly via `hipHostRegister`; on
   Windows they are copied into the device arena.
 - Disk: GGUF 77.98 GiB + patch 58.01 GiB.
+
+---
+
+## GGUF → ht4r Expert Patch (Trellis-4, `dtype=26`)
+
+`ht4r` is Qwenox's native 4.00 bpw trellis-coded vector-quantization expert patch format based on the public QTIP (*Quantization with Trellises and Incoherence Processing*, Apache 2.0) algorithm, coexisting alongside `i4r` (`dtype=23`). Compared with `i4r`'s scalar uniform 4-bit (4.125 bpw), `ht4r` uses 128×128 Sylvester Hadamard rotation, 2D per-expert `.suh/.svh` sidecars, a 14-bit trellis window (`L=14`, 1024-state exact circular GPU Viterbi), and Qwenox's own 16-bit hash multipliers (`0x6ef9` / `0x690d`) for higher weight fidelity in a smaller footprint.
+
+### Tool and Build
+
+- **Path**: `tools/gguf/gguf_ht4_patch.hip`
+- **Purpose**: Dequantizes GGUF routed experts and encodes them on a `gfx1151` GPU into an external `ht4r` (`dtype=26`) `.hgn` patch, with optional round-trip SQNR/rel-L2 verification via `--verify`.
+- **Scope**: Auto-detects `qwen4exp` trunk layer count, expert count, and dimensions (e.g. Qwen4-35B-A3B 40L×256E and Qwen3.8-Flash-Next 48L×512E), requiring `D % 128 == 0` and `mid % 128 == 0`.
+- **Prerequisites**: Available `gfx1151` GPU, ROCm/TheRock 10.1.0 `hipcc` with OpenMP, input GGUF weights, and ~15–56 GiB free disk space.
+
+Build and run from the repository root:
+
+```bash
+hipcc -O3 -Werror -fopenmp -std=c++17 --offload-arch=gfx1151 \
+  -Isrc/engine -Isrc tools/gguf/gguf_ht4_patch.hip -o build/gguf_ht4_patch
+
+# 1-layer smoke test with round-trip SQNR verification
+build/gguf_ht4_patch \
+  --gguf models/<shard1>.gguf \
+  --out build/tmp/layer0_ht4r.hgn \
+  --layers 1 --verify
+
+# Full conversion (supports any GGUF source precision, e.g. UD-Q8_K_XL / BF16)
+build/gguf_ht4_patch \
+  --gguf models/<shard1>.gguf \
+  --out models/<model>-ht4r-patch.hgn
+```
+
+- **Acceptance criteria**: Exit code `0`, final `done: <path> (<bytes>, <GiB>)` line; with `--verify` on Q8/BF16 sources, round-trip `gate_up` and `down` SQNR ≥ 22.0 dB (rel-L2 ≤ 7.9%).
+- **Artifacts and cleanup**: Writes to `<out>.partial` and atomically renames to `<out>` on completion; input GGUF is read-only. Delete smoke-test outputs after verification; retain full `.hgn` patches in the model directory for reuse.
+
+### Runtime Usage
+
+Same as an external `i4r` patch: set `QWENOX_GGUF_EXPERTS=0` and pass the `ht4r` patch as the second positional argument (or via `GGUF_I4R_PATCH` in `service.conf`). The engine auto-detects `dtype=26`: decode runs rotated-domain fused GEMV (`k_ht4r_moe_gu` / `k_ht4r_mid_rot` / `k_ht4r_moe_dn`), and prefill (`P > 16`) runs bucketed 64-slot FP16 WMMA (`k_ht4r_wmma_gu` / `k_ht4r_mid_rot_h` / `k_ht4r_wmma_dn`). `ht4r` does not use `QWENOX_MOE_A4`.
+
+### Measured Comparison (Qwen4-35B-A3B, `gfx1151`, Linux / TheRock 10.1.0)
+
+- **Hardware and model**: AMD Ryzen AI MAX+ 395 / Radeon 8060S (`gfx1151`), `Qwen4-35B-A3B-UD-Q8_K_XL` (Q8_0 PLE).
+- **Conversion**: 40L × 256E completed in `895.6 s` (14.9 min), output `16,179,730,048 B` (`15.07 GiB`); layer-0 `--verify` round-trip `gate_up SQNR = 22.53 dB (relL2 7.48%)`, `down SQNR = 22.54 dB (relL2 7.46%)`.
+- **KLD / PPL and speed**: WikiText-2 test 32 chunks × 512 (8,160 scored positions, baseline `UD-Q8_K_XL`); speed measured on 512/1024/2048-token prompts and greedy `--gen 256`.
+
+| Routed-expert format | Patch size | Mean PPL(Q) | Mean KLD | 99.9% KLD | Median KLD | Same Top-1 | Decode | Prefill (512 / 1024 / 2048) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `UD-Q8_K_XL` (baseline) | 31.9 GiB | 6.0562 | 0.0000 | 0.000 | 0.0000 | 100.00% | 49.7 tok/s | 1314 / 2400 / — tok/s |
+| `i4r` (`dtype=23`, 4.125 bpw) | 15.47 GiB | 6.0928 | 0.0799 | 2.455 | 0.0231 | 89.65% | 54.0 tok/s | 1355 / 2417 / 2808 tok/s |
+| **`ht4r` (`dtype=26`, 4.00 bpw)** | **15.07 GiB** | **6.0086** | **0.0589** | **1.924** | **0.0179** | **90.81%** | **55.0 tok/s** | **1349 / 1678 / 1872 tok/s** |
+
+- External `.hgn` patch only (single-file GGUF embedding currently covers `i4r` only); Windows has not yet been tested on hardware.

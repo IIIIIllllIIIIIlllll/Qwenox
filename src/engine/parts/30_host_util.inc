@@ -1424,12 +1424,13 @@ static void v2_init(const Checkpoint& ck) {
     CK(hipMemcpy(d, h.data(), want * 4, hipMemcpyHostToDevice));
     return up[n] = d;
   };
-  int n16 = 0, n23 = 0, n24 = 0;
+  int n16 = 0, n23 = 0, n24 = 0, n26 = 0;
   for (auto& kv : ck.tensors()) {
     const Tensor& t = kv.second;
     if (t.dtype == 24) n24++;
-    if (t.dtype != 16 && t.dtype != 23) continue;
+    if (t.dtype != 16 && t.dtype != 23 && t.dtype != 26) continue;
     const uint64_t K = t.dims[t.ndims - 1], O = t.dims[t.ndims - 2];
+    const uint64_t E = (t.dtype == 26 && t.ndims == 3) ? t.dims[0] : 1;
     if (K % 128 || O % 128)
       throw std::runtime_error("hgn v2: " + t.name + " off the 128 grid");
     std::string base = t.name;
@@ -1437,17 +1438,19 @@ static void v2_init(const Checkpoint& ck) {
     if (base.size() > sfx.size() && base.compare(base.size() - sfx.size(), sfx.size(), sfx) == 0)
       base.resize(base.size() - sfx.size());
     V2Rot r;
-    r.suh = sidecar(base + ".suh", K);
+    r.suh = sidecar(base + ".suh", E * K);
     if (!r.suh) {  // experts.gate_up_proj: input plane shared as experts.su
       const size_t dot = base.rfind('.');
       if (dot != std::string::npos) r.suh = sidecar(base.substr(0, dot) + ".su", K);
     }
-    r.svh = sidecar(base + ".svh", O);
+    r.svh = sidecar(base + ".svh", E * O);
     if (!r.suh || !r.svh) throw std::runtime_error("hgn v2: missing .suh/.svh for " + t.name);
     g_v2rot[t.name] = r;
-    (t.dtype == 16 ? n16 : n23)++;
+    if (t.dtype == 16) n16++;
+    else if (t.dtype == 23) n23++;
+    else n26++;
   }
-  if (!n16 && !n23 && !n24) return;
+  if (!n16 && !n23 && !n24 && !n26) return;
   g_hgn_v2 = true;
   const float cb[16] = {-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7};
   CK(hipMalloc(&g_i4r_cb, sizeof cb));
@@ -1456,8 +1459,8 @@ static void v2_init(const Checkpoint& ck) {
   CK(hipMemset(g_ht_zs, 0, kHtZs * 4));
   CK(hipMalloc(&g_ht_cnt, 4096 * 4));
   CK(hipMemset(g_ht_cnt, 0, 4096 * 4));
-  fprintf(stderr, "hgn v2: %d ht dense, %d i4r experts, %d q6g64 HC, %zu sidecars (f32)\n",
-          n16, n23, n24, up.size());
+  fprintf(stderr, "hgn v2: %d ht dense, %d i4r experts, %d ht4r experts, %d q6g64 HC, %zu sidecars (f32)\n",
+          n16, n23, n26, n24, up.size());
 }
 
 static WView wview(const Tensor& t) {
@@ -1479,7 +1482,7 @@ static WView wview(const Tensor& t) {
   } else {
     w.scale_stride = 0;
   }
-  if (t.dtype == 16 || t.dtype == 23) {
+  if (t.dtype == 16 || t.dtype == 23 || t.dtype == 26) {
     auto it = g_v2rot.find(t.name);
     if (it == g_v2rot.end()) throw std::runtime_error("hgn v2: planes not loaded for " + t.name);
     w.suh = it->second.suh;

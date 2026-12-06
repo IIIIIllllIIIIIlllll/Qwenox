@@ -377,7 +377,7 @@ build_engine() {
           local f
           for f in src/engine/parts/*.inc; do
             case "$f" in
-              */09_kernels_index.inc|*/20_kernels_gemv.inc|*/21_kernels_ple.inc|*/22_kernels_prefill.inc|*/23_kernels_moe_w4.inc|*/24_kernels_moe_lt.inc|*/25_kernels_gdn.inc|*/26_kernels_moe_gguf.inc|*/26_kernels_dense_gguf.inc|*/27_kernels_moe_lut.inc|*/28_kernels_hgn_v2.inc|*/29_kernels_moe_gg_iu4.inc|*/wrappers_*.inc) ;;
+              */09_kernels_index.inc|*/20_kernels_gemv.inc|*/21_kernels_ple.inc|*/22_kernels_prefill.inc|*/23_kernels_moe_w4.inc|*/24_kernels_moe_lt.inc|*/25_kernels_gdn.inc|*/26_kernels_moe_gguf.inc|*/26_kernels_dense_gguf.inc|*/27_kernels_moe_lut.inc|*/28_kernels_hgn_v2.inc|*/28b_kernels_ht4r.inc|*/29_kernels_moe_gg_iu4.inc|*/wrappers_*.inc) ;;
               *) deps+=("$f") ;;
             esac
           done
@@ -397,7 +397,7 @@ build_engine() {
                            src/engine/parts/41_dflash2.inc src/engine/gguf.h) ;;
         tu_gdn) deps+=(src/engine/parts/25_kernels_gdn.inc) ;;
         tu_hgn_v2_ht|tu_hgn_v2_q6|tu_hgn_v2_q8)
-          deps+=(src/engine/parts/28_kernels_hgn_v2.inc) ;;
+          deps+=(src/engine/parts/28_kernels_hgn_v2.inc src/engine/parts/28b_kernels_ht4r.inc) ;;
         tu_prefill) deps+=(src/engine/parts/22_kernels_prefill.inc
                            src/engine/parts/wrappers_prefill.inc) ;;
         tu_gemv) deps+=(src/engine/parts/20_kernels_gemv.inc

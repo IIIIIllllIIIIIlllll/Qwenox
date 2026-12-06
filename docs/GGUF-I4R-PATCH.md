@@ -217,3 +217,55 @@ BF16 来源与量化来源的 rel-L2 几乎相同，但 KLD 差异很大；rel-L
 - `gg_on()` 是全局开关，不能只补一部分层；per-layer 混合需要改引擎。
 - Linux 下补丁专家 `hipHostRegister` 直读；Windows 会拷进 device arena。
 - 磁盘：GGUF 77.98 GiB + 补丁 58.01 GiB。
+
+---
+
+## GGUF → ht4r 专家补丁（Trellis-4，`dtype=26`）
+
+`ht4r` 是基于公开 QTIP（*Quantization with Trellises and Incoherence Processing*, Apache 2.0）算法的 Qwenox 原生 4.00 bpw 格状矢量量化专家补丁格式，与 `i4r`（`dtype=23`）并行共存。相比 `i4r` 的标量均匀 4-bit（4.125 bpw），`ht4r` 采用 128×128 Sylvester Hadamard 旋转、2D per-expert `.suh/.svh` sidecar、14-bit 格状窗口（`L=14`，1024 状态精确闭环 GPU Viterbi）以及 Qwenox 自有 16-bit 哈希乘子（`0x6ef9` / `0x690d`），在更小体积下提供更高的权重保真度。
+
+### 工具与编译
+
+- **工具路径**：`tools/gguf/gguf_ht4_patch.hip`
+- **测试/转换目的**：将 GGUF 中的路由专家无损反量化后在 `gfx1151` GPU 上编码为 `ht4r`（`dtype=26`）外挂 `.hgn` 补丁，并可选通过 `--verify` 逐层往返解码核对 SQNR 与 rel-L2。
+- **适用场景**：支持自动识别 `qwen4exp` 主干层数、专家数与维度（如 Qwen4-35B-A3B 的 40 层 × 256 专家与 Qwen3.8-Flash-Next 的 48 层 × 512 专家），要求 `D % 128 == 0` 且 `mid % 128 == 0`。
+- **前置依赖**：可用 `gfx1151` GPU、ROCm/TheRock 10.1.0 `hipcc`（带 OpenMP）、输入 GGUF 权重及约 15–56 GiB 磁盘空间。
+
+编译与运行（仓库根目录）：
+
+```bash
+hipcc -O3 -Werror -fopenmp -std=c++17 --offload-arch=gfx1151 \
+  -Isrc/engine -Isrc tools/gguf/gguf_ht4_patch.hip -o build/gguf_ht4_patch
+
+# 单层烟测并校对 SQNR
+build/gguf_ht4_patch \
+  --gguf models/<shard1>.gguf \
+  --out build/tmp/layer0_ht4r.hgn \
+  --layers 1 --verify
+
+# 全量转换（支持任意精度 GGUF 来源，如 UD-Q8_K_XL / BF16）
+build/gguf_ht4_patch \
+  --gguf models/<shard1>.gguf \
+  --out models/<model>-ht4r-patch.hgn
+```
+
+- **判定标准**：进程退出码为 `0`，末尾打印 `done: <path> (<bytes>, <GiB>)`；启用 `--verify` 时，Q8/BF16 来源的 `gate_up` 与 `down` 往返 SQNR 应 ≥ 22.0 dB（rel-L2 ≤ 7.9%）。
+- **产物与清理**：写入期间先生成 `<out>.partial`，完成后原子重命名为 `<out>`；输入 GGUF 只读。单层烟测产物用完自行删除；全量 `.hgn` 补丁保留在模型目录供引擎复用。
+
+### 运行方式
+
+与 `i4r` 外挂补丁完全一致：设置 `QWENOX_GGUF_EXPERTS=0`，并将 `ht4r` 补丁作为第二个位置参数传入引擎（或写入 `service.conf` 的 `GGUF_I4R_PATCH`）。引擎自动识别 `dtype=26`，decode 走旋转域融合 GEMV（`k_ht4r_moe_gu` / `k_ht4r_mid_rot` / `k_ht4r_moe_dn`），`P > 16` prefill 自动走分桶 64-slot FP16 WMMA（`k_ht4r_wmma_gu` / `k_ht4r_mid_rot_h` / `k_ht4r_wmma_dn`）。`ht4r` 不使用 `QWENOX_MOE_A4`。
+
+### 实测对照（Qwen4-35B-A3B，`gfx1151`，Linux / TheRock 10.1.0）
+
+- **硬件与模型**：AMD Ryzen AI MAX+ 395 / Radeon 8060S（`gfx1151`），`Qwen4-35B-A3B-UD-Q8_K_XL`（Q8_0 PLE）。
+- **转换实测**：40 层 × 256 专家全量转换耗时 `895.6 s`（14.9 min），产物 `16,179,730,048 B`（`15.07 GiB`）；第 0 层 `--verify` 往返 `gate_up SQNR = 22.53 dB (relL2 7.48%)`、`down SQNR = 22.54 dB (relL2 7.46%)`。
+- **KLD / PPL 与速度**：WikiText-2 test 32 chunks × 512（8,160 计分位置，以 `UD-Q8_K_XL` 为基准）；速度取 512/1024/2048-token prompt 与 greedy `--gen 256`。
+
+| 路由专家方案 | 补丁体积 | Mean PPL(Q) | Mean KLD | 99.9% KLD | Median KLD | Same Top-1 | Decode | Prefill (512 / 1024 / 2048) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `UD-Q8_K_XL`（基线） | 31.9 GiB | 6.0562 | 0.0000 | 0.000 | 0.0000 | 100.00% | 49.7 tok/s | 1314 / 2400 / — tok/s |
+| `i4r`（`dtype=23`, 4.125 bpw） | 15.47 GiB | 6.0928 | 0.0799 | 2.455 | 0.0231 | 89.65% | 54.0 tok/s | 1355 / 2417 / 2808 tok/s |
+| **`ht4r`（`dtype=26`, 4.00 bpw）** | **15.07 GiB** | **6.0086** | **0.0589** | **1.924** | **0.0179** | **90.81%** | **55.0 tok/s** | **1349 / 1678 / 1872 tok/s** |
+
+- 仅支持外挂 `.hgn` 补丁，单文件 GGUF 内嵌打包目前仅针对 `i4r`；Windows 平台尚未实机验证。

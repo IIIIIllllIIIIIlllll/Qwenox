@@ -3260,6 +3260,17 @@ struct GpuModel {
     moe_down1(k, dn, topids);
     if (!pp) v2_rot(d_moeacc, 0, d_moeacc, 0, nullptr, dn.svh, d, 1);  // pp: in k_moe_post
   }
+  // Qwenox native ht4r (dtype=26) 3D routed-expert decode (P=1):
+  // rot_in(x, su) -> k_ht4r_moe_gu (fused H128 + per-expert svh) ->
+  // k_ht4r_mid_rot (silu*u + per-expert dn.suh + H128) -> k_ht4r_moe_dn (fused H128 + per-expert dn.svh + topw).
+  void moe_ht4r_1(int k, const WView& gu, const WView& dn, const float* x, const int* topids) {
+    const int d = g_cfg.d, mid = g_cfg.moe_mid;
+    CK(hipMemsetAsync(d_moeacc, 0, (size_t)d * 4, g_str));
+    v2_rot(x, 0, d_ey, 0, gu.suh, nullptr, d, 1);  // d_ey: free until shared expert
+    launch_k_ht4r_moe_gu(gu.data, gu.svh, d_ey, topids, d_guv, 1, k, d, mid, 16, g_str);
+    launch_k_ht4r_mid_rot(d_guv, dn.suh, topids, d_hid, 1, k, mid, 16, g_str);
+    launch_k_ht4r_moe_dn(dn.data, dn.svh, d_hid, topids, d_topw, d_moeacc, 1, k, d, mid, 16, g_str);
+  }
   // GGUF routed experts g (trunk layer g_ggx[l] or the MTP layer g_ggx_mtp;
   // needs gg_on() || gg_mtp_on() for the scratch buffers): x f32 [P][d] with top-k
   // rows (16 wide) -> acc f32 [P][d], every element overwritten (no memset).
@@ -3769,6 +3780,8 @@ struct GpuModel {
       WView dn = wview(ckpt.at(buf));
       if (gu.dtype == 23) {
         moe_v2_1(k, gu, dn, x, d_topids, pp);
+      } else if (gu.dtype == 26) {
+        moe_ht4r_1(k, gu, dn, x, d_topids);
       } else {
       if (!moe_down_direct(k, dn)) CK(hipMemsetAsync(d_moeacc, 0, g_cfg.d * 4, g_str));
       const int* topids = d_topids;  // 直读:ids 即专家号,免 D2H 同步
@@ -7566,6 +7579,9 @@ struct GpuModel {
       return moe_b_v2(l, gu, dn, acc, P, direct_output, try_hcw ? d_w4b : nullptr,
                       try_hcw ? (uint16_t*)d_Rb : nullptr, vseg);
     }
+    if (gu.dtype == 26) {  // Qwenox native ht4r (dtype=26) 3D routed experts
+      return moe_b_ht4r(l, gu, dn, acc, P, direct_output, vseg);
+    }
     // Shared expert first (its scratch d_guvb/d_hidb/d_xbf16b is dead before
     // the routed experts reuse it), so its add folds into the routed reduce.
     // QWENOX_MOE_SG_FUSE=0: old order + k_axpy_sg.
@@ -8007,6 +8023,41 @@ struct GpuModel {
   // (QWENOX_MOE_SG_FUSE=0: shared expert afterwards via k_axpy_sg).
   // w4hc/Rhc: fuse the HC write-back into k_v2_reduce_rot_hc (B2-1) and
   // return true; only on the LUT sg_fuse path.
+  bool moe_b_ht4r(int l, const WView& gu, const WView& dn, float* acc, int P, bool direct_output,
+                  bool vseg = false) {
+    const int k = g_cfg.topk, E = g_cfg.experts, d = g_cfg.d, mid = g_cfg.moe_mid;
+    if (gu.cols != (uint64_t)d || gu.rows != (uint64_t)E * 2 * mid || dn.dtype != 26 ||
+        dn.cols != (uint64_t)mid || dn.rows != (uint64_t)E * d || mid % 128 || d % 128)
+      throw std::runtime_error("moe_b_ht4r: unexpected ht4r expert shapes");
+    const bool use_wmma = !vseg && !moe_naive && P > 16 && P <= maxbatch_cap &&
+                          !moe_host_route && !moe_ordered && d_moetiles && d_moentiles;
+    CK(hipMemsetAsync(acc, 0, (size_t)P * d * 4, g_str));
+    if (use_wmma) {
+      static bool logged = false;
+      if (!logged) {
+        logged = true;
+        fprintf(stderr, "moe prefill: Qwenox ht4r bucketed FP16 WMMA\n");
+      }
+      moe_routing.run(d_topidsb, d_topwb, d_tokidx, d_pweight, d_eoff, d_pairids, P, k, E);
+      launch_k_moe_tiles(1, 512, 0, g_str, d_eoff, d_moetiles, d_moentiles, E, 64);
+      const int max_tiles = (P * k + 63) / 64 + E;
+      __half* x16 = (__half*)d_xbf16b;
+      __half* hid16 = (__half*)d_hidb;
+      v2_rot(d_xb, d, x16, d, gu.suh, nullptr, d, P, true);
+      launch_k_ht4r_wmma_gu(max_tiles, gu.data, gu.svh, x16, d_tokidx, d_moetiles, d_moentiles,
+                            d_guvb, d, mid, g_str);
+      launch_k_ht4r_mid_rot_h(max_tiles, d_guvb, dn.suh, d_moetiles, d_moentiles, hid16, mid, g_str);
+      launch_k_ht4r_wmma_dn(max_tiles, dn.data, dn.svh, hid16, d_tokidx, d_pweight, d_moetiles,
+                            d_moentiles, acc, d, mid, g_str);
+    } else {
+      v2_rot(d_xb, d, d_eyb, d, gu.suh, nullptr, d, P);  // d_eyb: free until shared expert
+      launch_k_ht4r_moe_gu(gu.data, gu.svh, d_eyb, d_topidsb, d_guvb, P, k, d, mid, 16, g_str);
+      launch_k_ht4r_mid_rot(d_guvb, dn.suh, d_topidsb, d_hidb, P, k, mid, 16, g_str);
+      launch_k_ht4r_moe_dn(dn.data, dn.svh, d_hidb, d_topidsb, d_topwb, acc, P, k, d, mid, 16, g_str);
+    }
+    moe_b_shared(l, P, acc, direct_output);
+    return false;
+  }
   bool moe_b_v2(int l, const WView& gu, const WView& dn, float* acc, int P,
                 bool direct_output, const float* w4hc = nullptr, uint16_t* Rhc = nullptr,
                 bool vseg = false) {

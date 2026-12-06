@@ -5672,4 +5672,5 @@ QWENOX_TU_API void launch_k_vhc_q8_d2048_fused(bool do_scat, int P,
   }
 #undef QWENOX_VHCQ8_RUN
 }
+#include "28b_kernels_ht4r.inc"
 #endif  // !QWENOX_HGN_V2_Q6_ONLY && !QWENOX_HGN_V2_Q8_ONLY

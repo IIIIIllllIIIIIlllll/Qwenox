@@ -295,7 +295,7 @@ private:
     return ec ? a == b : eq;
   }
 
-  static bool is_v2_dtype(uint32_t dtype) { return dtype == 16 || dtype == 23 || dtype == 24; }
+  static bool is_v2_dtype(uint32_t dtype) { return dtype == 16 || dtype == 23 || dtype == 24 || dtype == 26; }
 
   // Returns false (and unmaps) for an overlay that would replace a v2 tensor.
   bool map_file(const char* path, bool is_overlay = false) {
