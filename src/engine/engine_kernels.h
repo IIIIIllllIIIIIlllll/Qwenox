@@ -749,6 +749,7 @@ extern float* g_q8w_part;
 // stream as parameter instead of the g_str global).
 bool ht_gemv_st(const WView& w, const void* x, bool xbf16, uint64_t xs, float* y,
                 uint64_t ys, int P, uint64_t row_off, uint64_t nrows, hipStream_t st_);
+bool ht_gemv_multi_st(const WView* ws, float* const* ys, int nm, const float* x, hipStream_t st_);
 bool ht_wmma_st(const WView& w, const void* x, bool xbf16, uint64_t xs, float* y,
                 uint64_t ys, int P, uint64_t row_off, uint64_t nrows, hipStream_t st_);
 bool ht_wmma_pair_st(const WView& a, const WView& b, const void* x, bool xbf16,
@@ -1130,6 +1131,10 @@ void launch_k_hcf_upc(int gx, int gy, int gz, int nb, int lds, const uint8_t* wq
 void launch_k_hcf_upc_160(int gx, int gy, int gz, int nb, int lds, const uint8_t* wq, const float* t, const float* rh, float* xo, int st, hipStream_t st_);
 void launch_k_hcf_upc_coal(int gx, int gy, int gz, int nb, int lds, const uint8_t* wq, const float* t, const float* rh, float* xo, int st, hipStream_t st_);
 void launch_k_hcf_upc_q4(int gx, int gy, int gz, int nb, int lds, const uint8_t* wq, const float* t, const float* rh, float* xo, int st4, hipStream_t st_);
+void launch_k_hcf_upc_q4_d2048(int gx, int gy, int gz, int nb, int lds, const uint8_t* wq, const float* t, const float* rh, float* xo, int st4, hipStream_t st_);
+void launch_k_q8g32_to_q4g64(int gx, int gy, int gz, int nb, int lds, const int8_t* src_q, const __half* src_s, uint8_t* dst, int st4, int R, int C, hipStream_t st_);
+void launch_k_router_q8_topk_p1(const int8_t* rq, const float* rsc, const float* x, int cols, float* logits, int* ids, float* ws, int* cnt, VizTap vt, const float* gu_suh, float* xr, hipStream_t st_);
+void launch_k_hcf_q8_d2048_fused(const uint8_t* w_dn, const uint8_t* w_up, const float* rhat, float* tout, uint64_t* bar, float* xo, hipStream_t st_);
 void launch_k_hcf_wn_v2(int gx, int gy, int gz, int nb, int lds, const uint8_t* wq, int C, int st, int gps, int ns, const float* rh_old, float* R, const float* y, const float* nw, float* rh_new, float* w4, int d, float eps, hipStream_t st_);
 void launch_k_hcf_wn_v1(int gx, int gy, int gz, int nb, int lds, const uint8_t* wq, int C, int st, int gps, int ns, const float* rh_old, float* R, const float* y, const float* nw, float* rh_new, float* w4, int d, float eps, hipStream_t st_);
 void launch_k_hcf_wn_moe_v2(int gx, int gy, int gz, int nb, int lds, const uint8_t* wq, int C, int st, int gps, int ns, const float* rh_old, float* R, const float* moe_acc, const float* dn_svh, const float* se_ey, const float* se_sg, const float* nw, float* rh_new, float* w4, int d, float eps, hipStream_t st_);
@@ -1138,16 +1143,16 @@ void launch_k_ht_deq_bf16(int gx, int gy, int gz, int nb, int lds, const uint8_t
 void launch_k_ht_deq_bf16_h(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K, hipStream_t st_);
 void launch_k_ht4r_deq_bf16(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K, hipStream_t st_);
 void launch_k_ht4r_deq_bf16_h(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K, hipStream_t st_);
-void launch_k_ht4r_moe_gu(const uint8_t* codes, const float* svh, const float* x_rot, const int* topids, float* out, int P, int k, int d, int mid, int id_stride, hipStream_t st_);
+void launch_k_ht4r_moe_gu(const uint8_t* codes, const float* svh, const float* x_rot, const int* topids, float* out, int P, int k, int d, int mid, int id_stride, hipStream_t st_, int mode = 0);
 void launch_k_ht4r_mid_rot(const float* guv, const float* dn_suh, const int* topids, float* hid, int P, int k, int mid, int id_stride, hipStream_t st_);
-void launch_k_ht4r_moe_dn(const uint8_t* codes, const float* svh, const float* hid, const int* topids, const float* topw, float* acc_out, int P, int k, int d, int mid, int id_stride, hipStream_t st_);
-void launch_k_ht4r_moe_gu_grp(int max_tiles, const uint8_t* codes, const float* svh, const float* x_rot, const int* tokidx, const MoeTile* tiles, const int* ntiles, float* out, int d, int mid, hipStream_t st_);
+void launch_k_ht4r_moe_dn(const uint8_t* codes, const float* svh, const float* hid, const int* topids, const float* topw, float* acc_out, int P, int k, int d, int mid, int id_stride, hipStream_t st_, int mode = 0);
+void launch_k_ht4r_moe_gu_grp(int max_tiles, const uint8_t* codes, const float* svh, const float* x_rot, const int* tokidx, const MoeTile* tiles, const int* ntiles, float* out, int d, int mid, hipStream_t st_, int mode = 0);
 void launch_k_ht4r_mid_rot_grp(int max_tiles, const float* guv, const float* dn_suh, const MoeTile* tiles, const int* ntiles, float* hid, int mid, hipStream_t st_);
-void launch_k_ht4r_moe_dn_grp(int max_tiles, const uint8_t* codes, const float* svh, const float* hid, const float* pweight, const MoeTile* tiles, const int* ntiles, float* pairs, int d, int mid, hipStream_t st_);
+void launch_k_ht4r_moe_dn_grp(int max_tiles, const uint8_t* codes, const float* svh, const float* hid, const float* pweight, const MoeTile* tiles, const int* ntiles, float* pairs, int d, int mid, hipStream_t st_, int mode = 0);
 void launch_k_ht4r_reduce_f32(const float* pairs, const int* pairids, const float* ey, const float* sg, float* acc_out, int P, int d, int k, hipStream_t st_);
-void launch_k_ht4r_wmma_gu(int bn, int max_tiles, const uint8_t* codes, const float* svh, const __half* x16, const int* tokidx, const MoeTile* tiles, const int* ntiles, __half* guv16, int d, int mid, hipStream_t st_);
+void launch_k_ht4r_wmma_gu(int bn, int max_tiles, const uint8_t* codes, const float* svh, const __half* x16, const int* tokidx, const MoeTile* tiles, const int* ntiles, __half* guv16, int d, int mid, hipStream_t st_, int mode = 0);
 void launch_k_ht4r_mid_rot_h(int max_tiles, const __half* guv16, const float* dn_suh, const MoeTile* tiles, const int* ntiles, __half* hid16, int mid, hipStream_t st_);
-void launch_k_ht4r_wmma_dn(int bn, int max_tiles, const uint8_t* codes, const float* svh, const __half* hid16, const float* pweight, const MoeTile* tiles, const int* ntiles, __half* pairs16, int d, int mid, hipStream_t st_);
+void launch_k_ht4r_wmma_dn(int bn, int max_tiles, const uint8_t* codes, const float* svh, const __half* hid16, const float* pweight, const MoeTile* tiles, const int* ntiles, __half* pairs16, int d, int mid, hipStream_t st_, int mode = 0);
 void launch_k_ht4r_reduce_f16(const __half* pairs16, const int* pairids, const void* ey, bool ey_bf16, const float* sg, void* acc_out, bool out_bf16, const float* w4hc, uint16_t* Rhc, int P, int d, int k, hipStream_t st_);
 void launch_k_i4r_mid(int gx, int gy, int gz, int nb, int lds, const float* guv, uint64_t gs, void* out, uint64_t os, const float* svh_gu, const float* suh_dn, int mid, int n_routed, const float* se_guv, float* se_hid, int se_mid, hipStream_t st_);
 void launch_k_moe_dn_se(int gx, int gy, int gz, int nb, int lds, int dn_blocks, const uint8_t* dn_codes, const uint8_t* dn_scales, const float* dn_cb, const float* dn_xs, float* dn_out, const int* ids, const float* ws, uint64_t rows_per, uint64_t dn_cols, uint64_t dn_scale_stride, uint64_t x_stride, const uint8_t* se_codes, const float* se_suh, const float* se_svh, const float* se_x, float* se_y, int se_nty, int se_ks, int se_O, int se_K, int se_nrows, int se_tpb, int se_tpc, float* zs, int* cnt, hipStream_t st_);

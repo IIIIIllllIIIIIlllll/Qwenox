@@ -29,13 +29,13 @@ cd qwenox-*-linux-x64
 
 ```text
 models/
-  qwen38-flash-next-v2.hgn          # 主模型，必需
+  qwen38-flash-next-v2.hgn          # 主模型（或 qwen38-flash-next-ht43.hgn，混合 4/3-bit 格状专家），必需
   qwen38-flash-next-ngram.hgn       # PLE n-gram 表，必需
   tokenizer/tokenizer.json          # 词表，必需
   qwen38-flash-next-vision.hgn      # 视觉塔，仅视觉服务需要
 ```
 
-v2 主模型已包含 MTP 草稿头，不需要独立的 `qwen38-flash-next-mtp.hgn`。在网页启动器中选择 hgn v2，保存配置时会自动清空不适用的 `MTP_FILE`。仅运行纯文本服务时，在启动器中清空视觉塔路径。
+v2 主模型（含 `v2` 与 `ht43`）已包含 MTP 草稿头，不需要独立的 `qwen38-flash-next-mtp.hgn`。在网页启动器中选择 hgn v2，保存配置时会自动清空不适用的 `MTP_FILE`。仅运行纯文本服务时，在启动器中清空视觉塔路径。
 
 ### 使用 GGUF 权重
 

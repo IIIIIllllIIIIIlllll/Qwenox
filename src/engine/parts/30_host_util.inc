@@ -1439,13 +1439,13 @@ static void v2_init(const Checkpoint& ck) {
     CK(hipMemcpy(d, h.data(), want * 4, hipMemcpyHostToDevice));
     return up[n] = d;
   };
-  int n16 = 0, n23 = 0, n24 = 0, n26 = 0;
+  int n16 = 0, n16_exp = 0, n23 = 0, n24 = 0, n26 = 0;
   for (auto& kv : ck.tensors()) {
     const Tensor& t = kv.second;
     if (t.dtype == 24) n24++;
     if (t.dtype != 16 && t.dtype != 23 && t.dtype != 26) continue;
     const uint64_t K = t.dims[t.ndims - 1], O = t.dims[t.ndims - 2];
-    const uint64_t E = (t.dtype == 26 && t.ndims == 3) ? t.dims[0] : 1;
+    const uint64_t E = ((t.dtype == 26 || t.dtype == 16) && t.ndims == 3) ? t.dims[0] : 1;
     if (K % 128 || O % 128)
       throw std::runtime_error("hgn v2: " + t.name + " off the 128 grid");
     std::string base = t.name;
@@ -1461,11 +1461,13 @@ static void v2_init(const Checkpoint& ck) {
     r.svh = sidecar(base + ".svh", E * O);
     if (!r.suh || !r.svh) throw std::runtime_error("hgn v2: missing .suh/.svh for " + t.name);
     g_v2rot[t.name] = r;
-    if (t.dtype == 16) n16++;
-    else if (t.dtype == 23) n23++;
+    if (t.dtype == 16) {
+      if (t.ndims == 3) n16_exp++;
+      else n16++;
+    } else if (t.dtype == 23) n23++;
     else n26++;
   }
-  if (!n16 && !n23 && !n24 && !n26) return;
+  if (!n16 && !n16_exp && !n23 && !n24 && !n26) return;
   g_hgn_v2 = true;
   const float cb[16] = {-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7};
   CK(hipMalloc(&g_i4r_cb, sizeof cb));
@@ -1474,8 +1476,8 @@ static void v2_init(const Checkpoint& ck) {
   CK(hipMemset(g_ht_zs, 0, kHtZs * 4));
   CK(hipMalloc(&g_ht_cnt, 4096 * 4));
   CK(hipMemset(g_ht_cnt, 0, 4096 * 4));
-  fprintf(stderr, "hgn v2: %d ht dense, %d i4r experts, %d ht4r, %d q6g64 HC, %zu sidecars (f32)\n",
-          n16, n23, n26, n24, up.size());
+  fprintf(stderr, "hgn v2: %d ht dense, %d ht experts, %d i4r experts, %d ht4r, %d q6g64 HC, %zu sidecars (f32)\n",
+          n16, n16_exp, n23, n26, n24, up.size());
 }
 
 static WView wview(const Tensor& t) {
@@ -1494,6 +1496,9 @@ static WView wview(const Tensor& t) {
     w.scale_stride = w.cols / 128 * 2;  // unpadded f16 per 128 cols
   } else if (t.dtype == 24) {
     w.scale_stride = q6g64_stride(w.cols);  // full interleaved row stride
+  } else if (t.dtype == 16 && t.ndims == 3) {
+    // Halogen v2 3D trellis experts: 3-bit L3 (6144 B/tile) vs 4-bit L4 (8192 B/tile).
+    w.scale_stride = (t.data_size == t.numel() * 3 / 8) ? 3 : 4;
   } else {
     w.scale_stride = 0;
   }
@@ -1571,6 +1576,64 @@ static bool ht_gemv(const WView& w, const void* x, bool xbf16, uint64_t xs, floa
     default:
       return false;
   }
+#endif
+}
+static bool ht_gemv_multi(const WView* ws, float* const* ys, int nm, const float* x) {
+#ifdef QWENOX_SPLIT_TU
+  return ht_gemv_multi_st(ws, ys, nm, x, g_str);
+#else
+  if (nm < 2 || nm > 4 || (((uintptr_t)x) & 15)) return false;
+  const int dt = ws[0].dtype;
+  if (dt != 16 && dt != 26) return false;
+  const uint64_t K64 = ws[0].cols;
+  if (K64 == 0 || (K64 & 127)) return false;
+  const int K = (int)K64, ntx = K / 128;
+  static const int ks_cap =
+      getenv("QWENOX_HT_KS_CAP") ? atoi(getenv("QWENOX_HT_KS_CAP")) : 0;
+  HtGemvBatch B{};
+  B.nm = nm;
+  B.K = K;
+  size_t zs_off = 0, cnt_off = 0;
+  int total_blocks = 0, max_tpc = 1;
+  for (int i = 0; i < nm; i++) {
+    const WView& w = ws[i];
+    if (w.dtype != dt || w.cols != K64 || w.rows == 0) return false;
+    const int nty = (int)((w.rows + 127) / 128);
+    int ks = std::max(1, std::min((80 + nty - 1) / nty, ntx));
+    if (ks_cap > 0 && ks > ks_cap) ks = ks_cap;
+    while (ks > 1 && (zs_off + (size_t)ks * nty * 128 > kHtZs || cnt_off + nty > 4096))
+      ks = (ks + 1) / 2;
+    const int tpb = (ntx + ks - 1) / ks;
+    ks = (ntx + tpb - 1) / tpb;
+    if (ks > 1 && (zs_off + (size_t)ks * nty * 128 > kHtZs || cnt_off + nty > 4096)) return false;
+    const int tpc = std::min(tpb, 24);
+    HtGemvDesc& d = B.m[i];
+    d.codes = w.data;
+    d.suh = w.suh;
+    d.svh = w.svh;
+    d.y = ys[i];
+    d.zs = (ks > 1) ? (g_ht_zs + zs_off) : nullptr;
+    d.cnt = (ks > 1) ? (g_ht_cnt + cnt_off) : nullptr;
+    d.nty = nty;
+    d.ks = ks;
+    d.O = nty * 128;
+    d.nrows = (int)w.rows;
+    d.tpb = tpb;
+    d.tpc = tpc;
+    d.b0 = total_blocks;
+    if (ks > 1) {
+      zs_off += (size_t)ks * nty * 128;
+      cnt_off += nty;
+    }
+    total_blocks += nty * ks;
+    if (tpc > max_tpc) max_tpc = tpc;
+  }
+  const size_t lds = (size_t)std::max(max_tpc, 8) * 128 * 4;
+  if (dt == 26)
+    k_ht_gemv_multi<true><<<(unsigned)total_blocks, 256, lds, g_str>>>(x, B);
+  else
+    k_ht_gemv_multi<false><<<(unsigned)total_blocks, 256, lds, g_str>>>(x, B);
+  return true;
 #endif
 }
 
@@ -2368,6 +2431,11 @@ static bool gemv2(const WView& a, const WView& b, const float* x, float* ya, flo
     q8g32_gemv_fused4_st(1, false, a.cols < 1024 ? 8 : 32, m, x, a.cols, a.cols, g_str);
     return true;
   }
+  if ((a.dtype == 16 && b.dtype == 16) || (a.dtype == 26 && b.dtype == 26)) {
+    const WView ws[2] = {a, b};
+    float* const ys[2] = {ya, yb};
+    if (ht_gemv_multi(ws, ys, 2, x)) return true;
+  }
   return ggd_gemv2(a, b, x, ya, yb);
 }
 static bool gemv3(const WView& a, const WView& b, const WView& c, const float* x, float* ya,
@@ -2389,6 +2457,12 @@ static bool gemv3(const WView& a, const WView& b, const WView& c, const float* x
     m.n = 3;
     return q8g32_g4_wmma_fused4_st(1, false, m, x, a.cols, a.cols, g_str);
   }
+  if ((a.dtype == 16 && b.dtype == 16 && c.dtype == 16) ||
+      (a.dtype == 26 && b.dtype == 26 && c.dtype == 26)) {
+    const WView ws[3] = {a, b, c};
+    float* const ys[3] = {ya, yb, yc};
+    if (ht_gemv_multi(ws, ys, 3, x)) return true;
+  }
   if (!gemv_merge_q8_on()) return false;
   if (a.dtype == 8 && b.dtype == 8 && c.dtype == 8 && a.cols == b.cols && a.cols == c.cols &&
       a.rows > 0 && b.rows > 0 && c.rows > 0 && (a.cols % 32) == 0 && (((uintptr_t)x & 15) == 0)) {
@@ -2408,6 +2482,17 @@ static bool gemv3(const WView& a, const WView& b, const WView& c, const float* x
     m.n = 3;
     q8g32_gemv_fused4_st(1, false, a.cols < 1024 ? 8 : 32, m, x, a.cols, a.cols, g_str);
     return true;
+  }
+  return false;
+}
+static bool gemv4(const WView& a, const WView& b, const WView& c, const WView& d, const float* x,
+                  float* ya, float* yb, float* yc, float* yd) {
+  if (!gemv_merge_on()) return false;
+  if ((a.dtype == 16 && b.dtype == 16 && c.dtype == 16 && d.dtype == 16) ||
+      (a.dtype == 26 && b.dtype == 26 && c.dtype == 26 && d.dtype == 26)) {
+    const WView ws[4] = {a, b, c, d};
+    float* const ys[4] = {ya, yb, yc, yd};
+    if (ht_gemv_multi(ws, ys, 4, x)) return true;
   }
   return false;
 }

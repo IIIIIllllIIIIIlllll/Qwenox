@@ -29,13 +29,13 @@ The Release package does not include model weights. **hgn v2** is recommended by
 
 ```text
 models/
-  qwen38-flash-next-v2.hgn          # Main model, required
+  qwen38-flash-next-v2.hgn          # Main model (or qwen38-flash-next-ht43.hgn, mixed 4/3-bit trellis experts), required
   qwen38-flash-next-ngram.hgn       # PLE n-gram table, required
   tokenizer/tokenizer.json          # Tokenizer, required
   qwen38-flash-next-vision.hgn      # Vision tower, only for vision serving
 ```
 
-The v2 main model already contains the MTP draft head, so a separate `qwen38-flash-next-mtp.hgn` is not needed. Select hgn v2 in the web launcher; saving the configuration automatically clears the inapplicable `MTP_FILE`. For text-only serving, clear the vision tower path in the launcher.
+The v2 main model (including `v2` and `ht43`) already contains the MTP draft head, so a separate `qwen38-flash-next-mtp.hgn` is not needed. Select hgn v2 in the web launcher; saving the configuration automatically clears the inapplicable `MTP_FILE`. For text-only serving, clear the vision tower path in the launcher.
 
 ### Using GGUF Weights
 

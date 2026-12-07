@@ -60,6 +60,60 @@ bool ht_gemv_st(const WView& w, const void* x, bool xbf16, uint64_t xs, float* y
       return false;
   }
 }
+bool ht_gemv_multi_st(const WView* ws, float* const* ys, int nm, const float* x, hipStream_t st) {
+  if (nm < 2 || nm > 4 || (((uintptr_t)x) & 15)) return false;
+  const int dt = ws[0].dtype;
+  if (dt != 16 && dt != 26) return false;
+  const uint64_t K64 = ws[0].cols;
+  if (K64 == 0 || (K64 & 127)) return false;
+  const int K = (int)K64, ntx = K / 128;
+  static const int ks_cap =
+      getenv("QWENOX_HT_KS_CAP") ? atoi(getenv("QWENOX_HT_KS_CAP")) : 0;
+  HtGemvBatch B{};
+  B.nm = nm;
+  B.K = K;
+  size_t zs_off = 0, cnt_off = 0;
+  int total_blocks = 0, max_tpc = 1;
+  for (int i = 0; i < nm; i++) {
+    const WView& w = ws[i];
+    if (w.dtype != dt || w.cols != K64 || w.rows == 0) return false;
+    const int nty = (int)((w.rows + 127) / 128);
+    int ks = std::max(1, std::min((80 + nty - 1) / nty, ntx));
+    if (ks_cap > 0 && ks > ks_cap) ks = ks_cap;
+    while (ks > 1 && (zs_off + (size_t)ks * nty * 128 > kHtZs || cnt_off + nty > 4096))
+      ks = (ks + 1) / 2;
+    const int tpb = (ntx + ks - 1) / ks;
+    ks = (ntx + tpb - 1) / tpb;
+    if (ks > 1 && (zs_off + (size_t)ks * nty * 128 > kHtZs || cnt_off + nty > 4096)) return false;
+    const int tpc = std::min(tpb, 24);
+    HtGemvDesc& d = B.m[i];
+    d.codes = w.data;
+    d.suh = w.suh;
+    d.svh = w.svh;
+    d.y = ys[i];
+    d.zs = (ks > 1) ? (g_ht_zs + zs_off) : nullptr;
+    d.cnt = (ks > 1) ? (g_ht_cnt + cnt_off) : nullptr;
+    d.nty = nty;
+    d.ks = ks;
+    d.O = nty * 128;
+    d.nrows = (int)w.rows;
+    d.tpb = tpb;
+    d.tpc = tpc;
+    d.b0 = total_blocks;
+    if (ks > 1) {
+      zs_off += (size_t)ks * nty * 128;
+      cnt_off += nty;
+    }
+    total_blocks += nty * ks;
+    if (tpc > max_tpc) max_tpc = tpc;
+  }
+  const size_t lds = (size_t)std::max(max_tpc, 8) * 128 * 4;
+  if (dt == 26)
+    k_ht_gemv_multi<true><<<(unsigned)total_blocks, 256, lds, st>>>(x, B);
+  else
+    k_ht_gemv_multi<false><<<(unsigned)total_blocks, 256, lds, st>>>(x, B);
+  return true;
+}
 
 // --- dense WMMA ht GEMV (k_ht_wmma), row-invariant for P = 1..48 ------------
 template <int NPT>

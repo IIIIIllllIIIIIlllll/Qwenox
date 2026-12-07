@@ -1,12 +1,11 @@
-// 28b_kernels_ht4r.inc — Qwenox native Trellis-4 (ht4r, dtype=26) 3D MoE kernels.
+// 28b_kernels_ht4r.inc — Trellis 3D MoE kernels:
+//   Mode 0: Qwenox native Trellis-4 (ht4r, dtype=26; L=14, M0=0x6ef9, M1=0x690d, contiguous [gate, up])
+//   Mode 1: Halogen v2 Trellis-4    (ht4,  dtype=16 L4; L=16, 0x83dcd12d, interleaved [gate_g, up_g])
+//   Mode 2: Halogen v2 Trellis-3    (ht3,  dtype=16 L3; L=16, 0x83dcd12d, 6144 B/tile, interleaved [gate_g, up_g])
 //
-// Clean-room implementation based on QTIP (Apache 2.0):
-//   - L=14 trellis window (mask 0x3fff), Qwenox prime hash multipliers:
-//     M0 = 0x6ef9, M1 = 0x690d; affine c = 1.732421875/256 (0x1eee), d = -10.3828125 (0xc931).
-//   - 2D per-expert sidecars:
-//     * gate_up_proj: shared input suh [D], per-expert svh [E, 2*mid]
-//     * down_proj:    per-expert suh [E, mid], per-expert svh [E, D]
-//   - Standard 8 KiB 128x128 tiles per expert, contiguous [gate, up] for gate_up_proj.
+// 2D per-expert sidecars (all modes):
+//   * gate_up_proj: shared input su [D], per-expert svh [E, 2*mid]
+//   * down_proj:    per-expert suh [E, mid], per-expert svh [E, D]
 
 namespace ht4r {
 
@@ -30,11 +29,100 @@ __device__ __forceinline__ uint32_t h2(uint32_t a0, uint32_t a1) {
   return out;
 }
 
-__device__ __forceinline__ void val2(uint32_t a0, uint32_t a1, float& v0, float& v1) {
-  const uint32_t bits = h2(a0, a1);
+__device__ __forceinline__ uint32_t ht_h2(uint32_t a0, uint32_t a1) {
+  const uint32_t s0 = __builtin_amdgcn_sad_u8((a0 & 0xffffu) * 0x83dcd12du, 0u, 0x6400u);
+  const uint32_t s1 = __builtin_amdgcn_sad_u8((a1 & 0xffffu) * 0x83dcd12du, 0u, 0x6400u);
+  const uint32_t hp = __builtin_amdgcn_perm(s1, s0, 0x05040100u);
+  const __half2 r = __hfma2(*(const __half2*)&hp,
+                            __half2half2(__ushort_as_half(0x1eeeu)),
+                            __half2half2(__ushort_as_half(0xc931u)));
+  uint32_t out;
+  memcpy(&out, &r, 4);
+  return out;
+}
+
+template <int Mode>
+__device__ __forceinline__ uint32_t decode_h2(uint32_t a0, uint32_t a1) {
+  if constexpr (Mode == 0) return h2(a0, a1);
+  else return ht_h2(a0, a1);
+}
+
+template <int Mode>
+__device__ __forceinline__ void decode_val2(uint32_t a0, uint32_t a1, float& v0, float& v1) {
+  const uint32_t bits = decode_h2<Mode>(a0, a1);
   const __half2 r = *(const __half2*)&bits;
   v0 = __low2float(r);
   v1 = __high2float(r);
+}
+
+template <int Mode>
+__device__ __forceinline__ void decode_g_val8(const uint8_t* g_ptr, int w, int lane, int prev_lane,
+                                              float wv[8]) {
+  (void)prev_lane;
+  if constexpr (Mode == 0 || Mode == 1) {
+    const uint32_t cur = *(const uint32_t*)(g_ptr + w * 128 + lane * 4);
+    const uint32_t rr = (uint32_t)__builtin_amdgcn_mov_dpp((int)cur, 0x121, 0xf, 0xf, false);
+    const uint32_t xx = (uint32_t)__builtin_amdgcn_permlanex16((int)rr, (int)rr, 0x76543210,
+                                                               (int)0xfedcba98, false, false);
+    const uint32_t prev = (lane & 15) ? rr : xx;
+    decode_val2<Mode>(__builtin_amdgcn_alignbit(prev, cur, 28),
+                      __builtin_amdgcn_alignbit(prev, cur, 24), wv[0], wv[1]);
+    decode_val2<Mode>(__builtin_amdgcn_alignbit(prev, cur, 20),
+                      __builtin_amdgcn_alignbit(prev, cur, 16), wv[2], wv[3]);
+    decode_val2<Mode>(__builtin_amdgcn_alignbit(prev, cur, 12),
+                      __builtin_amdgcn_alignbit(prev, cur, 8), wv[4], wv[5]);
+    decode_val2<Mode>(__builtin_amdgcn_alignbit(prev, cur, 4), cur, wv[6], wv[7]);
+  } else {
+    const uint32_t w_raw = (lane < 24) ? *(const uint32_t*)(g_ptr + w * 96 + lane * 4) : 0u;
+    const int base_w = (24 * lane + 2) >> 5;
+    const uint32_t w0 = __shfl(w_raw, base_w ? (base_w - 1) : 23, 32);
+    const uint32_t w1 = __shfl(w_raw, base_w, 32);
+    const uint32_t w2 = __shfl(w_raw, (base_w == 23) ? 0 : (base_w + 1), 32);
+    uint32_t c8[8];
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+      const int bit_end = 24 * lane + 3 * (k + 1);
+      const int w_lo = (bit_end - 1) >> 5;
+      const int sh = 32 - (bit_end - (w_lo << 5));
+      const uint32_t hi = (w_lo == base_w) ? w0 : w1;
+      const uint32_t lo = (w_lo == base_w) ? w1 : w2;
+      c8[k] = __builtin_amdgcn_alignbit(hi, lo, sh);
+    }
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+      decode_val2<2>(c8[2 * j], c8[2 * j + 1], wv[2 * j], wv[2 * j + 1]);
+  }
+}
+
+template <int Mode>
+__device__ __forceinline__ void decode_cw_h4(uint32_t cur, int lane, uint32_t own[4]) {
+  if constexpr (Mode == 0 || Mode == 1) {
+    const uint32_t rr = (uint32_t)__builtin_amdgcn_mov_dpp((int)cur, 0x121, 0xf, 0xf, false);
+    const uint32_t xx = (uint32_t)__builtin_amdgcn_permlanex16((int)rr, (int)rr, 0x76543210,
+                                                               (int)0xfedcba98, false, false);
+    const uint32_t prev = (lane & 15) ? rr : xx;
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+      own[j] = decode_h2<Mode>(__builtin_amdgcn_alignbit(prev, cur, 28 - 8 * j),
+                               __builtin_amdgcn_alignbit(prev, cur, 24 - 8 * j));
+  } else {
+    const int base_w = (24 * lane + 2) >> 5;
+    const uint32_t w0 = __shfl(cur, base_w ? (base_w - 1) : 23, 32);
+    const uint32_t w1 = __shfl(cur, base_w, 32);
+    const uint32_t w2 = __shfl(cur, (base_w == 23) ? 0 : (base_w + 1), 32);
+    uint32_t c8[8];
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+      const int bit_end = 24 * lane + 3 * (k + 1);
+      const int w_lo = (bit_end - 1) >> 5;
+      const int sh = 32 - (bit_end - (w_lo << 5));
+      const uint32_t hi = (w_lo == base_w) ? w0 : w1;
+      const uint32_t lo = (w_lo == base_w) ? w1 : w2;
+      c8[k] = __builtin_amdgcn_alignbit(hi, lo, sh);
+    }
+#pragma unroll
+    for (int j = 0; j < 4; j++) own[j] = ht_h2(c8[2 * j], c8[2 * j + 1]);
+  }
 }
 
 }  // namespace ht4r
@@ -43,11 +131,12 @@ __device__ __forceinline__ void val2(uint32_t a0, uint32_t a1, float& v0, float&
 // Grid: (P * k, 2 * mid / 128), Block: 256 (8 waves = 8 q-blocks of 16 rows).
 // x_rot: f32 [P][d] (already rotated by experts.su + H128 / sqrt(128)).
 // out:   f32 [P * k][2 * mid] (original domain).
+template <int Mode>
 __global__ __launch_bounds__(256) void k_ht4r_moe_gu(
     const uint8_t* __restrict__ codes, const float* __restrict__ svh,
     const float* __restrict__ x_rot, const int* __restrict__ topids, float* __restrict__ out,
     int P, int k, int d, int mid, int id_stride) {
-  __shared__ float sx[128];
+  __shared__ float sx[2][128];
   __shared__ float sz[128];
 
   const int slot = (int)blockIdx.x;
@@ -63,35 +152,36 @@ __global__ __launch_bounds__(256) void k_ht4r_moe_gu(
   const int w = tid >> 5;  // q = 0..7
   const int prev_lane = (lane + 31) & 31;
 
+  constexpr size_t kGBytes = (Mode == 2) ? 768u : 1024u;
+  constexpr size_t kTileBytes = (Mode == 0) ? 8192u : (16u * kGBytes);
+  const int nty_half = nty >> 1;
+  const int ty_pair = (ty < nty_half) ? ty : (ty - nty_half);
+  const int which = (ty < nty_half) ? 0 : 1;
   const uint8_t* row_tiles =
-      codes + ((size_t)e * (size_t)nty + (size_t)ty) * (size_t)ntx * 8192u;
+      (Mode == 0) ? (codes + ((size_t)e * (size_t)nty + (size_t)ty) * (size_t)ntx * 8192u)
+                  : (codes + ((size_t)e * (size_t)nty_half + (size_t)ty_pair) * (size_t)ntx *
+                                 kTileBytes);
   const float* xp_base = x_rot + (size_t)p * (size_t)d;
 
   float acc = 0.0f;
   for (int tx = 0; tx < ntx; tx++) {
-    if (tid < 128) sx[tid] = xp_base[tx * 128 + tid];
+    const int buf = tx & 1;
+    if (tid < 128) sx[buf][tid] = xp_base[tx * 128 + tid];
     __syncthreads();
 
-    const uint8_t* tb = row_tiles + (size_t)tx * 8192u;
+    const uint8_t* tb = row_tiles + (size_t)tx * kTileBytes;
 #pragma unroll
     for (int g = 0; g < 8; g++) {
-      const uint32_t cur = *(const uint32_t*)(tb + g * 1024 + w * 128 + lane * 4);
-      const uint32_t prev = __shfl(cur, prev_lane, 32);
-      const float* xs = sx + g * 16 + (lane >> 4) * 8;
-      float v0, v1;
-      ht4r::val2(__builtin_amdgcn_alignbit(prev, cur, 28),
-                 __builtin_amdgcn_alignbit(prev, cur, 24), v0, v1);
-      acc = fmaf(v0, xs[0], fmaf(v1, xs[1], acc));
-      ht4r::val2(__builtin_amdgcn_alignbit(prev, cur, 20),
-                 __builtin_amdgcn_alignbit(prev, cur, 16), v0, v1);
-      acc = fmaf(v0, xs[2], fmaf(v1, xs[3], acc));
-      ht4r::val2(__builtin_amdgcn_alignbit(prev, cur, 12),
-                 __builtin_amdgcn_alignbit(prev, cur, 8), v0, v1);
-      acc = fmaf(v0, xs[4], fmaf(v1, xs[5], acc));
-      ht4r::val2(__builtin_amdgcn_alignbit(prev, cur, 4), cur, v0, v1);
-      acc = fmaf(v0, xs[6], fmaf(v1, xs[7], acc));
+      const uint8_t* g_ptr =
+          (Mode == 0) ? (tb + (size_t)g * 1024u) : (tb + (size_t)(2 * g + which) * kGBytes);
+      float wv[8];
+      ht4r::decode_g_val8<Mode>(g_ptr, w, lane, prev_lane, wv);
+      const float* xs = sx[buf] + g * 16 + (lane >> 4) * 8;
+      acc = fmaf(wv[0], xs[0], fmaf(wv[1], xs[1], acc));
+      acc = fmaf(wv[2], xs[2], fmaf(wv[3], xs[3], acc));
+      acc = fmaf(wv[4], xs[4], fmaf(wv[5], xs[5], acc));
+      acc = fmaf(wv[6], xs[6], fmaf(wv[7], xs[7], acc));
     }
-    __syncthreads();
   }
 
   acc += __shfl_xor(acc, 16, 32);
@@ -148,12 +238,13 @@ __global__ __launch_bounds__(256) void k_ht4r_mid_rot(
 // 3D routed-expert down_proj GEMV in rotated domain + fused FWHT-128, per-expert svh,
 // routing weight topw, and atomicAdd into acc[P][d].
 // Grid: (P * k, d / 128), Block: 256.
+template <int Mode>
 __global__ __launch_bounds__(256) void k_ht4r_moe_dn(
     const uint8_t* __restrict__ codes, const float* __restrict__ svh,
     const float* __restrict__ hid, const int* __restrict__ topids,
     const float* __restrict__ topw, float* __restrict__ acc_out, int P, int k, int d, int mid,
     int id_stride) {
-  __shared__ float sx[128];
+  __shared__ float sx[2][128];
   __shared__ float sz[128];
 
   const int slot = (int)blockIdx.x;
@@ -170,35 +261,29 @@ __global__ __launch_bounds__(256) void k_ht4r_moe_dn(
   const int w = tid >> 5;
   const int prev_lane = (lane + 31) & 31;
 
+  constexpr size_t kGBytes = (Mode == 2) ? 768u : 1024u;
+  constexpr size_t kTileBytes = 8u * kGBytes;
   const uint8_t* row_tiles =
-      codes + ((size_t)e * (size_t)nty + (size_t)ty) * (size_t)ntx * 8192u;
+      codes + ((size_t)e * (size_t)nty + (size_t)ty) * (size_t)ntx * kTileBytes;
   const float* hp_base = hid + (size_t)slot * (size_t)mid;
 
   float acc = 0.0f;
   for (int tx = 0; tx < ntx; tx++) {
-    if (tid < 128) sx[tid] = hp_base[tx * 128 + tid];
+    const int buf = tx & 1;
+    if (tid < 128) sx[buf][tid] = hp_base[tx * 128 + tid];
     __syncthreads();
 
-    const uint8_t* tb = row_tiles + (size_t)tx * 8192u;
+    const uint8_t* tb = row_tiles + (size_t)tx * kTileBytes;
 #pragma unroll
     for (int g = 0; g < 8; g++) {
-      const uint32_t cur = *(const uint32_t*)(tb + g * 1024 + w * 128 + lane * 4);
-      const uint32_t prev = __shfl(cur, prev_lane, 32);
-      const float* xs = sx + g * 16 + (lane >> 4) * 8;
-      float v0, v1;
-      ht4r::val2(__builtin_amdgcn_alignbit(prev, cur, 28),
-                 __builtin_amdgcn_alignbit(prev, cur, 24), v0, v1);
-      acc = fmaf(v0, xs[0], fmaf(v1, xs[1], acc));
-      ht4r::val2(__builtin_amdgcn_alignbit(prev, cur, 20),
-                 __builtin_amdgcn_alignbit(prev, cur, 16), v0, v1);
-      acc = fmaf(v0, xs[2], fmaf(v1, xs[3], acc));
-      ht4r::val2(__builtin_amdgcn_alignbit(prev, cur, 12),
-                 __builtin_amdgcn_alignbit(prev, cur, 8), v0, v1);
-      acc = fmaf(v0, xs[4], fmaf(v1, xs[5], acc));
-      ht4r::val2(__builtin_amdgcn_alignbit(prev, cur, 4), cur, v0, v1);
-      acc = fmaf(v0, xs[6], fmaf(v1, xs[7], acc));
+      float wv[8];
+      ht4r::decode_g_val8<Mode>(tb + (size_t)g * kGBytes, w, lane, prev_lane, wv);
+      const float* xs = sx[buf] + g * 16 + (lane >> 4) * 8;
+      acc = fmaf(wv[0], xs[0], fmaf(wv[1], xs[1], acc));
+      acc = fmaf(wv[2], xs[2], fmaf(wv[3], xs[3], acc));
+      acc = fmaf(wv[4], xs[4], fmaf(wv[5], xs[5], acc));
+      acc = fmaf(wv[6], xs[6], fmaf(wv[7], xs[7], acc));
     }
-    __syncthreads();
   }
 
   acc += __shfl_xor(acc, 16, 32);
@@ -223,9 +308,14 @@ __global__ __launch_bounds__(256) void k_ht4r_moe_dn(
 
 QWENOX_TU_API void launch_k_ht4r_moe_gu(const uint8_t* codes, const float* svh, const float* x_rot,
                                         const int* topids, float* out, int P, int k, int d,
-                                        int mid, int id_stride, hipStream_t st_) {
-  k_ht4r_moe_gu<<<dim3((unsigned)(P * k), (unsigned)((2 * mid) / 128), 1), 256, 0, st_>>>(
-      codes, svh, x_rot, topids, out, P, k, d, mid, id_stride);
+                                        int mid, int id_stride, hipStream_t st_, int mode) {
+  const dim3 grid((unsigned)(P * k), (unsigned)((2 * mid) / 128), 1);
+  if (mode == 2)
+    k_ht4r_moe_gu<2><<<grid, 256, 0, st_>>>(codes, svh, x_rot, topids, out, P, k, d, mid, id_stride);
+  else if (mode == 1)
+    k_ht4r_moe_gu<1><<<grid, 256, 0, st_>>>(codes, svh, x_rot, topids, out, P, k, d, mid, id_stride);
+  else
+    k_ht4r_moe_gu<0><<<grid, 256, 0, st_>>>(codes, svh, x_rot, topids, out, P, k, d, mid, id_stride);
 }
 
 QWENOX_TU_API void launch_k_ht4r_mid_rot(const float* guv, const float* dn_suh, const int* topids,
@@ -238,15 +328,24 @@ QWENOX_TU_API void launch_k_ht4r_mid_rot(const float* guv, const float* dn_suh, 
 QWENOX_TU_API void launch_k_ht4r_moe_dn(const uint8_t* codes, const float* svh, const float* hid,
                                         const int* topids, const float* topw, float* acc_out,
                                         int P, int k, int d, int mid, int id_stride,
-                                        hipStream_t st_) {
-  k_ht4r_moe_dn<<<dim3((unsigned)(P * k), (unsigned)(d / 128), 1), 256, 0, st_>>>(
-      codes, svh, hid, topids, topw, acc_out, P, k, d, mid, id_stride);
+                                        hipStream_t st_, int mode) {
+  const dim3 grid((unsigned)(P * k), (unsigned)(d / 128), 1);
+  if (mode == 2)
+    k_ht4r_moe_dn<2><<<grid, 256, 0, st_>>>(
+        codes, svh, hid, topids, topw, acc_out, P, k, d, mid, id_stride);
+  else if (mode == 1)
+    k_ht4r_moe_dn<1><<<grid, 256, 0, st_>>>(
+        codes, svh, hid, topids, topw, acc_out, P, k, d, mid, id_stride);
+  else
+    k_ht4r_moe_dn<0><<<grid, 256, 0, st_>>>(
+        codes, svh, hid, topids, topw, acc_out, P, k, d, mid, id_stride);
 }
 
 // ---- Expert-Grouped Verify Kernels for ht4r (P = 2..48, up to 8 slots/tile) -
 // Deduplicates expert weight loads & trellis decoding across concurrent/verify
 // tokens routed to the same expert, with deterministic reduction (no atomicAdd).
 
+template <int Mode>
 __global__ __launch_bounds__(256) void k_ht4r_moe_gu_grp(
     const uint8_t* __restrict__ codes, const float* __restrict__ svh,
     const float* __restrict__ x_rot, const int* __restrict__ tokidx,
@@ -271,8 +370,15 @@ __global__ __launch_bounds__(256) void k_ht4r_moe_gu_grp(
   if (tid < cnt) s_tok[tid] = tokidx[start + tid];
   __syncthreads();
 
+  constexpr size_t kGBytes = (Mode == 2) ? 768u : 1024u;
+  constexpr size_t kTileBytes = (Mode == 0) ? 8192u : (16u * kGBytes);
+  const int nty_half = nty >> 1;
+  const int ty_pair = (ty < nty_half) ? ty : (ty - nty_half);
+  const int which = (ty < nty_half) ? 0 : 1;
   const uint8_t* row_tiles =
-      codes + ((size_t)e * (size_t)nty + (size_t)ty) * (size_t)ntx * 8192u;
+      (Mode == 0) ? (codes + ((size_t)e * (size_t)nty + (size_t)ty) * (size_t)ntx * 8192u)
+                  : (codes + ((size_t)e * (size_t)nty_half + (size_t)ty_pair) * (size_t)ntx *
+                                 kTileBytes);
 
   float acc[8];
 #pragma unroll
@@ -286,19 +392,13 @@ __global__ __launch_bounds__(256) void k_ht4r_moe_gu_grp(
     }
     __syncthreads();
 
-    const uint8_t* tb = row_tiles + (size_t)tx * 8192u;
+    const uint8_t* tb = row_tiles + (size_t)tx * kTileBytes;
 #pragma unroll
     for (int g = 0; g < 8; g++) {
-      const uint32_t cur = *(const uint32_t*)(tb + g * 1024 + w * 128 + lane * 4);
-      const uint32_t prev = __shfl(cur, prev_lane, 32);
+      const uint8_t* g_ptr =
+          (Mode == 0) ? (tb + (size_t)g * 1024u) : (tb + (size_t)(2 * g + which) * kGBytes);
       float wv[8];
-      ht4r::val2(__builtin_amdgcn_alignbit(prev, cur, 28),
-                 __builtin_amdgcn_alignbit(prev, cur, 24), wv[0], wv[1]);
-      ht4r::val2(__builtin_amdgcn_alignbit(prev, cur, 20),
-                 __builtin_amdgcn_alignbit(prev, cur, 16), wv[2], wv[3]);
-      ht4r::val2(__builtin_amdgcn_alignbit(prev, cur, 12),
-                 __builtin_amdgcn_alignbit(prev, cur, 8), wv[4], wv[5]);
-      ht4r::val2(__builtin_amdgcn_alignbit(prev, cur, 4), cur, wv[6], wv[7]);
+      ht4r::decode_g_val8<Mode>(g_ptr, w, lane, prev_lane, wv);
       const int xoff = g * 16 + (lane >> 4) * 8;
       if (cnt == 1) {
         const float* xs = &sx[0][xoff];
@@ -380,6 +480,7 @@ __global__ __launch_bounds__(256) void k_ht4r_mid_rot_grp(
   }
 }
 
+template <int Mode>
 __global__ __launch_bounds__(256) void k_ht4r_moe_dn_grp(
     const uint8_t* __restrict__ codes, const float* __restrict__ svh,
     const float* __restrict__ hid, const float* __restrict__ pweight,
@@ -401,8 +502,10 @@ __global__ __launch_bounds__(256) void k_ht4r_moe_dn_grp(
 
   __shared__ float sx[8][128];
 
+  constexpr size_t kGBytes = (Mode == 2) ? 768u : 1024u;
+  constexpr size_t kTileBytes = 8u * kGBytes;
   const uint8_t* row_tiles =
-      codes + ((size_t)e * (size_t)nty + (size_t)ty) * (size_t)ntx * 8192u;
+      codes + ((size_t)e * (size_t)nty + (size_t)ty) * (size_t)ntx * kTileBytes;
 
   float acc[8];
 #pragma unroll
@@ -416,19 +519,11 @@ __global__ __launch_bounds__(256) void k_ht4r_moe_dn_grp(
     }
     __syncthreads();
 
-    const uint8_t* tb = row_tiles + (size_t)tx * 8192u;
+    const uint8_t* tb = row_tiles + (size_t)tx * kTileBytes;
 #pragma unroll
     for (int g = 0; g < 8; g++) {
-      const uint32_t cur = *(const uint32_t*)(tb + g * 1024 + w * 128 + lane * 4);
-      const uint32_t prev = __shfl(cur, prev_lane, 32);
       float wv[8];
-      ht4r::val2(__builtin_amdgcn_alignbit(prev, cur, 28),
-                 __builtin_amdgcn_alignbit(prev, cur, 24), wv[0], wv[1]);
-      ht4r::val2(__builtin_amdgcn_alignbit(prev, cur, 20),
-                 __builtin_amdgcn_alignbit(prev, cur, 16), wv[2], wv[3]);
-      ht4r::val2(__builtin_amdgcn_alignbit(prev, cur, 12),
-                 __builtin_amdgcn_alignbit(prev, cur, 8), wv[4], wv[5]);
-      ht4r::val2(__builtin_amdgcn_alignbit(prev, cur, 4), cur, wv[6], wv[7]);
+      ht4r::decode_g_val8<Mode>(tb + (size_t)g * kGBytes, w, lane, prev_lane, wv);
       const int xoff = g * 16 + (lane >> 4) * 8;
       if (cnt == 1) {
         const float* xs = &sx[0][xoff];
@@ -494,9 +589,17 @@ __global__ __launch_bounds__(256) void k_ht4r_reduce_f32(
 QWENOX_TU_API void launch_k_ht4r_moe_gu_grp(int max_tiles, const uint8_t* codes, const float* svh,
                                             const float* x_rot, const int* tokidx,
                                             const MoeTile* tiles, const int* ntiles, float* out,
-                                            int d, int mid, hipStream_t st_) {
-  k_ht4r_moe_gu_grp<<<dim3((unsigned)((2 * mid) / 128), (unsigned)max_tiles, 1), 256, 0, st_>>>(
-      codes, svh, x_rot, tokidx, tiles, ntiles, out, d, mid);
+                                            int d, int mid, hipStream_t st_, int mode) {
+  const dim3 grid((unsigned)((2 * mid) / 128), (unsigned)max_tiles, 1);
+  if (mode == 2)
+    k_ht4r_moe_gu_grp<2><<<grid, 256, 0, st_>>>(
+        codes, svh, x_rot, tokidx, tiles, ntiles, out, d, mid);
+  else if (mode == 1)
+    k_ht4r_moe_gu_grp<1><<<grid, 256, 0, st_>>>(
+        codes, svh, x_rot, tokidx, tiles, ntiles, out, d, mid);
+  else
+    k_ht4r_moe_gu_grp<0><<<grid, 256, 0, st_>>>(
+        codes, svh, x_rot, tokidx, tiles, ntiles, out, d, mid);
 }
 
 QWENOX_TU_API void launch_k_ht4r_mid_rot_grp(int max_tiles, const float* guv, const float* dn_suh,
@@ -509,9 +612,17 @@ QWENOX_TU_API void launch_k_ht4r_mid_rot_grp(int max_tiles, const float* guv, co
 QWENOX_TU_API void launch_k_ht4r_moe_dn_grp(int max_tiles, const uint8_t* codes, const float* svh,
                                             const float* hid, const float* pweight,
                                             const MoeTile* tiles, const int* ntiles, float* pairs,
-                                            int d, int mid, hipStream_t st_) {
-  k_ht4r_moe_dn_grp<<<dim3((unsigned)(d / 128), (unsigned)max_tiles, 1), 256, 0, st_>>>(
-      codes, svh, hid, pweight, tiles, ntiles, pairs, d, mid);
+                                            int d, int mid, hipStream_t st_, int mode) {
+  const dim3 grid((unsigned)(d / 128), (unsigned)max_tiles, 1);
+  if (mode == 2)
+    k_ht4r_moe_dn_grp<2><<<grid, 256, 0, st_>>>(
+        codes, svh, hid, pweight, tiles, ntiles, pairs, d, mid);
+  else if (mode == 1)
+    k_ht4r_moe_dn_grp<1><<<grid, 256, 0, st_>>>(
+        codes, svh, hid, pweight, tiles, ntiles, pairs, d, mid);
+  else
+    k_ht4r_moe_dn_grp<0><<<grid, 256, 0, st_>>>(
+        codes, svh, hid, pweight, tiles, ntiles, pairs, d, mid);
 }
 
 QWENOX_TU_API void launch_k_ht4r_reduce_f32(const float* pairs, const int* pairids,
@@ -528,7 +639,7 @@ QWENOX_TU_API void launch_k_ht4r_reduce_f32(const float* pairs, const int* pairi
 // Grid: (2 * mid / 128, max_tiles) — blockIdx.x = ty so all ty blocks of tile ti
 // execute together and hit L2 on x16. Stages 64 K-cols/half-tile with stride 72
 // halves (144 B) for zero LDS bank conflicts.
-template <int BN>
+template <int BN, int Mode>
 __global__ __launch_bounds__(256) void k_ht4r_wmma_gu(
     const uint8_t* __restrict__ codes, const float* __restrict__ svh,
     const __half* __restrict__ x16, const int* __restrict__ tokidx,
@@ -560,8 +671,17 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_gu(
   if (tid < count) s_tok[tid] = tokidx[first + tid];
   __syncthreads();
 
+  constexpr size_t kGBytes = (Mode == 2) ? 768u : 1024u;
+  constexpr size_t kQBytes = (Mode == 2) ? 96u : 128u;
+  constexpr size_t kTileBytes = (Mode == 0) ? 8192u : (16u * kGBytes);
+  constexpr size_t kGStep = (Mode == 0) ? kGBytes : (2u * kGBytes);
+  const int nty_half = nty >> 1;
+  const int ty_pair = (ty < nty_half) ? ty : (ty - nty_half);
+  const int which = (ty < nty_half) ? 0 : 1;
   const uint8_t* row_tiles =
-      codes + ((size_t)e * (size_t)nty + (size_t)ty) * (size_t)ntx * 8192u;
+      (Mode == 0) ? (codes + ((size_t)e * (size_t)nty + (size_t)ty) * (size_t)ntx * 8192u)
+                  : (codes + ((size_t)e * (size_t)nty_half + (size_t)ty_pair) * (size_t)ntx *
+                                 kTileBytes);
   const int grp = tid >> 3;  // 0..31 (32 rows/iter)
   const int sub = tid & 7;   // 0..7  (8 uint4 = 64 halves/row)
 
@@ -572,9 +692,11 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_gu(
   // Double-buffered weight codewords: preload first half-tile (tx=0, gh=0)
   uint32_t nxt[4];
   {
-    const uint8_t* tb0 = row_tiles + w * 128 + lane * 4;
+    const uint8_t* tb0 =
+        row_tiles + ((Mode == 0) ? 0u : ((size_t)which * kGBytes)) + (size_t)w * kQBytes + lane * 4;
 #pragma unroll
-    for (int gi = 0; gi < 4; gi++) nxt[gi] = *(const uint32_t*)(tb0 + gi * 1024);
+    for (int gi = 0; gi < 4; gi++)
+      nxt[gi] = (Mode == 2 && lane >= 24) ? 0u : *(const uint32_t*)(tb0 + (size_t)gi * kGStep);
   }
 
   for (int tx = 0; tx < ntx; tx++) {
@@ -595,24 +717,25 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_gu(
       for (int gi = 0; gi < 4; gi++) cw[gi] = nxt[gi];
       const int next_half = tx * 2 + gh + 1;
       if (next_half < ntx * 2) {
-        const uint8_t* tbn = row_tiles + (size_t)next_half * 4096u + w * 128 + lane * 4;
+        const uint8_t* tbn;
+        if constexpr (Mode == 0) {
+          tbn = row_tiles + (size_t)next_half * 4096u + (size_t)w * 128u + lane * 4;
+        } else {
+          const int next_tx = next_half >> 1;
+          const int next_gh = next_half & 1;
+          tbn = row_tiles + (size_t)next_tx * kTileBytes +
+                (size_t)(next_gh * 8 + which) * kGBytes + (size_t)w * kQBytes + lane * 4;
+        }
 #pragma unroll
-        for (int gi = 0; gi < 4; gi++) nxt[gi] = *(const uint32_t*)(tbn + gi * 1024);
+        for (int gi = 0; gi < 4; gi++)
+          nxt[gi] = (Mode == 2 && lane >= 24) ? 0u : *(const uint32_t*)(tbn + (size_t)gi * kGStep);
       }
       __syncthreads();
 
 #pragma unroll
       for (int gi = 0; gi < 4; gi++) {
-        const uint32_t cur = cw[gi];
-        const uint32_t rr = (uint32_t)__builtin_amdgcn_mov_dpp((int)cur, 0x121, 0xf, 0xf, false);
-        const uint32_t xx = (uint32_t)__builtin_amdgcn_permlanex16((int)rr, (int)rr, 0x76543210,
-                                                                   (int)0xfedcba98, false, false);
-        const uint32_t prev = (lane & 15) ? rr : xx;
         uint32_t own[4], oth[4];
-#pragma unroll
-        for (int j = 0; j < 4; j++)
-          own[j] = ht4r::h2(__builtin_amdgcn_alignbit(prev, cur, 28 - 8 * j),
-                            __builtin_amdgcn_alignbit(prev, cur, 24 - 8 * j));
+        ht4r::decode_cw_h4<Mode>(cw[gi], lane, own);
 #pragma unroll
         for (int j = 0; j < 4; j++)
           oth[j] = (uint32_t)__builtin_amdgcn_permlanex16((int)own[j], (int)own[j], 0x76543210,
@@ -708,7 +831,7 @@ __global__ __launch_bounds__(256) void k_ht4r_mid_rot_h(
 
 // Bucketed BN-slot (64 or 128) FP16 WMMA down_proj -> contiguous __half pairs16[slot][d] (no atomics).
 // Grid: (d / 128, max_tiles) — blockIdx.x = ty so all ty blocks of tile ti hit L2 on hid16.
-template <int BN>
+template <int BN, int Mode>
 __global__ __launch_bounds__(256) void k_ht4r_wmma_dn(
     const uint8_t* __restrict__ codes, const float* __restrict__ svh,
     const __half* __restrict__ hid16, const float* __restrict__ pweight,
@@ -736,8 +859,12 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_dn(
     float z[32 * kZStride];
   } smem;
 
+  constexpr size_t kGBytes = (Mode == 2) ? 768u : 1024u;
+  constexpr size_t kQBytes = (Mode == 2) ? 96u : 128u;
+  constexpr size_t kTileBytes = 8u * kGBytes;
+  constexpr size_t kHalfBytes = 4u * kGBytes;
   const uint8_t* row_tiles =
-      codes + ((size_t)e * (size_t)nty + (size_t)ty) * (size_t)ntx * 8192u;
+      codes + ((size_t)e * (size_t)nty + (size_t)ty) * (size_t)ntx * kTileBytes;
   const int grp = tid >> 3;
   const int sub = tid & 7;
 
@@ -747,9 +874,10 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_dn(
 
   uint32_t nxt[4];
   {
-    const uint8_t* tb0 = row_tiles + w * 128 + lane * 4;
+    const uint8_t* tb0 = row_tiles + (size_t)w * kQBytes + lane * 4;
 #pragma unroll
-    for (int gi = 0; gi < 4; gi++) nxt[gi] = *(const uint32_t*)(tb0 + gi * 1024);
+    for (int gi = 0; gi < 4; gi++)
+      nxt[gi] = (Mode == 2 && lane >= 24) ? 0u : *(const uint32_t*)(tb0 + (size_t)gi * kGBytes);
   }
 
   for (int tx = 0; tx < ntx; tx++) {
@@ -770,24 +898,17 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_dn(
       for (int gi = 0; gi < 4; gi++) cw[gi] = nxt[gi];
       const int next_half = tx * 2 + gh + 1;
       if (next_half < ntx * 2) {
-        const uint8_t* tbn = row_tiles + (size_t)next_half * 4096u + w * 128 + lane * 4;
+        const uint8_t* tbn = row_tiles + (size_t)next_half * kHalfBytes + (size_t)w * kQBytes + lane * 4;
 #pragma unroll
-        for (int gi = 0; gi < 4; gi++) nxt[gi] = *(const uint32_t*)(tbn + gi * 1024);
+        for (int gi = 0; gi < 4; gi++)
+          nxt[gi] = (Mode == 2 && lane >= 24) ? 0u : *(const uint32_t*)(tbn + (size_t)gi * kGBytes);
       }
       __syncthreads();
 
 #pragma unroll
       for (int gi = 0; gi < 4; gi++) {
-        const uint32_t cur = cw[gi];
-        const uint32_t rr = (uint32_t)__builtin_amdgcn_mov_dpp((int)cur, 0x121, 0xf, 0xf, false);
-        const uint32_t xx = (uint32_t)__builtin_amdgcn_permlanex16((int)rr, (int)rr, 0x76543210,
-                                                                   (int)0xfedcba98, false, false);
-        const uint32_t prev = (lane & 15) ? rr : xx;
         uint32_t own[4], oth[4];
-#pragma unroll
-        for (int j = 0; j < 4; j++)
-          own[j] = ht4r::h2(__builtin_amdgcn_alignbit(prev, cur, 28 - 8 * j),
-                            __builtin_amdgcn_alignbit(prev, cur, 24 - 8 * j));
+        ht4r::decode_cw_h4<Mode>(cw[gi], lane, own);
 #pragma unroll
         for (int j = 0; j < 4; j++)
           oth[j] = (uint32_t)__builtin_amdgcn_permlanex16((int)own[j], (int)own[j], 0x76543210,
@@ -932,12 +1053,29 @@ __global__ __launch_bounds__(256) void k_ht4r_reduce_f16(
 QWENOX_TU_API void launch_k_ht4r_wmma_gu(int bn, int max_tiles, const uint8_t* codes,
                                          const float* svh, const __half* x16, const int* tokidx,
                                          const MoeTile* tiles, const int* ntiles, __half* guv16,
-                                         int d, int mid, hipStream_t st_) {
+                                         int d, int mid, hipStream_t st_, int mode) {
   const dim3 grid((unsigned)((2 * mid) / 128), (unsigned)max_tiles, 1);
-  if (bn == 128)
-    k_ht4r_wmma_gu<128><<<grid, 256, 0, st_>>>(codes, svh, x16, tokidx, tiles, ntiles, guv16, d, mid);
-  else
-    k_ht4r_wmma_gu<64><<<grid, 256, 0, st_>>>(codes, svh, x16, tokidx, tiles, ntiles, guv16, d, mid);
+  if (bn == 128) {
+    if (mode == 2)
+      k_ht4r_wmma_gu<128, 2><<<grid, 256, 0, st_>>>(
+          codes, svh, x16, tokidx, tiles, ntiles, guv16, d, mid);
+    else if (mode == 1)
+      k_ht4r_wmma_gu<128, 1><<<grid, 256, 0, st_>>>(
+          codes, svh, x16, tokidx, tiles, ntiles, guv16, d, mid);
+    else
+      k_ht4r_wmma_gu<128, 0><<<grid, 256, 0, st_>>>(
+          codes, svh, x16, tokidx, tiles, ntiles, guv16, d, mid);
+  } else {
+    if (mode == 2)
+      k_ht4r_wmma_gu<64, 2><<<grid, 256, 0, st_>>>(
+          codes, svh, x16, tokidx, tiles, ntiles, guv16, d, mid);
+    else if (mode == 1)
+      k_ht4r_wmma_gu<64, 1><<<grid, 256, 0, st_>>>(
+          codes, svh, x16, tokidx, tiles, ntiles, guv16, d, mid);
+    else
+      k_ht4r_wmma_gu<64, 0><<<grid, 256, 0, st_>>>(
+          codes, svh, x16, tokidx, tiles, ntiles, guv16, d, mid);
+  }
 }
 
 QWENOX_TU_API void launch_k_ht4r_mid_rot_h(int max_tiles, const __half* guv16, const float* dn_suh,
@@ -951,14 +1089,29 @@ QWENOX_TU_API void launch_k_ht4r_wmma_dn(int bn, int max_tiles, const uint8_t* c
                                          const float* svh, const __half* hid16,
                                          const float* pweight, const MoeTile* tiles,
                                          const int* ntiles, __half* pairs16, int d, int mid,
-                                         hipStream_t st_) {
+                                         hipStream_t st_, int mode) {
   const dim3 grid((unsigned)(d / 128), (unsigned)max_tiles, 1);
-  if (bn == 128)
-    k_ht4r_wmma_dn<128><<<grid, 256, 0, st_>>>(
-        codes, svh, hid16, pweight, tiles, ntiles, pairs16, d, mid);
-  else
-    k_ht4r_wmma_dn<64><<<grid, 256, 0, st_>>>(
-        codes, svh, hid16, pweight, tiles, ntiles, pairs16, d, mid);
+  if (bn == 128) {
+    if (mode == 2)
+      k_ht4r_wmma_dn<128, 2><<<grid, 256, 0, st_>>>(
+          codes, svh, hid16, pweight, tiles, ntiles, pairs16, d, mid);
+    else if (mode == 1)
+      k_ht4r_wmma_dn<128, 1><<<grid, 256, 0, st_>>>(
+          codes, svh, hid16, pweight, tiles, ntiles, pairs16, d, mid);
+    else
+      k_ht4r_wmma_dn<128, 0><<<grid, 256, 0, st_>>>(
+          codes, svh, hid16, pweight, tiles, ntiles, pairs16, d, mid);
+  } else {
+    if (mode == 2)
+      k_ht4r_wmma_dn<64, 2><<<grid, 256, 0, st_>>>(
+          codes, svh, hid16, pweight, tiles, ntiles, pairs16, d, mid);
+    else if (mode == 1)
+      k_ht4r_wmma_dn<64, 1><<<grid, 256, 0, st_>>>(
+          codes, svh, hid16, pweight, tiles, ntiles, pairs16, d, mid);
+    else
+      k_ht4r_wmma_dn<64, 0><<<grid, 256, 0, st_>>>(
+          codes, svh, hid16, pweight, tiles, ntiles, pairs16, d, mid);
+  }
 }
 
 QWENOX_TU_API void launch_k_ht4r_reduce_f16(const __half* pairs16, const int* pairids,
