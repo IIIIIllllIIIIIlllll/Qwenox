@@ -3486,8 +3486,12 @@ struct GpuModel {
     const int gu_m = ht_moe_mode(gu), dn_m = ht_moe_mode(dn);
     CK(hipMemsetAsync(d_moeacc, 0, (size_t)d * 4, g_str));
     if (!x_rotated) v2_rot(x, 0, d_ey, 0, gu.suh, nullptr, d, 1);  // d_ey: free until shared expert
-    launch_k_ht4r_moe_gu(gu.data, gu.svh, d_ey, topids, d_guv, 1, k, d, mid, 16, g_str, gu_m);
-    launch_k_ht4r_mid_rot(d_guv, dn.suh, topids, d_hid, 1, k, mid, 16, g_str);
+    if (gu_m != 0) {
+      launch_k_ht43_moe_gu_mid(gu.data, gu.svh, dn.suh, d_ey, topids, d_hid, 1, k, d, mid, 16, g_str, gu_m);
+    } else {
+      launch_k_ht4r_moe_gu(gu.data, gu.svh, d_ey, topids, d_guv, 1, k, d, mid, 16, g_str, gu_m);
+      launch_k_ht4r_mid_rot(d_guv, dn.suh, topids, d_hid, 1, k, mid, 16, g_str);
+    }
     launch_k_ht4r_moe_dn(dn.data, dn.svh, d_hid, topids, d_topw, d_moeacc, 1, k, d, mid, 16, g_str, dn_m);
   }
   // GGUF routed experts g (trunk layer g_ggx[l] or the MTP layer g_ggx_mtp;
@@ -4309,7 +4313,7 @@ struct GpuModel {
   bool vhc_on_ = false;
   bool vhc_fused_on_ = false;
   bool vhc_q8_d2048_on_ = false;
-  int vhc_dtype_ = 0;  // 24 (q6g64) or 8 (q8g32)
+  int vhc_dtype_ = 0;  // 24 (q6g64), 8 (q8g32), or 7 (q8g64)
   float* vhc_part_ = nullptr;
   int* vhc_cnt_ = nullptr;
   uint64_t* vhc_bar_ = nullptr;
@@ -4320,7 +4324,7 @@ struct GpuModel {
     for (int k = 0; k < 2; k++) {
       snprintf(b, sizeof b, "%s.%s.weight", prefix, sfx[k]);
       const Tensor* t = ckpt.find(b);
-      if (!t || (t->dtype != 24 && t->dtype != 8)) return false;
+      if (!t || (t->dtype != 24 && t->dtype != 8 && t->dtype != 7)) return false;
       if (dtype_out == 0) dtype_out = t->dtype;
       else if (t->dtype != dtype_out) return false;
       const WView w = wview(*t);
@@ -4382,7 +4386,18 @@ struct GpuModel {
       ok = ok && vhc_wq_ok(p, dt);
     }
     if (!ok) {
-      fprintf(stderr, "verify HC fusion: weights not q6g64/q8g32 320x10240/10240x320 -> off\n");
+      fprintf(stderr, "verify HC fusion: weights not q6g64/q8g32/q8g64 320x10240/10240x320 -> off\n");
+      return;
+    }
+    if (dt == 7) {
+      if (!getenv("QWENOX_NO_GEMVMR")) {
+        DALLOC(&vhc_part_, (size_t)4 * 48 * 320 * 4);
+        DALLOC(&vhc_cnt_, 64 * 4);
+        CK(hipMemset(vhc_cnt_, 0, 64 * 4));
+        vhc_on_ = true;
+        vhc_dtype_ = 7;
+        fprintf(stderr, "verify HC fusion: on (q8g64, P<=8, 2 launches)\n");
+      }
       return;
     }
     if (dt == 8) {
@@ -4446,6 +4461,19 @@ struct GpuModel {
     if (dn.rows != 320 || dn.cols != 10240 || up.rows != 10240 || up.cols != 320) return false;
     const int R = 320, C = 10240, dd = 2560;
     const uint16_t* xr = d_Rhatbf16;
+    if (vhc_dtype_ == 7) {
+      static const bool vhc_2k_on = !env_zero("QWENOX_VHC_2K");
+      if (vhc_2k_on && P <= 8) {
+        launch_k_vhc_q8g64_d2560_2k(false, P, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                    nullptr, 0.f, dn.data, up.data, d_Rhatbf16, vhc_part_, d_t320b,
+                                    vhc_cnt_, d_xb, d_xbf16, g_str);
+        xf16_src = d_xb;
+        xf16_xs = xf16_K = g_cfg.d;
+        xf16_P = P;
+        return true;
+      }
+      return false;
+    }
     if (vhc_dtype_ == 8) {
       static const bool vhc_2k_on = !env_zero("QWENOX_VHC_2K");
       if (vhc_2k_on && P <= 8) {
@@ -4520,25 +4548,27 @@ struct GpuModel {
   // (A) and d_RhatB (B); every step ends on A (the mixer read) as before.
   bool hcf_on_ = false;
   bool hcf_q8_on_ = false;
+  bool hcf_q8g64_on_ = false;
   float* d_RhatB = nullptr;
   float* hcf_part_ = nullptr;
   int* hcf_cnt_ = nullptr;
   uint64_t* hcf_bar_ = nullptr;
   float* hcf_rh_ = nullptr;
   bool hcf_ready_ = false;
-  bool hcf_check(const char* prefix) {
+  bool hcf_check_dt(const char* prefix, uint32_t want_dt) {
     char b[160];
     const char* sfx[3] = {"block_inject_weight", "input_mix_weight_down", "input_mix_weight_up"};
     const uint64_t rr[3] = {4, 320, 10240}, cc[3] = {10240, 10240, 320};
     for (int k = 0; k < 3; k++) {
       snprintf(b, sizeof b, "%s.%s.weight", prefix, sfx[k]);
       const Tensor* t = ckpt.find(b);
-      if (!t || t->dtype != 24) return false;
+      if (!t || t->dtype != want_dt) return false;
       const WView w = wview(*t);
       if (w.rows != rr[k] || w.cols != cc[k]) return false;
     }
     return true;
   }
+  bool hcf_check(const char* prefix) { return hcf_check_dt(prefix, 24); }
   bool hcf_check_q8(const char* prefix, bool need_inj) {
     char b[160];
     const uint64_t rb = (uint64_t)g_cfg.rb(), gr = (uint64_t)g_cfg.gr_rank;
@@ -4588,6 +4618,31 @@ struct GpuModel {
     }
     if (g_cfg.d != 2560) return;
     if (dense_wmma_hc_on() && dense_wmma_p1_on()) return;  // P=1 HC on WMMA: not this math
+    {
+      bool q8g64_ok = true;
+      for (int l = 0; q8g64_ok && l < g_cfg.layers; l++) {
+        snprintf(p, sizeof p, "layers.%d.attn_hyper_connection", l);
+        q8g64_ok = hcf_check_dt(p, 7);
+        snprintf(p, sizeof p, "layers.%d.mlp_hyper_connection", l);
+        q8g64_ok = q8g64_ok && hcf_check_dt(p, 7);
+      }
+      if (q8g64_ok) {
+        const Tensor* td = ckpt.find("hyper_connection_mixer.input_mix_weight_down.weight");
+        const Tensor* tu = ckpt.find("hyper_connection_mixer.input_mix_weight_up.weight");
+        if (td && tu && td->dtype == 7 && tu->dtype == 7 &&
+            wview(*td).rows == 320 && wview(*td).cols == 10240 &&
+            wview(*tu).rows == 10240 && wview(*tu).cols == 320) {
+          DALLOC(&d_RhatB, 10240 * 4);
+          DALLOC(&hcf_part_, 16 * 320 * 4);
+          DALLOC(&hcf_cnt_, 64 * 4);
+          CK(hipMemset(hcf_cnt_, 0, 64 * 4));
+          hcf_rh_ = d_Rhat;
+          hcf_q8g64_on_ = true;
+          fprintf(stderr, "HC fusion: on (P=1 decode q8g64, 3 launches per HC)\n");
+          return;
+        }
+      }
+    }
     if (const char* e = getenv("QWENOX_Q6G_SPLITK")) if (e[0] == '0' && e[1] == 0) return;
     for (int l = 0; l < g_cfg.layers; l++) {
       snprintf(p, sizeof p, "layers.%d.attn_hyper_connection", l);
@@ -4610,7 +4665,7 @@ struct GpuModel {
     hcf_on_ = true;
     fprintf(stderr, "HC fusion: on (P=1 decode, 3 launches per HC)\n");
   }
-  bool hcf_active() const { return (hcf_on_ || hcf_q8_on_) && !cvec_.on() && !dbg; }
+  bool hcf_active() const { return (hcf_on_ || hcf_q8_on_ || hcf_q8g64_on_) && !cvec_.on() && !dbg; }
   // standalone grouped norm of R into A (same launch as gr_read's first kernel)
   void hcf_norm(const char* prefix) {
     float* hw = ensure_hcnorm(prefix);
@@ -4625,6 +4680,12 @@ struct GpuModel {
     const WView dn = wview(ckpt.at(b_dn));
     snprintf(b_up, sizeof b_up, "%s.input_mix_weight_up.weight", prefix);
     const WView up = wview(ckpt.at(b_up));
+    if (hcf_q8g64_on_) {
+      launch_k_hcf_down_c10k_q8g64(dn.data, hcf_rh_, hcf_part_, d_t320, hcf_cnt_, g_str);
+      launch_k_hcf_upc_160_q8g64(up.data, d_t320, hcf_rh_, x_out, g_str);
+      hcf_ready_ = false;
+      return;
+    }
     if (hcf_q8_on_) {
       if (hc_q4_on() && dn.dtype == 8 && up.dtype == 8 && up.rows == 8192 && up.cols == 256 &&
           (dn.cols & 63) == 0 && hcf_part_ && hcf_cnt_) {
@@ -4691,6 +4752,18 @@ struct GpuModel {
     snprintf(b, sizeof b, "%s.block_inject_weight.weight", prefix);
     const WView inj = wview(ckpt.at(b));
     float* out = hcf_rh_ == d_Rhat ? d_RhatB : d_Rhat;
+    if (hcf_q8g64_on_) {
+      float* hw = next_prefix ? ensure_hcnorm(next_prefix) : nullptr;
+      launch_k_hcf_wn_q8g64(next_prefix != nullptr, inj.data, hcf_rh_, d_R, y, hw,
+                            next_prefix ? out : nullptr, d_w4, g_cfg.norm_eps, g_str);
+      if (next_prefix) {
+        hcf_rh_ = out;
+        hcf_ready_ = true;
+      } else {
+        hcf_ready_ = false;
+      }
+      return;
+    }
     if (hcf_q8_on_) {
       float* hw = next_prefix ? ensure_hcnorm(next_prefix) : nullptr;
       launch_k_hcf_wn_bf16(next_prefix != nullptr, (const uint16_t*)inj.data, (int)inj.cols,
@@ -5897,10 +5970,16 @@ struct GpuModel {
         const Tensor* td = ckpt.find(b_dn);
         snprintf(b_up, sizeof b_up, "%s.input_mix_weight_up.weight", read_prefix.c_str());
         const Tensor* tu = ckpt.find(b_up);
-        if (td && tu && ((td->dtype == 24 && tu->dtype == 24) || (td->dtype == 8 && tu->dtype == 8))) {
+        if (td && tu && ((td->dtype == 24 && tu->dtype == 24) ||
+                         (td->dtype == 8 && tu->dtype == 8) ||
+                         (td->dtype == 7 && tu->dtype == 7))) {
           const WView dn = wview(*td), up = wview(*tu);
           if (dn.rows == 320 && dn.cols == 10240 && up.rows == 10240 && up.cols == 320) {
-            if (td->dtype == 8) {
+            if (td->dtype == 7) {
+              launch_k_vhc_q8g64_d2560_2k(true, P, pfull, pin, (uint16_t*)d_Rb, y, hw, wn,
+                                          d_injp[nxt], g_cfg.norm_eps, dn.data, up.data, d_Rhatbf16,
+                                          vhc_part_, d_t320b, vhc_cnt_, d_xb, d_xbf16, g_str);
+            } else if (td->dtype == 8) {
               launch_k_vhc_q8_d2560_2k(true, P, pfull, pin, (uint16_t*)d_Rb, y, hw, wn,
                                        d_injp[nxt], g_cfg.norm_eps, dn.data, up.data, d_Rhatbf16,
                                        vhc_part_, d_t320b, vhc_cnt_, d_xb, d_xbf16, g_str);
@@ -8401,31 +8480,60 @@ struct GpuModel {
         CK(hipEventRecord(se_join_ev_, se_st_));
         g_str = m;
       }
-      moe_routing.run(d_topidsb, d_topwb, d_tokidx, d_pweight, d_eoff, d_pairids, P, k, E);
-      launch_k_moe_tiles(1, 512, 0, g_str, d_eoff, d_moetiles, d_moentiles, E, 8);
-      const int max_tiles = std::min(P * k, (P * k + 7) / 8 + E);
-      v2_rot(d_xb, d, d_eyb, d, gu.suh, nullptr, d, P);  // d_eyb free until reduce
-      launch_k_ht4r_moe_gu_grp(max_tiles, gu.data, gu.svh, d_eyb, d_tokidx, d_moetiles,
-                               d_moentiles, (float*)d_guvb, d, mid, g_str, gu_m);
-      launch_k_ht4r_mid_rot_grp(max_tiles, (const float*)d_guvb, dn.suh, d_moetiles, d_moentiles,
-                                d_hidb, mid, g_str);
-      launch_k_ht4r_moe_dn_grp(max_tiles, dn.data, dn.svh, d_hidb, d_pweight, d_moetiles,
-                               d_moentiles, (float*)d_guvb, d, mid, g_str, dn_m);
-      const float* sey = nullptr;
-      const float* ssg = nullptr;
+      const bool use_g2 = (gu_m == 1 || gu_m == 2) && d_gx_exp != nullptr && P * k <= 512 &&
+                          !env_zero("QWENOX_HT4R_G2");
+      if (use_g2) {
+        KP("moe:route");
+        if (E == 512)
+          launch_k_moe_group2(1, 1, 1, 256, 0, d_topidsb, P, k, 16, d_gx_exp, d_gx_n, d_gx_sl,
+                              d_gx_ng, g_str);
+        else
+          launch_k_moe_group(1, 1, 1, 128, 0, d_topidsb, P, k, 16, d_gx_exp, d_gx_n, d_gx_sl,
+                             d_gx_ng, g_str);
+        KP("moe:rot_in");
+        v2_rot(d_xb, d, d_eyb, d, gu.suh, nullptr, d, P);  // d_eyb free until reduce
+        KP("moe:up");
+        launch_k_ht43_moe_gu_mid_g2(P * k, gu.data, gu.svh, dn.suh, d_eyb, d_gx_exp, d_gx_n,
+                                    d_gx_sl, d_gx_ng, d_hidb, d, mid, k, g_str, gu_m);
+        KP("moe:down");
+        launch_k_ht4r_moe_dn_g2(P * k, dn.data, dn.svh, d_hidb, d_topwb, d_gx_exp, d_gx_n,
+                                d_gx_sl, d_gx_ng, (float*)d_guvb, d, mid, k, 16, g_str, dn_m);
+      } else {
+        const int tile_cap = (P <= 8) ? 4 : 8;
+        KP("moe:route");
+        moe_routing.run(d_topidsb, d_topwb, d_tokidx, d_pweight, d_eoff, d_pairids, P, k, E);
+        launch_k_moe_tiles(1, 512, 0, g_str, d_eoff, d_moetiles, d_moentiles, E, tile_cap);
+        const int max_tiles = std::min(P * k, (P * k + tile_cap - 1) / tile_cap + E);
+        KP("moe:rot_in");
+        v2_rot(d_xb, d, d_eyb, d, gu.suh, nullptr, d, P);  // d_eyb free until reduce
+        KP("moe:up");
+        launch_k_ht4r_moe_gu_grp(max_tiles, gu.data, gu.svh, d_eyb, d_tokidx, d_moetiles,
+                                 d_moentiles, (float*)d_guvb, d, mid, g_str, gu_m, tile_cap);
+        KP("moe:mid");
+        launch_k_ht4r_mid_rot_grp(max_tiles, (const float*)d_guvb, dn.suh, d_moetiles, d_moentiles,
+                                  d_hidb, mid, g_str);
+        KP("moe:down");
+        launch_k_ht4r_moe_dn_grp(max_tiles, dn.data, dn.svh, d_hidb, d_pweight, d_moetiles,
+                                 d_moentiles, (float*)d_guvb, d, mid, g_str, dn_m, tile_cap);
+      }
       if (se_pv) {
         CK(hipStreamWaitEvent(g_str, se_join_ev_, 0));
-        sey = d_se_eyb;
-        ssg = d_se_sgb;
-      } else {
-        KP("moe:shared");
-        moe_b_shared_ey(l, P);
-        sey = d_eyb;
-        ssg = d_sgb;
+        KP("moe:reduce");
+        if (use_g2)
+          launch_k_ht4r_reduce_slot_f32((const float*)d_guvb, d_se_eyb, d_se_sgb, acc, P, d, k, g_str);
+        else
+          launch_k_ht4r_reduce_f32((const float*)d_guvb, d_pairids, d_se_eyb, d_se_sgb, acc, P, d, k, g_str);
+        if (!direct_output)
+          CK(hipMemcpyAsync(d_yb, acc, (size_t)P * d * 4, hipMemcpyDeviceToDevice, g_str));
+        return false;
       }
-      launch_k_ht4r_reduce_f32((const float*)d_guvb, d_pairids, sey, ssg, acc, P, d, k, g_str);
-      if (!direct_output)
-        CK(hipMemcpyAsync(d_yb, acc, (size_t)P * d * 4, hipMemcpyDeviceToDevice, g_str));
+      KP("moe:reduce");
+      if (use_g2)
+        launch_k_ht4r_reduce_slot_f32((const float*)d_guvb, nullptr, nullptr, acc, P, d, k, g_str);
+      else
+        launch_k_ht4r_reduce_f32((const float*)d_guvb, d_pairids, nullptr, nullptr, acc, P, d, k, g_str);
+      KP("moe:shared");
+      moe_b_shared(l, P, acc, direct_output);
       return false;
     } else {
       v2_rot(d_xb, d, d_eyb, d, gu.suh, nullptr, d, P);  // d_eyb: free until shared expert
@@ -11631,11 +11739,11 @@ struct GpuModel {
       const int max_tiles = std::min(npairs, (npairs + 7) / 8 + E);
       v2_rot(d_xb, d, d_eyb, d, gu.suh, nullptr, d, P);
       launch_k_ht4r_moe_gu_grp(max_tiles, gu.data, gu.svh, d_eyb, d_tokidx, d_moetiles,
-                               d_moentiles, (float*)d_guvb, d, mid, g_str, gu_m);
+                               d_moentiles, (float*)d_guvb, d, mid, g_str, gu_m, 8);
       launch_k_ht4r_mid_rot_grp(max_tiles, (const float*)d_guvb, dn.suh, d_moetiles, d_moentiles,
                                 d_hidb, mid, g_str);
       launch_k_ht4r_moe_dn_grp(max_tiles, dn.data, dn.svh, d_hidb, d_pweight, d_moetiles,
-                               d_moentiles, (float*)d_guvb, d, mid, g_str, dn_m);
+                               d_moentiles, (float*)d_guvb, d, mid, g_str, dn_m, 8);
       launch_k_ht4r_reduce_f32((const float*)d_guvb, d_pairids, nullptr, nullptr, d_moeaccb,
                                P, d, k, g_str);
       mtp_moe_b_shared(P);

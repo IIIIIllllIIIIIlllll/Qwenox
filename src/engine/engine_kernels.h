@@ -786,6 +786,22 @@ void launch_k_vhc_q8_d2048_fused(bool do_scat, int P,
                                  const uint8_t* w_dn, const uint8_t* w_up,
                                  uint16_t* rhat, float* tout, uint64_t* bar,
                                  float* xo, uint16_t* xo16, hipStream_t st_);
+// Deadlock-free 2-kernel WMMA q8g64 verify HC fusion (d=2560, C=10240, LR=320, P<=8).
+void launch_k_vhc_q8g64_d2560_2k(bool do_scat, int P,
+                                 const float* pfull, const float* pin,
+                                 uint16_t* R_res, const float* y_in,
+                                 const float* hw, const uint16_t* winj,
+                                 float* pout, float eps,
+                                 const uint8_t* w_dn, const uint8_t* w_up,
+                                 uint16_t* rhat, float* part, float* tout, int* cnt,
+                                 float* xo, uint16_t* xo16, hipStream_t st_);
+void launch_k_hcf_wn_q8g64(bool norm, const uint8_t* wq, const float* rh_old,
+                           float* R, const float* y, const float* nw, float* rh_new,
+                           float* w4, float eps, hipStream_t st_);
+void launch_k_hcf_down_c10k_q8g64(const uint8_t* wq, const float* x, float* part,
+                                  float* t, int* cnt, hipStream_t st_);
+void launch_k_hcf_upc_160_q8g64(const uint8_t* wq, const float* t, const float* rh,
+                                float* xo, hipStream_t st_);
 // Deadlock-free 2-kernel WMMA q6g64 verify HC fusion (d=2560, C=10240, LR=320, P<=8).
 void launch_k_vhc_q6_d2560_2k(bool do_scat, int P,
                               const float* pfull, const float* pin,
@@ -1143,12 +1159,16 @@ void launch_k_ht_deq_bf16(int gx, int gy, int gz, int nb, int lds, const uint8_t
 void launch_k_ht_deq_bf16_h(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K, hipStream_t st_);
 void launch_k_ht4r_deq_bf16(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K, hipStream_t st_);
 void launch_k_ht4r_deq_bf16_h(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K, hipStream_t st_);
+void launch_k_ht43_moe_gu_mid(const uint8_t* codes, const float* gu_svh, const float* dn_suh, const float* x_rot, const int* topids, float* hid, int P, int k, int d, int mid, int id_stride, hipStream_t st_, int mode);
+void launch_k_ht43_moe_gu_mid_g2(int max_groups, const uint8_t* codes, const float* gu_svh, const float* dn_suh, const float* x_rot, const int* gexp, const int* gn, const int* gsl, const int* ngrp, float* hid, int d, int mid, int k, hipStream_t st_, int mode);
+void launch_k_ht4r_moe_dn_g2(int max_groups, const uint8_t* codes, const float* svh, const float* hid, const float* topw, const int* gexp, const int* gn, const int* gsl, const int* ngrp, float* pairs, int d, int mid, int k, int id_stride, hipStream_t st_, int mode);
+void launch_k_ht4r_reduce_slot_f32(const float* pairs, const float* ey, const float* sg, float* acc_out, int P, int d, int k, hipStream_t st_);
 void launch_k_ht4r_moe_gu(const uint8_t* codes, const float* svh, const float* x_rot, const int* topids, float* out, int P, int k, int d, int mid, int id_stride, hipStream_t st_, int mode = 0);
 void launch_k_ht4r_mid_rot(const float* guv, const float* dn_suh, const int* topids, float* hid, int P, int k, int mid, int id_stride, hipStream_t st_);
 void launch_k_ht4r_moe_dn(const uint8_t* codes, const float* svh, const float* hid, const int* topids, const float* topw, float* acc_out, int P, int k, int d, int mid, int id_stride, hipStream_t st_, int mode = 0);
-void launch_k_ht4r_moe_gu_grp(int max_tiles, const uint8_t* codes, const float* svh, const float* x_rot, const int* tokidx, const MoeTile* tiles, const int* ntiles, float* out, int d, int mid, hipStream_t st_, int mode = 0);
+void launch_k_ht4r_moe_gu_grp(int max_tiles, const uint8_t* codes, const float* svh, const float* x_rot, const int* tokidx, const MoeTile* tiles, const int* ntiles, float* out, int d, int mid, hipStream_t st_, int mode = 0, int max_cnt = 8);
 void launch_k_ht4r_mid_rot_grp(int max_tiles, const float* guv, const float* dn_suh, const MoeTile* tiles, const int* ntiles, float* hid, int mid, hipStream_t st_);
-void launch_k_ht4r_moe_dn_grp(int max_tiles, const uint8_t* codes, const float* svh, const float* hid, const float* pweight, const MoeTile* tiles, const int* ntiles, float* pairs, int d, int mid, hipStream_t st_, int mode = 0);
+void launch_k_ht4r_moe_dn_grp(int max_tiles, const uint8_t* codes, const float* svh, const float* hid, const float* pweight, const MoeTile* tiles, const int* ntiles, float* pairs, int d, int mid, hipStream_t st_, int mode = 0, int max_cnt = 8);
 void launch_k_ht4r_reduce_f32(const float* pairs, const int* pairids, const float* ey, const float* sg, float* acc_out, int P, int d, int k, hipStream_t st_);
 void launch_k_ht4r_wmma_gu(int bn, int max_tiles, const uint8_t* codes, const float* svh, const __half* x16, const int* tokidx, const MoeTile* tiles, const int* ntiles, __half* guv16, int d, int mid, hipStream_t st_, int mode = 0);
 void launch_k_ht4r_mid_rot_h(int max_tiles, const __half* guv16, const float* dn_suh, const MoeTile* tiles, const int* ntiles, __half* hid16, int mid, hipStream_t st_);
