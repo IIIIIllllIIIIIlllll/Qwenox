@@ -4022,6 +4022,8 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
             }
 #ifdef _WIN32
             YieldProcessor();
+#elif defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
 #endif
             if ((++wq_it & 4095u) == 0)
               (void)hipStreamQuery(m.gall_hi_st_);  // WDDM doorbell flush

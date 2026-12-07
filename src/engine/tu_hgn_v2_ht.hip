@@ -16,7 +16,8 @@ static void ht_gemv_p(const WView& w, const void* x, bool xbf16, uint64_t xs, fl
   const int nty = (int)((nrows + 127) / 128);
   const uint8_t* codes = w.data + (row_off / 128) * (uint64_t)ntx * 8192;
   const float* svh = w.svh + row_off;
-  int ks = std::max(1, std::min((80 + nty - 1) / nty, ntx));
+  const int max_ks = std::max(1, ntx / 4);
+  int ks = std::max(1, std::min(80 / nty, max_ks));
   static const int ks_cap =
       getenv("QWENOX_HT_KS_CAP") ? atoi(getenv("QWENOX_HT_KS_CAP")) : 0;
   if (ks_cap > 0 && ks > ks_cap) ks = ks_cap;
@@ -69,6 +70,15 @@ bool ht_gemv_multi_st(const WView* ws, float* const* ys, int nm, const float* x,
   const int K = (int)K64, ntx = K / 128;
   static const int ks_cap =
       getenv("QWENOX_HT_KS_CAP") ? atoi(getenv("QWENOX_HT_KS_CAP")) : 0;
+  int sum_nty = 0;
+  for (int i = 0; i < nm; i++) {
+    const WView& w = ws[i];
+    if (w.dtype != dt || w.cols != K64 || w.rows == 0) return false;
+    sum_nty += (int)((w.rows + 127) / 128);
+  }
+  const int max_ks = std::max(1, ntx / 4);
+  int batch_ks = std::max(1, std::min(80 / sum_nty, max_ks));
+  if (ks_cap > 0 && batch_ks > ks_cap) batch_ks = ks_cap;
   HtGemvBatch B{};
   B.nm = nm;
   B.K = K;
@@ -76,10 +86,8 @@ bool ht_gemv_multi_st(const WView* ws, float* const* ys, int nm, const float* x,
   int total_blocks = 0, max_tpc = 1;
   for (int i = 0; i < nm; i++) {
     const WView& w = ws[i];
-    if (w.dtype != dt || w.cols != K64 || w.rows == 0) return false;
     const int nty = (int)((w.rows + 127) / 128);
-    int ks = std::max(1, std::min((80 + nty - 1) / nty, ntx));
-    if (ks_cap > 0 && ks > ks_cap) ks = ks_cap;
+    int ks = batch_ks;
     while (ks > 1 && (zs_off + (size_t)ks * nty * 128 > kHtZs || cnt_off + nty > 4096))
       ks = (ks + 1) / 2;
     const int tpb = (ntx + ks - 1) / ks;

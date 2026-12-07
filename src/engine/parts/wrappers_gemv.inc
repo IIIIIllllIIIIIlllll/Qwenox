@@ -443,12 +443,15 @@ QWENOX_TU_API void q8g32_hc_up_combine_f32_st(const int8_t* q, const __half* s, 
 QWENOX_TU_API void launch_k_hcf_wn_bf16(bool norm, const uint16_t* winj, int cols,
                                         const float* rh_old, float* R, const float* y,
                                         const float* nw, float* rh_new, float* w4, int d,
-                                        float eps, hipStream_t st_) {
+                                        float eps, hipStream_t st_,
+                                        const float* se_ey QWENOX_DEF_ARG(nullptr),
+                                        const float* se_sg QWENOX_DEF_ARG(nullptr)) {
   if (norm)
-    k_hcf_wn_bf16<true><<<4, 1024, 0, st_>>>(winj, cols, rh_old, R, y, nw, rh_new, w4, d, eps);
+    k_hcf_wn_bf16<true><<<4, 256, 0, st_>>>(winj, cols, rh_old, R, y, nw, rh_new, w4, d, eps,
+                                            se_ey, se_sg);
   else
-    k_hcf_wn_bf16<false><<<4, 1024, 0, st_>>>(winj, cols, rh_old, R, y, nullptr, nullptr, w4, d,
-                                              eps);
+    k_hcf_wn_bf16<false><<<4, 256, 0, st_>>>(winj, cols, rh_old, R, y, nullptr, nullptr, w4, d,
+                                             eps, se_ey, se_sg);
 }
 
 QWENOX_TU_API void q8g32_gemv_multi_st(int P, bool xbf16, int lpr, const int8_t* q,

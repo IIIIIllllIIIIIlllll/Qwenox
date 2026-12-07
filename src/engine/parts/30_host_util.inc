@@ -1525,7 +1525,8 @@ static void ht_gemv_p(const WView& w, const void* x, bool xbf16, uint64_t xs, fl
   // Split K only up to ~80 blocks (2 per CU): more splits cost more in atomics
   // than they win (microbench 10240x2048 / 2048x4096). LDS holds tpc tiles
   // of rotated x per pass (<= 24 tile-rows) or the 8 wave partials.
-  int ks = std::max(1, std::min((80 + nty - 1) / nty, ntx));
+  const int max_ks = std::max(1, ntx / 4);
+  int ks = std::max(1, std::min(80 / nty, max_ks));
   // QWENOX_HT_KS_CAP (experiment, default off): clamp the split-K count. Note
   // ks participates in the FP reduction bracketing, so capping ks changes
   // results by ulps -- not bit-exact vs the default rule.
@@ -1590,6 +1591,15 @@ static bool ht_gemv_multi(const WView* ws, float* const* ys, int nm, const float
   const int K = (int)K64, ntx = K / 128;
   static const int ks_cap =
       getenv("QWENOX_HT_KS_CAP") ? atoi(getenv("QWENOX_HT_KS_CAP")) : 0;
+  int sum_nty = 0;
+  for (int i = 0; i < nm; i++) {
+    const WView& w = ws[i];
+    if (w.dtype != dt || w.cols != K64 || w.rows == 0) return false;
+    sum_nty += (int)((w.rows + 127) / 128);
+  }
+  const int max_ks = std::max(1, ntx / 4);
+  int batch_ks = std::max(1, std::min(80 / sum_nty, max_ks));
+  if (ks_cap > 0 && batch_ks > ks_cap) batch_ks = ks_cap;
   HtGemvBatch B{};
   B.nm = nm;
   B.K = K;
@@ -1597,10 +1607,8 @@ static bool ht_gemv_multi(const WView* ws, float* const* ys, int nm, const float
   int total_blocks = 0, max_tpc = 1;
   for (int i = 0; i < nm; i++) {
     const WView& w = ws[i];
-    if (w.dtype != dt || w.cols != K64 || w.rows == 0) return false;
     const int nty = (int)((w.rows + 127) / 128);
-    int ks = std::max(1, std::min((80 + nty - 1) / nty, ntx));
-    if (ks_cap > 0 && ks > ks_cap) ks = ks_cap;
+    int ks = batch_ks;
     while (ks > 1 && (zs_off + (size_t)ks * nty * 128 > kHtZs || cnt_off + nty > 4096))
       ks = (ks + 1) / 2;
     const int tpb = (ntx + ks - 1) / ks;

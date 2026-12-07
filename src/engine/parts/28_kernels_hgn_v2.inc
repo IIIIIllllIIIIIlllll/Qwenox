@@ -5277,74 +5277,71 @@ __global__ __launch_bounds__(256, 4) void k_hcf_upc_q4_d2048(const uint8_t* __re
 }
 
 // 1-launch fused P=1 Q8 router GEMV + softmax + Top-8 (E = 256, cols % 512 == 0)
-// + optional fused input rotation (x * suh -> FWHT128 / sqrt(128) -> xr) for ht4r MoE.
-// Grid: 16, Block: 256 (8 waves/block x 2 rows/wave = 256 rows; 16 blocks = 16 x 128-elem
-// blocks of d=2048 so wave 0 of each block rotates 128 elements of x in parallel).
+// + optional fused input rotation (x * gu_suh -> FWHT128 / sqrt(128) -> xr) and
+// d_moeacc zeroing for ht4r/ht43 MoE.
+// Grid: 32, Block: 256 (32 blocks x 8 waves/block x 1 row/wave = 256 rows).
 __global__ __launch_bounds__(256) void k_router_q8_topk_p1(
     const int8_t* __restrict__ rq, const float* __restrict__ rsc, const float* __restrict__ x,
     int cols, float* __restrict__ logits, int* __restrict__ ids, float* __restrict__ ws,
     int* __restrict__ cnt, VizTap vt,
-    const float* __restrict__ gu_suh = nullptr, float* __restrict__ xr = nullptr) {
+    const float* __restrict__ gu_suh = nullptr, float* __restrict__ xr = nullptr,
+    float* __restrict__ moeacc_zero = nullptr) {
   const int tid = (int)threadIdx.x;
   const int lane = tid & 31, wv = tid >> 5;
   const int bid = (int)blockIdx.x;
-  if (gu_suh && xr && wv == 0) {
-    const int base = bid * 128;
-    if (base < cols) {
-      float v[4];
+  const int nblk128 = cols >> 7;
+  if (bid < 16) {
+    if (gu_suh && xr && wv == 0) {
+      for (int blk = bid; blk < nblk128; blk += 16) {
+        const int base = blk * 128;
+        float v[4];
 #pragma unroll
-      for (int j = 0; j < 4; j++) {
-        const int i = base + j * 32 + lane;
-        v[j] = x[i] * gu_suh[i];
+        for (int j = 0; j < 4; j++) {
+          const int i = base + j * 32 + lane;
+          v[j] = x[i] * gu_suh[i];
+        }
+        hv2::fwht128(v[0], v[1], v[2], v[3], lane);
+#pragma unroll
+        for (int j = 0; j < 4; j++) xr[base + j * 32 + lane] = v[j] * hv2::kRs128;
       }
-      hv2::fwht128(v[0], v[1], v[2], v[3], lane);
+    }
+    if (moeacc_zero && wv == 1) {
+      for (int blk = bid; blk < nblk128; blk += 16) {
+        const int base = blk * 128;
 #pragma unroll
-      for (int j = 0; j < 4; j++) xr[base + j * 32 + lane] = v[j] * hv2::kRs128;
+        for (int j = 0; j < 4; j++) moeacc_zero[base + j * 32 + lane] = 0.f;
+      }
     }
   }
-  const int row0 = bid * 16 + wv * 2;
-  const int row1 = row0 + 1;
-  const int8_t* wr0 = rq + (size_t)row0 * (size_t)cols;
-  const int8_t* wr1 = rq + (size_t)row1 * (size_t)cols;
-  float acc0 = 0.f, acc1 = 0.f;
+  const int row = bid * 8 + wv;
+  const int8_t* wr = rq + (size_t)row * (size_t)cols;
+  float acc = 0.f;
   for (int c = lane * 16; c < cols; c += 512) {
-    const uint4 q0v = *(const uint4*)(wr0 + c);
-    const uint4 q1v = *(const uint4*)(wr1 + c);
+    const uint4 qv = *(const uint4*)(wr + c);
     const float4 xa = *(const float4*)(x + c);
     const float4 xb = *(const float4*)(x + c + 4);
     const float4 xc = *(const float4*)(x + c + 8);
     const float4 xd = *(const float4*)(x + c + 12);
-    const uint32_t a0[4] = {q0v.x, q0v.y, q0v.z, q0v.w};
-    const uint32_t a1[4] = {q1v.x, q1v.y, q1v.z, q1v.w};
+    const uint32_t a[4] = {qv.x, qv.y, qv.z, qv.w};
     const float xv[16] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w,
                           xc.x, xc.y, xc.z, xc.w, xd.x, xd.y, xd.z, xd.w};
 #pragma unroll
     for (int i = 0; i < 4; i++) {
-      const uint32_t u0 = a0[i], u1 = a1[i];
-      acc0 = fmaf((float)(int8_t)(u0 & 0xffu), xv[i * 4], acc0);
-      acc0 = fmaf((float)(int8_t)((u0 >> 8) & 0xffu), xv[i * 4 + 1], acc0);
-      acc0 = fmaf((float)(int8_t)((u0 >> 16) & 0xffu), xv[i * 4 + 2], acc0);
-      acc0 = fmaf((float)(int8_t)((u0 >> 24) & 0xffu), xv[i * 4 + 3], acc0);
-      acc1 = fmaf((float)(int8_t)(u1 & 0xffu), xv[i * 4], acc1);
-      acc1 = fmaf((float)(int8_t)((u1 >> 8) & 0xffu), xv[i * 4 + 1], acc1);
-      acc1 = fmaf((float)(int8_t)((u1 >> 16) & 0xffu), xv[i * 4 + 2], acc1);
-      acc1 = fmaf((float)(int8_t)((u1 >> 24) & 0xffu), xv[i * 4 + 3], acc1);
+      const uint32_t u = a[i];
+      acc = fmaf((float)(int8_t)(u & 0xffu), xv[i * 4], acc);
+      acc = fmaf((float)(int8_t)((u >> 8) & 0xffu), xv[i * 4 + 1], acc);
+      acc = fmaf((float)(int8_t)((u >> 16) & 0xffu), xv[i * 4 + 2], acc);
+      acc = fmaf((float)(int8_t)((u >> 24) & 0xffu), xv[i * 4 + 3], acc);
     }
   }
 #pragma unroll
-  for (int o = 16; o > 0; o >>= 1) {
-    acc0 += __shfl_xor(acc0, o, 32);
-    acc1 += __shfl_xor(acc1, o, 32);
-  }
-  if (lane == 0) {
-    logits[row0] = acc0 * rsc[row0];
-    logits[row1] = acc1 * rsc[row1];
-  }
+  for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor(acc, o, 32);
+  if (lane == 0) logits[row] = acc * rsc[row];
 
   __shared__ int s_last;
   __threadfence();
   __syncthreads();
-  if (tid == 0) s_last = (atomicAdd(cnt, 1) == 15);
+  if (tid == 0) s_last = (atomicAdd(cnt, 1) == 31);
   __syncthreads();
   if (!s_last) return;
   __threadfence();
@@ -6346,8 +6343,10 @@ QWENOX_TU_API void launch_k_q8g32_to_q4g64(int gx, int gy, int gz, int nb, int l
   k_q8g32_to_q4g64<<<dim3(gx, gy, gz), nb, lds, st_>>>(src_q, src_s, dst, st4, R, C);
 }
 QWENOX_TU_API void launch_k_router_q8_topk_p1(const int8_t* rq, const float* rsc, const float* x, int cols, float* logits, int* ids, float* ws, int* cnt, VizTap vt,
-                                      const float* gu_suh, float* xr, hipStream_t st_) {
-  k_router_q8_topk_p1<<<16, 256, 0, st_>>>(rq, rsc, x, cols, logits, ids, ws, cnt, vt, gu_suh, xr);
+                                      const float* gu_suh, float* xr, hipStream_t st_,
+                                      float* moeacc_zero QWENOX_DEF_ARG(nullptr)) {
+  k_router_q8_topk_p1<<<32, 256, 0, st_>>>(
+      rq, rsc, x, cols, logits, ids, ws, cnt, vt, gu_suh, xr, moeacc_zero);
 }
 QWENOX_TU_API void launch_k_hcf_q8_d2048_fused(const uint8_t* w_dn, const uint8_t* w_up,
                                        const float* rhat, float* tout, uint64_t* bar,

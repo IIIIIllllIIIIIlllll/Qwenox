@@ -1287,8 +1287,9 @@ __global__ void k_qsa_flash(const float* __restrict__ q, const KVT* __restrict__
       if (pos >= ntok) st0 = st1 = st2 = st3 = make_float4(0.f, 0.f, 0.f, 0.f);
     }
     // scores: lane (rl, pl) owns (row 4w+rl, pos p0+pl); float4 reads are
-    // bank-conflict-free (4 rl / 8 pl groups tile all 32 banks)
-    if (!SharedV || row < QR) {
+    // bank-conflict-free (4 rl / 8 pl groups tile all 32 banks). In Sparse mode,
+    // warps with row >= hq/hkv never write output, so skip their dot/softmax/V loads.
+    if (Sparse ? row < hq / hkv : row < QR) {
       const float4* q4 = (const float4*)&qs[4 * w + rl][0];
       const float4* k4 = (const float4*)&kt[pl][0];
       float4 s4 = make_float4(0.f, 0.f, 0.f, 0.f);  // 4 partials: break the

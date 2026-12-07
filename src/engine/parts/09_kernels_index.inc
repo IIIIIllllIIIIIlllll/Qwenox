@@ -1007,7 +1007,7 @@ __global__ __launch_bounds__(256) void k_index_select_p1(
   __shared__ unsigned wsum[8];
   __shared__ unsigned shr_cnt[8], shr_eq[8];
   __shared__ int sh[2];
-  __shared__ int s_nsel, s_ncand, s_eq, s_passcnt, s_passbyte, s_cntgt;
+  __shared__ int s_nsel, s_ncand, s_eq;
 
   const int t = *pos, n = (t + 1) / 4;
   const int tid = threadIdx.x;
@@ -1017,55 +1017,54 @@ __global__ __launch_bounds__(256) void k_index_select_p1(
     return;
   }
   if (n <= 8192) {
-    float* sbuf = reinterpret_cast<float*>(big);
-    h256[tid] = 0;
+    __shared__ unsigned wh[8][256];
+    unsigned* sbuf = big;
+    const int w = tid >> 5;
+#pragma unroll
+    for (int u = 0; u < 8; u++) wh[u][tid] = 0u;
     __syncthreads();
     for (int b = tid; b < n; b += 256) {
-      float s = row[b];
-      sbuf[b] = s;
-      atomicAdd(&h256[__float_as_uint(s) >> 24], 1u);
+      const unsigned bits = __float_as_uint(row[b]);
+      sbuf[b] = bits;
+      atomicAdd(&wh[w][bits >> 24], 1u);
     }
+    __syncthreads();
+    h256[tid] = wh[0][tid] + wh[1][tid] + wh[2][tid] + wh[3][tid] +
+                wh[4][tid] + wh[5][tid] + wh[6][tid] + wh[7][tid];
     __syncthreads();
     unsigned prefix = 0;
     int K = g_index_budget_d;
-    if (tid == 0) s_cntgt = 0;
+    int cntgt = 0;
     for (int p = 0; p < 4; p++) {
       const int shift = (3 - p) * 8;
       if (p) {
-        __syncthreads();
-        h256[tid] = 0;
+#pragma unroll
+        for (int u = 0; u < 8; u++) wh[u][tid] = 0u;
         __syncthreads();
         for (int b = tid; b < n; b += 256) {
-          unsigned bits = __float_as_uint(sbuf[b]);
+          const unsigned bits = sbuf[b];
           if ((bits >> (shift + 8)) == prefix)
-            atomicAdd(&h256[(bits >> shift) & 0xffu], 1u);
+            atomicAdd(&wh[w][(bits >> shift) & 0xffu], 1u);
         }
         __syncthreads();
+        h256[tid] = wh[0][tid] + wh[1][tid] + wh[2][tid] + wh[3][tid] +
+                    wh[4][tid] + wh[5][tid] + wh[6][tid] + wh[7][tid];
+        __syncthreads();
       }
-      if (tid == 0) {
-        int acc = 0, chosen = 255;
-        for (int i = 255; i >= 0; i--) {
-          int c = (int)h256[i];
-          if (acc + c >= K) { chosen = i; break; }
-          acc += c;
-        }
-        s_passcnt = acc;
-        s_passbyte = chosen;
-      }
-      __syncthreads();
-      K -= s_passcnt;
-      if (tid == 0) s_cntgt += s_passcnt;
-      prefix = (prefix << 8) | (unsigned)s_passbyte;
+      isel_find_desc<1>(h256, K, sh, wsum);
+      K -= sh[0];
+      cntgt += sh[0];
+      prefix = (prefix << 8) | (unsigned)sh[1];
       __syncthreads();
     }
     const unsigned sstar = prefix;
-    const int need = g_index_budget_d - s_cntgt;
+    const int need = g_index_budget_d - cntgt;
     int outbase = 0, eqbase = 0;
-    const int lane = tid % warpSize, w = tid / warpSize, nw = 256 / warpSize;
+    const int lane = tid % warpSize, nw = 256 / warpSize;
 #pragma unroll 1
     for (int c0 = 0; c0 < n; c0 += 256) {
       const int b = c0 + tid;
-      unsigned bits = b < n ? __float_as_uint(sbuf[b]) : 0u;
+      unsigned bits = b < n ? sbuf[b] : 0u;
       bool gt = b < n && bits > sstar;
       bool eq = b < n && bits == sstar;
       unsigned long long bal_eq = __ballot_sync(~0ull, eq);

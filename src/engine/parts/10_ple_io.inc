@@ -33,7 +33,11 @@ static void ple_uring_open(const char* path) {
 }
 
 struct PleUring {
-  std::mutex run_mu;  // serialize run() on this ring (see below)
+  std::mutex run_mu;  // serialize run() / issue()+wait_all() on this ring
+  std::unique_lock<std::mutex> batch_lk;
+  size_t b_n = 0;
+  const uint64_t* b_addrs = nullptr;
+  uint8_t* b_staging = nullptr;
   int fd = -1;
   int err = 0;  // errno from the failed setup step, for the fallback message
   unsigned entries = 0;
@@ -174,6 +178,92 @@ struct PleUring {
       }
       __atomic_store_n(cq_head, ch, __ATOMIC_RELEASE);
     }
+  }
+
+  // Split form of run() for one small batch (n <= entries): issue() submits all
+  // SQEs asynchronously with min_complete=0 so the caller thread can enqueue
+  // GPU work without spawning helper threads; wait_all() reaps CQEs before the
+  // device PLE kernel runs. Same bytes and fallback semantics as run().
+  void issue(const uint64_t* addrs, uint8_t* staging, uint64_t table_va,
+             size_t n) {
+    std::unique_lock<std::mutex> lk(run_mu);
+    if (n > entries) {
+      fprintf(stderr, "ple_uring: split batch %zu exceeds ring entries %u\n", n,
+              entries);
+      abort();
+    }
+    b_n = n;
+    b_addrs = addrs;
+    b_staging = staging;
+    unsigned ltail = __atomic_load_n(sq_tail, __ATOMIC_RELAXED);
+    for (size_t sub = 0; sub < n; sub++) {
+      unsigned idx = ltail & *sq_mask;
+      io_uring_sqe* s = &sqes[idx];
+      memset(s, 0, sizeof(*s));
+      s->opcode = IORING_OP_READ;
+      s->fd = g_ple_fd;
+      s->addr = (uint64_t)(uintptr_t)(staging + sub * g_ple_rb);
+      s->len = g_ple_rb;
+      s->off = g_ple_foff + (addrs[sub] - table_va);
+      s->user_data = sub;
+      sq_array[idx] = idx;
+      ltail++;
+    }
+    if (n) __atomic_store_n(sq_tail, ltail, __ATOMIC_RELEASE);
+    while (unsigned pending = ltail - __atomic_load_n(sq_head, __ATOMIC_ACQUIRE)) {
+      int r = (int)syscall(__NR_io_uring_enter, fd, pending, 0, 0, nullptr, 0);
+      if (r < 0) {
+        if (errno == EINTR) continue;
+        fprintf(stderr, "ple_uring: io_uring_enter(issue) failed: %s\n",
+                strerror(errno));
+        abort();
+      }
+      if (r == 0) break;
+    }
+    batch_lk = std::move(lk);
+  }
+
+  void wait_all() {
+    size_t done = 0;
+    unsigned ltail = __atomic_load_n(sq_tail, __ATOMIC_RELAXED);
+    while (done < b_n) {
+      unsigned ch = __atomic_load_n(cq_head, __ATOMIC_ACQUIRE);
+      unsigned ct = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+      if (ch == ct) {
+        const unsigned pending = ltail - __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
+        if ((int)syscall(__NR_io_uring_enter, fd, pending, 1,
+                         IORING_ENTER_GETEVENTS, nullptr, 0) < 0 &&
+            errno != EINTR) {
+          fprintf(stderr, "ple_uring: io_uring_enter(wait) failed: %s\n",
+                  strerror(errno));
+          abort();
+        }
+        ch = __atomic_load_n(cq_head, __ATOMIC_ACQUIRE);
+        ct = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+      }
+      for (; ch != ct; ch++) {
+        const io_uring_cqe* c = &cqes[ch & *cq_mask];
+        if (c->res != (int)g_ple_rb) {
+          const uint64_t row = c->user_data;
+          if (row >= b_n) {
+            fprintf(stderr, "ple_uring: completion outside active batch (row=%llu)\n",
+                    (unsigned long long)row);
+            abort();
+          }
+          fprintf(stderr, "ple_uring: read for row %llu failed: res=%d (%s); "
+                          "using mapped read\n",
+                  (unsigned long long)row, c->res,
+                  c->res < 0 ? strerror(-c->res) : "short read");
+          memcpy(b_staging + row * g_ple_rb, (const void*)(uintptr_t)b_addrs[row], g_ple_rb);
+        }
+        done++;
+      }
+      __atomic_store_n(cq_head, ch, __ATOMIC_RELEASE);
+    }
+    b_n = 0;
+    b_addrs = nullptr;
+    b_staging = nullptr;
+    if (batch_lk.owns_lock()) batch_lk.unlock();
   }
 };
 

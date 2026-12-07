@@ -871,7 +871,9 @@ struct GpuModel {
     // owner + tokens + history pair (ple_flight_hit).
     int slot = -1;
     bool valid = false;
-    bool inline_io = false;  // Windows small batch: reads posted, no threads (ple_join waits)
+    bool inline_io = false;    // small batch: reads posted to IOCP/io_uring, no threads (ple_join waits)
+    bool inline_madv = false;  // small batch without io_uring: madvise issued inline, ple_join copies
+    int inline_ring = 0;       // ring index holding the split batch lock
     std::chrono::steady_clock::time_point start, done;
     // Batched verify (prefill_chunk_vseg): toks = nseg concatenated segments
     // of different slots; segment s spans [seg_start[s], seg_start[s+1]) and
@@ -884,7 +886,7 @@ struct GpuModel {
   PleFlight& ple_cur() { return ple_fls[ple_cur_i]; }
   PleFlight& ple_next() { return ple_fls[ple_cur_i ^ 1]; }
   void ple_drop_one(PleFlight& fl) {
-    if (fl.valid || fl.inline_io || !fl.pool.empty()) ple_join(fl);
+    if (fl.valid || fl.inline_io || fl.inline_madv || !fl.pool.empty()) ple_join(fl);
     fl.valid = false;
   }
   void ple_drop_all() {
@@ -907,6 +909,8 @@ struct GpuModel {
           for (int sp = 0; sp < 400 && (s = ple_dec_state_.load(std::memory_order_acquire)) == 0; ++sp) {
 #ifdef _WIN32
             YieldProcessor();
+#elif defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
 #endif
           }
           if (s == 0) {
@@ -949,6 +953,8 @@ struct GpuModel {
     while (ple_dec_state_.load(std::memory_order_acquire) != 0) {
 #ifdef _WIN32
       YieldProcessor();
+#elif defined(__x86_64__) || defined(__i386__)
+      __builtin_ia32_pause();
 #endif
     }
   }
@@ -2283,6 +2289,7 @@ struct GpuModel {
     if (const char* e = getenv("QWENOX_DECODE_PF_BLOCKS")) pf_blocks_ = std::max(1, atoi(e));
     pf_sets_.assign(g_cfg.layers, DpfSet{});
     double tot = 0;
+    static const bool pf_next_hc = !env_zero("QWENOX_DECODE_PF_NEXT_HC");
     for (int l = 0; l < g_cfg.layers; l++) {
       static const char* names[] = {
           "layers.%d.linear_attn.out_proj.weight",
@@ -2309,6 +2316,25 @@ struct GpuModel {
         S.nr++;
         tot += (double)t->data_size;
       }
+      if (pf_next_hc) {
+        static const char* nhc_sfx[] = {"input_mix_weight_down.weight", "input_mix_weight_up.weight"};
+        for (const char* sfx : nhc_sfx) {
+          if (S.nr >= 12) break;
+          char b[160];
+          if (l + 1 < g_cfg.layers)
+            snprintf(b, sizeof b, "layers.%d.attn_hyper_connection.%s", l + 1, sfx);
+          else
+            snprintf(b, sizeof b, "hyper_connection_mixer.%s", sfx);
+          const Tensor* t = ckpt.find(b);
+          if (!t) continue;
+          const uint8_t* d = dev_ptr(*t);
+          if (!d || ((uintptr_t)d & 15) || t->data_size < 16) continue;
+          S.r[S.nr].p = (const uint4*)d;
+          S.r[S.nr].n = t->data_size / 16;
+          S.nr++;
+          tot += (double)t->data_size;
+        }
+      }
     }
     CK(hipStreamCreateWithFlags(&pf_st_, hipStreamNonBlocking));
     CK(hipEventCreateWithFlags(&pf_fork_ev_, hipEventDisableTiming));
@@ -2323,6 +2349,7 @@ struct GpuModel {
   void pf_refresh() {
     if (!pf_st_ || pf_sets_.empty()) return;
     double tot = 0;
+    static const bool pf_next_hc = !env_zero("QWENOX_DECODE_PF_NEXT_HC");
     for (int l = 0; l < g_cfg.layers; l++) {
       static const char* names[] = {
           "layers.%d.linear_attn.out_proj.weight",
@@ -2362,6 +2389,34 @@ struct GpuModel {
         S.r[S.nr].n = nb / 16;
         S.nr++;
         tot += (double)nb;
+      }
+      if (pf_next_hc) {
+        static const char* nhc_sfx[] = {"input_mix_weight_down.weight", "input_mix_weight_up.weight"};
+        for (const char* sfx : nhc_sfx) {
+          if (S.nr >= 12) break;
+          char b[160];
+          if (l + 1 < g_cfg.layers)
+            snprintf(b, sizeof b, "layers.%d.attn_hyper_connection.%s", l + 1, sfx);
+          else
+            snprintf(b, sizeof b, "hyper_connection_mixer.%s", sfx);
+          const Tensor* t = ckpt.find(b);
+          if (!t) continue;
+          const uint8_t* d = nullptr;
+          size_t nb = 0;
+          auto hit = hc_q4_cache_.find(b);
+          if (hit != hc_q4_cache_.end() && hit->second.data) {
+            d = hit->second.data;
+            nb = (size_t)wview(*t).rows * (size_t)hit->second.st4;
+          } else {
+            d = dev_ptr(*t);
+            nb = t->data_size;
+          }
+          if (!d || ((uintptr_t)d & 15) || nb < 16) continue;
+          S.r[S.nr].p = (const uint4*)d;
+          S.r[S.nr].n = nb / 16;
+          S.nr++;
+          tot += (double)nb;
+        }
       }
     }
     fprintf(stderr, "decode prefetch: refreshed for quantized caches, %.2f MB/layer avg\n",
@@ -3481,12 +3536,13 @@ struct GpuModel {
   // rot_in(x, su) -> k_ht4r_moe_gu (fused H128 + per-expert svh) ->
   // k_ht4r_mid_rot (silu*u + per-expert dn.suh + H128) -> k_ht4r_moe_dn (fused H128 + per-expert dn.svh + topw).
   void moe_ht4r_1(int k, const WView& gu, const WView& dn, const float* x, const int* topids,
-                  bool x_rotated = false) {
+                  bool x_rotated = false, bool acc_zeroed = false) {
     const int d = g_cfg.d, mid = g_cfg.moe_mid;
     const int gu_m = ht_moe_mode(gu), dn_m = ht_moe_mode(dn);
-    CK(hipMemsetAsync(d_moeacc, 0, (size_t)d * 4, g_str));
+    if (!acc_zeroed) CK(hipMemsetAsync(d_moeacc, 0, (size_t)d * 4, g_str));
     if (!x_rotated) v2_rot(x, 0, d_ey, 0, gu.suh, nullptr, d, 1);  // d_ey: free until shared expert
-    if (gu_m != 0) {
+    static const bool gu_mid_on = !env_zero("QWENOX_HT4R_GU_MID");
+    if (gu_m != 0 || gu_mid_on) {
       launch_k_ht43_moe_gu_mid(gu.data, gu.svh, dn.suh, d_ey, topids, d_hid, 1, k, d, mid, 16, g_str, gu_m);
     } else {
       launch_k_ht4r_moe_gu(gu.data, gu.svh, d_ey, topids, d_guv, 1, k, d, mid, 16, g_str, gu_m);
@@ -3991,7 +4047,8 @@ struct GpuModel {
           }
         }
         launch_k_router_q8_topk_p1(rq.q, rq.sc, x, (int)rtw.cols, d_router, d_topids, d_topw,
-                                   moepp_cnt_, vz_tap(l, false), gu_suh, xr, g_str);
+                                   moepp_cnt_, vz_tap(l, false), gu_suh, xr, g_str,
+                                   ht4r_x_rot ? d_moeacc : nullptr);
         router_done = true;
       }
     }
@@ -4026,7 +4083,7 @@ struct GpuModel {
       if (gu.dtype == 23) {
         moe_v2_1(k, gu, dn, x, d_topids, pp);
       } else if (gu.dtype == 26 || gu.dtype == 16) {
-        moe_ht4r_1(k, gu, dn, x, d_topids, ht4r_x_rot);
+        moe_ht4r_1(k, gu, dn, x, d_topids, ht4r_x_rot, ht4r_x_rot);
       } else {
       if (!moe_down_direct(k, dn)) CK(hipMemsetAsync(d_moeacc, 0, g_cfg.d * 4, g_str));
       const int* topids = d_topids;  // 直读:ids 即专家号,免 D2H 同步
@@ -4053,6 +4110,10 @@ struct GpuModel {
       snprintf(buf, sizeof buf, "layers.%d.mlp.experts.down_proj.weight", l);
       launch_k_moe_post((g_cfg.d / 128 + 7) / 8, 1, 1, 256, 0, d_moeacc, wview(ckpt.at(buf)).svh, sey, ssg, y, g_cfg.d, g_str);
     } else if (axpy_out) {
+      if (defer_post_svh && hcf_q8_on_ && se_par) {
+        *defer_post_svh = reinterpret_cast<const float*>(1);
+        return;
+      }
       launch_k_axpy_sg_out((g_cfg.d + 255) / 256, 1, 1, 256, 0, d_moeacc, sey, ssg, y, g_cfg.d, g_cfg.d, g_str);
     } else {
       launch_k_axpy_sg((g_cfg.d + 255) / 256, 1, 1, 256, 0, d_moeacc, sey, ssg, g_cfg.d, g_cfg.d, g_str);
@@ -4162,7 +4223,7 @@ struct GpuModel {
       const unsigned b0 = (unsigned)((kw.rows + 15) / 16);
       const unsigned b1 = (unsigned)((vw.rows + 15) / 16);
       launch_k_bf16_gemv_2m(b0 + b1, 1, 1, 512, 0, (const uint16_t*)kw.data, d_keys, kw.rows, b0, (const uint16_t*)vw.data, d_v, vw.rows, d_e, kw.cols, g_str);
-    } else {
+    } else if (!gemv2(kw, vw, d_e, d_keys, d_v)) {
       gemv(kw, d_e, d_keys);
       gemv(vw, d_e, d_v);
     }
@@ -4793,8 +4854,21 @@ struct GpuModel {
     char b[160];
     snprintf(b, sizeof b, "%s.block_inject_weight.weight", prefix);
     const WView inj = wview(ckpt.at(b));
-    const int gps = 32, ns = (int)((inj.cols / 64 + gps - 1) / gps);
     float* out = hcf_rh_ == d_Rhat ? d_RhatB : d_Rhat;
+    if (hcf_q8_on_) {
+      float* hw = next_prefix ? ensure_hcnorm(next_prefix) : nullptr;
+      launch_k_hcf_wn_bf16(next_prefix != nullptr, (const uint16_t*)inj.data, (int)inj.cols,
+                           hcf_rh_, d_R, moe_acc, hw, next_prefix ? out : nullptr, d_w4, g_cfg.d,
+                           g_cfg.norm_eps, g_str, se_ey, se_sg);
+      if (next_prefix) {
+        hcf_rh_ = out;
+        hcf_ready_ = true;
+      } else {
+        hcf_ready_ = false;
+      }
+      return;
+    }
+    const int gps = 32, ns = (int)((inj.cols / 64 + gps - 1) / gps);
     if (next_prefix) {
       float* hw = ensure_hcnorm(next_prefix);
       launch_k_hcf_wn_moe_v1(4, 1, 1, 1024, 0, inj.data, (int)inj.cols, (int)inj.scale_stride, gps, ns, hcf_rh_, d_R, moe_acc, dn_svh, se_ey, se_sg, hw, out, d_w4, 2560, g_cfg.norm_eps, g_str);
@@ -9844,13 +9918,19 @@ struct GpuModel {
     if (!getenv("QWENOX_PLE_NOSORT")) {
       fl.barrier.store(0, std::memory_order_relaxed);
       if (ple_uring_ready()) {
-#ifdef _WIN32
-        // Small batch (decode / spec verify / batched verify, 16*P <= 512
-        // rows): row addresses on this thread, every read posted to the IOCP
-        // now, completions collected in ple_join -- no threads. Same rows, same
-        // staging bytes as the threaded pump below. QWENOX_PLE_INLINE=0: off.
+        // Small batch (decode / spec verify / batched verify): compute row
+        // addresses on this thread, submit every read asynchronously to IOCP or
+        // io_uring now, and reap completions in ple_join -- zero helper threads.
+        // Same rows and staging bytes as the threaded pump below.
+        // QWENOX_PLE_INLINE=0: off.
         static const bool ple_inline = !env_zero("QWENOX_PLE_INLINE");
-        if (ple_inline && (size_t)P * 16 <= PleWin::DEPTH) {
+        const int r = (&fl == &ple_fls[1] && ple_pump_count() > 1) ? 1 : 0;
+#ifdef _WIN32
+        const size_t inline_cap = PleWin::DEPTH;
+#else
+        const size_t inline_cap = PLE_PUMP_I(r).entries;
+#endif
+        if (ple_inline && (size_t)P * 16 <= inline_cap) {
           fl.addrs.resize((size_t)P * 16);
           for (int t = 0; t < P; t++)
             for (int h = 0; h < 16; h++) {
@@ -9860,14 +9940,14 @@ struct GpuModel {
               fl.addrs[(size_t)t * 16 + h] =
                   (uint64_t)(uintptr_t)(ple_table->data + row * g_ple_rb);
             }
-          PLE_PUMP.issue(fl.addrs.data(), fl.fp8, (uint64_t)(uintptr_t)ple_table->data,
-                         (size_t)P * 16);
+          PLE_PUMP_I(r).issue(fl.addrs.data(), fl.fp8, (uint64_t)(uintptr_t)ple_table->data,
+                              (size_t)P * 16);
           fl.inline_io = true;
+          fl.inline_ring = r;
           fl.workers.store(0);
           fl.valid = true;
           return;
         }
-#endif
         // IOCP/io_uring batch-pread gather: phase A is the same 16-thread row
         // address computation; the pump threads then push all 16*P rows in
         // token order through the deep rings straight into pinned staging
@@ -9901,6 +9981,35 @@ struct GpuModel {
               f->done = std::chrono::steady_clock::now();
           });
       } else {
+        static const bool ple_inline = !env_zero("QWENOX_PLE_INLINE");
+        if (ple_inline && P <= 16) {
+          fl.addrs.resize((size_t)P * 16);
+          fl.keys.resize((size_t)P * 16);
+          for (int t = 0; t < P; t++)
+            for (int h = 0; h < 16; h++) {
+              int64_t mix = ple_cat(*f, t, 0) * ple_mult[0] ^
+                            (ple_cat(*f, t, 1) * ple_mult[1]);
+              if (h >= 8) mix ^= ple_cat(*f, t, 2) * ple_mult[2];
+              uint64_t row =
+                  (uint64_t)(ple_voff[h] + (int64_t)(mix % ple_vsz[h]));
+              fl.addrs[(size_t)t * 16 + h] =
+                  (uint64_t)(uintptr_t)(ple_table->data + row * g_ple_rb);
+            }
+          std::memcpy(fl.keys.data(), fl.addrs.data(), (size_t)P * 16 * 8);
+          std::sort(fl.keys.begin(), fl.keys.end());
+          uint64_t prev = ~0ull;
+          for (size_t i = 0; i < (size_t)P * 16; i++) {
+            uint64_t pg = fl.keys[i] & ~4095ull;
+            if (pg != prev) {
+              madvise((void*)(uintptr_t)pg, 4096, MADV_WILLNEED);
+              prev = pg;
+            }
+          }
+          fl.inline_madv = true;
+          fl.workers.store(0);
+          fl.valid = true;
+          return;
+        }
         // Two-phase gather: phase A computes all 16*P row addresses, sorts
         // each shard by page and issues madvise in ascending order; phase B
         // copies rows in token order with pages already in flight. Output
@@ -9969,13 +10078,22 @@ struct GpuModel {
     return fl.pre0 == pre0 && fl.pre1 == pre1;
   }
   void ple_join(PleFlight& fl) {
-#ifdef _WIN32
     if (fl.inline_io) {
-      PLE_PUMP.wait_all();
+      PLE_PUMP_I(fl.inline_ring).wait_all();
       fl.done = std::chrono::steady_clock::now();
       fl.inline_io = false;
     }
-#endif
+    if (fl.inline_madv) {
+      for (int t = 0; t < fl.P; t++) {
+        uint8_t* dst = fl.fp8 + (size_t)t * 16 * g_ple_rb;
+        const uint64_t* ap = fl.addrs.data() + (size_t)t * 16;
+        for (int h = 0; h < 16; h++)
+          std::memcpy(dst + h * g_ple_rb, (const void*)(uintptr_t)ap[h],
+                      g_ple_rb);
+      }
+      fl.done = std::chrono::steady_clock::now();
+      fl.inline_madv = false;
+    }
     for (auto& th : fl.pool) th.join();
     fl.pool.clear();
   }
@@ -13941,7 +14059,7 @@ struct GpuModel {
             yield_point();
             const int sk = sms_serial_k(sampler);
             const bool use_gs = gall_samp_exec && sk > 0 && sms_round_shared(sampler);
-            hipStream_t cst = use_gs ? gall_hi_st_ : g_str;
+            hipStream_t cst = (use_gs && gall_hi_st_) ? gall_hi_st_ : g_str;
             CK(hipMemcpyAsync(d_mtap + (size_t)ci * g_cfg.rb(), d_R, (size_t)g_cfg.rb() * 4,
                               hipMemcpyDeviceToDevice, cst));
             cool_toks.push_back(cur);
@@ -14751,6 +14869,8 @@ struct GpuModel {
     while (__atomic_load_n(p_gall_seq_, __ATOMIC_ACQUIRE) < target) {
 #ifdef _WIN32
       YieldProcessor();
+#elif defined(__x86_64__) || defined(__i386__)
+      __builtin_ia32_pause();
 #endif
       if ((++it & 4095u) == 0) {
         (void)hipStreamQuery(gall_hi_st_);
@@ -14864,7 +14984,7 @@ struct GpuModel {
     // every sampling round. Output is bit-identical to the eager sms path.
     hipGraph_t gsamp = nullptr;
     static const bool samp_graph_on = !env_zero("QWENOX_SMS_GRAPH");
-    if (use_gall && gall_hi_st_ && samp_graph_on && p_sm_ci && p_sm_cv &&
+    if (use_gall && samp_graph_on && p_sm_ci && p_sm_cv &&
         d_sm_ci_zc && d_sm_cv_zc) {
       if (!d_sm_scratch) DALLOC(&d_sm_scratch, (size_t)SMS_ROWS * g_cfg.vocab * 4);
       hcf_ready_ = false;
@@ -14892,7 +15012,10 @@ struct GpuModel {
                                                     d_sm_ctrl, d_sm_cand_ids_zc,
                                                     d_sm_cand_vals_zc, d_sm_cand_n_zc,
                                                     SMS_TCAP, d_zc_sm_hdr);
-      launch_k_step_incr_amx_seq(1, 1, 1, 1, 0, d_pos, d_ringpos, d_argmax, p_zc_amx, d_gall_seq_, cap);
+      if (gall_hi_st_)
+        launch_k_step_incr_amx_seq(1, 1, 1, 1, 0, d_pos, d_ringpos, d_argmax, p_zc_amx, d_gall_seq_, cap);
+      else
+        launch_k_step_incr_amx(1, 1, 1, 1, 0, d_pos, d_ringpos, d_argmax, p_zc_amx, cap);
       CK(hipStreamEndCapture(cap, &gsamp));
     }
     // gall_pipe (QWENOX_SAMP_GPU, opt-in): the sampling tail runs fully on
@@ -15711,14 +15834,26 @@ struct GpuModel {
     int rb;
     memcpy(&rb, &sm_repeat, 4);
     p_zc_sm_hdr[3] = rb;
+    const hipStream_t sst = gall_hi_st_ ? gall_hi_st_ : 0;
+#ifndef _WIN32
+    // On Linux ROCm, hipGraphLaunch rings the hardware AQL doorbell as early
+    // nodes enqueue, so Embed + L0 reach ple_wait_ready while hipGraphLaunch is
+    // still submitting the 700+ remaining nodes. Kick ple_dec_thr_ beforehand
+    // (same as forward_step) so p_zc_ple is ready before L0 completes.
+    if (ple_on) ple_dec_kick(fed);
+    gdn_s_to_bf16(sst);
+    CK(hipGraphLaunch(gall_samp_exec, sst));
+    if (ple_on) ple_dec_wait();
+#else
     if (ple_on && p_zc_ple_seq) __atomic_store_n(p_zc_ple_seq, 0u, __ATOMIC_RELEASE);
-    gdn_s_to_bf16(gall_hi_st_);
-    CK(hipGraphLaunch(gall_samp_exec, gall_hi_st_));
+    gdn_s_to_bf16(sst);
+    CK(hipGraphLaunch(gall_samp_exec, sst));
     if (ple_on && p_zc_ple_seq) {
       chist.push_back(fed);
       ple_rows_fp8((int)chist.size() - 1, p_zc_ple);
       __atomic_store_n(p_zc_ple_seq, 1u, __ATOMIC_RELEASE);
     }
+#endif
     pos++;
   }
 
@@ -15729,7 +15864,10 @@ struct GpuModel {
   // in-graph scratch copy).
   template <typename Sampler>
   bool samp_wait_draw(Sampler& s, int* out, float* lp) {
-    gall_wait_zc();
+    if (gall_hi_st_)
+      gall_wait_zc();
+    else
+      CK(hipStreamSynchronize(0));
     const int cn = *(volatile const int*)p_sm_cand_n_zc;
     const int k = p_zc_sm_hdr[2];
     if (cn < k || cn > SMS_TCAP) return false;

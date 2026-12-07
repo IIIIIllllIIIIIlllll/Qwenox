@@ -1043,7 +1043,8 @@ void q8g32_hc_up_combine_f32_st(const int8_t* q, const __half* s, const float* t
                                 hipStream_t st);
 void launch_k_hcf_wn_bf16(bool norm, const uint16_t* winj, int cols, const float* rh_old,
                           float* R, const float* y, const float* nw, float* rh_new, float* w4,
-                          int d, float eps, hipStream_t st_);
+                          int d, float eps, hipStream_t st_, const float* se_ey = nullptr,
+                          const float* se_sg = nullptr);
 void q8g32_gemv_multi_st(int P, bool xbf16, int lpr, const int8_t* q,
                          const __half* s, const void* x, float* y,
                          uint64_t rows, uint64_t cols, uint64_t xstride,
@@ -1149,7 +1150,7 @@ void launch_k_hcf_upc_coal(int gx, int gy, int gz, int nb, int lds, const uint8_
 void launch_k_hcf_upc_q4(int gx, int gy, int gz, int nb, int lds, const uint8_t* wq, const float* t, const float* rh, float* xo, int st4, hipStream_t st_);
 void launch_k_hcf_upc_q4_d2048(int gx, int gy, int gz, int nb, int lds, const uint8_t* wq, const float* t, const float* rh, float* xo, int st4, hipStream_t st_);
 void launch_k_q8g32_to_q4g64(int gx, int gy, int gz, int nb, int lds, const int8_t* src_q, const __half* src_s, uint8_t* dst, int st4, int R, int C, hipStream_t st_);
-void launch_k_router_q8_topk_p1(const int8_t* rq, const float* rsc, const float* x, int cols, float* logits, int* ids, float* ws, int* cnt, VizTap vt, const float* gu_suh, float* xr, hipStream_t st_);
+void launch_k_router_q8_topk_p1(const int8_t* rq, const float* rsc, const float* x, int cols, float* logits, int* ids, float* ws, int* cnt, VizTap vt, const float* gu_suh, float* xr, hipStream_t st_, float* moeacc_zero = nullptr);
 void launch_k_hcf_q8_d2048_fused(const uint8_t* w_dn, const uint8_t* w_up, const float* rhat, float* tout, uint64_t* bar, float* xo, hipStream_t st_);
 void launch_k_hcf_wn_v2(int gx, int gy, int gz, int nb, int lds, const uint8_t* wq, int C, int st, int gps, int ns, const float* rh_old, float* R, const float* y, const float* nw, float* rh_new, float* w4, int d, float eps, hipStream_t st_);
 void launch_k_hcf_wn_v1(int gx, int gy, int gz, int nb, int lds, const uint8_t* wq, int C, int st, int gps, int ns, const float* rh_old, float* R, const float* y, const float* nw, float* rh_new, float* w4, int d, float eps, hipStream_t st_);

@@ -1472,20 +1472,22 @@ void k_bf16_gemv_row(const uint16_t* __restrict__ w, const float* __restrict__ x
     y[blockIdx.x] = t;
   }
 }
-// Fused P=1 BF16 HC inject (4 x 4*d) + k_gr_write + next hc_norm (4 blocks x 1024 threads):
-// threads 0..255 run the exact k_bf16_gemv_row reduction for branch b = blockIdx.x,
-// then all 1024 threads update R[b*d + i] and run k_rmsnorm_zc_grouped into rh_new.
+// Fused P=1 BF16 HC inject (4 x 4*d) + k_gr_write + next hc_norm (4 blocks x 256 threads):
+// all 256 threads run the exact k_bf16_gemv_row reduction for branch b = blockIdx.x,
+// then update R[b*d + i] and run the bit-identical pairwise RMSNorm tree into rh_new.
 template <bool kNorm>
-__launch_bounds__(1024) __global__
+__launch_bounds__(256) __global__
 void k_hcf_wn_bf16(const uint16_t* __restrict__ winj, int cols,
                    const float* __restrict__ rh_old, float* __restrict__ R,
                    const float* __restrict__ y, const float* __restrict__ nw,
                    float* __restrict__ rh_new, float* __restrict__ w4,
-                   int d, float eps) {
+                   int d, float eps,
+                   const float* __restrict__ se_ey = nullptr,
+                   const float* __restrict__ se_sg = nullptr) {
   const int b = blockIdx.x, tid = threadIdx.x;
-  __shared__ float sm[1024];
+  __shared__ float sm[256];
   __shared__ float sw;
-  if (tid < 256) {
+  {
     const uint16_t* rw = winj + (uint64_t)b * cols;
     float acc = 0.f;
     for (uint64_t c = (uint64_t)tid * 8; c < (uint64_t)cols; c += 256 * 8) {
@@ -1513,27 +1515,42 @@ void k_hcf_wn_bf16(const uint16_t* __restrict__ winj, int cols,
   }
   __syncthreads();
   const float s2 = 2.f / (1.f + expf(-sw * 0.25f));
+  const float sg = se_ey ? (1.f / (1.f + expf(-se_sg[0]))) : 0.f;
   float* Rb = R + (size_t)b * d;
-  float ss = 0.f;
-  for (int i = tid; i < d; i += 1024) {
-    float v = Rb[i] + s2 * y[i];
-    Rb[i] = v;
-    if constexpr (kNorm) {
-      asm volatile("" : "+v"(v));
-      ss += v * v;
+  float ss[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+  for (int q = 0; q < 4; q++) {
+    for (int i = tid + q * 256; i < d; i += 1024) {
+      float yi = y[i];
+      if (se_ey) {
+        yi = fmaf(sg, se_ey[i], yi);
+        asm volatile("" : "+v"(yi));
+      }
+      float v = Rb[i] + s2 * yi;
+      Rb[i] = v;
+      if constexpr (kNorm) {
+        asm volatile("" : "+v"(v));
+        ss[q] += v * v;
+      }
     }
   }
   if constexpr (!kNorm) return;
-  sm[tid] = ss;
+  sm[tid] = (ss[0] + ss[2]) + (ss[1] + ss[3]);
   __syncthreads();
-  for (int off = 512; off > 0; off >>= 1) {
-    if (tid < off) sm[tid] += sm[tid + off];
-    __syncthreads();
+  if (tid < 128) sm[tid] += sm[tid + 128];
+  __syncthreads();
+  if (tid < 64) sm[tid] += sm[tid + 64];
+  __syncthreads();
+  if (tid < 32) {
+    float s = sm[tid] + sm[tid + 32];
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(~0ull, s, off);
+    if (tid == 0) sm[0] = s;
   }
+  __syncthreads();
   const float inv = rsqrtf(sm[0] / d + eps);
   const float* wg = nw + (size_t)b * d;
   float* og = rh_new + (size_t)b * d;
-  for (int i = tid; i < d; i += 1024) og[i] = Rb[i] * inv * (1.f + wg[i]);
+  for (int i = tid; i < d; i += 256) og[i] = Rb[i] * inv * (1.f + wg[i]);
 }
 // Multi-row (P input rows, stride xstride, fp32 or bf16) version: the spec
 // verify HC inject (4 x 10240, bf16 x) otherwise falls to the rocBLAS LT
