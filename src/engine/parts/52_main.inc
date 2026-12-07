@@ -133,6 +133,7 @@ static bool select_gfx1151_apu() {
             hipGetErrorString(se));
     return false;
   }
+  hip_configure_sync_policy();
   g_hip_device = selected;
   fprintf(stderr, "gpu: selected hip-device %d: %s (%s), integrated %d\n", selected,
           chosen.name, chosen.gcnArchName, (int)chosen.integrated);

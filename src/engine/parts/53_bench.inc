@@ -940,6 +940,7 @@ int run(const char* argv0, int argc, char** argv) {
       throw std::runtime_error("invalid RoPE configuration: " + rope_error);
     const int maxctx = config_int(config, "MAX_CONTEXT", 262144);
     if (maxctx < 1) throw std::runtime_error("MAX_CONTEXT must be positive");
+    hip_configure_sync_policy();
     LoadedModel loaded = load_model(paths, maxctx);
     GpuModel& model = *loaded.model;
     std::vector<int> warm((size_t)model.maxbatch, 0);

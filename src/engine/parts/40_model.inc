@@ -15106,18 +15106,12 @@ struct GpuModel {
   int* p_vgbase = nullptr;         // pinned base staging for the d_vbase write
 
   bool vgraph_ok(int P, int base) {
-    // On Linux ROCm, eager verify launch + cross-stream shared expert (se_st_)
-    // beats hipGraph replay by ~1.7-5 ms/round (no per-node replay overhead or
-    // graph instantiation stall). Keep verify graphs default-on on Windows
-    // (WDDM launch tax), opt-in on Linux via QWENOX_VGRAPH=1.
-#ifdef _WIN32
+    // Default-on across Windows and Linux (QWENOX_VGRAPH=0 opts back into eager
+    // verify). Single-segment verify graph replay eliminates ~800 eager kernel
+    // launches and 80 cross-stream hipStreamWaitEvent barriers per round, which
+    // otherwise keep ROCm's host signal thread spinning on a Zen 5 core (~74%
+    // CPU, ~15 W extra APU package power on Strix Halo).
     static const bool off = env_zero("QWENOX_VGRAPH");
-#else
-    static const bool off = [] {
-      const char* e = getenv("QWENOX_VGRAPH");
-      return !(e && atoi(e) != 0);
-    }();
-#endif
     if (off || !vbase_on()) return false;
     if (dbg || perf || g_kprof_on) return false;
     if (P < 2 || P > kVGMaxP || base + P > maxctx) return false;

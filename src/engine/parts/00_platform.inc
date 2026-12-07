@@ -150,6 +150,26 @@ static int g_hip_device = 0;
 // HIP 的当前设备按宿主线程记录；每个会调用 HIP 的工作线程都要显式绑定。
 static inline void hip_use_selected_device() { CK(hipSetDevice(g_hip_device)); }
 
+// Linux 下 ROCm 默认在 hipStreamSynchronize / hipMemcpy D2H 等同步点无限自旋轮询，
+// 持续推理时主请求线程与 ROCm 信号线程会占满约 1.6 核并拉高 CPU 频率，在 APU 共享封装
+// 功耗预算下额外消耗 15~20 W 且推高 CPU Tctl。Linux 默认启用 hipDeviceScheduleBlockingSync
+// 让长等待转入 KFD 事件睡眠（QWENOX_SPIN_SYNC=1 可恢复忙等）；Windows 保持原默认策略，
+// 可通过 QWENOX_BLOCKING_SYNC=1 显式开启。
+static inline void hip_configure_sync_policy() {
+#ifdef _WIN32
+  const char* blk = getenv("QWENOX_BLOCKING_SYNC");
+  const bool want_blocking = blk && *blk && strcmp(blk, "0") != 0;
+#else
+  const char* spin = getenv("QWENOX_SPIN_SYNC");
+  const bool want_blocking = !(spin && *spin && strcmp(spin, "0") != 0);
+#endif
+  if (!want_blocking) return;
+  const hipError_t fe = hipSetDeviceFlags(hipDeviceScheduleBlockingSync);
+  if (fe != hipSuccess && fe != hipErrorSetOnActiveProcess)
+    fprintf(stderr, "gpu: hipSetDeviceFlags(BlockingSync) warning: %s\n",
+            hipGetErrorString(fe));
+}
+
 // 崩溃链路自测（分发后验证报告/诊断包是否生成）：
 //   QWENOX_CRASH_TEST=<kind>   kind 见 crashdiag::self_test_kinds()，另有
 //                              hipfatal（走一次 CK 失败路径）

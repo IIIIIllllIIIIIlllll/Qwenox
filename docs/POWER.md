@@ -12,8 +12,8 @@ CPU 功耗拿不到。
 | GPU 功耗 (GFX_P) | ❌ 残桩（GPU 满载 99% 也只报 11W），不上报 |
 | CPU 功耗 (CPU_P) | ❌ 残桩（CPU 满载只报 3W），不上报 |
 | SoC 功耗 | ❌ 无此传感器 |
-| GPU / SoC 温度 | ✅ |
-| CPU 温度 | ❌ 恒 0，隐藏 |
+| GPU / SoC 温度 | ✅（Windows: ADL `T_GFX`/`T_SOC`；Linux: `amdgpu` `edge`/`junction`） |
+| CPU 温度 | Windows: ❌ 恒 0，隐藏；Linux: ✅ `k10temp`（回退 `zenpower`）`Tctl`/`Tdie` |
 
 **单独的 CPU 功耗对纯用户态不可得**（原因见文末），软件只显示能确认真实的读数，
 残桩一律隐藏，而不是展示恒为 0 的假数据。
@@ -133,3 +133,23 @@ dump 两次 → GPU 满载（跑推理或 hipMemset 循环）dump 两次，看�
 
 反模式：不要做引擎内"启动 warm decode"对抗 ramp（实测无效，ramp 由电源
 策略的时间/空闲驱动而非利用率）；不要 keep-alive 心跳负载（偷带宽费电）。
+
+---
+
+## Linux 宿主同步与投机验证功耗控制
+
+Strix Halo APU 的 Zen 5 CPU CCD 与 Radeon 8060S（`gfx1151`）共享整机封装功耗预算（`PPT`）。若宿主线程在等待 GPU 完成时持续忙等自旋，单核至双核高频空转会额外消耗约 `15–20 W` 封装功率，并将 `k10temp` `Tctl` 顶至 `95 °C+` 热点区间。引擎在 Linux 下默认启用两项零精度损失的宿主省电策略：
+
+1. **阻塞式设备同步（`hipDeviceScheduleBlockingSync`）**：引擎初始化 `gfx1151` 设备时在 Linux 默认设置 `hipDeviceScheduleBlockingSync`，使 `hipStreamSynchronize`、`hipDeviceSynchronize` 与阻塞式 `hipMemcpy`（D2H）在超过极短轮询窗口后即转入 KFD 内核事件睡眠，而非占满单核无限忙等。设 `QWENOX_SPIN_SYNC=1` 可显式恢复忙等轮询；Windows 默认保持原 WDDM 调度策略，可通过 `QWENOX_BLOCKING_SYNC=1` 显式开启阻塞同步。
+2. **MTP 单段验证图重放（`QWENOX_VGRAPH`）**：Linux 与 Windows 默认对 MTP 验证批次按 `P` 捕获单段 HIP Graph（`QWENOX_VGRAPH=0` 可退回逐算子 eager 发射）。图重放把每轮约 800 次算子入队与 80 次跨流 `se_st_` 事件同步收敛到图内硬件依赖，消除 ROCm 内部信号线程在 eager 跨流等待上的高频主机轮询。
+
+### Linux 实测基线（Ryzen AI MAX+ 395 / `gfx1151`, Linux 6.18.20, TheRock 10.1.0, 2026-12-07）
+
+模型：`Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf`（`QWENOX_GDN_STATE_BF16=0`，采样 `temperature=0.6, top_p=0.95, top_k=20`，20K 上下文持续生成 1800–2400 token，稳态窗口 `t >= 4 s`）：
+
+| 模式与配置 | 进程 CPU 占用 | 稳态封装功耗 `PPT`（峰值） | 稳态 `CPU Tctl`（峰值） | 稳态 `GPU edge` | 解码吞吐 |
+|---|---|---|---|---|---|
+| MTP 默认（阻塞同步 + `QWENOX_VGRAPH=1`） | `14.8%` | `104.2 W`（`109.0 W`） | `75.8 °C`（`77.1 °C`） | `75.1 °C` | `76.2 tok/s`（2K 上下文 `82.2 tok/s`） |
+| MTP 忙等对照（`QWENOX_SPIN_SYNC=1 QWENOX_VGRAPH=0`） | `163.5%` | `119.8 W`（`123.0 W`） | `96.8 °C`（`98.0 °C`） | `76.5 °C` | `77.8 tok/s` |
+| 串行默认（`QWENOX_NOSPEC=1`，阻塞同步） | `13.9%` | `111.3 W`（`112.1 W`） | `75.5 °C`（`76.9 °C`） | `75.2 °C` | `74.4 tok/s`（2K 上下文 `76.1 tok/s`） |
+| 串行忙等对照（`QWENOX_NOSPEC=1 QWENOX_SPIN_SYNC=1`） | `101.7%` | `112.0 W`（`113.0 W`） | `75.7 °C`（`77.2 °C`） | `75.3 °C` | `74.8 tok/s` |
