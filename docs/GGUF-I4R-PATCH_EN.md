@@ -257,30 +257,33 @@ trade-off. Both the source and A4 comparisons above use 8 chunks. Run the full
 - **Path**: `tools/gguf/gguf_ht4_patch.hip`
 - **Purpose**: Dequantizes GGUF routed experts and/or 2D dense matrices (GDN, QSA incl. `index_qk_proj`, SharedExp) and `lm_head`, encoding them on a `gfx1151` GPU into an external `ht4r` (`dtype=26`) `.hgn` patch, with optional round-trip SQNR/rel-L2 verification via `--verify`.
 - **Scope**: Supports `--mode experts|dense|full|mtp` (default `experts`, `--no-lm-head` skips `lm_head`, `mtp` converts embedded MTP layer routed experts), auto-detecting `qwen4exp` trunk layers, expert counts, GDN value-head permutation, and dimensions (output/input dims must be multiples of 128).
-- **Prerequisites**: Available `gfx1151` GPU, ROCm/TheRock 10.1.0 `hipcc` with OpenMP, input GGUF weights, and ~1–56 GiB free disk space depending on mode and model size.
+- **Prerequisites**: Available `gfx1151` GPU, ROCm/TheRock 10.1.0 `hipcc` with OpenMP and `rocBLAS`, input GGUF weights, and ~1–56 GiB free disk space depending on mode and model size.
 
 Build and run from the repository root:
 
 ```bash
 hipcc -O3 -Werror -fopenmp -std=c++17 --offload-arch=gfx1151 \
-  -Isrc/engine -Isrc tools/gguf/gguf_ht4_patch.hip -o build/gguf_ht4_patch
+  -Isrc/engine -Isrc tools/gguf/gguf_ht4_patch.hip -lrocblas -o build/gguf_ht4_patch
 
-# Routed experts patch (--mode experts, default)
-build/gguf_ht4_patch \
-  --gguf models/<shard1>.gguf \
-  --out models/<model>-ht4r-patch.hgn
-
-# Standalone 2D dense + lm_head patch (optional --hessian full-K Block-16 LDLQ calibration)
+# Collect full-K Hessians (64 chunks)
 QWENOX_HESSIAN_OUT=models/<model>-hessian.hgn \
   build/qwenox-engine models/<shard1>.gguf --kld-base data/kld/bf16_c512.kld --kld-chunks 64
 
+# Routed experts patch (--mode experts, default; supports --hessian layer-shared mlp_in full-K LDLQ, --imatrix per-expert down_proj Block-16 LDLQ, and --refine-sv closed-form row-scale refinement)
+build/gguf_ht4_patch \
+  --gguf models/<shard1>.gguf \
+  --out models/<model>-ht4r-patch.hgn \
+  --mode experts --hessian models/<model>-hessian.hgn \
+  --imatrix models/<model>-imatrix.gguf --imatrix-damp 0.01 --refine-sv
+
+# Standalone 2D dense + lm_head patch (full-K Block-16 LDLQ with adaptive damping and --refine-sv)
 build/gguf_ht4_patch \
   --gguf models/<shard1>.gguf \
   --out models/<model>-ht4r-dense.hgn \
-  --mode dense --hessian models/<model>-hessian.hgn --imatrix-damp 0.01 --verify
+  --mode dense --hessian models/<model>-hessian.hgn --imatrix-damp 0.01 --refine-sv --verify
 ```
 
-- **Acceptance criteria**: Exit code `0`, final `done: <path> (<bytes>, <GiB>)` line; with `--verify` on Q8/BF16 sources, round-trip SQNR ≥ 22.0 dB for routed experts and GDN/QSA/SharedExp (`lm_head` ≥ 21.5 dB).
+- **Acceptance criteria**: Exit code `0`, final `done: <path> (<bytes>, <GiB>)` line; with `--verify` on uncalibrated Q8/BF16 sources, round-trip SQNR ≥ 22.0 dB for routed experts and GDN/QSA/SharedExp (`lm_head` ≥ 21.5 dB); with Hessian/imatrix LDLQ enabled, weight-domain SQNR is ~19.8–21.5 dB as error shifts to low-energy activation directions, substantially lowering KLD.
 - **Artifacts and cleanup**: Writes to `<out>.partial` and atomically renames to `<out>` on completion; input GGUF is read-only. Delete smoke-test outputs after verification; retain full `.hgn` patches in the model directory for reuse.
 
 ### Runtime Usage
@@ -310,25 +313,26 @@ Two loading modes are supported:
 2. **External `.hgn` overlay**:
    Set `QWENOX_GGUF_EXPERTS=0` and pass one or more `ht4r` patches as positional arguments (e.g. both the experts patch and dense patch). `gguf_dense_apply` preserves any `dtype=26` tensors already loaded from overlays.
 
-Both modes share the same zero-copy `dtype=26` views and execution paths; the same 3D trellis MoE kernels also natively support Halogen v2 `dtype=16` 3D routed experts (`L4` 4.0 bpw / `L3` 3.0 bpw `ht43`, with `g`-group interleaved `[gate_g, up_g]` `gate_up_proj`, auto-detected from tensor payload size):
-- 3D routed experts: P=1 decode runs rotated-domain fused GEMV (`k_ht4r_moe_gu` / `k_ht4r_mid_rot` / `k_ht4r_moe_dn` with DPP lane exchange and double-buffered LDS); `P = 2..48` verify and concurrent rendezvous run expert-grouped deduplicated kernels (`k_ht4r_moe_gu_grp` / `k_ht4r_mid_rot_grp` / `k_ht4r_moe_dn_grp` + deterministic `k_ht4r_reduce_f32` and parallel shared-expert stream, `QWENOX_HT4R_GRP=0` to disable); prefill (`P > 16`) runs hybrid `BN=128/64` bucketed FP16 WMMA (`k_ht4r_wmma_gu` / `k_ht4r_mid_rot_h` / `k_ht4r_wmma_dn` + shared-expert/HC-writeback fused `k_ht4r_reduce_f16`, with `hc2_skip_xb` enabled to skip redundant FP32 `d_xb`).
+Both modes share the same zero-copy `dtype=26` views and execution paths; the same 3D trellis MoE kernels also natively support Halogen v2 `dtype=16` 3D routed experts (`L4` 4.0 bpw / `L3` 3.0 bpw `ht43`, with `g`-group interleaved `[gate_g, up_g]` `gate_up_proj`, auto-detected from tensor payload size; `d=2560` `dtype=7` `q8g64` Hyper-Connection weights natively use lossless P=1 3-launch HC fusion and `P<=8` 2-launch WMMA verify HC fusion):
+- 3D routed experts: P=1 decode runs rotated-domain fused GEMV (`k_ht4r_moe_gu` / `k_ht4r_mid_rot` / `k_ht4r_moe_dn` for `ht4r`; fused `gate+up+SiLU*up+dn.suh+FWHT128` `k_ht43_moe_gu_mid` + `k_ht4r_moe_dn` for Halogen `ht4/ht3`); `P = 2..48` verify and concurrent rendezvous run expert-grouped deduplicated kernels (for Halogen `ht4/ht3` with `P*k <= 512`, single-block `k_moe_group2`/`k_moe_group` + 16-wave contiguous fused `k_ht43_moe_gu_mid_g2` + `k_ht4r_moe_dn_g2` + `k_ht4r_reduce_slot_f32`; otherwise `k_ht4r_moe_gu_grp` / `k_ht4r_mid_rot_grp` / `k_ht4r_moe_dn_grp` + deterministic `k_ht4r_reduce_f32`, both with parallel shared-expert stream, `QWENOX_HT4R_GRP=0` to disable); prefill (`P > 16`) runs hybrid `BN=128/64` bucketed FP16 WMMA (`k_ht4r_wmma_gu` / `k_ht4r_mid_rot_h` / `k_ht4r_wmma_dn` + shared-expert/HC-writeback fused `k_ht4r_reduce_f16`, with `hc2_skip_xb` enabled to skip redundant FP32 `d_xb`).
 - 2D dense and `lm_head`: P=1 decode runs `k_ht_gemv<..., true>` and shared-input multi-matrix `k_ht_gemv_multi<true>` (covering SharedExp `gate+up`, GDN `qkv+z`, and 4-matrix QSA `q+k+v+index_qk_proj`), P≥2 verify / small batches run `k_ht_wmma<..., true>` (including fused `ht_wmma_pair` for SharedExp), and large prefill runs `k_ht_deq_bf16_h<true>` + hipBLASLt; `lm_head` supports `IQ4_NL` `draft vocab` gathering, and concurrent MTP drafting supports `mtp_draft_batch` with grouped `ht4r` MTP MoE. On 35B P=1 decode, lossless single-launch Q8 HC fusion (`k_hcf_q8_d2048_fused`, disable via `QWENOX_HCF_Q8_FUSE=0`) and `QWENOX_ROUTER_Q8` (16-block single-launch fused `k_router_q8_topk_p1` with `ht4r` input rotation, disable via `QWENOX_ROUTER_Q8=0`) are enabled by default; `QWENOX_HC_Q4` stays off by default (experimental online `q8g32`→`q4g64` quantization incurs a measurable PPL increase), and decode prefetch pointers automatically refresh to active quantized buffers. Trellis expert paths do not use `QWENOX_MOE_A4`.
 
 ### Measured Comparison (Qwen4-35B-A3B, `gfx1151`, Linux / TheRock 10.1.0)
 
 - **Hardware and model**: AMD Ryzen AI MAX+ 395 / Radeon 8060S (`gfx1151`), `Qwen4-35B-A3B-UD-Q8_K_XL` (Q8_0 PLE).
-- **Conversion**:
-  - Routed experts (40L × 256E): `895.6 s`, `15.07 GiB`; `gate_up` `22.53 dB`, `down` `22.54 dB`.
-  - 2D dense + `lm_head` (261 matrices): `101.8 s` (with `--verify`), `0.90 GiB`; `gdn` `22.29 dB`, `qsa` `22.07 dB`, `shared` `22.50 dB`, `lm_head` `21.70 dB`.
+- **Conversion** (BF16 source with `--hessian` + `--imatrix` + `--refine-sv`):
+  - Routed experts (40L × 256E): `1404.0 s`, `15.07 GiB` (uncalibrated ~`895.6 s`, `gate_up` `22.53 dB`, `down` `22.54 dB`).
+  - 2D dense + `lm_head` (261 matrices, `lm_head` adaptive damp `0.64`): `128.9 s`, `0.90 GiB`.
 - **KLD / PPL and speed**: WikiText-2 test 32 chunks × 512 (8,160 scored positions, baseline `UD-Q8_K_XL`); serial speed on 2K / 8K / 32K prompts + `--gen 128`; MTP on 77-tok C++ code task `--spec-gen 256 --gamma 0`.
 
 | Format | Patch size | Mean PPL(Q) | Mean KLD | Same Top-1 | Decode (2K / 8K / 32K) | MTP Code | Prefill (2K / 8K / 32K) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `UD-Q8_K_XL` (baseline) | — | 6.0562 | 0.0000 | 100.00% | 48.1 / 47.7 / 48.0 tok/s | 70.6 tok/s | 2728 / 2917 / 2912 tok/s |
+| `UD-Q8_K_XL` (baseline) | — | 6.0526 | 0.0000 | 100.00% | 48.1 / 47.7 / 48.0 tok/s | 70.6 tok/s | 2728 / 2917 / 2912 tok/s |
 | `i4r` (experts, A4=3) | 15.47 GiB | 6.0928 | 0.0799 | 89.65% | 52.3 / 52.0 / 52.4 tok/s | 89.6 tok/s | 3085 / 3689 / 3362 tok/s |
-| `ht4r` (experts only) | 15.07 GiB | 6.0444 | 0.0597 | 90.72% | 53.7 / 52.8 / 52.7 tok/s | 77.8 tok/s | — |
+| `ht4r` (experts only, BF16 calibrated) | 15.07 GiB | 6.0572 | 0.0488 | 91.96% | 53.7 / 52.8 / 52.7 tok/s | 77.8 tok/s | — |
+| `ht4r` (dense + `lm_head` only, BF16 calibrated) | 0.90 GiB | 6.0727 | 0.0383 | 91.67% | — | — | — |
 | `ht4r` (experts + dense + `lm_head`, data-free) | 15.97 GiB | 6.2109 | 0.1128 | 85.80% | 69.0 / 68.8 / 68.8 tok/s | 91.4 tok/s | 2874 / 3264 / 3106 tok/s (16K 3281) |
-| **`ht4r` (BF16 src, experts + Hessian LDLQ dense + `lm_head`)** | **15.97 GiB** | **6.0747** | **0.0774** | **88.04%** | **69.0 / 68.8 / 68.8 tok/s** | **91.4 tok/s** | **2874 / 3230 / ~3150 tok/s** (16K **3281**) |
+| **`ht4r` (BF16 src, full calibrated experts + dense + `lm_head`)** | **15.97 GiB** | **6.0544** | **0.0619** | **89.89%** | **69.0 / 68.8 / 68.8 tok/s** | **91.4 tok/s** | **2874 / 3230 / ~3150 tok/s** (16K **3281**) |
 
 - 16-chunk per-module KLD ablation (single module in data-free `ht4r`, rest Q8): `idx = 0.0000`, `lm_head = 0.0145`, `shared = 0.0295`, `qsa = 0.0457`, `gdn = 0.0497`.
 - Windows has not yet been tested on hardware.

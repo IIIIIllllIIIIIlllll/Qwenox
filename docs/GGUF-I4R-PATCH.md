@@ -229,30 +229,33 @@ BF16 来源与量化来源的 rel-L2 几乎相同，但 KLD 差异很大；rel-L
 - **工具路径**：`tools/gguf/gguf_ht4_patch.hip`
 - **测试/转换目的**：将 GGUF 中的路由专家和/或 2D Dense（GDN、QSA 含 `index_qk_proj`、SharedExp）与 `lm_head` 无损反量化后在 `gfx1151` GPU 上编码为 `ht4r`（`dtype=26`）外挂 `.hgn` 补丁，并可选通过 `--verify` 往返解码核对 SQNR 与 rel-L2。
 - **适用场景**：支持 `--mode experts|dense|full|mtp`（默认 `experts`，`--no-lm-head` 可跳过 `lm_head`，`mtp` 转换内置 MTP 层路由专家），自动识别 `qwen4exp` 主干层数、专家数、GDN value-head 置换与维度，要求输出与输入维均为 128 的倍数。
-- **前置依赖**：可用 `gfx1151` GPU、ROCm/TheRock 10.1.0 `hipcc`（带 OpenMP）、输入 GGUF 权重及约 1–56 GiB 磁盘空间（取决于模式与模型规模）。
+- **前置依赖**：可用 `gfx1151` GPU、ROCm/TheRock 10.1.0 `hipcc`（带 OpenMP 与 `rocBLAS`）、输入 GGUF 权重及约 1–56 GiB 磁盘空间（取决于模式与模型规模）。
 
 编译与运行（仓库根目录）：
 
 ```bash
 hipcc -O3 -Werror -fopenmp -std=c++17 --offload-arch=gfx1151 \
-  -Isrc/engine -Isrc tools/gguf/gguf_ht4_patch.hip -o build/gguf_ht4_patch
+  -Isrc/engine -Isrc tools/gguf/gguf_ht4_patch.hip -lrocblas -o build/gguf_ht4_patch
 
-# 路由专家补丁（--mode experts，默认）
-build/gguf_ht4_patch \
-  --gguf models/<shard1>.gguf \
-  --out models/<model>-ht4r-patch.hgn
-
-# 2D Dense + lm_head 独立补丁（可选 --hessian 全宽 Block-16 LDLQ 校准）
+# 收集 Full-K Hessian（64 chunks）
 QWENOX_HESSIAN_OUT=models/<model>-hessian.hgn \
   build/qwenox-engine models/<shard1>.gguf --kld-base data/kld/bf16_c512.kld --kld-chunks 64
 
+# 路由专家补丁（--mode experts，默认；支持 --hessian 层共享 mlp_in Full-K LDLQ、--imatrix 逐专家 down_proj Block-16 LDLQ 与 --refine-sv 闭式行缩放精调）
+build/gguf_ht4_patch \
+  --gguf models/<shard1>.gguf \
+  --out models/<model>-ht4r-patch.hgn \
+  --mode experts --hessian models/<model>-hessian.hgn \
+  --imatrix models/<model>-imatrix.gguf --imatrix-damp 0.01 --refine-sv
+
+# 2D Dense + lm_head 独立补丁（Full-K Block-16 LDLQ，含自适应阻尼与 --refine-sv）
 build/gguf_ht4_patch \
   --gguf models/<shard1>.gguf \
   --out models/<model>-ht4r-dense.hgn \
-  --mode dense --hessian models/<model>-hessian.hgn --imatrix-damp 0.01 --verify
+  --mode dense --hessian models/<model>-hessian.hgn --imatrix-damp 0.01 --refine-sv --verify
 ```
 
-- **判定标准**：进程退出码为 `0`，末尾打印 `done: <path> (<bytes>, <GiB>)`；启用 `--verify` 时，Q8/BF16 来源的路由专家与 GDN/QSA/SharedExp 往返 SQNR 应 ≥ 22.0 dB（`lm_head` ≥ 21.5 dB）。
+- **判定标准**：进程退出码为 `0`，末尾打印 `done: <path> (<bytes>, <GiB>)`；启用 `--verify` 时，无校准 Q8/BF16 来源的路由专家与 GDN/QSA/SharedExp 往返 SQNR 应 ≥ 22.0 dB（`lm_head` ≥ 21.5 dB）；开启 Hessian/imatrix LDLQ 校准时权重域 SQNR 约为 19.8–21.5 dB（误差向低能量激活方向转移，KLD 显著降低）。
 - **产物与清理**：写入期间先生成 `<out>.partial`，完成后原子重命名为 `<out>`；输入 GGUF 只读。单层烟测产物用完自行删除；全量 `.hgn` 补丁保留在模型目录供引擎复用。
 
 ### 运行方式
@@ -282,25 +285,26 @@ build/gguf_ht4_patch \
 2. **外挂 `.hgn` 补丁**：
    设置 `QWENOX_GGUF_EXPERTS=0`，并将一个或多个 `ht4r` 补丁作为位置参数传入引擎（例如同时传入专家补丁与 Dense 补丁）。`gguf_dense_apply` 自动保留 overlay 中的 `dtype=26` 权重不被 GGUF 覆盖。
 
-两种方式在引擎内共享同一套 `dtype=26` 零拷贝视图与执行路径；同一套 3D 格状路由专家内核也原生兼容 Halogen v2 `dtype=16` 3D 格状专家（`L4` 4.0 bpw / `L3` 3.0 bpw `ht43`，`gate_up_proj` 按 `g` 组交错排列 `[gate_g, up_g]`，按张量载荷字节数自动识别 4-bit 与 3-bit）：
-- 3D 路由专家：P=1 decode 走旋转域融合 GEMV（DPP 跨 lane 交换与双缓冲 LDS 的 `k_ht4r_moe_gu` / `k_ht4r_mid_rot` / `k_ht4r_moe_dn`）；`P = 2..48` verify 与并发会合走按专家聚批去重内核（`k_ht4r_moe_gu_grp` / `k_ht4r_mid_rot_grp` / `k_ht4r_moe_dn_grp` + 确定性 `k_ht4r_reduce_f32` 与共享专家并行流，可用 `QWENOX_HT4R_GRP=0` 回退）；`P > 16` prefill 自动走 `BN=128/64` 混合分桶 FP16 WMMA（`k_ht4r_wmma_gu` / `k_ht4r_mid_rot_h` / `k_ht4r_wmma_dn` + 支持共享专家门控与 HC 写回融合的 `k_ht4r_reduce_f16`，并启用 `hc2_skip_xb` 跳过冗余 FP32 `d_xb`）。
+两种方式在引擎内共享同一套 `dtype=26` 零拷贝视图与执行路径；同一套 3D 格状路由专家内核也原生兼容 Halogen v2 `dtype=16` 3D 格状专家（`L4` 4.0 bpw / `L3` 3.0 bpw `ht43`，`gate_up_proj` 按 `g` 组交错排列 `[gate_g, up_g]`，按张量载荷字节数自动识别 4-bit 与 3-bit；`d=2560` 模型的 `dtype=7` `q8g64` Hyper-Connection 权重原生支持无损 P=1 3-launch HC 融合与 `P<=8` 2-launch WMMA verify HC 融合）：
+- 3D 路由专家：P=1 decode 走旋转域融合 GEMV（`ht4r` 走 `k_ht4r_moe_gu` / `k_ht4r_mid_rot` / `k_ht4r_moe_dn`，Halogen `ht4/ht3` 走融合 `gate+up+SiLU*up+dn.suh+FWHT128` 的 `k_ht43_moe_gu_mid` + `k_ht4r_moe_dn`）；`P = 2..48` verify 与并发会合走按专家聚批去重内核（Halogen `ht4/ht3` 在 `P*k <= 512` 时走单 block `k_moe_group2`/`k_moe_group` + 16-wave 连续访存融合 `k_ht43_moe_gu_mid_g2` + `k_ht4r_moe_dn_g2` + `k_ht4r_reduce_slot_f32`，其余与 `ht4r` 走 `k_ht4r_moe_gu_grp` / `k_ht4r_mid_rot_grp` / `k_ht4r_moe_dn_grp` + 确定性 `k_ht4r_reduce_f32`，均配共享专家并行流，可用 `QWENOX_HT4R_GRP=0` 回退）；`P > 16` prefill 自动走 `BN=128/64` 混合分桶 FP16 WMMA（`k_ht4r_wmma_gu` / `k_ht4r_mid_rot_h` / `k_ht4r_wmma_dn` + 支持共享专家门控与 HC 写回融合的 `k_ht4r_reduce_f16`，并启用 `hc2_skip_xb` 跳过冗余 FP32 `d_xb`）。
 - 2D Dense 与 `lm_head`：P=1 decode 走 `k_ht_gemv<..., true>` 及同输入多矩阵融合 `k_ht_gemv_multi<true>`（覆盖 SharedExp `gate+up`、GDN `qkv+z`、QSA `q+k+v+index_qk_proj` 四矩阵融合），P≥2 verify / 小批次走 `k_ht_wmma<..., true>`（含 SharedExp `ht_wmma_pair` 融合），大 prefill 走 `k_ht_deq_bf16_h<true>` + hipBLASLt；`lm_head` 支持按高频词表聚合成 `IQ4_NL` `draft vocab`，且并发 MTP 起草支持 `mtp_draft_batch` 与聚批 `ht4r` MTP MoE。35B P=1 decode 默认启用无损单 launch Q8 HC 融合（`k_hcf_q8_d2048_fused`，可用 `QWENOX_HCF_Q8_FUSE=0` 关闭）与 `QWENOX_ROUTER_Q8`（16-block 单 launch 融合 `k_router_q8_topk_p1` 与 `ht4r` 输入旋转，可用 `QWENOX_ROUTER_Q8=0` 关闭）；`QWENOX_HC_Q4` 默认关闭（可选实验项，在线 `q8g32`→`q4g64` 量化会引入一定 PPL 增量），启用量化缓存时自动刷新 decode 预取表指向量化后权重。格状专家路径不使用 `QWENOX_MOE_A4`。
 
 ### 实测对照（Qwen4-35B-A3B，`gfx1151`，Linux / TheRock 10.1.0）
 
 - **硬件与模型**：AMD Ryzen AI MAX+ 395 / Radeon 8060S（`gfx1151`），`Qwen4-35B-A3B-UD-Q8_K_XL`（Q8_0 PLE）。
-- **转换实测**：
-  - 路由专家（40 层 × 256 专家）：`895.6 s`，`15.07 GiB`；`gate_up` `22.53 dB`、`down` `22.54 dB`。
-  - 2D Dense + `lm_head`（261 矩阵）：`101.8 s`（含 `--verify`），`0.90 GiB`；`gdn` `22.29 dB`、`qsa` `22.07 dB`、`shared` `22.50 dB`、`lm_head` `21.70 dB`。
+- **转换实测**（BF16 源，开启 `--hessian` + `--imatrix` + `--refine-sv`）：
+  - 路由专家（40 层 × 256 专家）：`1404.0 s`，`15.07 GiB`（无校准约 `895.6 s`，`gate_up` `22.53 dB`、`down` `22.54 dB`）。
+  - 2D Dense + `lm_head`（261 矩阵，`lm_head` 自适应阻尼 `0.64`）：`128.9 s`，`0.90 GiB`。
 - **KLD / PPL 与速度**：WikiText-2 test 32 chunks × 512（8,160 计分位置，以 `UD-Q8_K_XL` 为基准）；串行速度取 2K / 8K / 32K prompt + `--gen 128`；MTP 取 77-tok C++ 代码任务 `--spec-gen 256 --gamma 0`。
 
 | 方案 | 补丁体积 | Mean PPL(Q) | Mean KLD | Same Top-1 | Decode (2K / 8K / 32K) | MTP 代码 | Prefill (2K / 8K / 32K) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `UD-Q8_K_XL`（基线） | — | 6.0562 | 0.0000 | 100.00% | 48.1 / 47.7 / 48.0 tok/s | 70.6 tok/s | 2728 / 2917 / 2912 tok/s |
+| `UD-Q8_K_XL`（基线） | — | 6.0526 | 0.0000 | 100.00% | 48.1 / 47.7 / 48.0 tok/s | 70.6 tok/s | 2728 / 2917 / 2912 tok/s |
 | `i4r`（专家, A4=3） | 15.47 GiB | 6.0928 | 0.0799 | 89.65% | 52.3 / 52.0 / 52.4 tok/s | 89.6 tok/s | 3085 / 3689 / 3362 tok/s |
-| `ht4r`（仅专家） | 15.07 GiB | 6.0444 | 0.0597 | 90.72% | 53.7 / 52.8 / 52.7 tok/s | 77.8 tok/s | — |
+| `ht4r`（仅专家, BF16 源校准） | 15.07 GiB | 6.0572 | 0.0488 | 91.96% | 53.7 / 52.8 / 52.7 tok/s | 77.8 tok/s | — |
+| `ht4r`（仅 Dense + `lm_head`, BF16 源校准） | 0.90 GiB | 6.0727 | 0.0383 | 91.67% | — | — | — |
 | `ht4r`（专家 + Dense + `lm_head`, data-free） | 15.97 GiB | 6.2109 | 0.1128 | 85.80% | 69.0 / 68.8 / 68.8 tok/s | 91.4 tok/s | 2874 / 3264 / 3106 tok/s（16K 3281） |
-| **`ht4r`（BF16 源，专家 + Hessian LDLQ Dense + `lm_head`）** | **15.97 GiB** | **6.0747** | **0.0774** | **88.04%** | **69.0 / 68.8 / 68.8 tok/s** | **91.4 tok/s** | **2874 / 3230 / ~3150 tok/s**（16K **3281**） |
+| **`ht4r`（BF16 源，专家 + Dense + `lm_head` 全校准）** | **15.97 GiB** | **6.0544** | **0.0619** | **89.89%** | **69.0 / 68.8 / 68.8 tok/s** | **91.4 tok/s** | **2874 / 3230 / ~3150 tok/s**（16K **3281**） |
 
 - 16-chunk 单模块 KLD 消融（仅该模块为 data-free `ht4r`，其余 Q8）：`idx = 0.0000`、`lm_head = 0.0145`、`shared = 0.0295`、`qsa = 0.0457`、`gdn = 0.0497`。
 - Windows 平台尚未实机验证。
