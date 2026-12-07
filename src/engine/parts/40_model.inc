@@ -1147,7 +1147,7 @@ struct GpuModel {
   struct HcQ4Entry { uint8_t* data = nullptr; int st4 = 0; };
   std::unordered_map<std::string, HcQ4Entry> hc_q4_cache_;
   static bool router_q8_on() {
-    static const bool v = win_default_on("QWENOX_ROUTER_Q8");
+    static const bool v = !env_zero("QWENOX_ROUTER_Q8");
     return v;
   }
   static bool hc_q4_on() {
