@@ -256,7 +256,7 @@ trade-off. Both the source and A4 comparisons above use 8 chunks. Run the full
 
 - **Path**: `tools/gguf/gguf_ht4_patch.hip`
 - **Purpose**: Dequantizes GGUF routed experts and/or 2D dense matrices (GDN, QSA incl. `index_qk_proj`, SharedExp) and `lm_head`, encoding them on a `gfx1151` GPU into an external `ht4r` (`dtype=26`) `.hgn` patch, with optional round-trip SQNR/rel-L2 verification via `--verify`.
-- **Scope**: Supports `--mode experts|dense|full` (default `experts`, `--no-lm-head` skips `lm_head`), auto-detecting `qwen4exp` trunk layers, expert counts, GDN value-head permutation, and dimensions (output/input dims must be multiples of 128).
+- **Scope**: Supports `--mode experts|dense|full|mtp` (default `experts`, `--no-lm-head` skips `lm_head`, `mtp` converts embedded MTP layer routed experts), auto-detecting `qwen4exp` trunk layers, expert counts, GDN value-head permutation, and dimensions (output/input dims must be multiples of 128).
 - **Prerequisites**: Available `gfx1151` GPU, ROCm/TheRock 10.1.0 `hipcc` with OpenMP, input GGUF weights, and ~1–56 GiB free disk space depending on mode and model size.
 
 Build and run from the repository root:
@@ -288,7 +288,7 @@ build/gguf_ht4_patch \
 Two loading modes are supported:
 
 1. **Single-file embedded GGUF (recommended; pass the `.gguf` directly to the engine/launcher with no extra flags)**:
-   Use `tools/gguf/gguf_ht4r_embed.py` to embed one or more `.hgn` patches (3D experts and/or 2D dense + `lm_head`) into a base GGUF, dropping replaced source tensors and merging shards into one Qwenox-specific GGUF v3 file (custom tensor type `QWENOX_HT4R = 257`, metadata `qwenox.ht4r.{version,layers,experts,dense}`; not compatible with stock `llama.cpp`):
+   Use `tools/gguf/gguf_ht4r_embed.py` to embed one or more `.hgn` patches (3D experts, 2D dense + `lm_head`, and optional `--mode mtp` embedded MTP experts) into a base GGUF, dropping replaced source tensors and merging shards into one Qwenox-specific GGUF v3 file (custom tensor type `QWENOX_HT4R = 257`, metadata `qwenox.ht4r.{version,layers,experts,dense,mtp}`; not compatible with stock `llama.cpp`):
    - **Purpose**: Verify multi-shard/single-file GGUF merging, replaced-tensor stripping, custom type `257` + `F16` sidecar reversed dimensions, and byte-exact payload preservation.
    - **Scenarios**: `tools/gguf/gguf_ht4r_embed_test.py` covers multi-shard GGUF + 3D experts + 2D dense/`lm_head` packing; run whenever modifying the embedder or `gguf_map::build_ht4r`.
    - **Prerequisites**: Python 3 standard library (no GPU needed for packing); source GGUF (or its first shard), `ht4r` `.hgn` patch(es), and free disk space for the merged output.
@@ -311,8 +311,8 @@ Two loading modes are supported:
    Set `QWENOX_GGUF_EXPERTS=0` and pass one or more `ht4r` patches as positional arguments (e.g. both the experts patch and dense patch). `gguf_dense_apply` preserves any `dtype=26` tensors already loaded from overlays.
 
 Both modes share the same zero-copy `dtype=26` views and execution paths:
-- 3D routed experts: decode runs rotated-domain fused GEMV (`k_ht4r_moe_gu` / `k_ht4r_mid_rot` / `k_ht4r_moe_dn`), and prefill (`P > 16`) runs hybrid `BN=128/64` bucketed FP16 WMMA (`k_ht4r_wmma_gu` / `k_ht4r_mid_rot_h` / `k_ht4r_wmma_dn` + shared-expert/HC-writeback fused `k_ht4r_reduce_f16`, with `hc2_skip_xb` enabled to skip redundant FP32 `d_xb`).
-- 2D dense and `lm_head`: P=1 decode runs `k_ht_gemv<..., true>`, P≥2 verify / small batches run `k_ht_wmma<..., true>` (including fused `ht_wmma_pair` for SharedExp), and large prefill runs `k_ht_deq_bf16_h<true>` + hipBLASLt. `ht4r` does not use `QWENOX_MOE_A4`.
+- 3D routed experts: P=1 decode runs rotated-domain fused GEMV (`k_ht4r_moe_gu` / `k_ht4r_mid_rot` / `k_ht4r_moe_dn`); `P = 2..48` verify and concurrent rendezvous run expert-grouped deduplicated kernels (`k_ht4r_moe_gu_grp` / `k_ht4r_mid_rot_grp` / `k_ht4r_moe_dn_grp` + deterministic `k_ht4r_reduce_f32` and parallel shared-expert stream, `QWENOX_HT4R_GRP=0` to disable); prefill (`P > 16`) runs hybrid `BN=128/64` bucketed FP16 WMMA (`k_ht4r_wmma_gu` / `k_ht4r_mid_rot_h` / `k_ht4r_wmma_dn` + shared-expert/HC-writeback fused `k_ht4r_reduce_f16`, with `hc2_skip_xb` enabled to skip redundant FP32 `d_xb`).
+- 2D dense and `lm_head`: P=1 decode runs `k_ht_gemv<..., true>`, P≥2 verify / small batches run `k_ht_wmma<..., true>` (including fused `ht_wmma_pair` for SharedExp), and large prefill runs `k_ht_deq_bf16_h<true>` + hipBLASLt; `lm_head` supports `IQ4_NL` `draft vocab` gathering, and concurrent MTP drafting supports `mtp_draft_batch` with grouped `ht4r` MTP MoE. `ht4r` does not use `QWENOX_MOE_A4`.
 
 ### Measured Comparison (Qwen4-35B-A3B, `gfx1151`, Linux / TheRock 10.1.0)
 

@@ -2687,6 +2687,26 @@ struct GpuModel {
                              g_str);
         tname = "q8g32";
       }
+    } else if (lm.dtype == 26 && (K % 128) == 0 && (wlm.rows % 128) == 0) {
+      const uint64_t rb = K / 32 * 18;
+      tbl = (size_t)n * rb;
+      DALLOC(&p, tbl);
+      const uint64_t chunk = 16384;
+      uint16_t* d_tmp = nullptr;
+      CK(hipMalloc(&d_tmp, (size_t)chunk * K * 2));
+      const uint64_t ntx = K / 128;
+      for (uint64_t r0 = 0; r0 < wlm.rows; r0 += chunk) {
+        const uint64_t cr = std::min(chunk, wlm.rows - r0);
+        const int nty = (int)(cr / 128);
+        launch_k_ht4r_deq_bf16_h(nty * (int)ntx, 1, 1, 256, 0,
+                                 wlm.data + (r0 / 128) * ntx * 8192, wlm.suh, wlm.svh + r0,
+                                 d_tmp, (int)K, g_str);
+        launch_bf16_chunk_gather_iq4nl(d_tmp, r0, cr, K, d_dv_ids, p, (uint64_t)n, g_str);
+      }
+      CK(hipStreamSynchronize(g_str));
+      CK(hipFree(d_tmp));
+      out_dtype = ggd::kDtypeBase + ggd::kIQ4NL;
+      tname = "iq4_nl(from ht4r)";
     } else {
       fprintf(stderr, "draft vocab: lm_head dtype %d has no gather path; off\n",
               (int)lm.dtype);
@@ -8165,7 +8185,10 @@ struct GpuModel {
       throw std::runtime_error("moe_b_ht4r: unexpected ht4r expert shapes");
     const bool use_wmma = !vseg && !moe_naive && P > 16 && P <= maxbatch_cap &&
                           !moe_host_route && !moe_ordered && d_moetiles && d_moentiles;
-    if (!use_wmma) CK(hipMemsetAsync(acc, 0, (size_t)P * d * 4, g_str));
+    const bool use_grp = !use_wmma && P >= 2 && P <= 48 && P <= maxbatch_cap &&
+                         !moe_host_route && !moe_ordered && d_moetiles && d_moentiles &&
+                         !env_zero("QWENOX_HT4R_GRP");
+    if (!use_wmma && !use_grp) CK(hipMemsetAsync(acc, 0, (size_t)P * d * 4, g_str));
     if (use_wmma) {
       static bool logged = false;
       if (!logged) {
@@ -8239,6 +8262,43 @@ struct GpuModel {
       launch_k_ht4r_reduce_f16(guv16, d_pairids, d_eyb, ey16, d_sgb, acc, out16, nullptr, nullptr,
                                P, d, k, g_str);
       if (out16) yb_bf16_ = true;
+      if (!direct_output)
+        CK(hipMemcpyAsync(d_yb, acc, (size_t)P * d * 4, hipMemcpyDeviceToDevice, g_str));
+      return false;
+    } else if (use_grp) {
+      const bool se_pv = se_st_ != nullptr && d_se_guvb && !dbg && !env_zero("QWENOX_SE_PAR_V");
+      if (se_pv) {
+        CK(hipEventRecord(se_fork_ev_, g_str));
+        CK(hipStreamWaitEvent(se_st_, se_fork_ev_, 0));
+        hipStream_t m = g_str;
+        g_str = se_st_;
+        se_chain_b(l, P, d_se_guvb, d_se_hidb, d_se_eyb, d_se_sgb);
+        CK(hipEventRecord(se_join_ev_, se_st_));
+        g_str = m;
+      }
+      moe_routing.run(d_topidsb, d_topwb, d_tokidx, d_pweight, d_eoff, d_pairids, P, k, E);
+      launch_k_moe_tiles(1, 512, 0, g_str, d_eoff, d_moetiles, d_moentiles, E, 8);
+      const int max_tiles = std::min(P * k, (P * k + 7) / 8 + E);
+      v2_rot(d_xb, d, d_eyb, d, gu.suh, nullptr, d, P);  // d_eyb free until reduce
+      launch_k_ht4r_moe_gu_grp(max_tiles, gu.data, gu.svh, d_eyb, d_tokidx, d_moetiles,
+                               d_moentiles, (float*)d_guvb, d, mid, g_str);
+      launch_k_ht4r_mid_rot_grp(max_tiles, (const float*)d_guvb, dn.suh, d_moetiles, d_moentiles,
+                                d_hidb, mid, g_str);
+      launch_k_ht4r_moe_dn_grp(max_tiles, dn.data, dn.svh, d_hidb, d_pweight, d_moetiles,
+                               d_moentiles, (float*)d_guvb, d, mid, g_str);
+      const float* sey = nullptr;
+      const float* ssg = nullptr;
+      if (se_pv) {
+        CK(hipStreamWaitEvent(g_str, se_join_ev_, 0));
+        sey = d_se_eyb;
+        ssg = d_se_sgb;
+      } else {
+        KP("moe:shared");
+        moe_b_shared_ey(l, P);
+        sey = d_eyb;
+        ssg = d_sgb;
+      }
+      launch_k_ht4r_reduce_f32((const float*)d_guvb, d_pairids, sey, ssg, acc, P, d, k, g_str);
       if (!direct_output)
         CK(hipMemcpyAsync(d_yb, acc, (size_t)P * d * 4, hipMemcpyDeviceToDevice, g_str));
       return false;
@@ -10600,6 +10660,13 @@ struct GpuModel {
   // k_q4cp_gemv_gdx_h16<10,0,4> + k_topk_wsum<10> (bit-identical to B serial
   // mtp_moe calls) and reads router + shared expert weights once per step.
   bool mtp_moe_batch_ri(int B) {
+    if (B >= 2 && B <= 8 && !gg_mtp_on() && d_moetiles && d_moentiles) {
+      const Tensor* gt = ckpt.find("mtp.layers.0.mlp.experts.gate_up_proj.weight");
+      if (gt && gt->dtype == 26) {
+        mtp_moe_b(B);
+        return true;
+      }
+    }
     if (B < 2 || B > 8 || gg_mtp_on() || g_cfg.topk != 10 || g_cfg.d != 2560 ||
         !d_gx_exp || !moe_gg_on())
       return false;
@@ -10651,12 +10718,16 @@ struct GpuModel {
       WView gu = wview(ckpt.at(buf));
       snprintf(buf, sizeof buf, "%s.experts.down_proj.weight", pfx);
       WView dn = wview(ckpt.at(buf));
+      if (gu.dtype == 26) {
+        moe_ht4r_1(k, gu, dn, x, d_topids);
+      } else {
       if (!moe_down_direct(k, dn)) CK(hipMemsetAsync(d_moeacc, 0, g_cfg.d * 4, g_str));
       const int* topids = d_topids;  // 直读:ids 即专家号,免 D2H 同步
       uint64_t pairs = (uint64_t)k * g_cfg.moe_mid;
       launch_k_q4cp_gemv_gg_v2((unsigned)((pairs + 15) / 16), 1, 1, 512, 0, gu.data + 64, gu.data + 64 + gu.rows * gu.cols / 2, (const float*)gu.data, x, d_guv, topids, (uint64_t)2 * g_cfg.moe_mid, gu.cols, gu.scale_stride, k, 0 /*x_stride*/, 16 /*id_stride*/, k, nullptr, g_str);
       launch_k_silu_mul_g_v1((k * g_cfg.moe_mid + 255) / 256, 1, 1, 256, 0, d_guv, d_hid, g_cfg.moe_mid, k, g_str);
       moe_down1(k, dn, topids);
+      }
     }
     const int smid = g_cfg.shexp_mid;
     {
@@ -11049,7 +11120,8 @@ struct GpuModel {
         "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
     };
     auto dr_dtype_ok = [](uint32_t dt) {
-      return dt == 5 || dt == 7 || dt == 16 || dt == 24;
+      return dt == 0 || dt == 5 || dt == 7 || dt == 8 || dt == 16 || dt == 24 || dt == 25 ||
+             dt == 26;
     };
     for (const char* w : wts)
       if (ok && !dr_dtype_ok(wview(ckpt.at(w)).dtype)) ok = false;
@@ -11425,6 +11497,23 @@ struct GpuModel {
     snprintf(buf, sizeof buf, "%s.experts.down_proj.weight", pfx);
     const Tensor& dn_t = ckpt.at(buf);
     WView dn = wview(dn_t);
+    if (gu.dtype == 26) {
+      const int d = g_cfg.d, mid = g_cfg.moe_mid;
+      moe_routing.run(d_topidsb, d_topwb, d_tokidx, d_pweight, d_eoff, d_pairids, P, k, E);
+      launch_k_moe_tiles(1, 512, 0, g_str, d_eoff, d_moetiles, d_moentiles, E, 8);
+      const int max_tiles = std::min(npairs, (npairs + 7) / 8 + E);
+      v2_rot(d_xb, d, d_eyb, d, gu.suh, nullptr, d, P);
+      launch_k_ht4r_moe_gu_grp(max_tiles, gu.data, gu.svh, d_eyb, d_tokidx, d_moetiles,
+                               d_moentiles, (float*)d_guvb, d, mid, g_str);
+      launch_k_ht4r_mid_rot_grp(max_tiles, (const float*)d_guvb, dn.suh, d_moetiles, d_moentiles,
+                                d_hidb, mid, g_str);
+      launch_k_ht4r_moe_dn_grp(max_tiles, dn.data, dn.svh, d_hidb, d_pweight, d_moetiles,
+                               d_moentiles, (float*)d_guvb, d, mid, g_str);
+      launch_k_ht4r_reduce_f32((const float*)d_guvb, d_pairids, nullptr, nullptr, d_moeaccb,
+                               P, d, k, g_str);
+      mtp_moe_b_shared(P);
+      return;
+    }
     if (P > moe_naive_max && moe_q4w_run(gu, dn, d_xb, d_topidsb, d_topwb, d_moeaccb, P)) {
       mtp_moe_b_shared(P);
       return;

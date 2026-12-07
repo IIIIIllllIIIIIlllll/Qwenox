@@ -753,7 +753,7 @@ int main(int argc, char** argv) {
     else if (a == "--no-lm-head") include_lm_head = false;
     else {
       fprintf(stderr,
-              "Usage: %s --gguf <shard1.gguf> --out <out.hgn> [--mode experts|dense|full] "
+              "Usage: %s --gguf <shard1.gguf> --out <out.hgn> [--mode experts|dense|full|mtp] "
               "[--hessian <hessian.hgn>] [--imatrix <imatrix.gguf>] [--imatrix-damp D] "
               "[--no-lm-head] [--seed S] [--layers N] [--verify]\n",
               argv[0]);
@@ -766,8 +766,9 @@ int main(int argc, char** argv) {
   }
   const bool do_experts = (mode == "experts" || mode == "full");
   const bool do_dense = (mode == "dense" || mode == "full");
-  if (!do_experts && !do_dense) {
-    fprintf(stderr, "Invalid --mode '%s' (expected experts, dense, or full)\n", mode.c_str());
+  const bool do_mtp = (mode == "mtp");
+  if (!do_experts && !do_dense && !do_mtp) {
+    fprintf(stderr, "Invalid --mode '%s' (expected experts, dense, full, or mtp)\n", mode.c_str());
     return 2;
   }
 
@@ -940,7 +941,20 @@ int main(int argc, char** argv) {
           djobs.size(), kDtypeHt4r);
 
   // Build HGN1 record table layout upfront
-  const size_t total_recs = (do_experts ? (size_t)n_layers * 6 : 0) + djobs.size() * 3;
+  std::vector<std::pair<int, std::string>> exp_jobs;
+  if (do_experts) {
+    for (int l = 0; l < n_layers; l++)
+      exp_jobs.push_back({l, "layers." + std::to_string(l) + ".mlp.experts."});
+  }
+  if (do_mtp) {
+    const std::string mtp_g = "blk." + std::to_string(trunk_layers) + ".ffn_gate_exps.weight";
+    if (!gf.find(mtp_g)) {
+      fprintf(stderr, "No embedded MTP experts found at %s\n", mtp_g.c_str());
+      return 1;
+    }
+    exp_jobs.push_back({trunk_layers, "mtp.layers.0.mlp.experts."});
+  }
+  const size_t total_recs = exp_jobs.size() * 6 + djobs.size() * 3;
   std::vector<RecSpec> recs;
   recs.reserve(total_recs);
   const uint64_t recs_off = sizeof(hgn::Header);
@@ -963,18 +977,16 @@ int main(int argc, char** argv) {
     return pos;
   };
 
-  if (do_experts) {
-    for (int l = 0; l < n_layers; l++) {
-      std::string lp = "layers." + std::to_string(l) + ".mlp.experts.";
-      add_rec(lp + "su", 2, {(uint64_t)D}, (uint64_t)D * 2);
-      add_rec(lp + "gate_up_proj.svh", 2, {(uint64_t)E, (uint64_t)(2 * M)}, (uint64_t)E * 2 * M * 2);
-      add_rec(lp + "gate_up_proj.weight", kDtypeHt4r, {(uint64_t)E, (uint64_t)(2 * M), (uint64_t)D},
-              (uint64_t)E * (2 * M) * D / 2);
-      add_rec(lp + "down_proj.suh", 2, {(uint64_t)E, (uint64_t)M}, (uint64_t)E * M * 2);
-      add_rec(lp + "down_proj.svh", 2, {(uint64_t)E, (uint64_t)D}, (uint64_t)E * D * 2);
-      add_rec(lp + "down_proj.weight", kDtypeHt4r, {(uint64_t)E, (uint64_t)D, (uint64_t)M},
-              (uint64_t)E * D * M / 2);
-    }
+  for (const auto& ej : exp_jobs) {
+    const std::string& lp = ej.second;
+    add_rec(lp + "su", 2, {(uint64_t)D}, (uint64_t)D * 2);
+    add_rec(lp + "gate_up_proj.svh", 2, {(uint64_t)E, (uint64_t)(2 * M)}, (uint64_t)E * 2 * M * 2);
+    add_rec(lp + "gate_up_proj.weight", kDtypeHt4r, {(uint64_t)E, (uint64_t)(2 * M), (uint64_t)D},
+            (uint64_t)E * (2 * M) * D / 2);
+    add_rec(lp + "down_proj.suh", 2, {(uint64_t)E, (uint64_t)M}, (uint64_t)E * M * 2);
+    add_rec(lp + "down_proj.svh", 2, {(uint64_t)E, (uint64_t)D}, (uint64_t)E * D * 2);
+    add_rec(lp + "down_proj.weight", kDtypeHt4r, {(uint64_t)E, (uint64_t)D, (uint64_t)M},
+            (uint64_t)E * D * M / 2);
   }
   for (auto& j : djobs) {
     j.rec_su = add_rec(j.hgn_base + ".suh", 2, {(uint64_t)j.K}, (uint64_t)j.K * 2);
@@ -1034,10 +1046,11 @@ int main(int argc, char** argv) {
   double total_gu_ref2 = 0, total_gu_err2 = 0;
   double total_dn_ref2 = 0, total_dn_err2 = 0;
 
-  if (do_experts) {
+  if (!exp_jobs.empty()) {
   h_rings_gu.resize((size_t)chunk_e * gu_rings_per_e * 256);
   h_rings_dn.resize((size_t)chunk_e * dn_rings_per_e * 256);
-  for (int l = 0; l < n_layers; l++) {
+  for (size_t ej = 0; ej < exp_jobs.size(); ej++) {
+    const int l = exp_jobs[ej].first;
     auto tl0 = std::chrono::steady_clock::now();
     std::string bp = "blk." + std::to_string(l) + ".";
     const auto& tg = gf.at(bp + "ffn_gate_exps.weight");
@@ -1068,12 +1081,12 @@ int main(int argc, char** argv) {
     for (auto& s : gu_sgn) s = (rng() & 1) ? 1 : -1;
     for (auto& s : dn_sgn) s = (rng() & 1) ? 1 : -1;
 
-    const RecSpec& r_su = recs[(size_t)l * 6 + 0];
-    const RecSpec& r_gusv = recs[(size_t)l * 6 + 1];
-    const RecSpec& r_guw = recs[(size_t)l * 6 + 2];
-    const RecSpec& r_dsu = recs[(size_t)l * 6 + 3];
-    const RecSpec& r_dsv = recs[(size_t)l * 6 + 4];
-    const RecSpec& r_dnw = recs[(size_t)l * 6 + 5];
+    const RecSpec& r_su = recs[ej * 6 + 0];
+    const RecSpec& r_gusv = recs[ej * 6 + 1];
+    const RecSpec& r_guw = recs[ej * 6 + 2];
+    const RecSpec& r_dsu = recs[ej * 6 + 3];
+    const RecSpec& r_dsv = recs[ej * 6 + 4];
+    const RecSpec& r_dnw = recs[ej * 6 + 5];
 
     double l_gu_ref2 = 0, l_gu_err2 = 0, l_dn_ref2 = 0, l_dn_err2 = 0;
 

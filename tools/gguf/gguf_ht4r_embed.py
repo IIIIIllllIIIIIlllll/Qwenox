@@ -29,6 +29,7 @@ HT4R_TYPE = 257
 HGN_ENT = 0xA0
 SHARD_RE = re.compile(r"^(.*-)(\d{5})-of-(\d{5})\.gguf$")
 EXP3D_RE = re.compile(r"^layers\.(\d+)\.mlp\.experts\.(gate_up|down)_proj\.weight$")
+MTP_EXP3D_RE = re.compile(r"^mtp\.layers\.0\.mlp\.experts\.(gate_up|down)_proj\.weight$")
 LAYER_RE = re.compile(r"^layers\.(\d+)\.(.+)$")
 
 BLOCKS = {
@@ -224,10 +225,18 @@ def collect(readers, patches):
     sidecars = {}
     exp_layers = set()
     exp_counts = set()
+    mtp_roles = set()
     dense_count = 0
     replaced_gguf = set()
     gdn_qkv_layers = set()
     gdn_z_layers = set()
+
+    mtp_blk = None
+    for reader in readers:
+        for tensor in reader.tensors:
+            mm = re.match(r"^blk\.(\d+)\.nextn\.eh_proj\.weight$", tensor.name)
+            if mm:
+                mtp_blk = int(mm.group(1))
 
     for name, entry in merged.items():
         if entry.type == 2:
@@ -239,22 +248,35 @@ def collect(readers, patches):
                 raise ValueError(f"unexpected ht4r tensor name: {name}")
             if len(entry.dims) == 3:
                 m = EXP3D_RE.match(name)
-                if not m:
+                mm = MTP_EXP3D_RE.match(name)
+                if not m and not mm:
                     raise ValueError(f"unexpected 3D ht4r tensor name: {name}")
                 E, O, K = entry.dims
                 if E <= 0 or O % 128 or K % 128:
                     raise ValueError(f"3D ht4r weight off 128 grid: {name} {entry.dims}")
                 if entry.size != E * O * K // 2:
                     raise ValueError(f"3D ht4r size mismatch: {name}")
-                layer = int(m.group(1))
-                role = m.group(2)
-                exp_layers.add(layer)
-                exp_counts.add(E)
-                if role == "gate_up":
-                    replaced_gguf.add(f"blk.{layer}.ffn_gate_exps.weight")
-                    replaced_gguf.add(f"blk.{layer}.ffn_up_exps.weight")
+                if m:
+                    layer = int(m.group(1))
+                    role = m.group(2)
+                    exp_layers.add(layer)
+                    exp_counts.add(E)
+                    if role == "gate_up":
+                        replaced_gguf.add(f"blk.{layer}.ffn_gate_exps.weight")
+                        replaced_gguf.add(f"blk.{layer}.ffn_up_exps.weight")
+                    else:
+                        replaced_gguf.add(f"blk.{layer}.ffn_down_exps.weight")
                 else:
-                    replaced_gguf.add(f"blk.{layer}.ffn_down_exps.weight")
+                    if mtp_blk is None:
+                        raise ValueError("MTP ht4r patch provided but source GGUF has no embedded MTP block")
+                    role = mm.group(1)
+                    mtp_roles.add(role)
+                    exp_counts.add(E)
+                    if role == "gate_up":
+                        replaced_gguf.add(f"blk.{mtp_blk}.ffn_gate_exps.weight")
+                        replaced_gguf.add(f"blk.{mtp_blk}.ffn_up_exps.weight")
+                    else:
+                        replaced_gguf.add(f"blk.{mtp_blk}.ffn_down_exps.weight")
             elif len(entry.dims) == 2:
                 O, K = entry.dims
                 if O <= 0 or K <= 0 or O % 128 or K % 128:
@@ -289,15 +311,19 @@ def collect(readers, patches):
     if not weights:
         raise ValueError("patch(es) contain no ht4r (dtype 26) tensors")
 
+    has_mtp = 0
+    if mtp_roles:
+        if mtp_roles != {"gate_up", "down"}:
+            raise ValueError("MTP ht4r patch must contain both gate_up_proj and down_proj")
+        has_mtp = 1
+    if exp_counts and len(exp_counts) != 1:
+        raise ValueError("inconsistent expert counts across 3D ht4r patches")
     exp_layer_count = 0
-    exp_count = 0
+    exp_count = exp_counts.pop() if exp_counts else 0
     if exp_layers:
         if sorted(exp_layers) != list(range(len(exp_layers))):
             raise ValueError("3D ht4r experts must cover contiguous trunk layers 0..L-1")
-        if len(exp_counts) != 1:
-            raise ValueError("inconsistent expert counts in 3D ht4r patch")
         exp_layer_count = len(exp_layers)
-        exp_count = exp_counts.pop()
         for l in range(exp_layer_count):
             for role in ("gate_up_proj", "down_proj"):
                 if f"layers.{l}.mlp.experts.{role}.weight" not in merged:
@@ -359,17 +385,18 @@ def collect(readers, patches):
                              entry.offset, entry.size, entry.source))
     print(f"collect: dropped {dropped} replaced GGUF tensors, "
           f"embedded {len(weights)} ht4r weights ({exp_layer_count}L x {exp_count}E experts, "
-          f"{dense_count} dense) + {len(used_sidecars)} f16 sidecars")
-    return output, exp_layer_count, exp_count, dense_count
+          f"{dense_count} dense, mtp={has_mtp}) + {len(used_sidecars)} f16 sidecars")
+    return output, exp_layer_count, exp_count, dense_count, has_mtp
 
 
-def metadata_for(reader, layers, experts, dense):
+def metadata_for(reader, layers, experts, dense, has_mtp):
     result = [(k, t, raw) for k, t, raw in reader.kvs if not k.startswith("split.") and
               not k.startswith("qwenox.ht4r.") and not k.startswith("qwenox.i4r.")]
     result += [("qwenox.ht4r.version", 4, pack_u32(1)),
                ("qwenox.ht4r.layers", 4, pack_u32(layers)),
                ("qwenox.ht4r.experts", 4, pack_u32(experts)),
-               ("qwenox.ht4r.dense", 4, pack_u32(dense))]
+               ("qwenox.ht4r.dense", 4, pack_u32(dense)),
+               ("qwenox.ht4r.mtp", 4, pack_u32(has_mtp))]
     return result
 
 
@@ -442,8 +469,8 @@ def main():
     readers = open_shards(args.gguf)
     patches = [HGNPatch(p) for p in args.patch]
     try:
-        tensors, layers, experts, dense = collect(readers, patches)
-        kvs = metadata_for(readers[0], layers, experts, dense)
+        tensors, layers, experts, dense, has_mtp = collect(readers, patches)
+        kvs = metadata_for(readers[0], layers, experts, dense, has_mtp)
         write_output(args.out, readers, patches, tensors, kvs, args.dry_run)
     finally:
         for patch in patches:

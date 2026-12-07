@@ -228,7 +228,7 @@ BF16 来源与量化来源的 rel-L2 几乎相同，但 KLD 差异很大；rel-L
 
 - **工具路径**：`tools/gguf/gguf_ht4_patch.hip`
 - **测试/转换目的**：将 GGUF 中的路由专家和/或 2D Dense（GDN、QSA 含 `index_qk_proj`、SharedExp）与 `lm_head` 无损反量化后在 `gfx1151` GPU 上编码为 `ht4r`（`dtype=26`）外挂 `.hgn` 补丁，并可选通过 `--verify` 往返解码核对 SQNR 与 rel-L2。
-- **适用场景**：支持 `--mode experts|dense|full`（默认 `experts`，`--no-lm-head` 可跳过 `lm_head`），自动识别 `qwen4exp` 主干层数、专家数、GDN value-head 置换与维度，要求输出与输入维均为 128 的倍数。
+- **适用场景**：支持 `--mode experts|dense|full|mtp`（默认 `experts`，`--no-lm-head` 可跳过 `lm_head`，`mtp` 转换内置 MTP 层路由专家），自动识别 `qwen4exp` 主干层数、专家数、GDN value-head 置换与维度，要求输出与输入维均为 128 的倍数。
 - **前置依赖**：可用 `gfx1151` GPU、ROCm/TheRock 10.1.0 `hipcc`（带 OpenMP）、输入 GGUF 权重及约 1–56 GiB 磁盘空间（取决于模式与模型规模）。
 
 编译与运行（仓库根目录）：
@@ -260,7 +260,7 @@ build/gguf_ht4_patch \
 支持两种加载方式：
 
 1. **单文件内嵌 GGUF（推荐，直接把 `.gguf` 传给引擎/启动器，无需额外参数）**：
-   使用 `tools/gguf/gguf_ht4r_embed.py` 将一个或多个 `.hgn` 补丁（3D 专家和/或 2D Dense + `lm_head`）内嵌进基础 GGUF，删掉被替换的原张量并合并为单个 Qwenox 专用 GGUF v3 文件（自定义张量类型 `QWENOX_HT4R = 257`，元数据 `qwenox.ht4r.{version,layers,experts,dense}`；不兼容标准 `llama.cpp`）：
+   使用 `tools/gguf/gguf_ht4r_embed.py` 将一个或多个 `.hgn` 补丁（3D 专家、2D Dense + `lm_head`、以及可选的 `--mode mtp` 内置 MTP 专家补丁）内嵌进基础 GGUF，删掉被替换的原张量并合并为单个 Qwenox 专用 GGUF v3 文件（自定义张量类型 `QWENOX_HT4R = 257`，元数据 `qwenox.ht4r.{version,layers,experts,dense,mtp}`；不兼容标准 `llama.cpp`）：
    - **测试目的**：验证多分片/单文件 GGUF 合并、被替换张量裁剪、扩展类型 `257` 与 `F16` sidecar 维度翻转及字节一致性。
    - **测试场景**：`tools/gguf/gguf_ht4r_embed_test.py` 覆盖多分片 GGUF + 3D 专家 + 2D Dense/lm_head 组合打包；修改嵌入器或 `gguf_map::build_ht4r` 时必须运行。
    - **前置依赖**：Python 3 标准库（打包无需 GPU）；输入 GGUF（或其首分片）与 `ht4r` `.hgn` 补丁，输出路径所在磁盘有足够空间。
@@ -283,8 +283,8 @@ build/gguf_ht4_patch \
    设置 `QWENOX_GGUF_EXPERTS=0`，并将一个或多个 `ht4r` 补丁作为位置参数传入引擎（例如同时传入专家补丁与 Dense 补丁）。`gguf_dense_apply` 自动保留 overlay 中的 `dtype=26` 权重不被 GGUF 覆盖。
 
 两种方式在引擎内共享同一套 `dtype=26` 零拷贝视图与执行路径：
-- 3D 路由专家：decode 走旋转域融合 GEMV（`k_ht4r_moe_gu` / `k_ht4r_mid_rot` / `k_ht4r_moe_dn`），`P > 16` prefill 自动走 `BN=128/64` 混合分桶 FP16 WMMA（`k_ht4r_wmma_gu` / `k_ht4r_mid_rot_h` / `k_ht4r_wmma_dn` + 支持共享专家门控与 HC 写回融合的 `k_ht4r_reduce_f16`，并启用 `hc2_skip_xb` 跳过冗余 FP32 `d_xb`）。
-- 2D Dense 与 `lm_head`：P=1 decode 走 `k_ht_gemv<..., true>`，P≥2 verify / 小批次走 `k_ht_wmma<..., true>`（含 SharedExp `ht_wmma_pair` 融合），大 prefill 走 `k_ht_deq_bf16_h<true>` + hipBLASLt。`ht4r` 不使用 `QWENOX_MOE_A4`。
+- 3D 路由专家：P=1 decode 走旋转域融合 GEMV（`k_ht4r_moe_gu` / `k_ht4r_mid_rot` / `k_ht4r_moe_dn`）；`P = 2..48` verify 与并发会合走按专家聚批去重内核（`k_ht4r_moe_gu_grp` / `k_ht4r_mid_rot_grp` / `k_ht4r_moe_dn_grp` + 确定性 `k_ht4r_reduce_f32` 与共享专家并行流，可用 `QWENOX_HT4R_GRP=0` 回退）；`P > 16` prefill 自动走 `BN=128/64` 混合分桶 FP16 WMMA（`k_ht4r_wmma_gu` / `k_ht4r_mid_rot_h` / `k_ht4r_wmma_dn` + 支持共享专家门控与 HC 写回融合的 `k_ht4r_reduce_f16`，并启用 `hc2_skip_xb` 跳过冗余 FP32 `d_xb`）。
+- 2D Dense 与 `lm_head`：P=1 decode 走 `k_ht_gemv<..., true>`，P≥2 verify / 小批次走 `k_ht_wmma<..., true>`（含 SharedExp `ht_wmma_pair` 融合），大 prefill 走 `k_ht_deq_bf16_h<true>` + hipBLASLt；`lm_head` 支持按高频词表聚合成 `IQ4_NL` `draft vocab`，且并发 MTP 起草支持 `mtp_draft_batch` 与聚批 `ht4r` MTP MoE。`ht4r` 不使用 `QWENOX_MOE_A4`。
 
 ### 实测对照（Qwen4-35B-A3B，`gfx1151`，Linux / TheRock 10.1.0）
 

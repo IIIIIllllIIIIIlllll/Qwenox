@@ -652,8 +652,9 @@ static bool gguf_nospec() {
 }
 static bool gguf_has_embedded_mtp(const gguf::File& f, int trunk_layers) {
   const std::string pfx = "blk." + std::to_string(trunk_layers) + ".";
-  return f.find(pfx + "nextn.eh_proj.weight") != nullptr &&
-         f.find(pfx + "ffn_gate_exps.weight") != nullptr &&
+  if (f.find(pfx + "nextn.eh_proj.weight") == nullptr) return false;
+  if (gguf_map::has_ht4r_mtp(f)) return true;
+  return f.find(pfx + "ffn_gate_exps.weight") != nullptr &&
          f.find(pfx + "ffn_up_exps.weight") != nullptr &&
          f.find(pfx + "ffn_down_exps.weight") != nullptr;
 }
@@ -755,8 +756,9 @@ static void gguf_experts_open() {
     }
   }
   GgExperts mtpx;
+  const bool mtp_ht4r = gguf_map::has_ht4r_mtp(*g_gguf);
   const char* mx = getenv("QWENOX_GGUF_MTP_EXPERTS");
-  if (const gguf::File* mtp_src = gguf_mtp_source(); mtp_src && !(mx && !strcmp(mx, "0")))
+  if (const gguf::File* mtp_src = gguf_mtp_source(); mtp_src && !mtp_ht4r && !(mx && !strcmp(mx, "0")))
     mtpx = take(*mtp_src, g_cfg.layers, true);  // the MTP block follows the trunk
   std::sort(rs.begin(), rs.end(), [](const Range& x, const Range& y) { return x.a < y.a; });
   std::vector<Range> merged;

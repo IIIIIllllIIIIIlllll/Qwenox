@@ -909,4 +909,85 @@ QWENOX_TU_API void launch_q8g32_gather_iq4nl(const int8_t* src_q, const __half* 
   k_q8g32_gather_iq4nl<<<(unsigned)((total_blks + 255) / 256), 256, 0, st>>>(
       src_q, src_s, src_rows, cols, ids, out, n);
 }
+
+// Quantize selected rows from a BF16 row-chunk [row0 .. row0 + chunk_rows) into IQ4_NL.
+// Used by setup_draft_vocab_list when lm_head is ht4r (dtype 26).
+__global__ void k_bf16_chunk_gather_iq4nl(const uint16_t* __restrict__ chunk_bf16, uint64_t row0,
+                                          uint64_t chunk_rows, uint64_t cols,
+                                          const int* __restrict__ ids, uint8_t* __restrict__ out,
+                                          uint64_t n) {
+  const uint64_t nb = cols >> 5;
+  const uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= n * nb) return;
+  const uint64_t oi = idx / nb;
+  const uint64_t b = idx - oi * nb;
+  const uint64_t sr = (uint64_t)ids[oi];
+  if (sr < row0 || sr >= row0 + chunk_rows) return;
+  const uint16_t* row = chunk_bf16 + (sr - row0) * cols + b * 32;
+  float xv[32];
+  float amax = 0.f, vmax = 0.f;
+#pragma unroll
+  for (int m = 0; m < 32; m++) {
+    const float v = __uint_as_float((uint32_t)row[m] << 16);
+    xv[m] = v;
+    const float a = fabsf(v);
+    if (a > amax) {
+      amax = a;
+      vmax = v;
+    }
+  }
+  uint8_t* blk = out + (oi * nb + b) * 18;
+  if (amax == 0.f) {
+#pragma unroll
+    for (int m = 0; m < 18; m++) blk[m] = 0;
+    return;
+  }
+  auto nearest = [](float x) -> uint8_t {
+    constexpr float kv[16] = {-127.f, -104.f, -83.f, -65.f, -49.f, -35.f, -22.f, -10.f,
+                              1.f,    13.f,   25.f,  38.f,  53.f,  69.f,  89.f,  113.f};
+    int best = 0;
+    float bd = fabsf(x - kv[0]);
+#pragma unroll
+    for (int k = 1; k < 16; k++) {
+      const float d = fabsf(x - kv[k]);
+      if (d < bd) {
+        bd = d;
+        best = k;
+      }
+    }
+    return (uint8_t)best;
+  };
+  const float sc = vmax / -127.f;
+  const float inv = 1.f / sc;
+  float sum_vk = 0.f, sum_kk = 0.f;
+#pragma unroll
+  for (int m = 0; m < 32; m++) {
+    const uint8_t qi = nearest(xv[m] * inv);
+    const float k = (float)ggd::c_iq4nl_kv[qi];
+    sum_vk += xv[m] * k;
+    sum_kk += k * k;
+  }
+  const float sc_rel = sum_kk > 0.f ? sum_vk / sum_kk : sc;
+  const __half dh = __float2half_rn(sc_rel);
+  const float df = __half2float(dh);
+  const float inv2 = df != 0.f ? 1.f / df : 0.f;
+  const uint16_t dhu = __half_as_ushort(dh);
+  blk[0] = (uint8_t)(dhu & 0xFFu);
+  blk[1] = (uint8_t)(dhu >> 8);
+#pragma unroll
+  for (int m = 0; m < 16; m++) {
+    const uint8_t q0 = nearest(xv[m] * inv2);
+    const uint8_t q1 = nearest(xv[m + 16] * inv2);
+    blk[2 + m] = (uint8_t)(q0 | (q1 << 4));
+  }
+}
+
+QWENOX_TU_API void launch_bf16_chunk_gather_iq4nl(const uint16_t* chunk_bf16, uint64_t row0,
+                                                  uint64_t chunk_rows, uint64_t cols,
+                                                  const int* ids, uint8_t* out, uint64_t n,
+                                                  hipStream_t st) {
+  const uint64_t total_blks = n * (cols / 32);
+  k_bf16_chunk_gather_iq4nl<<<(unsigned)((total_blks + 255) / 256), 256, 0, st>>>(
+      chunk_bf16, row0, chunk_rows, cols, ids, out, n);
+}
 #endif

@@ -825,7 +825,10 @@ inline bool has_ht4r(const gguf::File& g) {
   return g.kv_i("qwenox.ht4r.version", 0) != 0;
 }
 inline bool has_ht4r_experts(const gguf::File& g) {
-  return has_ht4r(g) && g.kv_i("qwenox.ht4r.experts", 0) > 0;
+  return has_ht4r(g) && g.kv_i("qwenox.ht4r.layers", 0) > 0 && g.kv_i("qwenox.ht4r.experts", 0) > 0;
+}
+inline bool has_ht4r_mtp(const gguf::File& g) {
+  return has_ht4r(g) && g.kv_i("qwenox.ht4r.mtp", 0) > 0;
 }
 inline size_t build_ht4r(hgn::Checkpoint& ck, const gguf::File& g) {
   const int version = (int)g.kv_i("qwenox.ht4r.version", 0);
@@ -834,10 +837,11 @@ inline size_t build_ht4r(hgn::Checkpoint& ck, const gguf::File& g) {
   const int layers = (int)g.kv_i("qwenox.ht4r.layers", 0);
   const int experts = (int)g.kv_i("qwenox.ht4r.experts", 0);
   const int dense_want = (int)g.kv_i("qwenox.ht4r.dense", 0);
-  need((layers > 0 && experts > 0) || dense_want > 0,
+  const int mtp_want = (int)g.kv_i("qwenox.ht4r.mtp", 0);
+  need((layers > 0 && experts > 0) || dense_want > 0 || mtp_want > 0,
        "qwenox.ht4r metadata specifies neither experts nor dense tensors");
   const size_t n0 = ck.synthetic_count();
-  std::unordered_set<std::string> exp_weights, added;
+  std::unordered_set<std::string> exp_weights, mtp_weights, added;
   int dense_found = 0;
   auto add_sidecar = [&](const std::string& name, std::initializer_list<uint64_t> dims) {
     if (added.count(name)) return;
@@ -862,17 +866,22 @@ inline size_t build_ht4r(hgn::Checkpoint& ck, const gguf::File& g) {
     need(!ck.find(name), "embedded ht4r weights conflict with an external patch: " + name);
     const std::string base = name.substr(0, name.size() - 7);
     if (t.nd == 3) {
-      need(layers > 0 && experts > 0 && name.rfind("layers.", 0) == 0,
-           "embedded ht4r 3D weight unexpected: " + name);
+      const bool is_mtp = name.rfind("mtp.layers.0.mlp.experts.", 0) == 0;
       const size_t pos = name.find(".mlp.experts.");
       need(pos != std::string::npos, "embedded ht4r 3D weight name: " + name);
       const std::string role = name.substr(pos + 13);
       need(role == "gate_up_proj.weight" || role == "down_proj.weight",
            "embedded ht4r expert role: " + name);
-      size_t consumed = 0;
-      const int layer = std::stoi(name.substr(7, pos - 7), &consumed);
-      need(consumed == pos - 7 && layer >= 0 && layer < layers,
-           "embedded ht4r layer: " + name);
+      if (is_mtp) {
+        need(mtp_want > 0 && experts > 0, "embedded ht4r 3D MTP weight unexpected: " + name);
+      } else {
+        need(layers > 0 && experts > 0 && name.rfind("layers.", 0) == 0,
+             "embedded ht4r 3D weight unexpected: " + name);
+        size_t consumed = 0;
+        const int layer = std::stoi(name.substr(7, pos - 7), &consumed);
+        need(consumed == pos - 7 && layer >= 0 && layer < layers,
+             "embedded ht4r layer: " + name);
+      }
       const uint64_t K = t.ne[0], O = t.ne[1], E = t.ne[2];
       need(E == (uint64_t)experts && K % 128 == 0 && O % 128 == 0,
            "embedded ht4r weight grid: " + name);
@@ -881,7 +890,8 @@ inline size_t build_ht4r(hgn::Checkpoint& ck, const gguf::File& g) {
       d.data = t.data;
       d.data_size = t.nbytes;
       ck.add_view(d);
-      exp_weights.insert(name);
+      if (is_mtp) mtp_weights.insert(name);
+      else exp_weights.insert(name);
       if (g.find(base + ".suh")) {
         add_sidecar(base + ".suh", {E, K});
       } else {
@@ -905,13 +915,18 @@ inline size_t build_ht4r(hgn::Checkpoint& ck, const gguf::File& g) {
       need(false, "embedded ht4r unsupported rank: " + name);
     }
   }
-  if (experts > 0) {
+  if (layers > 0 && experts > 0) {
     need((int)exp_weights.size() == layers * 2, "embedded ht4r expert layer/role coverage");
     for (int l = 0; l < layers; l++) {
       const std::string p = "layers." + std::to_string(l) + ".mlp.experts.";
       need(exp_weights.count(p + "gate_up_proj.weight") && exp_weights.count(p + "down_proj.weight"),
            "embedded ht4r missing expert role at layer " + std::to_string(l));
     }
+  }
+  if (mtp_want > 0) {
+    need(mtp_weights.count("mtp.layers.0.mlp.experts.gate_up_proj.weight") &&
+             mtp_weights.count("mtp.layers.0.mlp.experts.down_proj.weight"),
+         "embedded ht4r missing MTP expert role");
   }
   if (dense_want > 0) need(dense_found == dense_want, "embedded ht4r dense tensor count mismatch");
   return ck.synthetic_count() - n0;
