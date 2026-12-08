@@ -871,6 +871,13 @@ void do_start_windows(uint64_t gen) {
         err = std::string(key) + " 不存在：" + p;
         return false;
     };
+    const bool is_35b = (current_model() == "qwen4-35b");
+    auto is_gguf_p = [](const std::string& p) {
+        if (p.size() <= 5) return false;
+        std::string ext = p.substr(p.size() - 5);
+        for (char& c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        return ext == ".gguf";
+    };
     bool files_ok = true;
     if (wv == "gguf") {
         files_ok = need_file("GGUF_FILE", false) && need_file("GGUF_MTP_FILE", false) &&
@@ -879,12 +886,14 @@ void do_start_windows(uint64_t gen) {
         files_ok = need_file("MODEL_FILE", false) &&
                    (wv == "v1" || need_file("NGRAM_FILE", false)) &&
                    need_file("OVERLAY_FILE", true) &&
-                   (wv == "v2" || need_file("MTP_FILE", false)) &&  // v2 草稿头内嵌，不查
+                   ((wv == "v2" && !is_35b) || need_file("MTP_FILE", false)) &&
                    need_file("VISION_FILE", false);
     }
-    // GGUF 权重自带 tokenizer，不查词表目录（API 仍按 conf 的 TOKENIZER_DIR 启动，
-    // 缺词表时推理端点 503 是既有行为）
-    if (files_ok && wv != "gguf" &&
+    // GGUF 权重（或 HGN 叠加了含内嵌词表的 .gguf NGRAM/MTP）自带 tokenizer，不查词表目录
+    const bool hgn_gguf_tok =
+        wv != "gguf" && (is_gguf_p(resolved(conf, "NGRAM_FILE")) ||
+                         ((wv == "v1" || is_35b) && is_gguf_p(resolved(conf, "MTP_FILE"))));
+    if (files_ok && wv != "gguf" && !hgn_gguf_tok &&
         !file_exists(resolved(conf, "TOKENIZER_DIR") + "\\tokenizer.json")) {
         err = "tokenizer.json 不存在：" + resolved(conf, "TOKENIZER_DIR");
         files_ok = false;
@@ -1132,6 +1141,13 @@ void do_start_linux(uint64_t gen) {
         err = std::string(key) + " 不存在：" + p;
         return false;
     };
+    const bool is_35b = (current_model() == "qwen4-35b");
+    auto is_gguf_p = [](const std::string& p) {
+        if (p.size() <= 5) return false;
+        std::string ext = p.substr(p.size() - 5);
+        for (char& c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        return ext == ".gguf";
+    };
     bool files_ok = true;
     if (wv == "gguf") {
         files_ok = need_file("GGUF_FILE", false) && need_file("GGUF_MTP_FILE", false) &&
@@ -1140,11 +1156,14 @@ void do_start_linux(uint64_t gen) {
         files_ok = need_file("MODEL_FILE", false) &&
                    (wv == "v1" || need_file("NGRAM_FILE", false)) &&
                    need_file("OVERLAY_FILE", true) &&
-                   (wv == "v2" || need_file("MTP_FILE", false)) &&  // v2 草稿头内嵌，不查
+                   ((wv == "v2" && !is_35b) || need_file("MTP_FILE", false)) &&
                    need_file("VISION_FILE", false);
     }
-    // GGUF 权重自带 tokenizer，不查词表目录（同上）
-    if (files_ok && wv != "gguf" &&
+    // GGUF 权重（或 HGN 叠加了含内嵌词表的 .gguf NGRAM/MTP）自带 tokenizer，不查词表目录
+    const bool hgn_gguf_tok =
+        wv != "gguf" && (is_gguf_p(resolved(conf, "NGRAM_FILE")) ||
+                         ((wv == "v1" || is_35b) && is_gguf_p(resolved(conf, "MTP_FILE"))));
+    if (files_ok && wv != "gguf" && !hgn_gguf_tok &&
         !file_exists(resolved(conf, "TOKENIZER_DIR") + "/tokenizer.json")) {
         err = "tokenizer.json 不存在：" + resolved(conf, "TOKENIZER_DIR");
         files_ok = false;
@@ -1983,7 +2002,7 @@ static json estimate_memory_json(const svcconf::Conf& conf, const std::string& m
             if (!ov.empty()) total_w += static_cast<double>(file_size_bytes(resolve_rel_path(ov)));
             const std::string mf = cfg_str("MTP_FILE");
             if (mtp_on && !mf.empty()) total_w += static_cast<double>(file_size_bytes(resolve_rel_path(mf)));
-            w_dense_gib = 4.5;
+            w_dense_gib = is_35b ? 1.8 : 4.5;
             w_experts_gib = std::max(0.0, total_w / kGiB - w_dense_gib);
         }
         const std::string vis_s = cfg_str("VISION_FILE");
@@ -2390,7 +2409,10 @@ void handle_config_post(const http::Request& q, http::Response* r, http::Stream*
         if (wv != "v1" && wv != "v2" && wv != "gguf")
             http::fail(400, "weights_ver must be one of v1, v2, gguf");
     }
-    if (is_qwen4_35b && (!wv.empty() || !model.empty())) wv = "gguf";
+    if (is_qwen4_35b) {
+        if (wv == "v1") wv = "v2";
+        else if (wv.empty() && !model.empty() && weights_ver() == "v1") wv = "gguf";
+    }
     std::string lang;
     if (body.contains("lang") && body["lang"].is_string()) {
         lang = body["lang"].get<std::string>();
@@ -2412,7 +2434,7 @@ void handle_config_post(const http::Request& q, http::Response* r, http::Stream*
             "GGUF_PLE_FILE"};
         static const std::vector<std::string> kVerKeys[] = {
             /* v1 */ {"MODEL_FILE", "OVERLAY_FILE", "MTP_FILE", "VISION_FILE"},
-            /* v2 */ {"MODEL_FILE", "NGRAM_FILE", "VISION_FILE"},
+            /* v2 */ {"MODEL_FILE", "NGRAM_FILE", "MTP_FILE", "VISION_FILE"},
             /* gguf */ {"GGUF_FILE", "GGUF_MTP_FILE", "GGUF_VISION_FILE", "GGUF_PLE_FILE"},
         };
         const auto& allow = kVerKeys[wv == "v2" ? 1 : wv == "gguf" ? 2 : 0];
@@ -2428,9 +2450,9 @@ void handle_config_post(const http::Request& q, http::Response* r, http::Stream*
         }
         if (wv == "v1") vals["NGRAM_FILE"] = "$MODEL_FILE";
         if (wv == "v2") vals["OVERLAY_FILE"] = "";
-        // v2 主模型内嵌 8-bit MTP 草稿头：独立 MTP_FILE 只对 v1 有意义，v2 保存固定写空
-        // （与 OVERLAY_FILE 同理）；是否做 MTP 由 MTP 开关决定。
-        if (wv == "v2") vals["MTP_FILE"] = "";
+        // Qwen3.8 v2 主模型已内嵌 8-bit MTP 草稿头，保存固定写空；
+        // Qwen4-35B HGN 允许可选挂载外置 MTP_FILE（如 mtp-*.gguf 或 drafter .hgn）。
+        if (wv == "v2" && !is_qwen4_35b) vals["MTP_FILE"] = "";
         // MOE_A4 对 hgn v2 与带 i4r 专家的 GGUF（外挂补丁或内嵌）有效；v1 无此路径
         if (wv == "v1") vals["MOE_A4"] = "0";
         // GGUF_DENSE_Q6 仅 GGUF 权重的加载期重压缩有效

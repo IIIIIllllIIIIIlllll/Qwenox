@@ -25,17 +25,17 @@ cd qwenox-*-linux-x64
 
 ## 2. Prepare the Model
 
-The Release package does not include model weights. **hgn v2** is recommended by default. Place these files in `models/` under the package root:
+The Release package does not include model weights. **hgn v2 / HT4** is recommended by default. Place these files in `models/` under the package root:
 
 ```text
 models/
-  qwen38-flash-next-v2.hgn          # Main model (or qwen38-flash-next-ht43.hgn, mixed 4/3-bit trellis experts), required
-  qwen38-flash-next-ngram.hgn       # PLE n-gram table, required
-  tokenizer/tokenizer.json          # Tokenizer, required
-  qwen38-flash-next-vision.hgn      # Vision tower, only for vision serving
+  qwen38-flash-next-v2.hgn          # Main model (v2 / ht43, or Halogen 0.22+ HT4 such as qwen4-35b-a3b-ht4.hgn), required
+  qwen38-flash-next-ngram.hgn       # PLE n-gram table (standalone *-ngram.hgn, or matching .gguf borrowed zero-copy), required
+  tokenizer/tokenizer.json          # Tokenizer (optional when NGRAM_FILE or MTP_FILE points to a .gguf with embedded tokenizer metadata)
+  qwen38-flash-next-vision.hgn      # Vision tower (.hgn or mmproj-*.gguf), only for vision serving
 ```
 
-The v2 main model (including `v2` and `ht43`) already contains the MTP draft head, so a separate `qwen38-flash-next-mtp.hgn` is not needed. Select hgn v2 in the web launcher; saving the configuration automatically clears the inapplicable `MTP_FILE`. For text-only serving, clear the vision tower path in the launcher.
+The engine infers model dimensions automatically from `.hgn` tensor shapes, supporting both Qwen3.8-Flash-Next (`d=2560`, 48 layers, 512 experts / top-10, 256K native context) and Qwen4-35B-A3B (`d=2048`, 40 layers, 256 experts / top-8, 1M native context; `QWENOX_TOPK` overrides top-k), with native support for both `hgn v2` (`variant 0x1208/0x1206`) and Halogen `0.22+` `HT4` (`variant 0x1308/0x1306`, `{0x8d27, 0xb27b}` hashed codebook) across dense projections and 3D routed experts. The main checkpoint already embeds the MTP draft head (`mtp.*`), so a separate `*-mtp.hgn` is not needed (an external drafter `.hgn` overlay can still be applied, a matching GGUF MTP sidecar can override it via `MTP_FILE=mtp-*.gguf` / `QWENOX_GGUF_MTP`, or MTP can be disabled via `QWENOX_NOSPEC=1` / `MTP=0`). When a standalone `*-ngram.hgn` is not present, point `NGRAM_FILE` (or a positional engine overlay argument / `QWENOX_GGUF_PLE=<path.gguf>`) to a matching `.gguf` file to borrow `per_layer_token_embd.weight` zero-copy (offline CLI runs also accept `--no-ple` to skip loading the PLE table); `VISION_FILE` likewise accepts `.hgn` or `mmproj-*.gguf`. When serving pure Qwen4-35B-A3B `.hgn` without a `.gguf` companion carrying `tokenizer.chat_template`, the engine reports the model ID via `I META` and the API automatically falls back to the built-in Qwen4-35B chat template. In the web launcher, selecting hgn v2 for Qwen3.8 automatically clears the inapplicable `MTP_FILE` on save; Qwen4-35B offers both `HGN (HT4)` and `GGUF` formats, allowing optional `MTP_FILE` (`.hgn` or `mtp-*.gguf`) and `VISION_FILE` (`.hgn` or `mmproj-*.gguf`) under `HGN (HT4)`. For text-only serving, clear the vision tower path.
 
 ### Using GGUF Weights
 
@@ -48,7 +48,7 @@ Before choosing GGUF, note the following:
 
 The GGUF main model embeds the tokenizer (`qwenox-api`, the startup scripts, and built-in `--bench` all load `tokenizer.ggml.*` directly from `GGUF_FILE` first, falling back to `TOKENIZER_DIR` and bundled `data/tokenizer` only if embedded metadata is unavailable), so `models/tokenizer/` is not needed. All shards of the main model must be in the same directory. In the web launcher, change the weight type to GGUF (automatically locked when Qwen4-35B-A3B is selected) and set the path to the first shard. Prepare the MTP sidecar and vision tower `mmproj` only if needed; otherwise, clear their paths.
 
-Chat, Responses, and Messages endpoints execute the GGUF's embedded `tokenizer.chat_template` directly, including its system, thinking, and tool-message formats. This field must be present and non-empty. If it is missing, the engine and API logs report that the weight may be abnormal and these endpoints return 503; raw `/v1/completions` remains available. Unless overridden via `--model`, `/v1/models` and response `model` fields automatically use the GGUF `general.name` metadata with spaces normalized to hyphens (for example `Qwen4 35B A3B` in the GGUF is shown as `Qwen4-35B-A3B`). HGN weights use the API's internal template and the default model name `qwen3.8-flash-next`.
+Chat, Responses, and Messages endpoints execute the GGUF's embedded `tokenizer.chat_template` directly, including its system, thinking, and tool-message formats. This field must be present and non-empty. If it is missing, the engine and API logs report that the weight may be abnormal and these endpoints return 503; raw `/v1/completions` remains available. Unless overridden via `--model`, `/v1/models` and response `model` fields automatically use the GGUF `general.name` metadata with spaces normalized to hyphens (for example `Qwen4 35B A3B` in the GGUF is shown as `Qwen4-35B-A3B`). When HGN weights borrow their PLE table from a `.gguf` file that embeds a non-empty `tokenizer.chat_template`, `start_hgn.sh`, `qwenox-api`, and `--bench` likewise adopt that GGUF's embedded tokenizer, chat template, and `general.name`; pure `.hgn` launches use the API's internal template and the default model name `qwen3.8-flash-next`.
 
 For a Qwenox-specific GGUF with embedded i4r, select it directly as `GGUF_FILE`
 and keep `GGUF_I4R_PATCH=""`; point `GGUF_MTP_FILE` to a standalone external MTP sidecar

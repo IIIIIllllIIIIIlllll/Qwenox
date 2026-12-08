@@ -216,7 +216,7 @@ inline std::string conf_marker(const std::string& path, const char* prefix) {
 }
 
 // 模型系列标记：qwen38（默认，Qwen3.8-Flash-Next，48 层 / 原生 256K）
-// 或 qwen4-35b（Qwen4-35B-A3B，40 层 / 原生 1M / 仅 GGUF）。
+// 或 qwen4-35b（Qwen4-35B-A3B，40 层 / 原生 1M / 支持 V2(HGN) 与 GGUF）。
 inline const char* kModelMarker = "# start_win: model=";
 
 inline std::string normalize_model(const std::string& m) {
@@ -227,11 +227,13 @@ inline std::string read_model_marker(const std::string& path) {
     return normalize_model(conf_marker(path, kModelMarker));
 }
 
-// 有效权重类型：qwen4-35b 锁定为 gguf；否则优先取 "# start_win: weights=" 标记，
-// 缺省按 NGRAM_FILE 是否等于 MODEL_FILE 推断 v1/v2。
+// 有效权重类型：qwen4-35b 允许 v2（HGN）与 gguf（缺省或 v1 回落为 gguf）；
+// qwen38 优先取 "# start_win: weights=" 标记，缺省按 NGRAM_FILE 是否等于 MODEL_FILE 推断 v1/v2。
 inline std::string effective_weights_ver(const std::string& path, const Conf& conf) {
-    if (read_model_marker(path) == "qwen4-35b") return "gguf";
     const std::string marker = conf_marker(path, "# start_win: weights=");
+    if (read_model_marker(path) == "qwen4-35b") {
+        return (marker == "v2" || marker == "gguf") ? marker : "gguf";
+    }
     if (marker == "v1" || marker == "v2" || marker == "gguf") return marker;
     const std::string model = cfg(conf, "MODEL_FILE", "");
     const std::string ngram = cfg(conf, "NGRAM_FILE", "");

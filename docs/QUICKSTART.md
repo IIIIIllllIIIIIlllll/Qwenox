@@ -25,17 +25,17 @@ cd qwenox-*-linux-x64
 
 ## 2. 准备模型
 
-发行包不包含模型权重。默认推荐使用 **hgn v2**，将文件放入发行包根目录的 `models/`：
+发行包不包含模型权重。默认推荐使用 **hgn v2 / HT4**，将文件放入发行包根目录的 `models/`：
 
 ```text
 models/
-  qwen38-flash-next-v2.hgn          # 主模型（或 qwen38-flash-next-ht43.hgn，混合 4/3-bit 格状专家），必需
-  qwen38-flash-next-ngram.hgn       # PLE n-gram 表，必需
-  tokenizer/tokenizer.json          # 词表，必需
-  qwen38-flash-next-vision.hgn      # 视觉塔，仅视觉服务需要
+  qwen38-flash-next-v2.hgn          # 主模型（含 v2 / ht43，或 Halogen 0.22+ HT4 如 qwen4-35b-a3b-ht4.hgn），必需
+  qwen38-flash-next-ngram.hgn       # PLE n-gram 表（独立的 *-ngram.hgn，或同架构 .gguf 零拷贝借表），必需
+  tokenizer/tokenizer.json          # 词表（NGRAM_FILE 或 MTP_FILE 指向含内嵌词表的 .gguf 时可省略）
+  qwen38-flash-next-vision.hgn      # 视觉塔（.hgn 或 mmproj-*.gguf），仅视觉服务需要
 ```
 
-v2 主模型（含 `v2` 与 `ht43`）已包含 MTP 草稿头，不需要独立的 `qwen38-flash-next-mtp.hgn`。在网页启动器中选择 hgn v2，保存配置时会自动清空不适用的 `MTP_FILE`。仅运行纯文本服务时，在启动器中清空视觉塔路径。
+引擎按 `.hgn` 张量形状自动识别模型架构维度，支持 Qwen3.8-Flash-Next（`d=2560`、48 层、512 专家/top-10、256K 原生上下文）与 Qwen4-35B-A3B（`d=2048`、40 层、256 专家/top-8、1M 原生上下文；可通过 `QWENOX_TOPK` 覆盖 top-k），同时原生支持 `hgn v2`（`variant 0x1208/0x1206`）与 Halogen `0.22+` `HT4`（`variant 0x1308/0x1306`，`{0x8d27, 0xb27b}` 哈希码本）的稠密层及 3D 路由专家。主模型已内嵌 MTP 草稿头（`mtp.*`），不需要独立的 `*-mtp.hgn`（也可叠加外部 drafter `.hgn` overlay、通过 `MTP_FILE=mtp-*.gguf` / `QWENOX_GGUF_MTP` 替换为同维度 GGUF MTP sidecar，或用 `QWENOX_NOSPEC=1` / `MTP=0` 关闭 MTP）。当独立 `*-ngram.hgn` 缺失时，可将 `NGRAM_FILE`（或引擎位置 overlay 参数 / `QWENOX_GGUF_PLE=<path.gguf>`）指向同模型的 `.gguf` 文件以零拷贝借用 `per_layer_token_embd.weight`（离线 CLI 亦可传 `--no-ple` 跳过 PLE 表加载）；`VISION_FILE` 同样支持 `.hgn` 与 `mmproj-*.gguf`。纯 `.hgn` 模式加载 Qwen4-35B-A3B（未挂含模板的 `.gguf` 伴随文件）时，引擎通过 `I META` 上报模型标识，API 自动回落至内置的 Qwen4-35B 聊天模板。在网页启动器中选择 Qwen3.8 的 hgn v2，保存配置时会自动清空不适用的 `MTP_FILE`；选择 Qwen4-35B 时同时提供 `HGN (HT4)` 与 `GGUF` 两种权重格式，在 `HGN (HT4)` 下可按需勾选外置 `MTP_FILE`（`.hgn` 或 `mtp-*.gguf`）与 `VISION_FILE`（`.hgn` 或 `mmproj-*.gguf`）。仅运行纯文本服务时，清空视觉塔路径。
 
 ### 使用 GGUF 权重
 
@@ -48,7 +48,7 @@ v2 主模型（含 `v2` 与 `ht43`）已包含 MTP 草稿头，不需要独立�
 
 GGUF 主模型已包含词表（API、启动脚本与内置 `--bench` 均优先直接读取 `GGUF_FILE` 内嵌的 `tokenizer.ggml.*`，仅在内嵌词表缺失时依次回退到 `TOKENIZER_DIR` 与内置 `data/tokenizer`），不需要准备 `models/tokenizer/`。主模型的所有分片必须放在同一目录。在网页启动器中将权重类型切换为 GGUF（选择 Qwen4-35B-A3B 时自动锁定 GGUF），并填写第一个分片的路径。MTP sidecar 和视觉塔 `mmproj` 按需准备；不使用时，清空对应路径。
 
-聊天、Responses 和 Messages 端点直接执行 GGUF 内嵌的 `tokenizer.chat_template`，包括该权重定义的 system、thinking 和工具消息格式。该字段必须存在且非空；缺失时引擎和 API 日志会指出权重可能异常，这些端点返回 503，原始 `/v1/completions` 仍可运行。未通过 `--model` 显式覆盖时，`/v1/models` 与响应中的 `model` 字段自动使用 GGUF 元数据 `general.name`，其中的空格归一为连字符（如 GGUF 中的 `Qwen4 35B A3B` 显示为 `Qwen4-35B-A3B`）。HGN 权重使用 API 内置模板与默认模型名 `qwen3.8-flash-next`。
+聊天、Responses 和 Messages 端点直接执行 GGUF 内嵌的 `tokenizer.chat_template`，包括该权重定义的 system、thinking 和工具消息格式。该字段必须存在且非空；缺失时引擎和 API 日志会指出权重可能异常，这些端点返回 503，原始 `/v1/completions` 仍可运行。未通过 `--model` 显式覆盖时，`/v1/models` 与响应中的 `model` 字段自动使用 GGUF 元数据 `general.name`，其中的空格归一为连字符（如 GGUF 中的 `Qwen4 35B A3B` 显示为 `Qwen4-35B-A3B`）。HGN 权重在通过 `.gguf` 借用 PLE 表且该文件内嵌非空 `tokenizer.chat_template` 时同样自动采用该 GGUF 的内嵌词表、聊天模板与 `general.name`；纯 `.hgn` 启动时则使用 API 内置模板与默认模型名 `qwen3.8-flash-next`。
 
 使用内嵌 i4r 的专用 GGUF 时，直接把它作为 `GGUF_FILE`，同时保持
 `GGUF_I4R_PATCH=""`；`GGUF_MTP_FILE` 按需指向独立的外置 MTP sidecar（如

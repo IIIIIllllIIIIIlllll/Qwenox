@@ -344,13 +344,14 @@ zh:{
   m_note:"本机设置不属于任何方案，所有方案共用（端口、请求日志）。",
   model_title:"模型",
   m_qwen38:"Qwen3.8-Flash-Next", m_qwen38_s:"48 层 · 原生 256K（超 256K 自动开 YaRN）· 支持 V1 / V2 / GGUF", m_qwen38_short:"Qwen3.8",
-  m_qwen4_35b:"Qwen4-35B-A3B", m_qwen4_35b_s:"40 层 · 原生 1M 上下文（无需 YaRN）· 仅 GGUF", m_qwen4_35b_short:"Qwen4-35B",
+  m_qwen4_35b:"Qwen4-35B-A3B", m_qwen4_35b_s:"40 层 · 原生 1M 上下文（无需 YaRN）· 支持 HGN (V2) / GGUF", m_qwen4_35b_short:"Qwen4-35B",
   wv_title:"权重格式",
   wv_v1:"V1", wv_v1s:"w4b 单文件 + 可选 overlay",
   wv_v2:"V2", wv_v2s:"主模型 + 独立 n-gram 表",
+  wv_v2_35b:"HGN (HT4)", wv_v2_35bs:"Halogen HT4 主模型 + n-gram 表（支持外置 GGUF MTP / 视觉塔）",
   wv_gguf:"GGUF", wv_ggufs:"分片 GGUF，内嵌词表",
   gguf_tok:"GGUF 权重内嵌词表，不需要 tokenizer 目录。",
-  gguf_only_note:"Qwen4-35B 仅使用 GGUF 格式（内嵌词表，无需 tokenizer 目录）。",
+  hgn_35b_note:"Qwen4-35B HGN 支持 *-ngram.hgn 或同架构 .gguf 借用 PLE 表；MTP 草稿头与视觉塔均支持 .hgn 或 .gguf。当 n-gram 表或 MTP 草稿头指向 .gguf 时，词表目录可留空（直接复用内嵌 35B 词表与聊天模板）。",
   mtp_v2_note:"v2 主模型已内嵌 8-bit MTP 草稿头，无需单独文件；是否做 MTP 由推理页的「启用 MTP 投机草稿」开关决定。",
   browse:"浏览…", enable:"启用", env_tag:"环境变量",
   env_help:"该项被同名环境变量覆盖，这里改了也不生效",
@@ -437,13 +438,14 @@ en:{
   m_note:"Machine settings are shared by all profiles (ports, request logging).",
   model_title:"Model",
   m_qwen38:"Qwen3.8-Flash-Next", m_qwen38_s:"48 layers · 256K native (auto YaRN above 256K) · V1 / V2 / GGUF", m_qwen38_short:"Qwen3.8",
-  m_qwen4_35b:"Qwen4-35B-A3B", m_qwen4_35b_s:"40 layers · 1M native context (no YaRN) · GGUF only", m_qwen4_35b_short:"Qwen4-35B",
+  m_qwen4_35b:"Qwen4-35B-A3B", m_qwen4_35b_s:"40 layers · 1M native context (no YaRN) · HGN (V2) / GGUF", m_qwen4_35b_short:"Qwen4-35B",
   wv_title:"Weight format",
   wv_v1:"V1", wv_v1s:"w4b single file + optional overlay",
   wv_v2:"V2", wv_v2s:"main model + separate n-gram table",
+  wv_v2_35b:"HGN (HT4)", wv_v2_35bs:"Halogen HT4 main + n-gram table (optional GGUF MTP / vision)",
   wv_gguf:"GGUF", wv_ggufs:"sharded GGUF, embedded tokenizer",
   gguf_tok:"GGUF embeds the tokenizer; no tokenizer directory needed.",
-  gguf_only_note:"Qwen4-35B uses GGUF only (embedded tokenizer, no tokenizer directory needed).",
+  hgn_35b_note:"Qwen4-35B HGN accepts *-ngram.hgn or a matching .gguf for PLE; MTP draft and vision tower accept .hgn or .gguf. When n-gram or MTP points to a .gguf, tokenizer dir can be left empty (uses embedded 35B tokenizer & chat template).",
   mtp_v2_note:"The v2 main model embeds an 8-bit MTP draft head — no separate file needed. Whether MTP runs is controlled by the inference tab's MTP switch.",
   browse:"Browse…", enable:"Enable", env_tag:"env",
   env_help:"Overridden by an environment variable; edits here have no effect",
@@ -526,13 +528,14 @@ const L = (o, base) => (LANG === "en" ? o[base + "En"] : o[base + "Zh"]) ?? o[ba
 const FIELDS = [
   // ---- 权重 ----
   {k:"MODEL_FILE", tab:"w", wv:["v1","v2"], type:"file", ext:[".hgn"], req:1, nameZh:"主模型", nameEn:"Main model"},
-  {k:"NGRAM_FILE", tab:"w", wv:["v2"], type:"file", ext:[".hgn"], req:1, nameZh:"n-gram 表", nameEn:"n-gram table"},
+  {k:"NGRAM_FILE", tab:"w", wv:["v2"], type:"file", ext:[".hgn",".gguf"], req:1, nameZh:"n-gram 表", nameEn:"n-gram table",
+   helpZh:"独立的 *-ngram.hgn，或同架构 .gguf（零拷贝借用 PLE 表）", helpEn:"Standalone *-ngram.hgn, or matching .gguf (zero-copy PLE borrow)"},
   {k:"OVERLAY_FILE", tab:"w", wv:["v1"], type:"file", opt:1, ext:[".hgn"], nameZh:"overlay", nameEn:"Overlay"},
-  {k:"MTP_FILE", tab:"w", wv:["v1"], type:"file", opt:1, ext:[".hgn"], nameZh:"MTP 草稿", nameEn:"MTP draft",
-   helpZh:"独立 8-bit 草稿头；关闭 = 用基座内置的 4-bit 草稿头（仍做 MTP，要关 MTP 用推理页的「启用 MTP 投机草稿」）",
-   helpEn:"Standalone 8-bit draft head; off = the base model's built-in 4-bit head (MTP still runs — use the inference tab's MTP switch to disable)"},
-  {k:"VISION_FILE", tab:"w", wv:["v1","v2"], type:"file", opt:1, ext:[".hgn"], nameZh:"视觉塔", nameEn:"Vision tower",
-   helpZh:"关闭后不支持图片输入", helpEn:"Off = no image input"},
+  {k:"MTP_FILE", tab:"w", wv:["v1","v2"], type:"file", opt:1, ext:[".hgn",".gguf"], nameZh:"MTP 草稿", nameEn:"MTP draft",
+   helpZh:"外置草稿头（.hgn 或同维度 mtp-*.gguf）；关闭 = 使用主模型内置草稿头（要关 MTP 用推理页的「启用 MTP 投机草稿」）",
+   helpEn:"External draft head (.hgn or matching mtp-*.gguf); off = base model's built-in head (use the inference tab's MTP switch to disable MTP)"},
+  {k:"VISION_FILE", tab:"w", wv:["v1","v2"], type:"file", opt:1, ext:[".hgn",".gguf"], nameZh:"视觉塔", nameEn:"Vision tower",
+   helpZh:"支持 .hgn 或 mmproj-*.gguf；关闭后不支持图片输入", helpEn:"Supports .hgn or mmproj-*.gguf; off = no image input"},
   {k:"GGUF_FILE", tab:"w", wv:["gguf"], type:"file", ext:[".gguf"], req:1, nameZh:"主模型", nameEn:"Main model",
    helpZh:"填第 1 个分片（*-00001-of-0000N.gguf），其余分片须在同目录", helpEn:"First shard (*-00001-of-0000N.gguf); siblings in the same directory"},
   {k:"GGUF_MTP_FILE", tab:"w", wv:["gguf"], type:"file", opt:1, ext:[".gguf"], nameZh:"MTP 草稿", nameEn:"MTP draft",
@@ -542,7 +545,8 @@ const FIELDS = [
   {k:"GGUF_PLE_FILE", tab:"w", wv:["gguf"], type:"file", opt:1, ext:[".gguf",".gguf_file"], nameZh:"PLE 表", nameEn:"PLE table",
    helpZh:"独立 n-gram 表（BF16/IQ4_NL GGUF）；关闭后用主模型内置的表", helpEn:"Standalone n-gram table (BF16/IQ4_NL GGUF); off = the built-in table"},
   {k:"TOKENIZER_DIR", tab:"w", wv:["v1","v2"], type:"dir", req:1, tok:1, nameZh:"词表目录", nameEn:"Tokenizer dir",
-   helpZh:"目录内需包含 tokenizer.json", helpEn:"Must contain tokenizer.json"},
+   helpZh:"目录内需包含 tokenizer.json（若 n-gram 表或 MTP 草稿头指向 .gguf 可留空）",
+   helpEn:"Must contain tokenizer.json (optional when n-gram or MTP points to a .gguf)"},
   // ---- 推理：上下文与并发 ----
   {k:"MAX_CONTEXT", tab:"i", grp:"ctx", type:"ctx", nameZh:"最大上下文", nameEn:"Max context",
    helpZh:"单条请求输入+输出上限，也是 KV 池默认大小", helpEn:"Per-request input+output cap; also the default KV pool size"},
@@ -627,7 +631,7 @@ const RANGES = {ENGINE_PORT:[1,65535], API_PORT:[1,65535], MAX_CONTEXT:[1024,104
 const PF_CVEC = ["CVEC","CVEC_MODE","CVEC_SCALE","CVEC_LAYERS"];
 const PF_WKEYS = {
   v1:["MODEL_FILE","OVERLAY_FILE","MTP_FILE","VISION_FILE","TOKENIZER_DIR",...PF_CVEC],
-  v2:["MODEL_FILE","NGRAM_FILE","VISION_FILE","TOKENIZER_DIR",...PF_CVEC],
+  v2:["MODEL_FILE","NGRAM_FILE","MTP_FILE","VISION_FILE","TOKENIZER_DIR",...PF_CVEC],
   gguf:["GGUF_FILE","GGUF_MTP_FILE","GGUF_VISION_FILE","GGUF_PLE_FILE","TOKENIZER_DIR",...PF_CVEC],
 };
 const PF_IKEYS = FIELDS.filter(f => f.tab === "i").map(f => f.k);
@@ -692,15 +696,24 @@ $("#toast").addEventListener("click", () => toast(""));
 // ============================================================================
 const isEnv = k => (S.cfg?.env_overridden || []).includes(k);
 const normModel = m => (m === "qwen4-35b" ? "qwen4-35b" : "qwen38");
-const effWvOf = (wv, model) => (normModel(model) === "qwen4-35b" ? "gguf" : (wv || "v2"));
+const effWvOf = (wv, model) => {
+  if (normModel(model) === "qwen4-35b") return wv === "v2" ? "v2" : "gguf";
+  return wv || "v2";
+};
 const modelLabel = m => t(normModel(m) === "qwen4-35b" ? "m_qwen4_35b" : "m_qwen38");
 const modelShort = m => t(normModel(m) === "qwen4-35b" ? "m_qwen4_35b_short" : "m_qwen38_short");
 const fieldOn = f => (!f.plat || f.plat === S.plat);
 const fieldVisible = (f, wv, model) => {
   const m = normModel(model ?? S.draft?.model);
   const ew = effWvOf(wv ?? S.draft?.wv, m);
+  if (f.k === "MTP_FILE" && ew === "v2" && m !== "qwen4-35b") return false;
   return fieldOn(f) && (!f.models || f.models.includes(m)) && (!f.wv || f.wv.includes(ew));
 };
+const isGgufPath = p => String(p || "").trim().toLowerCase().endsWith(".gguf");
+const hgnHasGgufTok = (d, ew, m) => ew !== "gguf" && (
+  isGgufPath(eff(d, "NGRAM_FILE")) ||
+  ((ew === "v1" || m === "qwen4-35b") && isGgufPath(eff(d, "MTP_FILE")))
+);
 
 function draftFromCfg(){
   const c = S.cfg, m = normModel(c.model), d = {model: m, wv: effWvOf(c.weights_ver, m), v:{}, on:{}};
@@ -741,8 +754,9 @@ const parseIntStrict = s => /^-?\d+$/.test(s) ? parseInt(s, 10) : NaN;
 const IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 function validate(d){
   const err = {};
-  const m = normModel(d.model);
-  const vis = f => fieldVisible(f, d.wv, m) && !isEnv(f.k);
+  const m = normModel(d.model), ew = effWvOf(d.wv, m);
+  const vis = f => fieldVisible(f, ew, m) && !isEnv(f.k);
+  const tokOpt = hgnHasGgufTok(d, ew, m);
   for (const f of FIELDS){
     if (!vis(f)) continue;
     const v = eff(d, f.k);
@@ -751,7 +765,7 @@ function validate(d){
       if (Number.isNaN(n)){ err[f.k] = t("v_int"); continue; }
       const r = RANGES[f.k];
       if (r && (n < r[0] || n > r[1])) err[f.k] = t("v_range", {a:r[0], b:r[1]});
-    } else if ((f.type === "file" || f.type === "dir") && f.req && !v){
+    } else if ((f.type === "file" || f.type === "dir") && f.req && !v && !(f.tok && tokOpt)){
       err[f.k] = t("v_req");
     } else if (f.k === "API_HOST" || f.k === "ENGINE_HOST"){
       if (!IPV4.test(v)) err[f.k] = t("v_ip");
@@ -823,8 +837,9 @@ function summarize(data){
   const m = normModel(data.model);
   const wv = effWvOf(data.weights_ver, m);
   const main = wv === "gguf" ? data.GGUF_FILE : data.MODEL_FILE;
+  const wvLab = (m === "qwen4-35b" && wv === "v2") ? t("wv_v2_35b") : t("wv_" + wv);
   return {
-    line: `${modelShort(m)} · ${t("wv_" + wv)} · ${fmtK(data.MAX_CONTEXT)} · ${t("sum_par", {n: data.PARALLEL || "?"})}`,
+    line: `${modelShort(m)} · ${wvLab} · ${fmtK(data.MAX_CONTEXT)} · ${t("sum_par", {n: data.PARALLEL || "?"})}`,
     file: baseName(main),
   };
 }
@@ -911,7 +926,7 @@ function selectModel(m){
   const nm = normModel(m);
   if (S.draft.model === nm) return;
   S.draft.model = nm;
-  if (nm === "qwen4-35b") S.draft.wv = "gguf";
+  if (nm === "qwen4-35b" && S.draft.wv === "v1") S.draft.wv = "v2";
   renderPane(); changed();
 }
 
@@ -932,19 +947,21 @@ function renderPane(){
         [el("b", {text:t(key)}), el("span", {text:t(key + "_s")})]));
     }
     pane.append(mcards);
-    if (m === "qwen38"){
-      pane.append(el("h3", {text:t("wv_title")}));
-      const cards = el("div", {class:"wvcards"});
-      for (const wv of ["v1","v2","gguf"])
-        cards.append(el("div", {class:"wvc" + (S.draft.wv === wv ? " on" : ""), onclick:() => {
-          if (S.draft.wv === wv) return;
-          S.draft.wv = wv; renderPane(); changed(); }},
-          [el("b", {text:t("wv_" + wv)}), el("span", {text:t("wv_" + wv + "s")})]));
-      pane.append(cards);
+    pane.append(el("h3", {text:t("wv_title")}));
+    const wvList = m === "qwen4-35b" ? ["v2","gguf"] : ["v1","v2","gguf"];
+    const cards = el("div", {class: wvList.length === 2 ? "mcards" : "wvcards"});
+    for (const wv of wvList){
+      const titleKey = (m === "qwen4-35b" && wv === "v2") ? "wv_v2_35b" : ("wv_" + wv);
+      const subKey = (m === "qwen4-35b" && wv === "v2") ? "wv_v2_35bs" : ("wv_" + wv + "s");
+      cards.append(el("div", {class:"wvc" + (ew === wv ? " on" : ""), onclick:() => {
+        if (ew === wv) return;
+        S.draft.wv = wv; renderPane(); changed(); }},
+        [el("b", {text:t(titleKey)}), el("span", {text:t(subKey)})]));
     }
+    pane.append(cards);
     pane.append(el("h3", {text: LANG === "zh" ? "权重文件" : "Weight files"}));
     for (const f of FIELDS) if (f.tab === "w" && fieldVisible(f, ew, m)) pane.append(mkRow(f));
-    if (m === "qwen4-35b") pane.append(el("div", {class:"fhelp", style:"margin-top:8px", text:t("gguf_only_note")}));
+    if (m === "qwen4-35b" && ew === "v2") pane.append(el("div", {class:"fhelp", style:"margin-top:8px", text:t("hgn_35b_note")}));
     else if (ew === "v2") pane.append(el("div", {class:"fhelp", style:"margin-top:8px", text:t("mtp_v2_note")}));
     else if (ew === "gguf") pane.append(el("div", {class:"fhelp", style:"margin-top:8px", text:t("gguf_tok")}));
   } else {
@@ -1331,7 +1348,11 @@ function preflight(){
     if (!f.path) out.push({k, st: f.optional ? "skip" : "bad", note: f.optional ? t("ck_off") : t("ck_empty")});
     else out.push({k, st: f.exists ? "ok" : "bad", note: f.path});
   }
-  if (wv !== "gguf" && fl.TOKENIZER_JSON)
+  const hgnGgufTok = wv !== "gguf" && (
+    isGgufPath(fl.NGRAM_FILE?.path) ||
+    ((wv === "v1" || m === "qwen4-35b") && isGgufPath(fl.MTP_FILE?.path))
+  );
+  if (wv !== "gguf" && !hgnGgufTok && fl.TOKENIZER_JSON)
     out.push({k:"TOKENIZER_JSON", st: fl.TOKENIZER_JSON.exists ? "ok" : "bad", note: fl.TOKENIZER_JSON.path});
   for (const [k, v] of Object.entries(c.binaries || {}))
     out.push({k, st: v ? "ok" : "bad", note: v ? "" : t("ck_missing")});
