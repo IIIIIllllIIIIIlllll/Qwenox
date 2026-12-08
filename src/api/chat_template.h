@@ -116,4 +116,8 @@ bool render_single_user_prompt(const std::string* jinja_source, const std::strin
                                std::vector<qwenox::LiteralRange>* literal_out,
                                std::string* error_out);
 
+// Built-in Qwen4-35B-A3B Jinja chat template (fallback for pure HGN checkpoints
+// without a GGUF-embedded tokenizer.chat_template).
+const std::string& qwen4_35b_jinja_template();
+
 }  // namespace chat_template

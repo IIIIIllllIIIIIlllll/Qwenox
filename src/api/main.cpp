@@ -313,6 +313,29 @@ void apply_chat_template_metadata(const std::string& line) {
         const json meta = json::parse(line.substr(7));
         const std::string weights = meta.at("weights").get<std::string>();
         if (weights == "hgn") {
+            const std::string ct = meta.value("chat_template", "");
+            std::string model = svcconf::trim(meta.value("model", ""));
+            std::replace(model.begin(), model.end(), ' ', '-');
+            if (!ct.empty()) {
+                g_chat_template_gguf = true;
+                g_chat_template_source = ct;
+                if (!model.empty()) g_detected_model = model;
+                fprintf(stderr,
+                        "qwenox-api: chat template: GGUF PLE embedded (%zu bytes, model=%s)\n",
+                        g_chat_template_source.size(), model.c_str());
+                g_chat_template_ready.store(true, std::memory_order_release);
+                return;
+            }
+            if (model == "Qwen4-35B-A3B") {
+                g_chat_template_gguf = true;
+                g_chat_template_source = chat_template::qwen4_35b_jinja_template();
+                g_detected_model = model;
+                fprintf(stderr,
+                        "qwenox-api: chat template: internal HGN Qwen4-35B (%zu bytes, model=%s)\n",
+                        g_chat_template_source.size(), model.c_str());
+                g_chat_template_ready.store(true, std::memory_order_release);
+                return;
+            }
             g_chat_template_ready = true;
             g_chat_template_gguf = false;
             g_detected_model.clear();
@@ -2111,18 +2134,28 @@ bool try_load_configured_tokenizer(bool arg_tokenizer, std::string* primary_err_
             }
         }
     } else {
-        // 未传 --tokenizer（自举读取 service.conf）：GGUF 模式优先直接读主模型内嵌词表，
+        // 未传 --tokenizer（自举读取 service.conf）：GGUF 模式优先直接读主模型内嵌词表；
+        // HGN 模式若 NGRAM_FILE 或 MTP_FILE 指向 .gguf，也优先读取其内嵌词表；
         // 缺失时再依次回退 TOKENIZER_DIR 与内置 data/tokenizer。
+        std::string auto_gguf;
         if (gguf_mode && !gf.empty()) {
-            if (g_tok.load_gguf(gf, &err)) {
+            auto_gguf = gf;
+        } else if (!gguf_mode) {
+            const std::string ng = resolve_from_conf_root(svcconf::cfg(conf_copy, "NGRAM_FILE", ""));
+            const std::string mf = resolve_from_conf_root(svcconf::cfg_optional(conf_copy, "MTP_FILE", ""));
+            if (is_gguf_file_path(ng)) auto_gguf = ng;
+            else if (is_gguf_file_path(mf)) auto_gguf = mf;
+        }
+        if (!auto_gguf.empty()) {
+            if (g_tok.load_gguf(auto_gguf, &err)) {
                 fprintf(stderr, "qwenox-api: tokenizer: loaded from GGUF metadata (%s)\n",
-                        gf.c_str());
-                g_cfg.tokenizer_dir = gf;
+                        auto_gguf.c_str());
+                g_cfg.tokenizer_dir = auto_gguf;
                 ok = true;
             } else {
                 fprintf(stderr, "qwenox-api: tokenizer: GGUF metadata load failed: %s\n",
                         err.c_str());
-                g_cfg.tokenizer_dir = gf;
+                g_cfg.tokenizer_dir = auto_gguf;
             }
         }
         if (!ok) {
