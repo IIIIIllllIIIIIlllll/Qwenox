@@ -92,7 +92,7 @@ serve_init() {
     [[ "$value" =~ ^(0|[1-9][0-9]*)$ && ${#value} -le 8 ]] || fail "$key 必须为非负整数"
   done
   [[ "$PLE_URING" =~ ^[01]$ ]] || fail 'PLE_URING 必须为 0 或 1'
-  [[ "$KV_TYPE" == bf16 || "$KV_TYPE" == fp16 || "$KV_TYPE" == q8 ]] || fail "KV_TYPE must be bf16, fp16 or q8"
+  [[ "$KV_TYPE" == bf16 || "$KV_TYPE" == fp16 || "$KV_TYPE" == q8 || "$KV_TYPE" == nvfp4 ]] || fail "KV_TYPE must be bf16, fp16, q8 or nvfp4"
   # 控制向量：只在启用（CVEC 非空）时校验模式/scale/层区间，关闭时不理会残留参数。
   if [[ -n "$CVEC" ]]; then
     [[ "$CVEC_MODE" == project || "$CVEC_MODE" == add ]] || fail 'CVEC_MODE 只允许 project 或 add'
