@@ -4619,13 +4619,7 @@ static std::string build_weights_json(const GpuModel& m, const kvsnap::Cfg& kvs)
       off_vram_params += g.params;
     }
   }
-  const bool hc_q4_effective =
-      GpuModel::hc_q4_on() && (m.hcf_on_ || (m.vhc_on_ && m.vhc_dtype_ == 24));
-  uint64_t hc_read_bytes = find_grp("hc").bytes;
-  if (hc_q4_effective && hc_read_bytes > 0) {
-    // q6g64 (6.5 bpw) mirrored to q4g64 (4.5 bpw) for decode/verify HC reads.
-    hc_read_bytes = (uint64_t)((double)hc_read_bytes * (4.5 / 6.5));
-  }
+  const uint64_t hc_read_bytes = find_grp("hc").bytes;
   const uint64_t exp_bytes = find_grp("experts").bytes;
   const uint64_t exp_active =
       g_cfg.experts > 0 ? (uint64_t)((double)exp_bytes * g_cfg.topk / g_cfg.experts) : exp_bytes;
@@ -4656,15 +4650,7 @@ static std::string build_weights_json(const GpuModel& m, const kvsnap::Cfg& kvs)
     std::string detail;
   };
   std::vector<AccelItem> accels;
-  // 1. HC Q4 weight acceleration
-  {
-    std::string det;
-    if (hc_q4_effective) det = "q6g64 -> q4g64";
-    else if (!GpuModel::hc_q4_on()) det = "QWENOX_HC_Q4=0";
-    else det = "requires q6g64 HC";
-    accels.push_back({"hc_q4", hc_q4_effective, det});
-  }
-  // 2. HC fusion kernels (decode + verify)
+  // 1. HC fusion kernels (decode + verify)
   {
     const bool on = m.hcf_active() || m.vhc_on_;
     std::string det;

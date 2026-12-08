@@ -1,8 +1,8 @@
 // ---- DFlash2 draft head state ---------------------------------------------
 // Weights come from a separate GGUF sidecar (QWENOX_DFLASH2=<file>). df2_init
 // builds device copies straight from its mmap: the projections are fused
-// (q|k|v, gate|up, and all five layers' context K|V) and stored as q8g32 by
-// default (QWENOX_DF2_WQ=bf16: BF16). Everything here is plain data + device
+// (q|k|v, gate|up, and all five layers' context K|V) and stored in BF16.
+// Everything here is plain data + device
 // pointers; the methods and HIP kernels live in 41_dflash2.inc (included
 // after 40_model.inc).
 //

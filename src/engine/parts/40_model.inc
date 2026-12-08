@@ -1158,10 +1158,7 @@ struct GpuModel {
     static const bool v = !env_zero("QWENOX_ROUTER_Q8");
     return v;
   }
-  static bool hc_q4_on() {
-    static const bool v = win_default_on("QWENOX_HC_Q4");
-    return v;
-  }
+  static bool hc_q4_on() { return false; }
   RouterQ8Entry ensure_router_q8(int l, const WView& rtw) {
     if ((int)rt_q8_.size() < g_cfg.layers) rt_q8_.resize((size_t)g_cfg.layers);
     auto& e = rt_q8_[(size_t)l];

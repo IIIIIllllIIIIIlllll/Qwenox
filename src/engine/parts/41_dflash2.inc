@@ -327,9 +327,7 @@ static float df2_h2f(uint16_t h) {
   return f;
 }
 
-// Draft weight storage (QWENOX_DF2_WQ): q8 (q8g32, dtype 8, default) or
-// bf16. A 4-bit IQ4_NL variant measured slower at P = 8 (dequant-bound) and
-// lower acceptance, so it is not offered.
+// Draft weight storage: always BF16 (dtype 0); lossy requantization is disabled.
 enum Df2WQ { kDf2WBF16 = 0, kDf2WQ8 = 1 };
 
 // Row-concatenates GGUF matrices (ne[0] = cols, contiguous) and uploads them
@@ -1302,12 +1300,8 @@ bool GpuModel::df2_init() {
   const int H = df2.H, NH = df2.NH, NKV = df2.NKV, FF = df2.FF;
   const int feat = df2.feat(), qkv = df2.qkv(), groups = df2.groups();
 
-  // QWENOX_DF2_WQ=bf16|q8 (default q8): draft matrix storage.
-  const int q8 = [] {
-    const char* e = getenv("QWENOX_DF2_WQ");
-    if (!e || !*e) return (int)kDf2WQ8;
-    return !strcmp(e, "bf16") ? (int)kDf2WBF16 : (int)kDf2WQ8;
-  }();
+  // Draft matrix storage is always BF16 (no lossy q8g32 requantization).
+  const int q8 = (int)kDf2WBF16;
   size_t wbytes = 0;
   df2.fc = df2_upload({"fc.weight"}, q8, &wbytes);
   std::vector<std::string> kvn;

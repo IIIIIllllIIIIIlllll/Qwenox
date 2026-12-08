@@ -35,7 +35,7 @@ GGUF + MTP 部署默认从 GGUF 内嵌词表自动构建高频子词表（`98,30
 - **`q8g32_g4` 4 行交错布局与 FP16 WMMA（`QWENOX_Q8_G4`）**：加载 `q8g32` 稠密投影权重（`rows % 4 == 0 && cols % 128 == 0`，排除路由专家、词表嵌入、`lm_head` 与 HC 权重）时，默认在 GPU 权重池内原地重排为 4 行交错 split-scale 布局（`dtype 25`，零额外常驻显存），以 512B 连续访存消除 2 的幂行跨度 bank 冲突；`P = 1` 走无 WMMA 的 FP32 标量路径，`P = 2..8` 走单遍权重流 FP16 WMMA（支持 QKV/Z/A/B、Q/K/V 与共享专家 gate+up 单 launch 融合；`rows <= 2048 && cols >= 2048` 启用单 launch 块内 4-way split-K），长批次 prefill 通过 `k_dequant_q8g32_g4_bf16` 反量化（设 `QWENOX_Q8_G4=0` 可退回平面 `q8g32`）。
 - **`q8g32` 小批量投影（`QWENOX_BROW_F32`）**：平面 `q8g32` 的验证批次 `P = 2..8` 多行 GEMV（`k_q8g32_gemv_mlpr`、`k_q8g32_gemv_fused4`）启用下一组权重软件预取；FP32 输入的长行矩阵（`cols >= 4096` 且 `rows <= 4096`，如 QSA `o_proj`）默认走 `k_q8g32_gemv_brow`（设 `QWENOX_BROW_F32=0` 可关闭）。
 - **4-branch `d=2048, gr=256` 单发射验证 HC 融合（`QWENOX_VHC_Q8_FUSED`）**：对于 `q8g32` 权重的 `d=2048, gr=256` 4-branch HC 模型，`P = 1..8` 在设备可同时驻留 40 个 256 线程 block 时默认启用 40-block 单发射网格同步融合算子 `k_vhc_q8_d2048_fused`（合并 `scatter_norm_inj`、`hc_down + silu` 与 `hc_up + sigmoid combine`；设 `QWENOX_VHC_Q8_FUSED=0` 可退回 3-launch 路径）。
-- **4-branch `d=2560, gr=320` 无死锁双发射验证 HC 融合（`QWENOX_VHC_2K`）**：对于 `q6g64`（如 HGN v2）或 `q8g32`（如 GGUF `UD-Q4_K_XL` / `i4r`）权重的 `d=2560, gr=320` 4-branch HC 模型，`P = 1..8` 在未启用 `QWENOX_HC_Q4` 与 `QWENOX_VHC_FUSED` 时默认走 2-kernel 融合路径 `launch_k_vhc_q6_d2560_2k` / `launch_k_vhc_q8_d2560_2k`（down kernel 按 `grid(20, 4)` 使 4 路 split-K 与 4 个分支一一对应，在片内完成单分支 `scatter_norm_inj` 并直接喂给 WMMA `hc_down + silu`；up kernel 按 `grid(80)` 执行 2-tile WMMA `hc_up + sigmoid combine` 并就地写回各自不相交通道的残差 `R`；无网格自旋栅栏，设 `QWENOX_VHC_2K=0` 可退回 3-launch 路径）。
+- **4-branch `d=2560, gr=320` 无死锁双发射验证 HC 融合（`QWENOX_VHC_2K`）**：对于 `q6g64`（如 HGN v2）或 `q8g32`（如 GGUF `UD-Q4_K_XL` / `i4r`）权重的 `d=2560, gr=320` 4-branch HC 模型，`P = 1..8` 在未启用 `QWENOX_VHC_FUSED` 时默认走 2-kernel 融合路径 `launch_k_vhc_q6_d2560_2k` / `launch_k_vhc_q8_d2560_2k`（down kernel 按 `grid(20, 4)` 使 4 路 split-K 与 4 个分支一一对应，在片内完成单分支 `scatter_norm_inj` 并直接喂给 WMMA `hc_down + silu`；up kernel 按 `grid(80)` 执行 2-tile WMMA `hc_up + sigmoid combine` 并就地写回各自不相交通道的残差 `R`；无网格自旋栅栏，设 `QWENOX_VHC_2K=0` 可退回 3-launch 路径）。
 
 ## 草稿长度 γ
 
@@ -118,7 +118,7 @@ bash tools/mtp/tg_verify.sh
 
 引擎除内置/外置 MTP 外，也支持 DFlash2 块扩散草稿头（通过 `QWENOX_DFLASH2=<path>` 指定权重，服务模式配合 `QWENOX_DRAFTER=dflash2`，离线 `--spec-gen` 配合 `QWENOX_SPEC_DF2=1`）：
 
-- **权重格式**：同时支持 GGUF sidecar（`BF16` / `Q8_0` / `F16` / `F32`）与原始 `.safetensors`（自动按文件魔数识别并映射张量名），加载时默认将草稿投影重编码为 `q8g32`（`QWENOX_DF2_WQ=bf16` 可保留 BF16）。
+- **权重格式**：同时支持 GGUF sidecar（`BF16` / `Q8_0` / `F16` / `F32`）与原始 `.safetensors`（自动按文件魔数识别并映射张量名），加载时草稿投影固定以 BF16 存储，不做有损重编码。
 - **支持的模型几何**（按权重张量维度自动推断，并与主模型 `hidden_size` 校验）：
   - `Qwen3.8-Flash-Next`：`H=2560`、`32q/8kv`、`FF=7680`、`rope_theta=10000`、非因果块注意力、目标特征为已完成层 `[5,15,25,35,45]` 的 4 流均值（`stream_mean`）。
   - `Qwen4-35B-A3B`：`H=2048`、`16q/2kv`、`FF=6144`、`rope_theta=10000000`、块内因果注意力（`dflash.attention.causal=true`）、目标特征为第 `[20,24,28,32,36]` 层注意力入口的 HC 混合读（`hc_mixed`）。
