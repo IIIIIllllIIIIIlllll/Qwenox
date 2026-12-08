@@ -4840,7 +4840,8 @@ struct GpuModel {
           CK(hipMemset(vhc_cnt_, 0, 64 * 4));
           vhc_on_ = true;
           vhc_dtype_ = 7;
-          fprintf(stderr, "verify HC fusion: on (q8g64 d=2048 gr=256, P<=8, 2 launches)\n");
+          fprintf(stderr, "verify HC fusion: on (q8g64 d=2048 gr=256, P<=%d, 2 launches)\n",
+                  std::min(48, gemvmr_maxp()));
           return;
         }
       }
@@ -4890,7 +4891,8 @@ struct GpuModel {
         CK(hipMemset(vhc_cnt_, 0, 64 * 4));
         vhc_on_ = true;
         vhc_dtype_ = 7;
-        fprintf(stderr, "verify HC fusion: on (q8g64, P<=8, 2 launches)\n");
+        fprintf(stderr, "verify HC fusion: on (q8g64, P<=%d, 2 launches)\n",
+                std::min(48, gemvmr_maxp()));
       }
       return;
     }
@@ -4955,7 +4957,7 @@ struct GpuModel {
     if (vhc_dtype_ == 7 && g_cfg.d == 2048 && dn.rows == 256 && dn.cols == 8192 &&
         up.rows == 8192 && up.cols == 256) {
       static const bool vhc_2k_on = !env_zero("QWENOX_VHC_2K");
-      if (vhc_2k_on && P <= 8) {
+      if (vhc_2k_on && P <= 48) {
         launch_k_vhc_q8g64_d2048_2k(false, P, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                                     nullptr, 0.f, dn.data, up.data, d_Rhatbf16, vhc_part_, d_t320b,
                                     vhc_cnt_, d_xb, d_xbf16, g_str);
@@ -4971,7 +4973,7 @@ struct GpuModel {
     const uint16_t* xr = d_Rhatbf16;
     if (vhc_dtype_ == 7) {
       static const bool vhc_2k_on = !env_zero("QWENOX_VHC_2K");
-      if (vhc_2k_on && P <= 8) {
+      if (vhc_2k_on && P <= 48) {
         launch_k_vhc_q8g64_d2560_2k(false, P, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                                     nullptr, 0.f, dn.data, up.data, d_Rhatbf16, vhc_part_, d_t320b,
                                     vhc_cnt_, d_xb, d_xbf16, g_str);
@@ -6537,16 +6539,16 @@ struct GpuModel {
       }
       static const bool vhc_2k_on = !env_zero("QWENOX_VHC_2K");
       if (vhc_2k_on && vhc_on_ && !hc_q4_on() && prefill_fused && gr_bf16 && !write_done &&
-          !cvec_p && !nr && !y16 && P >= 1 && P <= 8 && P <= gemvmr_maxp() &&
+          !cvec_p && !nr && !y16 && P >= 1 && P <= 48 && P <= gemvmr_maxp() &&
           ((((uintptr_t)d_Rhatbf16 | (uintptr_t)d_xb | (uintptr_t)d_xbf16) & 15) == 0)) {
         char b_dn[160], b_up[160];
         snprintf(b_dn, sizeof b_dn, "%s.input_mix_weight_down.weight", read_prefix.c_str());
         const Tensor* td = ckpt.find(b_dn);
         snprintf(b_up, sizeof b_up, "%s.input_mix_weight_up.weight", read_prefix.c_str());
         const Tensor* tu = ckpt.find(b_up);
-        if (td && tu && ((td->dtype == 24 && tu->dtype == 24) ||
-                         (td->dtype == 8 && tu->dtype == 8) ||
-                         (td->dtype == 7 && tu->dtype == 7))) {
+        if (td && tu && ((td->dtype == 7 && tu->dtype == 7) ||
+                         (P <= 8 && ((td->dtype == 24 && tu->dtype == 24) ||
+                                     (td->dtype == 8 && tu->dtype == 8))))) {
           const WView dn = wview(*td), up = wview(*tu);
           if (td->dtype == 7 && g_cfg.d == 2048 && dn.rows == 256 && dn.cols == 8192 &&
               up.rows == 8192 && up.cols == 256) {
@@ -6807,7 +6809,7 @@ struct GpuModel {
     if (!ta || !tb) return false;
     const WView aw = wview(*ta), bw = wview(*tb);
     if (gdnf_ok(aw, bw) && aw.cols == 2560) return true;
-    return !vseg && P <= 8 && (gdnf_bf16_ok(aw, bw) || gdnf_q4cp_ok(aw, bw));
+    return !vseg && !vseg_multi() && P <= 8 && (gdnf_bf16_ok(aw, bw) || gdnf_q4cp_ok(aw, bw));
   }
   bool gdn_state_vseg(int l, int gi, const int* Ps, const int* sl,
                       const int* voffs, int nseg, int R, bool fused_ab = false) {
@@ -9167,8 +9169,15 @@ struct GpuModel {
         dn.cols != (uint64_t)mid || dn.rows != (uint64_t)E * d || mid % 128 || d % 128)
       throw std::runtime_error("moe_b_ht4r: unexpected trellis expert shapes");
     const int gu_m = ht_moe_mode(gu), dn_m = ht_moe_mode(dn);
-    const bool use_wmma = !vseg && !moe_naive && P > 16 && P <= maxbatch_cap &&
-                          !moe_host_route && !moe_ordered && d_moetiles && d_moentiles;
+    static const int ht4r_wmma_minp = [] {
+      const char* e = getenv("QWENOX_HT4R_WMMA_MINP");
+      if (e && *e) return std::max(2, atoi(e));
+      return vseg_multi() ? 2 : 17;
+    }();
+    static const bool ht4r_wmma_vseg = !env_zero("QWENOX_HT4R_WMMA_VSEG");
+    const bool use_wmma = (!vseg || ht4r_wmma_vseg) && !moe_naive && P >= ht4r_wmma_minp &&
+                          P <= maxbatch_cap && !moe_host_route && !moe_ordered &&
+                          d_moetiles && d_moentiles;
     const bool use_grp = !use_wmma && P >= 2 && P <= 48 && P <= maxbatch_cap &&
                          !moe_host_route && !moe_ordered && d_moetiles && d_moentiles &&
                          !env_zero("QWENOX_HT4R_GRP");
@@ -9177,17 +9186,33 @@ struct GpuModel {
       static bool logged = false;
       if (!logged) {
         logged = true;
-        fprintf(stderr, "moe prefill: trellis (%s) bucketed FP16 WMMA\n",
-                gu.dtype == 26 ? "ht4r" : (gu.dtype == 27 ? "ht4" : "ht4/ht3"));
+        fprintf(stderr, "moe prefill: trellis (%s) bucketed FP16 WMMA (minP=%d)\n",
+                gu.dtype == 26 ? "ht4r" : (gu.dtype == 27 ? "ht4" : "ht4/ht3"), ht4r_wmma_minp);
       }
-      KP("moe:shared");
-      moe_b_shared_ey(l, P, !dbg);
+      const bool use_bn16 = (P <= 48);
+      const bool se_pv = use_bn16 && se_par_v_on() && !(Rhc && w4hc);
+      if (se_pv) {
+        CK(hipEventRecord(se_fork_ev_, g_str));
+        CK(hipStreamWaitEvent(se_st_, se_fork_ev_, 0));
+        hipStream_t m = g_str;
+        g_str = se_st_;
+        se_chain_b(l, P, d_se_guvb, d_se_hidb, d_se_eyb, d_se_sgb);
+        CK(hipEventRecord(se_join_ev_, se_st_));
+        g_str = m;
+      } else {
+        KP("moe:shared");
+        moe_b_shared_ey(l, P, !dbg);
+      }
       KP("moe:route");
       moe_routing.run(d_topidsb, d_topwb, d_tokidx, d_pweight, d_eoff, d_pairids, P, k, E);
-      const bool use_hyb = d_moetilesA != nullptr && d_moentilesA != nullptr && (int64_t)P * k >= 32 * E;
+      const bool use_hyb = !use_bn16 && d_moetilesA != nullptr && d_moentilesA != nullptr &&
+                           (int64_t)P * k >= 32 * E;
       int max_tiles = 0;
       const int max_tiles_a = std::min(E, P * k);
-      if (use_hyb) {
+      if (use_bn16) {
+        launch_k_moe_tiles(1, 512, 0, g_str, d_eoff, d_moetiles, d_moentiles, E, 16);
+        max_tiles = std::min(P * k, (P * k + 15) / 16 + E);
+      } else if (use_hyb) {
         launch_k_moe_tiles_hyb(1, 512, 0, g_str, d_eoff, d_moetiles, d_moentiles, d_moetilesA,
                                d_moentilesA, E);
         max_tiles = std::min((P * k) / 65 + 1, (P * k + 127) / 128 + E);
@@ -9195,7 +9220,7 @@ struct GpuModel {
         launch_k_moe_tiles(1, 512, 0, g_str, d_eoff, d_moetiles, d_moentiles, E, 64);
         max_tiles = (P * k + 63) / 64 + E;
       }
-      __half* x16 = (__half*)d_xbf16b;
+      __half* x16 = se_pv ? (__half*)d_eyb : (__half*)d_xbf16b;
       __half* guv16 = (__half*)d_guvb;
       __half* hid16 = (__half*)d_hidb;
       KP("moe:rot_in");
@@ -9208,7 +9233,10 @@ struct GpuModel {
         v2_rot(d_xb, d, x16, d, gu.suh, nullptr, d, P, true);
       }
       KP("moe:up");
-      if (use_hyb) {
+      if (use_bn16) {
+        launch_k_ht4r_wmma_gu(16, max_tiles, gu.data, gu.svh, x16, d_tokidx, d_moetiles,
+                              d_moentiles, guv16, d, mid, g_str, gu_m);
+      } else if (use_hyb) {
         launch_k_ht4r_wmma_gu(128, max_tiles, gu.data, gu.svh, x16, d_tokidx, d_moetiles,
                               d_moentiles, guv16, d, mid, g_str, gu_m);
         launch_k_ht4r_wmma_gu(64, max_tiles_a, gu.data, gu.svh, x16, d_tokidx, d_moetilesA,
@@ -9225,7 +9253,10 @@ struct GpuModel {
         launch_k_ht4r_mid_rot_h(max_tiles, guv16, dn.suh, d_moetiles, d_moentiles, hid16, mid, g_str);
       }
       KP("moe:down");
-      if (use_hyb) {
+      if (use_bn16) {
+        launch_k_ht4r_wmma_dn(16, max_tiles, dn.data, dn.svh, hid16, d_pweight,
+                              d_moetiles, d_moentiles, guv16, d, mid, g_str, dn_m);
+      } else if (use_hyb) {
         launch_k_ht4r_wmma_dn(128, max_tiles, dn.data, dn.svh, hid16, d_pweight,
                               d_moetiles, d_moentiles, guv16, d, mid, g_str, dn_m);
         launch_k_ht4r_wmma_dn(64, max_tiles_a, dn.data, dn.svh, hid16, d_pweight,
@@ -9234,17 +9265,20 @@ struct GpuModel {
         launch_k_ht4r_wmma_dn(64, max_tiles, dn.data, dn.svh, hid16, d_pweight,
                               d_moetiles, d_moentiles, guv16, d, mid, g_str, dn_m);
       }
+      if (se_pv) CK(hipStreamWaitEvent(g_str, se_join_ev_, 0));
       KP("moe:reduce");
-      const bool ey16 = ey_bf16_;
+      const bool ey16 = se_pv ? false : ey_bf16_;
       ey_bf16_ = false;
+      const float* se_ey_ptr = se_pv ? d_se_eyb : d_eyb;
+      const float* se_sg_ptr = se_pv ? d_se_sgb : d_sgb;
       if (Rhc && w4hc) {
-        launch_k_ht4r_reduce_f16(guv16, d_pairids, d_eyb, ey16, d_sgb, acc, false, w4hc, Rhc,
+        launch_k_ht4r_reduce_f16(guv16, d_pairids, se_ey_ptr, ey16, se_sg_ptr, acc, false, w4hc, Rhc,
                                  P, d, k, g_str);
         return true;
       }
       const bool out16 = lt_bf16_on(3) && direct_output && gr_bf16 && prefill_fused && !dbg &&
                          P >= 1024 && (!gr_scatter_norm || inj_fuse_on());
-      launch_k_ht4r_reduce_f16(guv16, d_pairids, d_eyb, ey16, d_sgb, acc, out16, nullptr, nullptr,
+      launch_k_ht4r_reduce_f16(guv16, d_pairids, se_ey_ptr, ey16, se_sg_ptr, acc, out16, nullptr, nullptr,
                                P, d, k, g_str);
       if (out16) yb_bf16_ = true;
       if (!direct_output)
@@ -13479,6 +13513,7 @@ struct GpuModel {
                        float* sc_s = nullptr) {
     (void)sparse;
     (void)dense;
+    if (g <= 0) return 0;
     const float p = expf(qlp);
     if (spec_cost_.on && sc_s)
       return spec_cost_.step_decision(true, j, g, p, *sc_s, pos);
@@ -13562,12 +13597,17 @@ struct GpuModel {
       // fp32-era constants picked γ≈2 at C2. Batched draft ≈ 3 ms per step
       // (TURN_PROF draft-exec 8 ms per C2 round).
       static const bool dw = dense_wmma_on();
-      static const float eA = env_f("QWENOX_OCC_A", dw ? 40.f : 10.f),
-                         eS = env_f("QWENOX_OCC_SEQ", dw ? 2.f : 5.5f),
-                         eR = env_f("QWENOX_OCC_ROW", dw ? 5.f : 10.f),
-                         eD = env_f("QWENOX_OCC_DRAFT", dw ? 3.f : 0.f),
-                         eD1 = env_f("QWENOX_OCC_DRAFT1", 3.f),
-                         eH = env_f("QWENOX_OCC_HYST", 0.01f);
+      const bool is35b = (g_cfg.d == 2048);
+      const float defA = dw ? (is35b ? 26.f : 40.f) : 10.f;
+      const float defS = dw ? (is35b ? 1.2f : 2.f) : 5.5f;
+      const float defR = dw ? (is35b ? 1.55f : 5.f) : 10.f;
+      const float defD = dw ? (is35b ? 2.0f : 3.f) : 0.f;
+      const float eA = env_f("QWENOX_OCC_A", defA),
+                  eS = env_f("QWENOX_OCC_SEQ", defS),
+                  eR = env_f("QWENOX_OCC_ROW", defR),
+                  eD = env_f("QWENOX_OCC_DRAFT", defD),
+                  eD1 = env_f("QWENOX_OCC_DRAFT1", is35b ? 2.f : 3.f),
+                  eH = env_f("QWENOX_OCC_HYST", 0.01f);
       on = !off && (!sample || mode_sample() != 0);
       fixed = sample && (mode_sample() == 1 || (mode_sample() == 3 && seeded));
       force = env_force;
@@ -14537,6 +14577,7 @@ struct GpuModel {
             draft_sampler.draw_sparse(q_sd[j], &draft_lps[j], false);
         q_sparse[j] = 1;
       }
+      if (g <= 0) return false;
       if (eos && eos->count(drafts[j])) {
         g = j + 1;
         return false;
@@ -14571,6 +14612,7 @@ struct GpuModel {
             drafts[j] = draft_sampler.draw_sparse(q_sd[j], &draft_lps[j], false);
             q_sparse[j] = 1;
             tok = drafts[j];
+            if (g <= 0) return false;
             if (eos && eos->count(drafts[j])) {
               g = j + 1;
               return false;
@@ -15210,8 +15252,14 @@ struct GpuModel {
         want = std::min(want, std::max(8, ngram.n_min));
       if (ng_open && NgGate::sample_cap() > 0 && !ng_gate.last_full)
         want = std::min(want, std::max(NgGate::sample_cap(), ngram.n_min));
+      // Skip standalone serial ngram rounds while peers are active in the
+      // rendezvous (they excuse the slot from VerifyPool/DraftPool and stall
+      // peers behind a serial verify); joint ngram extension still runs inside
+      // the batched MTP round. Seeded requests use occ.eff_b for determinism.
+      const int ng_live = vr_on && vseg_active_fn ? vseg_active_fn() : 0;
+      const bool ng_allow = !(vr_on && occ.eff_b(ng_live) > 1);
       std::vector<int> draft =
-          (want > 0 && ng_open)
+          (want > 0 && ng_open && ng_allow)
               ? ngram.draft(chist, cur, want)
               : std::vector<int>{};
       bool stop = false;
@@ -15760,9 +15808,8 @@ struct GpuModel {
                               hipMemcpyDeviceToDevice, g_str));
           pos = q + d + 2;
           ple_ringpos = pos % 9;
-          CK(hipMemcpyAsync(d_pos, &pos, 4, hipMemcpyHostToDevice, g_str));
-          CK(hipMemcpyAsync(d_ringpos, &ple_ringpos, 4, hipMemcpyHostToDevice,
-                            g_str));
+          I32Set iset{{d_pos, d_ringpos}, {pos, ple_ringpos}, 2};
+          launch_k_set_i32(1, 1, 1, 32, 0, iset, g_str);
           restore_dR_row(d, vsnap_row0_);  // row base 0 unless pooled
           cur = stopped_token >= 0 ? stopped_token : next;
         }
@@ -15788,7 +15835,8 @@ struct GpuModel {
             mtp_ingest_b(spec_taps(d, vsnap_row0_), mtoks, d, q + 1);
           } else {
             mtp_pos = q + 1;
-            CK(hipMemcpyAsync(d_mpos, &mtp_pos, 4, hipMemcpyHostToDevice, g_str));
+            I32Set miset{{d_mpos}, {mtp_pos}, 1};
+            launch_k_set_i32(1, 1, 1, 32, 0, miset, g_str);
           }
         }
         vsnap_row0_ = 0;

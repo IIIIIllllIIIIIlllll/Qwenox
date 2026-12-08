@@ -5920,7 +5920,7 @@ int main() {
     int* dcnt = nullptr;
     TCK(hipMalloc(&dcnt, 16 * sizeof(int)));
     TCK(hipMemset(dcnt, 0, 16 * sizeof(int)));
-    for (int P : {2, 5, 8}) {
+    for (int P : {2, 5, 8, 12, 14, 24}) {
       // do_scat = false: rhat -> tout, xo, xo16
       std::vector<uint16_t> hrhat((size_t)P * RB);
       for (auto& v : hrhat) v = bf16_bits(0.5f * frand());
@@ -6304,6 +6304,41 @@ int main() {
       float* dacc_f = dalloc((size_t)P * D);
       float* dacc_h = dalloc((size_t)P * D);
 
+      // Bucketed routing tables for BN=16 vs BN=64 WMMA regression
+      std::vector<int> htokidx((size_t)P * K), hpairids((size_t)P * K);
+      std::vector<float> hpweight((size_t)P * K);
+      std::vector<MoeTile> htiles;
+      int cur_slot = 0;
+      for (int e = 0; e < E; e++) {
+        int first = cur_slot;
+        for (int p = 0; p < P; p++) {
+          for (int s = 0; s < K; s++) {
+            if (assign[p][s] == e) {
+              htokidx[cur_slot] = p;
+              hpweight[cur_slot] = htopw[(size_t)p * ID_STR + s];
+              hpairids[(size_t)p * K + s] = cur_slot;
+              cur_slot++;
+            }
+          }
+        }
+        if (cur_slot > first) htiles.push_back(MoeTile{e, first, cur_slot - first});
+      }
+      int hntiles = (int)htiles.size();
+      int* dtokidx = dup(htokidx);
+      int* dpairids = dup(hpairids);
+      float* dpweight = dup(hpweight);
+      MoeTile* dtiles = nullptr;
+      TCK(hipMalloc(&dtiles, htiles.size() * sizeof(MoeTile)));
+      TCK(hipMemcpy(dtiles, htiles.data(), htiles.size() * sizeof(MoeTile), hipMemcpyHostToDevice));
+      int* dntiles = nullptr;
+      TCK(hipMalloc(&dntiles, sizeof(int)));
+      TCK(hipMemcpy(dntiles, &hntiles, sizeof(int), hipMemcpyHostToDevice));
+      __half *dguv16 = nullptr, *dhid16 = nullptr, *dpairs16 = nullptr;
+      TCK(hipMalloc(&dguv16, (size_t)P * K * 2 * MID * sizeof(__half)));
+      TCK(hipMalloc(&dhid16, (size_t)P * K * MID * sizeof(__half)));
+      TCK(hipMalloc(&dpairs16, (size_t)P * K * D * sizeof(__half)));
+      float *dacc_w16 = dalloc((size_t)P * D), *dacc_w64 = dalloc((size_t)P * D);
+
       for (int mode = 1; mode <= 4; mode++) {
         const bool is_l3 = (mode == 2 || mode == 4);
         const size_t gbytes = is_l3 ? 768u : 1024u;
@@ -6330,24 +6365,53 @@ int main() {
         launch_k_ht4r_moe_dn_g2_h(P * K, ddn, ddn_svh, dhid_h, dtopw, dgexp, dgn, dgsl, dngrp,
                                   dpairs_h, D, MID, K, ID_STR, g_str, mode);
         launch_k_ht4r_reduce_slot_f32(dpairs_h, nullptr, nullptr, dacc_h, P, D, K, g_str);
+
+        launch_k_ht4r_wmma_gu(16, hntiles, dgu, dgu_svh, dx16, dtokidx, dtiles, dntiles, dguv16,
+                              D, MID, g_str, mode);
+        launch_k_ht4r_mid_rot_h(hntiles, dguv16, ddn_suh, dtiles, dntiles, dhid16, MID, g_str);
+        launch_k_ht4r_wmma_dn(16, hntiles, ddn, ddn_svh, dhid16, dpweight, dtiles, dntiles,
+                              dpairs16, D, MID, g_str, mode);
+        launch_k_ht4r_reduce_f16(dpairs16, dpairids, nullptr, false, nullptr, dacc_w16, false,
+                                 nullptr, nullptr, P, D, K, g_str);
+
+        launch_k_ht4r_wmma_gu(64, hntiles, dgu, dgu_svh, dx16, dtokidx, dtiles, dntiles, dguv16,
+                              D, MID, g_str, mode);
+        launch_k_ht4r_mid_rot_h(hntiles, dguv16, ddn_suh, dtiles, dntiles, dhid16, MID, g_str);
+        launch_k_ht4r_wmma_dn(64, hntiles, ddn, ddn_svh, dhid16, dpweight, dtiles, dntiles,
+                              dpairs16, D, MID, g_str, mode);
+        launch_k_ht4r_reduce_f16(dpairs16, dpairids, nullptr, false, nullptr, dacc_w64, false,
+                                 nullptr, nullptr, P, D, K, g_str);
         TCK(hipStreamSynchronize(g_str));
 
         std::vector<float> of = dget(dacc_f, (size_t)P * D);
         std::vector<float> oh = dget(dacc_h, (size_t)P * D);
-        double max_abs = 0.0, ref_rms = 0.0, err_sq = 0.0;
+        std::vector<float> ow16 = dget(dacc_w16, (size_t)P * D);
+        std::vector<float> ow64 = dget(dacc_w64, (size_t)P * D);
+        double ref_rms = 0.0, err_sq = 0.0, w16_sq = 0.0, w16_64 = 0.0;
         for (size_t i = 0; i < of.size(); i++) {
           double diff = fabs((double)oh[i] - (double)of[i]);
-          if (diff > max_abs) max_abs = diff;
+          double wd = fabs((double)ow16[i] - (double)of[i]);
+          if (ow16[i] != ow64[i]) w16_64 = 1.0;
           ref_rms += (double)of[i] * (double)of[i];
           err_sq += diff * diff;
+          w16_sq += wd * wd;
         }
         double rel_rms = sqrt(err_sq / std::max(1e-12, ref_rms));
+        double w16_rms = sqrt(w16_sq / std::max(1e-12, ref_rms));
         char nm[64];
         snprintf(nm, sizeof nm, "ht4r_moe_g2_h_mode%d_relrms", mode);
         check(nm, rel_rms, 5e-3);
+        snprintf(nm, sizeof nm, "ht4r_wmma_bn16_mode%d_vs_bn64", mode);
+        check(nm, w16_64, 0.0);
+        snprintf(nm, sizeof nm, "ht4r_wmma_bn16_mode%d_relrms", mode);
+        check(nm, w16_rms, 5e-3);
         TCK(hipFree(dgu));
         TCK(hipFree(ddn));
       }
+      TCK(hipFree(dtokidx)); TCK(hipFree(dpairids)); TCK(hipFree(dpweight));
+      TCK(hipFree(dtiles)); TCK(hipFree(dntiles));
+      TCK(hipFree(dguv16)); TCK(hipFree(dhid16)); TCK(hipFree(dpairs16));
+      TCK(hipFree(dacc_w16)); TCK(hipFree(dacc_w64));
       TCK(hipFree(dx)); TCK(hipFree(dx16)); TCK(hipFree(dtopids)); TCK(hipFree(dtopw));
       TCK(hipFree(dgu_svh)); TCK(hipFree(ddn_suh)); TCK(hipFree(ddn_svh));
       TCK(hipFree(dgexp)); TCK(hipFree(dgn)); TCK(hipFree(dgsl)); TCK(hipFree(dngrp));

@@ -51,24 +51,31 @@ MTP 层的 KV / indexer keys 是共享页池里的一层（pool layer nqsa，B0�
   段并交出 GPU，最后提交的人（或首个提交后等满窗口的人）成为 executor，跑**一次**
   多段合批 verify（`verify_segments`）。窗口 = `QWENOX_VR_WAIT_MS`（默认 50 ms，
   1–5000）。合批行预算 = `kVSnapRows` = 48 行（并发时；单路 9 行；HGN v2 verify 的
-  专家分组去重 `moe_gg`/`moe_gdx`、并行共享专家流 `se_pv` 与 Q8 路由均覆盖至 48 行 /
-  512 槽）——某段装不下就退回该 worker 的串行 verify（记 `fallbacks`）。判分/发射/回滚仍由各 worker
+  专家分组去重 `moe_gg`/`moe_gdx`、HT4 trellis `BN=16` 分桶 FP16 WMMA MoE（多槽默认
+  `P=2..48`，`QWENOX_HT4R_WMMA_VSEG=0` 或 `QWENOX_HT4R_WMMA_MINP` 可调）、2-kernel
+  `q8g64` verify HC 融合（`d=2048` 单次 `PB<=14` / 14 行分块，`d=2560` 8 行分块）、
+  并行共享专家流 `se_pv` 与 Q8 路由均覆盖至 48 行 / 512 槽）——某段装不下就退回该
+  worker 的串行 verify（记 `fallbacks`）。判分/发射/回滚仍由各 worker
   重新拿到 GPU 后自己完成，取消与中断语义不变。`QWENOX_NO_VR=1` 退回旧的
   单段串行 verify。
 - **会合 draft（DraftPool，D2-S3c）**：同样的会合形状，executor 跑**一次**跨槽
   合批 MTP draft（`mtp_draft_batch`，与逐槽串行 burst 逐位一致）。窗口 =
   `QWENOX_DR_WAIT_MS`（默认 25 ms）。`QWENOX_NO_DR=1` 关闭。
 - 成员计数：整个 decode 循环算成员（任何退出路径都减计数，否则会合永远等
-  超时）；chain 的 ngram 轮每轮自行退出（它们从不提交）。只有一路在跑时回合
-  直接走串行路径（`active <= 1` 不提交；单路时还会用每槽 verify hipGraph）。
+  超时）；采样 chain 在 `occ.eff_b > 1` 时跳过独立串行 `ngram` 轮，避免退池占卡打断
+  同批并发槽位（联合 `jx_ngram` 扩展仍随合批 MTP 轮工作）；贪心 chain 的独立 `ngram`
+  轮每轮自行退出。只有一路在跑时回合直接走串行路径（`active <= 1` 不提交；单路时还会
+  用每槽 verify hipGraph）。
 - **占用 γ（OccGamma）**：合批时一轮成本随路数 B 增大，γ（草稿长度）按会合
   人数动态选（`E(γ)/T(B,γ)` 最大，带逐深度接受率估计、滞回和每 8 轮一次
   的深度探测）；行预算先按 `48/B - 1` 夹住。γ = 0 仍跑第 1 步 MTP draft（写入
   MTP KV）但 verify 只送 cur 一行，等于一次合批 AR。greedy 用实时人数（输出
   与 γ 无关）；带 seed 的采样请求固定按 B = nslots 选（可复现，代价是单用户
-  也按满并发选 γ，实测慢约 11%）。`QWENOX_OCC_SAMPLE=auto|fixed|live|off`，
-  `QWENOX_OCC=0` 退回旧的行预算截断，`QWENOX_OCC_FORCE=G` 把 γ 钉在 G（校准 /
-  对拍用），成本常数 `QWENOX_OCC_A/_SEQ/_ROW/_DRAFT/_DRAFT1/_HYST`。
+  也按满并发选 γ，实测慢约 11%）。默认成本常数按模型几何区分（`d=2048` 35B 默认
+  `A=26, SEQ=1.2, ROW=1.55, DRAFT=2.0`；`d=2560` 80B 默认 `A=40, SEQ=2, ROW=5, DRAFT=3`）。
+  `QWENOX_OCC_SAMPLE=auto|fixed|live|off`，`QWENOX_OCC=0` 退回旧的行预算截断，
+  `QWENOX_OCC_FORCE=G` 把 γ 钉在 G（校准 / 对拍用），成本常数
+  `QWENOX_OCC_A/_SEQ/_ROW/_DRAFT/_DRAFT1/_HYST`。
 
 ## prefill：分段轮转（平分）
 

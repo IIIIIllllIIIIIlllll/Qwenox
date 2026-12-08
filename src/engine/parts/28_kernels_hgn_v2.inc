@@ -4212,7 +4212,7 @@ __device__ __forceinline__ void load_q8g64_half(const uint8_t* row, int C, int g
 }
 
 template <int PB, bool DO_SCAT, int DD = 2560>
-__global__ __launch_bounds__(256, 2) void k_vhc_q8g64_2k_dn(
+__global__ __launch_bounds__(256, PB <= 8 ? 2 : 1) void k_vhc_q8g64_2k_dn(
     const float* __restrict__ pfull, const float* __restrict__ pin,
     const uint16_t* __restrict__ R_res, const float* __restrict__ y_in,
     const float* __restrict__ hw, const uint16_t* __restrict__ winj,
@@ -6863,31 +6863,43 @@ QWENOX_TU_API void launch_k_vhc_q8g64_d2560_2k(bool do_scat, int P,
                                                uint16_t* rhat, float* part, float* tout, int* cnt,
                                                float* xo, uint16_t* xo16, hipStream_t st_) {
   const dim3 gdn(20, 4);
-  if (do_scat) {
-    if (P <= 4) {
-      k_vhc_q8g64_2k_dn<4, true, 2560><<<gdn, 256, 0, st_>>>(pfull, pin, R_res, y_in, hw, winj, pout, eps,
-                                                             w_dn, rhat, part, tout, cnt, P);
-      k_vhc_q8g64_2k_up<4, true, 2560><<<80, 256, 0, st_>>>(pfull, pin, R_res, y_in, w_up, tout,
-                                                            rhat, xo, xo16, P);
+  for (int off = 0; off < P; off += 8) {
+    const int pn = (P - off < 8) ? (P - off) : 8;
+    const float* pf = pfull ? pfull + (size_t)off * 4 : nullptr;
+    const float* pi = pin ? pin + (size_t)off * 16 : nullptr;
+    uint16_t* Rr = R_res ? R_res + (size_t)off * 4 * 2560 : nullptr;
+    const float* yi = y_in ? y_in + (size_t)off * 2560 : nullptr;
+    float* po = pout ? pout + (size_t)off * 16 : nullptr;
+    uint16_t* rh = rhat + (size_t)off * 4 * 2560;
+    float* to = tout + (size_t)off * 320;
+    float* xout = xo + (size_t)off * 2560;
+    uint16_t* xout16 = xo16 + (size_t)off * 2560;
+    if (do_scat) {
+      if (pn <= 4) {
+        k_vhc_q8g64_2k_dn<4, true, 2560><<<gdn, 256, 0, st_>>>(pf, pi, Rr, yi, hw, winj, po, eps,
+                                                               w_dn, rh, part, to, cnt, pn);
+        k_vhc_q8g64_2k_up<4, true, 2560><<<80, 256, 0, st_>>>(pf, pi, Rr, yi, w_up, to,
+                                                              rh, xout, xout16, pn);
+      } else {
+        k_vhc_q8g64_2k_dn<8, true, 2560><<<gdn, 256, 0, st_>>>(pf, pi, Rr, yi, hw, winj, po, eps,
+                                                               w_dn, rh, part, to, cnt, pn);
+        k_vhc_q8g64_2k_up<8, true, 2560><<<80, 256, 0, st_>>>(pf, pi, Rr, yi, w_up, to,
+                                                              rh, xout, xout16, pn);
+      }
     } else {
-      k_vhc_q8g64_2k_dn<8, true, 2560><<<gdn, 256, 0, st_>>>(pfull, pin, R_res, y_in, hw, winj, pout, eps,
-                                                             w_dn, rhat, part, tout, cnt, P);
-      k_vhc_q8g64_2k_up<8, true, 2560><<<80, 256, 0, st_>>>(pfull, pin, R_res, y_in, w_up, tout,
-                                                            rhat, xo, xo16, P);
-    }
-  } else {
-    if (P <= 4) {
-      k_vhc_q8g64_2k_dn<4, false, 2560><<<gdn, 256, 0, st_>>>(nullptr, nullptr, nullptr, nullptr, nullptr,
-                                                              nullptr, nullptr, 0.f, w_dn, rhat,
-                                                              part, tout, cnt, P);
-      k_vhc_q8g64_2k_up<4, false, 2560><<<80, 256, 0, st_>>>(nullptr, nullptr, nullptr, nullptr, w_up,
-                                                             tout, rhat, xo, xo16, P);
-    } else {
-      k_vhc_q8g64_2k_dn<8, false, 2560><<<gdn, 256, 0, st_>>>(nullptr, nullptr, nullptr, nullptr, nullptr,
-                                                              nullptr, nullptr, 0.f, w_dn, rhat,
-                                                              part, tout, cnt, P);
-      k_vhc_q8g64_2k_up<8, false, 2560><<<80, 256, 0, st_>>>(nullptr, nullptr, nullptr, nullptr, w_up,
-                                                             tout, rhat, xo, xo16, P);
+      if (pn <= 4) {
+        k_vhc_q8g64_2k_dn<4, false, 2560><<<gdn, 256, 0, st_>>>(nullptr, nullptr, nullptr, nullptr, nullptr,
+                                                                nullptr, nullptr, 0.f, w_dn, rh,
+                                                                part, to, cnt, pn);
+        k_vhc_q8g64_2k_up<4, false, 2560><<<80, 256, 0, st_>>>(nullptr, nullptr, nullptr, nullptr, w_up,
+                                                               to, rh, xout, xout16, pn);
+      } else {
+        k_vhc_q8g64_2k_dn<8, false, 2560><<<gdn, 256, 0, st_>>>(nullptr, nullptr, nullptr, nullptr, nullptr,
+                                                                nullptr, nullptr, 0.f, w_dn, rh,
+                                                                part, to, cnt, pn);
+        k_vhc_q8g64_2k_up<8, false, 2560><<<80, 256, 0, st_>>>(nullptr, nullptr, nullptr, nullptr, w_up,
+                                                               to, rh, xout, xout16, pn);
+      }
     }
   }
 }
@@ -6900,31 +6912,54 @@ QWENOX_TU_API void launch_k_vhc_q8g64_d2048_2k(bool do_scat, int P,
                                                uint16_t* rhat, float* part, float* tout, int* cnt,
                                                float* xo, uint16_t* xo16, hipStream_t st_) {
   const dim3 gdn(16, 4);
-  if (do_scat) {
-    if (P <= 4) {
-      k_vhc_q8g64_2k_dn<4, true, 2048><<<gdn, 256, 0, st_>>>(pfull, pin, R_res, y_in, hw, winj, pout, eps,
-                                                             w_dn, rhat, part, tout, cnt, P);
-      k_vhc_q8g64_2k_up<4, true, 2048><<<64, 256, 0, st_>>>(pfull, pin, R_res, y_in, w_up, tout,
-                                                            rhat, xo, xo16, P);
+  for (int off = 0; off < P; off += 14) {
+    const int pn = (P - off < 14) ? (P - off) : 14;
+    const float* pf = pfull ? pfull + (size_t)off * 4 : nullptr;
+    const float* pi = pin ? pin + (size_t)off * 16 : nullptr;
+    uint16_t* Rr = R_res ? R_res + (size_t)off * 4 * 2048 : nullptr;
+    const float* yi = y_in ? y_in + (size_t)off * 2048 : nullptr;
+    float* po = pout ? pout + (size_t)off * 16 : nullptr;
+    uint16_t* rh = rhat + (size_t)off * 4 * 2048;
+    float* to = tout + (size_t)off * 256;
+    float* xout = xo + (size_t)off * 2048;
+    uint16_t* xout16 = xo16 + (size_t)off * 2048;
+    if (do_scat) {
+      if (pn <= 4) {
+        k_vhc_q8g64_2k_dn<4, true, 2048><<<gdn, 256, 0, st_>>>(pf, pi, Rr, yi, hw, winj, po, eps,
+                                                               w_dn, rh, part, to, cnt, pn);
+        k_vhc_q8g64_2k_up<4, true, 2048><<<64, 256, 0, st_>>>(pf, pi, Rr, yi, w_up, to,
+                                                              rh, xout, xout16, pn);
+      } else if (pn <= 8) {
+        k_vhc_q8g64_2k_dn<8, true, 2048><<<gdn, 256, 0, st_>>>(pf, pi, Rr, yi, hw, winj, po, eps,
+                                                               w_dn, rh, part, to, cnt, pn);
+        k_vhc_q8g64_2k_up<8, true, 2048><<<64, 256, 0, st_>>>(pf, pi, Rr, yi, w_up, to,
+                                                              rh, xout, xout16, pn);
+      } else {
+        k_vhc_q8g64_2k_dn<14, true, 2048><<<gdn, 256, 0, st_>>>(pf, pi, Rr, yi, hw, winj, po, eps,
+                                                                w_dn, rh, part, to, cnt, pn);
+        k_vhc_q8g64_2k_up<14, true, 2048><<<64, 256, 0, st_>>>(pf, pi, Rr, yi, w_up, to,
+                                                               rh, xout, xout16, pn);
+      }
     } else {
-      k_vhc_q8g64_2k_dn<8, true, 2048><<<gdn, 256, 0, st_>>>(pfull, pin, R_res, y_in, hw, winj, pout, eps,
-                                                             w_dn, rhat, part, tout, cnt, P);
-      k_vhc_q8g64_2k_up<8, true, 2048><<<64, 256, 0, st_>>>(pfull, pin, R_res, y_in, w_up, tout,
-                                                            rhat, xo, xo16, P);
-    }
-  } else {
-    if (P <= 4) {
-      k_vhc_q8g64_2k_dn<4, false, 2048><<<gdn, 256, 0, st_>>>(nullptr, nullptr, nullptr, nullptr, nullptr,
-                                                              nullptr, nullptr, 0.f, w_dn, rhat,
-                                                              part, tout, cnt, P);
-      k_vhc_q8g64_2k_up<4, false, 2048><<<64, 256, 0, st_>>>(nullptr, nullptr, nullptr, nullptr, w_up,
-                                                             tout, rhat, xo, xo16, P);
-    } else {
-      k_vhc_q8g64_2k_dn<8, false, 2048><<<gdn, 256, 0, st_>>>(nullptr, nullptr, nullptr, nullptr, nullptr,
-                                                              nullptr, nullptr, 0.f, w_dn, rhat,
-                                                              part, tout, cnt, P);
-      k_vhc_q8g64_2k_up<8, false, 2048><<<64, 256, 0, st_>>>(nullptr, nullptr, nullptr, nullptr, w_up,
-                                                             tout, rhat, xo, xo16, P);
+      if (pn <= 4) {
+        k_vhc_q8g64_2k_dn<4, false, 2048><<<gdn, 256, 0, st_>>>(nullptr, nullptr, nullptr, nullptr, nullptr,
+                                                                nullptr, nullptr, 0.f, w_dn, rh,
+                                                                part, to, cnt, pn);
+        k_vhc_q8g64_2k_up<4, false, 2048><<<64, 256, 0, st_>>>(nullptr, nullptr, nullptr, nullptr, w_up,
+                                                               to, rh, xout, xout16, pn);
+      } else if (pn <= 8) {
+        k_vhc_q8g64_2k_dn<8, false, 2048><<<gdn, 256, 0, st_>>>(nullptr, nullptr, nullptr, nullptr, nullptr,
+                                                                nullptr, nullptr, 0.f, w_dn, rh,
+                                                                part, to, cnt, pn);
+        k_vhc_q8g64_2k_up<8, false, 2048><<<64, 256, 0, st_>>>(nullptr, nullptr, nullptr, nullptr, w_up,
+                                                               to, rh, xout, xout16, pn);
+      } else {
+        k_vhc_q8g64_2k_dn<14, false, 2048><<<gdn, 256, 0, st_>>>(nullptr, nullptr, nullptr, nullptr, nullptr,
+                                                                 nullptr, nullptr, 0.f, w_dn, rh,
+                                                                 part, to, cnt, pn);
+        k_vhc_q8g64_2k_up<14, false, 2048><<<64, 256, 0, st_>>>(nullptr, nullptr, nullptr, nullptr, w_up,
+                                                                to, rh, xout, xout16, pn);
+      }
     }
   }
 }

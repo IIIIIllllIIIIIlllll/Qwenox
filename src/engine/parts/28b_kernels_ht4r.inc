@@ -1672,8 +1672,9 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_gu(
     const __half* __restrict__ x16, const int* __restrict__ tokidx,
     const MoeTile* __restrict__ tiles, const int* __restrict__ ntiles,
     __half* __restrict__ guv16, int d, int mid) {
-  static_assert(BN == 64 || BN == 128, "BN must be 64 or 128");
+  static_assert(BN == 16 || BN == 64 || BN == 128, "BN must be 16, 64, or 128");
   constexpr int NPT = BN / 16;
+  constexpr int kZRows = (BN < 32) ? BN : 32;
   constexpr int kXStride = 72;   // 64 + 8 halves (144 B, zero bank conflicts)
   constexpr int kZStride = 132;  // 128 + 4 floats (528 B, zero bank conflicts)
 
@@ -1692,7 +1693,7 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_gu(
   __shared__ int s_tok[BN];
   __shared__ union {
     __half x[BN * kXStride];
-    float z[32 * kZStride];
+    float z[kZRows * kZStride];
   } smem;
 
   if (tid < count) s_tok[tid] = tokidx[first + tid];
@@ -1793,16 +1794,18 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_gu(
   float svr[4];
 #pragma unroll
   for (int j = 0; j < 4; j++) svr[j] = hv2::kRs128 * sv[j * 32 + lane];
-  for (int chunk = 0; chunk < NPT / 2; chunk++) {
-    const int s0 = chunk * 32;
+  constexpr int kEpiPt = (NPT == 1) ? 1 : 2;
+  constexpr int kEpiRows = kEpiPt * 16;
+  for (int chunk = 0; chunk < NPT / kEpiPt; chunk++) {
+    const int s0 = chunk * kEpiRows;
     if (s0 >= count) break;
-    const int ns = min(32, count - s0);
+    const int ns = min(kEpiRows, count - s0);
 #pragma unroll
-    for (int pt = 0; pt < 2; pt++) {
+    for (int pt = 0; pt < kEpiPt; pt++) {
 #pragma unroll
       for (int ee = 0; ee < 8; ee++) {
         const int loc = pt * 16 + ee * 2 + (lane >> 4);
-        if (loc < ns) smem.z[loc * kZStride + w * 16 + (lane & 15)] = acc[chunk * 2 + pt][ee];
+        if (loc < ns) smem.z[loc * kZStride + w * 16 + (lane & 15)] = acc[chunk * kEpiPt + pt][ee];
       }
     }
     __syncthreads();
@@ -1864,8 +1867,9 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_dn(
     const __half* __restrict__ hid16, const float* __restrict__ pweight,
     const MoeTile* __restrict__ tiles, const int* __restrict__ ntiles,
     __half* __restrict__ pairs16, int d, int mid) {
-  static_assert(BN == 64 || BN == 128, "BN must be 64 or 128");
+  static_assert(BN == 16 || BN == 64 || BN == 128, "BN must be 16, 64, or 128");
   constexpr int NPT = BN / 16;
+  constexpr int kZRows = (BN < 32) ? BN : 32;
   constexpr int kXStride = 72;
   constexpr int kZStride = 132;
 
@@ -1883,7 +1887,7 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_dn(
 
   __shared__ union {
     __half x[BN * kXStride];
-    float z[32 * kZStride];
+    float z[kZRows * kZStride];
   } smem;
 
   constexpr size_t kGBytes = ht4r::is_l3_mode<Mode>() ? 768u : 1024u;
@@ -1966,16 +1970,18 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_dn(
   float svr[4];
 #pragma unroll
   for (int j = 0; j < 4; j++) svr[j] = hv2::kRs128 * sv[j * 32 + lane];
-  for (int chunk = 0; chunk < NPT / 2; chunk++) {
-    const int s0 = chunk * 32;
+  constexpr int kEpiPt = (NPT == 1) ? 1 : 2;
+  constexpr int kEpiRows = kEpiPt * 16;
+  for (int chunk = 0; chunk < NPT / kEpiPt; chunk++) {
+    const int s0 = chunk * kEpiRows;
     if (s0 >= count) break;
-    const int ns = min(32, count - s0);
+    const int ns = min(kEpiRows, count - s0);
 #pragma unroll
-    for (int pt = 0; pt < 2; pt++) {
+    for (int pt = 0; pt < kEpiPt; pt++) {
 #pragma unroll
       for (int ee = 0; ee < 8; ee++) {
         const int loc = pt * 16 + ee * 2 + (lane >> 4);
-        if (loc < ns) smem.z[loc * kZStride + w * 16 + (lane & 15)] = acc[chunk * 2 + pt][ee];
+        if (loc < ns) smem.z[loc * kZStride + w * 16 + (lane & 15)] = acc[chunk * kEpiPt + pt][ee];
       }
     }
     __syncthreads();
@@ -2098,6 +2104,22 @@ QWENOX_TU_API void launch_k_ht4r_wmma_gu(int bn, int max_tiles, const uint8_t* c
     else
       k_ht4r_wmma_gu<128, 0><<<grid, 256, 0, st_>>>(
           codes, svh, x16, tokidx, tiles, ntiles, guv16, d, mid);
+  } else if (bn == 16) {
+    if (mode == 4)
+      k_ht4r_wmma_gu<16, 4><<<grid, 256, 0, st_>>>(
+          codes, svh, x16, tokidx, tiles, ntiles, guv16, d, mid);
+    else if (mode == 3)
+      k_ht4r_wmma_gu<16, 3><<<grid, 256, 0, st_>>>(
+          codes, svh, x16, tokidx, tiles, ntiles, guv16, d, mid);
+    else if (mode == 2)
+      k_ht4r_wmma_gu<16, 2><<<grid, 256, 0, st_>>>(
+          codes, svh, x16, tokidx, tiles, ntiles, guv16, d, mid);
+    else if (mode == 1)
+      k_ht4r_wmma_gu<16, 1><<<grid, 256, 0, st_>>>(
+          codes, svh, x16, tokidx, tiles, ntiles, guv16, d, mid);
+    else
+      k_ht4r_wmma_gu<16, 0><<<grid, 256, 0, st_>>>(
+          codes, svh, x16, tokidx, tiles, ntiles, guv16, d, mid);
   } else {
     if (mode == 4)
       k_ht4r_wmma_gu<64, 4><<<grid, 256, 0, st_>>>(
@@ -2145,6 +2167,22 @@ QWENOX_TU_API void launch_k_ht4r_wmma_dn(int bn, int max_tiles, const uint8_t* c
           codes, svh, hid16, pweight, tiles, ntiles, pairs16, d, mid);
     else
       k_ht4r_wmma_dn<128, 0><<<grid, 256, 0, st_>>>(
+          codes, svh, hid16, pweight, tiles, ntiles, pairs16, d, mid);
+  } else if (bn == 16) {
+    if (mode == 4)
+      k_ht4r_wmma_dn<16, 4><<<grid, 256, 0, st_>>>(
+          codes, svh, hid16, pweight, tiles, ntiles, pairs16, d, mid);
+    else if (mode == 3)
+      k_ht4r_wmma_dn<16, 3><<<grid, 256, 0, st_>>>(
+          codes, svh, hid16, pweight, tiles, ntiles, pairs16, d, mid);
+    else if (mode == 2)
+      k_ht4r_wmma_dn<16, 2><<<grid, 256, 0, st_>>>(
+          codes, svh, hid16, pweight, tiles, ntiles, pairs16, d, mid);
+    else if (mode == 1)
+      k_ht4r_wmma_dn<16, 1><<<grid, 256, 0, st_>>>(
+          codes, svh, hid16, pweight, tiles, ntiles, pairs16, d, mid);
+    else
+      k_ht4r_wmma_dn<16, 0><<<grid, 256, 0, st_>>>(
           codes, svh, hid16, pweight, tiles, ntiles, pairs16, d, mid);
   } else {
     if (mode == 4)

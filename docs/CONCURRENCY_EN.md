@@ -70,20 +70,26 @@ rounds and plain serial decode do not participate in batching.
   executor and runs **one** multi-segment batched verify
   (`verify_segments`). Window = `QWENOX_VR_WAIT_MS` (default 50 ms, 1–5000).
   Batched row budget = `kVSnapRows` = 48 rows (under concurrency; 9 rows
-  single-stream; HGN v2 verify expert-grouped `moe_gg`/`moe_gdx`, parallel
-  shared-expert stream `se_pv`, and Q8 router all cover up to 48 rows / 512
-  slots) — a segment that does not fit falls back to that worker's
-  serial verify (counted in `fallbacks`). Scoring/emission/rollback are
-  still completed by each worker itself after reacquiring the GPU; cancel
-  and abort semantics are unchanged. `QWENOX_NO_VR=1` reverts to single-
-  segment serial verify.
+  single-stream; HGN v2 verify expert-grouped `moe_gg`/`moe_gdx`, bucketed
+  `BN=16` FP16 WMMA MoE on HT4 trellis weights (`P=2..48` under multi-slot,
+  tunable via `QWENOX_HT4R_WMMA_VSEG=0` / `QWENOX_HT4R_WMMA_MINP`), 2-kernel
+  `q8g64` verify HC fusion (`PB<=14` single pass / 14-row chunks on `d=2048`,
+  8-row chunks on `d=2560`), parallel shared-expert stream `se_pv`, and Q8
+  router all cover up to 48 rows / 512 slots) — a segment that does not fit
+  falls back to that worker's serial verify (counted in `fallbacks`).
+  Scoring/emission/rollback are still completed by each worker itself after
+  reacquiring the GPU; cancel and abort semantics are unchanged.
+  `QWENOX_NO_VR=1` reverts to single-segment serial verify.
 - **Rendezvous draft (DraftPool, D2-S3c)**: same rendezvous shape; the
   executor runs **one** cross-slot batched MTP draft (`mtp_draft_batch`,
   bit-identical to per-slot serial bursts). Window = `QWENOX_DR_WAIT_MS`
   (default 25 ms). `QWENOX_NO_DR=1` disables it.
 - Membership counting: the whole decode loop counts as a member (every exit
   path decrements, or the rendezvous would wait out the timeout forever);
-  chain ngram rounds withdraw each round (they never submit). With only one
+  sampled chain decoding skips standalone serial `ngram` rounds while peers
+  are active (`occ.eff_b > 1`) to keep slots lockstep in `VerifyPool` /
+  `DraftPool` (joint `jx_ngram` extension still runs inside the batched MTP
+  round), while greedy chain `ngram` rounds withdraw per round. With only one
   stream running, the rendezvous takes the serial path directly
   (`active <= 1` does not submit; single-stream also uses the per-slot
   verify hipGraph).
@@ -96,9 +102,12 @@ rounds and plain serial decode do not participate in batching.
   batched AR step. Greedy uses the live population (output does not depend
   on γ); seeded sampling requests always choose by B = nslots
   (reproducible, at the cost of picking γ for full concurrency even for a
-  single user — measured ~11% slower). `QWENOX_OCC_SAMPLE=auto|fixed|live|off`;
-  `QWENOX_OCC=0` reverts to row-budget truncation; `QWENOX_OCC_FORCE=G` pins
-  γ at G (for calibration / cross-checking); cost constants
+  single user — measured ~11% slower). Default cost constants are
+  geometry-aware (`d=2048` 35B defaults `A=26, SEQ=1.2, ROW=1.55, DRAFT=2.0`;
+  `d=2560` 80B defaults `A=40, SEQ=2, ROW=5, DRAFT=3`).
+  `QWENOX_OCC_SAMPLE=auto|fixed|live|off`; `QWENOX_OCC=0` reverts to
+  row-budget truncation; `QWENOX_OCC_FORCE=G` pins γ at G (for calibration /
+  cross-checking); cost constants
   `QWENOX_OCC_A/_SEQ/_ROW/_DRAFT/_DRAFT1/_HYST`.
 
 ## Prefill: segmented rotation (sharing)
