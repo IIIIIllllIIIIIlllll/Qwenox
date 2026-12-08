@@ -170,7 +170,50 @@ Strix Halo APU 的 Zen 5 CPU CCD 与 Radeon 8060S（`gfx1151`）共享整机封�
 | `qwen4-35b-a3b-ht4.hgn`（借用 GGUF PLE）`C=2` | `temp=0.6` | `106.7 W`（`111.0 W`） | `0.0 s` | `22.8%`（`6.7%`） | `77.0 / 75.9 °C` | `95.0 tok/s` |
 | `qwen4-35b-a3b-ht4.hgn`（借用 GGUF PLE）`C=4` | `temp=0.6` | `110.1 W`（`114.1 W`） | `0.0 s` | `21.5%`（`5.9%`） | `81.0 / 79.0 °C` | `121.7 tok/s` |
 
-> **Prefill 短时瞬态说明**：单路 `16K` 或双路 `8K` 重度 WMMA Prefill 期间，即使宿主进程 `CPU%` 仅 `0–12%`，部分 Strix Halo 主板（如 `AXB35-02`）固件的硬件 `fPPT` 短时爆发窗口（约 `3–4 s`）会放行纯 GPU 瞬态功耗至 `145–150 W`；Prefill 结束进入解码后即回落至 `100–115 W` 稳态包络。持续超过 `120 W` 且伴随高宿主 `CPU%` 属于软件同步/线程缺陷，必须修复。
+#### 主板固件 `PPT` 放行与 Linux `amdgpu` `OD_SCLK` 频点上限（`2500 MHz` 生产基线）
+
+Radeon 8060S（`gfx1151`，40 CU）标称的 `2900 MHz` 为轻载/带宽受限场景的最大加速频率（Max Boost Clock）。在 `100%` 占空比的稠密 FP16 WMMA Prefill 下（无论运行 80B `qwen38-flash-next-v2.hgn` 还是 35B `qwen4-35b-a3b-ht4.hgn`，此时宿主进程 `CPU%` 仅 `0–10%`），动态功耗在 `2500 → 2740+ MHz` 高压区间按 $P \propto C \cdot V^2 \cdot f$ 急剧攀升。严格执行 `120 W` 上限的主板固件会由硬件 SMU 自动将满载 WMMA 频率压制在 `~2550 MHz` 以内；而部分 Strix Halo 迷你机主板（如 Sixunited `AXB35-02` / BOSGAME BeyondMax 的 Performance 档位）在 BIOS 中将持续数十秒以上的 `sPPT` / `fPPT` 放宽至 `~150 W` 且未暴露 `hwmon` `power1_cap`，导致长 Prefill 持续顶在 `2730–2745 MHz`、`148–149.1 W` 超出主机 `110 W / 120 W` 安全设计包络。
+
+对此类固件放行过宽的 Linux 主机，直接通过 `amdgpu` 原生 `pp_od_clk_voltage` 将 GPU 最高频 `OD_SCLK`（State 1）锁定为 **`2500 MHz`**（若需额外低温余量可选 `2400 MHz`），即可在不损失带宽受限解码性能的前提下，将长时 `100%` WMMA Prefill 稳态整机 `PPT` 精准压制在 **`108.8–109.0 W`**（严格落在 `<= 110 W` 常规高性能持续设计包络内，并距 `120 W` 上限留有 `11 W` 余量）；同时切除了单路解码等待内存时的 `2900 MHz` 高压空转损耗，使 35B `ht4` 单路解码（20K–30K 上下文 `91–96.7 tok/s`）稳态封装功耗进一步降至 **`64–70 W`（`~58 °C`）**：
+
+| `OD_SCLK` 上限 | 实测满载 `SCLK` | 进程 `CPU%` | Prefill 稳态 / 峰值 `PPT` | `>110 W` / `>120 W` | 35B `ht4` Prefill 吞吐 | 峰值 `Tgpu` / `Tcpu` | 状态判定 |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| `1850 MHz` | `1809 MHz` | `0–10%` | `58.1 W` / `59.0 W` | `0.0 s` / `0.0 s` | `2436.3 tok/s`（`8K`） | `48.0 / 45.8 °C` | 低温低压区 |
+| `2400 MHz`（冷静稳妥） | `2400 MHz` | `0–5%` | `97.1 W` / `98.0 W` | `0.0 s` / `0.0 s` | `3076.2 tok/s`（`32K`）/ `3100.0 tok/s`（`8K`） | `65.0 / 61.6 °C` | `~98 W` 低温持续甜点 |
+| **`2500 MHz`（推荐基线）** | **`2500 MHz`** | **`0–5%`** | **`108.8 W` / `109.0 W`** | **`0.0 s` / `0.0 s`** | **`3168.9 tok/s`（`32K`）** | **`68.0 / 62.5 °C`** | **精准卡满 `<= 110 W` 设计包络** |
+| `2600 MHz` | `2600 MHz` | `0–10%` | `120.1 W` / `121.1 W` | `8.2 s` / 擦过 `120 W` 线 | `3235.8 tok/s`（`32K`，仅快 `+5.2%`） | `74.0 / 67.1 °C` | `120 W` 硬件边界频点（`+23 W` 仅换 `+5.2%`） |
+| `2900 MHz`（未限频） | `2743 MHz` | `4–8%` | `148.0 W` / `149.1 W` | 持续 `> 10 s` 超限 | —（`80B v2` 护栏中止） | `86.0 / 92.1 °C` | 高压陡墙区（禁止长跑） |
+
+（实测平台：Sixunited `AXB35-02` / Ryzen AI MAX+ 395 / `gfx1151`, Linux 6.18.20, TheRock 10.1.0, 2026-12-08；`qwen4-35b-a3b-ht4.hgn` 借用 `Q8_0` GGUF PLE，`qwen38-flash-next-v2.hgn` 挂载 `ngram.hgn`。）
+
+即时设置与开机/唤醒持久化方法（自动匹配 `0x1002` AMD GPU 设备节点）：
+
+```bash
+# 即时锁定 OD_SCLK 上限为 2500 MHz（写 r + c 并设回 auto 可恢复默认 2900 MHz）
+sudo sh -c 'for d in /sys/class/drm/card*/device; do
+  [ -f "$d/pp_od_clk_voltage" ] && grep -qi 0x1002 "$d/vendor" 2>/dev/null || continue
+  echo manual > "$d/power_dpm_force_performance_level"
+  echo "s 1 2500" > "$d/pp_od_clk_voltage"
+  echo c > "$d/pp_od_clk_voltage"
+done'
+```
+
+持久化 `systemd` 单元（`/etc/systemd/system/amdgpu-sclk-cap.service`，`systemctl enable --now amdgpu-sclk-cap.service`）：
+
+```ini
+[Unit]
+Description=Cap AMD gfx1151 GPU OD_SCLK to 2500 MHz (110W/120W PPT envelope)
+After=sysinit.target systemd-suspend.service systemd-hibernate.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for d in /sys/class/drm/card*/device; do [ -f "$d/pp_od_clk_voltage" ] || continue; grep -qi 0x1002 "$d/vendor" 2>/dev/null || continue; echo manual > "$d/power_dpm_force_performance_level"; echo "s 1 2500" > "$d/pp_od_clk_voltage"; echo c > "$d/pp_od_clk_voltage"; done'
+ExecStop=/bin/sh -c 'for d in /sys/class/drm/card*/device; do [ -f "$d/pp_od_clk_voltage" ] || continue; grep -qi 0x1002 "$d/vendor" 2>/dev/null || continue; echo r > "$d/pp_od_clk_voltage"; echo c > "$d/pp_od_clk_voltage"; echo auto > "$d/power_dpm_force_performance_level"; done'
+
+[Install]
+WantedBy=multi-user.target sleep.target
+```
 
 ---
 

@@ -127,7 +127,50 @@ Model: `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` (`QWENOX_GDN_STATE_BF16=0`, sa
 | `qwen4-35b-a3b-ht4.hgn` (GGUF PLE borrow) `C=2` | `temp=0.6` | `106.7 W` (`111.0 W`) | `0.0 s` | `22.8%` (`6.7%`) | `77.0 / 75.9 °C` | `95.0 tok/s` |
 | `qwen4-35b-a3b-ht4.hgn` (GGUF PLE borrow) `C=4` | `temp=0.6` | `110.1 W` (`114.1 W`) | `0.0 s` | `21.5%` (`5.9%`) | `81.0 / 79.0 °C` | `121.7 tok/s` |
 
-> **Short Prefill Burst Note**: during heavy `16K` or `2×8K` WMMA prefill, even with host `CPU%` at `0–12%`, some Strix Halo boards (such as `AXB35-02`) allow a short (~`3–4 s`) hardware SMU `fPPT` burst up to `145–150 W` before settling back into `100–115 W` steady decode. Sustained `> 120 W` during decode or paired with elevated host `CPU%` indicates a synchronization/threading defect and must be resolved.
+#### Board Firmware `PPT` Limits & Linux `amdgpu` `OD_SCLK` Cap (`2500 MHz` Production Baseline)
+
+The `2900 MHz` rating of Radeon 8060S (`gfx1151`, 40 CUs) is a light/memory-bound Max Boost Clock. Under `100%`-duty-cycle dense FP16 WMMA prefill (across both 80B `qwen38-flash-next-v2.hgn` and 35B `qwen4-35b-a3b-ht4.hgn`, with host process `CPU%` at only `0–10%`), CMOS dynamic power rises steeply across the `2500 → 2740+ MHz` high-voltage region ($P \propto C \cdot V^2 \cdot f$). Boards with strict `120 W` SMU firmware automatically throttle full-CU WMMA clocks below `~2550 MHz`; however, some Strix Halo mini-PC boards (such as Sixunited `AXB35-02` / BOSGAME BeyondMax in Performance mode) configure sustained `sPPT` / `fPPT` windows around `~150 W` without exposing a sysfs `hwmon` `power1_cap`, allowing long prefill runs to hold `2730–2745 MHz` at `148–149.1 W` beyond the `110 W / 120 W` host design envelope.
+
+On Linux hosts with permissive BIOS `PPT` tables, capping the `amdgpu` max `OD_SCLK` (State 1) to **`2500 MHz`** (or `2400 MHz` for an extra-cool margin) via `pp_od_clk_voltage` holds sustained `100%`-GPU `32K` WMMA prefill flat at **`108.8–109.0 W`** (strictly within the `<= 110 W` sustained high-performance target with `11 W` headroom below `120 W`) without penalizing memory-bandwidth-bound decode; it also eliminates `2900 MHz` high-voltage clock waste while waiting on DRAM, dropping 35B `ht4` single-stream decode (`91–96.7 tok/s` across 20K–30K context) steady `PPT` to **`64–70 W` (`~58 °C`)**:
+
+| `OD_SCLK` Cap | Measured Load `SCLK` | Process `CPU%` | Prefill Steady / Peak `PPT` | `>110 W` / `>120 W` | 35B `ht4` Prefill Throughput | Peak `Tgpu` / `Tcpu` | Envelope Note |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| `1850 MHz` | `1809 MHz` | `0–10%` | `58.1 W` / `59.0 W` | `0.0 s` / `0.0 s` | `2436.3 tok/s` (`8K`) | `48.0 / 45.8 °C` | Ultra-cool low-voltage region |
+| `2400 MHz` (Cool Balanced) | `2400 MHz` | `0–5%` | `97.1 W` / `98.0 W` | `0.0 s` / `0.0 s` | `3076.2 tok/s` (`32K`) / `3100.0 tok/s` (`8K`) | `65.0 / 61.6 °C` | `~98 W` cool sustained sweet spot |
+| **`2500 MHz` (Recommended)** | **`2500 MHz`** | **`0–5%`** | **`108.8 W` / `109.0 W`** | **`0.0 s` / `0.0 s`** | **`3168.9 tok/s` (`32K`)** | **`68.0 / 62.5 °C`** | **Exact `<= 110 W` design target** |
+| `2600 MHz` | `2600 MHz` | `0–10%` | `120.1 W` / `121.1 W` | `8.2 s` / touches `120 W` ceiling | `3235.8 tok/s` (`32K`, `+5.2%` only) | `74.0 / 67.1 °C` | `120 W` boundary clock (`+23 W` for `+5.2%`) |
+| `2900 MHz` (Uncapped) | `2743 MHz` | `4–8%` | `148.0 W` / `149.1 W` | Sustained `> 10 s` breach | — (`80B v2` guard abort) | `86.0 / 92.1 °C` | Steep V/F wall (do not run sustained) |
+
+(Measured on Sixunited `AXB35-02` / Ryzen AI MAX+ 395 / `gfx1151`, Linux 6.18.20, TheRock 10.1.0, 2026-12-08; `qwen4-35b-a3b-ht4.hgn` with `Q8_0` GGUF PLE borrow, `qwen38-flash-next-v2.hgn` with `ngram.hgn`.)
+
+Immediate setup and boot/resume persistence (auto-matching `0x1002` AMD GPU DRM nodes):
+
+```bash
+# Immediately cap max OD_SCLK to 2500 MHz (write r + c and auto to restore default 2900 MHz)
+sudo sh -c 'for d in /sys/class/drm/card*/device; do
+  [ -f "$d/pp_od_clk_voltage" ] && grep -qi 0x1002 "$d/vendor" 2>/dev/null || continue
+  echo manual > "$d/power_dpm_force_performance_level"
+  echo "s 1 2500" > "$d/pp_od_clk_voltage"
+  echo c > "$d/pp_od_clk_voltage"
+done'
+```
+
+Persistent `systemd` unit (`/etc/systemd/system/amdgpu-sclk-cap.service`, `systemctl enable --now amdgpu-sclk-cap.service`):
+
+```ini
+[Unit]
+Description=Cap AMD gfx1151 GPU OD_SCLK to 2500 MHz (110W/120W PPT envelope)
+After=sysinit.target systemd-suspend.service systemd-hibernate.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for d in /sys/class/drm/card*/device; do [ -f "$d/pp_od_clk_voltage" ] || continue; grep -qi 0x1002 "$d/vendor" 2>/dev/null || continue; echo manual > "$d/power_dpm_force_performance_level"; echo "s 1 2500" > "$d/pp_od_clk_voltage"; echo c > "$d/pp_od_clk_voltage"; done'
+ExecStop=/bin/sh -c 'for d in /sys/class/drm/card*/device; do [ -f "$d/pp_od_clk_voltage" ] || continue; grep -qi 0x1002 "$d/vendor" 2>/dev/null || continue; echo r > "$d/pp_od_clk_voltage"; echo c > "$d/pp_od_clk_voltage"; echo auto > "$d/power_dpm_force_performance_level"; done'
+
+[Install]
+WantedBy=multi-user.target sleep.target
+```
 
 ---
 
