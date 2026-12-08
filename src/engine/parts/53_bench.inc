@@ -381,6 +381,7 @@ static void configure_runtime(const BenchConfig& config) {
     if (!value.empty()) set_env_value(env_key, value);
   };
   set_if_configured("QWENOX_KV_TYPE", "KV_TYPE");
+  set_if_configured("QWENOX_MTP_KV_TYPE", "MTP_KV_TYPE");
   const int prefill_chunk = config_int(config, "PREFILL_CHUNK", 0);
   if (prefill_chunk > 0) {
     set_env_value("QWENOX_PREFILL_CHUNK", std::to_string(prefill_chunk));

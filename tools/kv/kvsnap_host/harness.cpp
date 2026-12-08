@@ -56,10 +56,20 @@ void* operator new[](std::size_t n) {
   if (void* p = std::malloc(n)) return p;
   throw std::bad_alloc();
 }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
-void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
+  if (g_fail_next_new) { g_fail_next_new = false; return nullptr; }
+  return std::malloc(n);
+}
+void* operator new[](std::size_t n, const std::nothrow_t&) noexcept {
+  if (g_fail_next_new) { g_fail_next_new = false; return nullptr; }
+  return std::malloc(n);
+}
+__attribute__((noinline)) void operator delete(void* p) noexcept { std::free(p); }
+__attribute__((noinline)) void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { ::operator delete(p); }
+void operator delete[](void* p, std::size_t) noexcept { ::operator delete[](p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { ::operator delete[](p); }
 
 #include "platform_gen.inc"  // POSIX os_* file shims of 00_platform.inc
 static const char* log_ts() { return "[t]"; }
@@ -67,21 +77,27 @@ static const char* log_ts() { return "[t]"; }
 // ---- stubs for what kvsnap uses from the engine -------------------------------
 static const int KV_PAGE = 256, KV_PAGE_BLOCKS = 64;
 static size_t kv_format_row_bytes(int format) {
-  return format == 8 ? 16 * 34 : (size_t)512 * (format == 16 ? 2 : format);
+  if (format == 8) return 16 * 34;
+  if (format == 32) return 32 * 10;
+  return (size_t)512 * (format == 16 ? 2 : format);
 }
 struct Rope {
   double factor = 0, beta_fast = 0, beta_slow = 0, attention_factor = 0;
   int original_max_position_embeddings = 0;
 };
 struct Cfg0 {
-  int layers = 4, d = 16, branches = 1, rotary_dim = 64;
+  int layers = 4, d = 16, branches = 1, rotary_dim = 64, gdn_hv = 48;
   double rope_theta = 1e6;
   Rope rope;
+  int gdn_nqkv() const { return 10240; }
+  int rb() const { return 10240; }
 } g_cfg;
 static int g_str = 0;
 static bool g_gguf_dense = false;
 namespace gguf_map {
 static bool g_native_dense = false;
+static bool g_dense_q6 = false;
+static int g_dense_q4 = 0;
 }
 enum hipError_t { hipSuccess = 0 };
 enum hipMemcpyKind { hipMemcpyHostToDevice, hipMemcpyDeviceToHost };
@@ -98,9 +114,9 @@ namespace crashdiag {  // 飞行记录：桩里不记
 static inline void note(const char*, ...) {}
 }  // namespace crashdiag
 template <class... A>
-static void k_bf16_rows_to_bt(A...) {}
+static void launch_k_bf16_rows_to_bt(A...) {}
 template <class... A>
-static void k_ik_twin_build(A...) {}
+static void launch_k_ik_twin_build(A...) {}
 template <class T>
 static bool has_image_tok(const T* t, size_t n) {
   for (size_t i = 0; i < n; i++)
@@ -112,7 +128,12 @@ static const int MAXCTX = 4096;
 struct GpuModel {
   // geometry: nqsa = 1 QSA layer + 1 MTP layer, 16-bit KV, indexer keys on
   bool qsa_kv_q8 = false, qsa_kv_nvfp4 = false, qsa_kv_fp16 = false, qsa_kv_fp32 = false, qsa_wmma_btv = false,
-       kv_paged = false, ple_on = true;
+       mtp_kv_q8 = false, mtp_kv_nvfp4 = false, mtp_kv_fp16 = false, mtp_kv_fp32 = false,
+       kv_paged = false, ple_on = true, s_bf16_valid = false;
+  struct CvecStub {
+    uint64_t fingerprint() const { return 0; }
+  } cvec_;
+  void gdn_s_to_f32() { s_bf16_valid = false; }
   bool mrope_active_ = false;
   uint64_t img_hash_ = 0;
   std::vector<std::array<int, 3>> mrope_grids_;
@@ -123,9 +144,12 @@ struct GpuModel {
   std::vector<uint16_t> kc, vc;
   std::vector<float> ik, S, conv, ring, iraw, R, miraw;
   uint16_t *d_kcb, *d_vcb;
+  uint16_t *d_mkcb = nullptr, *d_mvcb = nullptr;
   char *d_kcq = nullptr, *d_vcq = nullptr;
+  char *d_mkcq = nullptr, *d_mvcq = nullptr;
   char *d_kcn = nullptr, *d_vcn = nullptr;
-  float *d_kc = nullptr, *d_vc = nullptr, *d_ik, *d_ikh = nullptr;
+  char *d_mkcn = nullptr, *d_mvcn = nullptr;
+  float *d_kc = nullptr, *d_vc = nullptr, *d_mkcf = nullptr, *d_mvcf = nullptr, *d_ik, *d_ikh = nullptr;
   int8_t *d_ik8 = nullptr;
   float *d_iks = nullptr;
   float *d_S, *d_convst, *d_ring, *d_iraw, *d_R, *d_miraw;
@@ -142,6 +166,8 @@ struct GpuModel {
     R.resize((size_t)g_cfg.branches * g_cfg.d);
     miraw.resize(4 * 128);
     d_kcb = kc.data(), d_vcb = vc.data(), d_ik = ik.data(), d_S = S.data();
+    d_mkcb = kc.data() + (size_t)MAXCTX * 512;
+    d_mvcb = vc.data() + (size_t)MAXCTX * 512;
     d_convst = conv.data(), d_ring = ring.data(), d_iraw = iraw.data();
     d_R = R.data(), d_miraw = miraw.data();
   }
@@ -548,6 +574,7 @@ static void test_publish_and_exceptions(GpuModel& m, const std::string& dir) {
 int main(int argc, char** argv) {
   // serve-only entry points (tier choice, pause checkpoints): not exercised here
   (void)&kvsnap::capture_ram;
+  (void)&kvsnap::capture_rc;
   (void)&kvsnap::note_prefill;
   (void)&kvsnap::release;
   (void)&kvsnap::prefer_over_ram;
@@ -555,7 +582,10 @@ int main(int argc, char** argv) {
   const std::string mode = argv[1], dir = argv[2];
   kvsnap::g_model_files = {"/dev/null"};
   GpuModel m;
-  if (argc > 3 && std::string(argv[3]) == "fp16") m.qsa_kv_fp16 = true;
+  if (argc > 3 && std::string(argv[3]) == "fp16") {
+    m.qsa_kv_fp16 = true;
+    m.mtp_kv_fp16 = true;
+  }
   const auto original_fp = kvsnap::fingerprint(m);
   m.qsa_kv_fp16 = !m.qsa_kv_fp16;
   check(kvsnap::fingerprint(m) != original_fp, "FP16 / BF16 snapshot fingerprints differ");
@@ -596,6 +626,12 @@ int main(int argc, char** argv) {
     int r = restore(m, A, &mt);
     check(r == (int)A.size() && same_as(m, A) && mt, "恢复 A 逐字节一致（含 MTP）",
           "restored " + std::to_string(r));
+    // Changing only MTP KV precision keeps trunk restore intact and skips MTP.
+    m.mtp_kv_fp16 = !m.mtp_kv_fp16;
+    bool mt_skip = true;
+    int r_tr = restore(m, A, &mt_skip);
+    check(r_tr == (int)A.size() && !mt_skip, "仅 MTP KV 变化时保留主干恢复并跳过 MTP");
+    m.mtp_kv_fp16 = !m.mtp_kv_fp16;
     // A cap of 1 byte evicts everything but the newest checkpoint as soon as
     // it is published; A and B are then saved again at once, while the
     // janitor is still deleting their files (same content-addressed names).

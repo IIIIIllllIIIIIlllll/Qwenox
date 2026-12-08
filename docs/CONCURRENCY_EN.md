@@ -29,7 +29,8 @@ random by nature and not guaranteed.
 | `KV_PAGED` | 1 | Required for `PARALLEL>1`; the launcher rejects `KV_PAGED=0` + `PARALLEL>1` (the engine side degrades to 1 slot with a warning) |
 | `KV_POOL_TOKENS` | 1048576 | Size of the KV page pool shared by all slots (tokens). Effective size is `max(KV_POOL_TOKENS, MAX_CONTEXT)`; 0 = exactly one `MAX_CONTEXT` sequence |
 | `MAX_CONTEXT` | 262144 | Input+output limit of a single request; also the default pool size |
-| `KV_TYPE` | q8 | KV data type (bf16 ≈ 37.5 KiB per token, q8 about half, nvfp4 ~41% smaller than q8; a 1M-token 12+1-layer pool is ~13.8 GiB for q8 and ~8.1 GiB for nvfp4, less on 10+1-layer 35B) |
+| `KV_TYPE` | q8 | Main model trunk KV data type (bf16 ≈ 37.5 KiB per token, q8 about half, nvfp4 ~41% smaller than q8; a 1M-token 12-layer trunk pool is ~12.7 GiB for q8 and ~7.5 GiB for nvfp4, less on 10-layer 35B) |
+| `MTP_KV_TYPE` | bf16 | Standalone MTP draft-head KV data type (default `bf16`, also `fp16` / `q8`; 1 layer only, ~2.0 GiB `bf16`/`fp16` or ~1.0 GiB `q8` at 1M pool; decoupled from trunk `KV_TYPE`, unused when MTP is off) |
 | `RCKPT_MAX` | 8 | Upper bound on RAM checkpoints (GDN state), ~118 MB each |
 | `KVSNAP_MAX_GB` | 0 | SSD KV snapshot capacity limit; 0 = off |
 
@@ -55,9 +56,10 @@ slot: one GDN state `d_S` (113 MB) + verify rollback checkpoint `d_ckpt`
 (~118 MB) + conv/ring/indexer raw + MTP stream state (one row of the `d_mR`
 pool) + page tables; additionally the rendezvous verify's shared row window
 is backed up per slot (9 rows ≈ 50 MB, `QWENOX_VR_RESTORE`, see the
-determinism section). The MTP layer's KV / indexer keys live in one layer of
-the shared page pool (pool layer nqsa, B0), drawn page by page like trunk
-KV, not preallocated per stream by `MAX_CONTEXT`.
+determinism section). The MTP layer's KV (allocated as a standalone 1-layer buffer typed by
+`QWENOX_MTP_KV_TYPE`) and indexer keys (pool layer `nqsa`) share the same
+page table and are drawn page by page like trunk KV, not preallocated per
+stream by `MAX_CONTEXT`.
 
 ## Decode: rendezvous batching (aggregation)
 

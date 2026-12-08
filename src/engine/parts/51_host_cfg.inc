@@ -69,9 +69,13 @@ static std::vector<uint64_t> chain(uint64_t seed, const int* t, int npages) {
   return c;
 }
 // MTP row r pairs h_r with token r+1: a page's MTP rows also depend on the
-// first token of the next page.
-static uint64_t mtp_key(uint64_t page_key, int look) {
-  return mix64(page_key ^ mix64(0x6d747073ULL + (uint32_t)look));
+// first token of the next page. When MTP uses a different KV format from the
+// trunk, fold mtp_kvb into the key so distinct MTP KV formats do not collide on
+// m_<key>.kvm while matching-format snapshots stay 100% backward compatible.
+static uint64_t mtp_key(uint64_t page_key, int look, int mtp_kvb, int trunk_kvb) {
+  uint64_t h = page_key ^ mix64(0x6d747073ULL + (uint32_t)look);
+  if (mtp_kvb != trunk_kvb) h ^= mix64(0x6d6b7662ULL + (uint32_t)mtp_kvb);
+  return mix64(h);
 }
 static uint64_t ck_id(uint64_t seed, const int* t, size_t n) {
   return hash_toks(mix64(seed ^ 0x636b6964ULL), t, n);
@@ -106,16 +110,18 @@ static uint64_t seed_of(const GpuModel& m, const int* toks, size_t n) {
 
 // ---- geometry and file layouts ----------------------------------------------
 struct Geo {
-  int nqsa, ngdn, kvb, has_ik;
-  size_t row_b, s_b, conv_b, ring_b, iraw_b;
+  int nqsa, ngdn, kvb, mtp_kvb, has_ik;
+  size_t row_b, mtp_row_b, s_b, conv_b, ring_b, iraw_b;
 };
 static Geo geo(const GpuModel& m) {
   Geo G;
   G.nqsa = g_cfg.layers / 4;
   G.ngdn = g_cfg.layers - G.nqsa;
   G.kvb = m.qsa_kv_nvfp4 ? 32 : (m.qsa_kv_q8 ? 8 : (m.qsa_kv_fp16 ? 16 : (m.qsa_kv_fp32 ? 4 : 2)));
+  G.mtp_kvb = m.mtp_kv_nvfp4 ? 32 : (m.mtp_kv_q8 ? 8 : (m.mtp_kv_fp16 ? 16 : (m.mtp_kv_fp32 ? 4 : 2)));
   G.has_ik = m.d_ik8 ? 2 : (m.d_ik ? 1 : 0);
   G.row_b = kv_format_row_bytes(G.kvb);
+  G.mtp_row_b = kv_format_row_bytes(G.mtp_kvb);
   G.s_b = (size_t)G.ngdn * g_cfg.gdn_hv * 128 * 128 * 4;
   G.conv_b = (size_t)G.ngdn * 3 * g_cfg.gdn_nqkv() * 4;
   G.ring_b = (size_t)9 * g_cfg.rb() * 4;
@@ -139,20 +145,26 @@ struct ChHdr {  // c_<key>.kvc (trunk page) / m_<key>.kvm (MTP section)
 struct CkHdr {  // k_<n>_<id>.kck
   char magic[8];
   uint64_t seed, base, id, sum;
-  int32_t n, nc, nl, kvb, ringpos, mtp, mtp_pos, nik, has_ik, pad;
+  int32_t n, nc, nl, kvb, ringpos, mtp, mtp_pos, nik, has_ik, mtp_kvb;  // mtp_kvb==0 => legacy == kvb
   uint64_t s_b, conv_b, ring_b, iraw_b, mR_b, miraw_b;
 };
 static_assert(sizeof(ChHdr) % 8 == 0 && sizeof(CkHdr) % 8 == 0, "header alignment");
+static bool kvb_valid(int k) { return k == 2 || k == 4 || k == 8 || k == 16 || k == 32; }
+static int ck_mtp_kvb(const CkHdr& h) { return h.mtp_kvb ? h.mtp_kvb : h.kvb; }
 static size_t ck_body_b(const CkHdr& h) {
   const size_t nt = (size_t)h.n - (size_t)h.nc * KV_PAGE;
+  const int n_mtp = (h.mtp && h.nl > 0) ? 1 : 0;
+  const int n_tr = h.nl - n_mtp;
+  const size_t ik_b = (size_t)h.nik * ik_blk_b(h.has_ik);
   return (size_t)h.nc * 16 + nt * 4 + h.s_b + h.conv_b + h.ring_b + h.iraw_b + h.mR_b +
-         h.miraw_b + (size_t)h.nl * (2 * nt * kv_format_row_bytes(h.kvb) + (size_t)h.nik * ik_blk_b(h.has_ik));
+         h.miraw_b + (size_t)n_tr * (2 * nt * kv_format_row_bytes(h.kvb) + ik_b) +
+         (size_t)n_mtp * (2 * nt * kv_format_row_bytes(ck_mtp_kvb(h)) + ik_b);
 }
 static bool ck_sane(const CkHdr& h) {
   const uint64_t big = 1ull << 36;
   return !memcmp(h.magic, MAG_K, 8) && h.n > 0 && h.n < (1 << 24) &&
          h.nc == (h.n - 1) / KV_PAGE && h.nl > 0 && h.nl <= 64 &&
-         (h.kvb == 2 || h.kvb == 4 || h.kvb == 8 || h.kvb == 16 || h.kvb == 32) &&
+         kvb_valid(h.kvb) && (h.mtp_kvb == 0 || kvb_valid(h.mtp_kvb)) &&
          h.nik >= 0 && h.nik <= 2 * KV_PAGE_BLOCKS &&
          h.s_b < big && h.conv_b < big && h.ring_b < big && h.iraw_b < big &&
          h.mR_b < big && h.miraw_b < big;
@@ -166,8 +178,14 @@ static int tail_ik(const GpuModel& m, int n, int nc) {
   return std::max(0, hi - KV_PAGE_BLOCKS * nc);
 }
 
-// Device slices (layer nqsa = the MTP layer, B0).
+// Device slices (layer nqsa = standalone MTP KV layer).
 static char* kv_layer(GpuModel& m, int half, int l) {
+  if (l == g_cfg.layers / 4) {
+    return m.mtp_kv_nvfp4 ? (char*)(half ? m.d_mvcn : m.d_mkcn)
+           : m.mtp_kv_q8  ? (char*)(half ? m.d_mvcq : m.d_mkcq)
+           : m.mtp_kv_fp32 ? (char*)(half ? m.d_mvcf : m.d_mkcf)
+                           : (char*)(half ? m.d_mvcb : m.d_mkcb);
+  }
   char* b = m.qsa_kv_nvfp4 ? (char*)(half ? m.d_vcn : m.d_kcn)
             : m.qsa_kv_q8  ? (char*)(half ? m.d_vcq : m.d_kcq)
             : m.qsa_kv_fp32 ? (char*)(half ? m.d_vc : m.d_kc)
@@ -978,7 +996,8 @@ static void capture_impl(GpuModel& m, const std::vector<int>& toks, bool mtp,
   e->mtps.assign((size_t)nc, 0);
   if (mtp)
     for (int i = 0; i < nc; i++)
-      e->mtps[(size_t)i] = mtp_key(ch[(size_t)i + 1], toks[(size_t)(i + 1) * KV_PAGE]);
+      e->mtps[(size_t)i] = mtp_key(ch[(size_t)i + 1], toks[(size_t)(i + 1) * KV_PAGE],
+                                   G.mtp_kvb, G.kvb);
   e->tail.assign(toks.begin() + (size_t)nc * KV_PAGE, toks.end());
   e->name = ck_name(n, e->id);
   CkHdr h{};
@@ -995,6 +1014,7 @@ static void capture_impl(GpuModel& m, const std::vector<int>& toks, bool mtp,
   h.mtp_pos = mtp ? (rc ? rc->mtp_pos : m.mtp_pos) : 0;
   h.nik = tail_ik(m, n, nc);
   h.has_ik = G.has_ik;
+  h.mtp_kvb = mtp ? G.mtp_kvb : 0;
   h.s_b = G.s_b;
   h.conv_b = G.conv_b;
   h.ring_b = G.ring_b;
@@ -1035,11 +1055,11 @@ static void capture_impl(GpuModel& m, const std::vector<int>& toks, bool mtp,
   blob(m.d_miraw, rc ? rc->miraw.data() : nullptr, h.miraw_b);
   const int r0 = nc * KV_PAGE, b0 = nc * KV_PAGE_BLOCKS;
   for (int l = 0; l < h.nl && ok; l++) {
-    ok = xfer(m, false, kv_layer(m, 0, l), p, r0, n, KV_PAGE, G.row_b) &&
-         xfer(m, false, kv_layer(m, 1, l), p + (size_t)nt * G.row_b, r0, n, KV_PAGE,
-              G.row_b) &&
-         xfer_ik(m, false, G.has_ik, l, p + 2 * (size_t)nt * G.row_b, b0, b0 + h.nik, h.nik);
-    p += 2 * (size_t)nt * G.row_b + (size_t)h.nik * ik_blk_b(G.has_ik);
+    const size_t rb = (l == G.nqsa) ? G.mtp_row_b : G.row_b;
+    ok = xfer(m, false, kv_layer(m, 0, l), p, r0, n, KV_PAGE, rb) &&
+         xfer(m, false, kv_layer(m, 1, l), p + (size_t)nt * rb, r0, n, KV_PAGE, rb) &&
+         xfer_ik(m, false, G.has_ik, l, p + 2 * (size_t)nt * rb, b0, b0 + h.nik, h.nik);
+    p += 2 * (size_t)nt * rb + (size_t)h.nik * ik_blk_b(G.has_ik);
   }
   if (!ok) {
     fprintf(stderr, "kvsnap: capture of %d tokens failed (non-fatal)\n", n);
@@ -1079,7 +1099,9 @@ static void capture_ram(GpuModel& m, const std::vector<int>& hist, size_t n,
 static bool page_image(GpuModel& m, const Geo& G, bool mtp, int i, uint64_t key,
                        uint64_t parent, int look, const int* toks, HBuf& b) {
   const int l0 = mtp ? G.nqsa : 0, nl = mtp ? 1 : G.nqsa;
-  const size_t lb = page_layer_b(G.kvb, G.has_ik);
+  const int kvb = mtp ? G.mtp_kvb : G.kvb;
+  const size_t rb = mtp ? G.mtp_row_b : G.row_b;
+  const size_t lb = page_layer_b(kvb, G.has_ik);
   b = buf_get(sizeof(ChHdr) + (size_t)nl * lb);
   if (!b.p) return false;
   ChHdr h{};
@@ -1087,7 +1109,7 @@ static bool page_image(GpuModel& m, const Geo& G, bool mtp, int i, uint64_t key,
   h.key = key;
   h.parent = parent;
   h.nl = nl;
-  h.kvb = G.kvb;
+  h.kvb = kvb;
   h.has_ik = G.has_ik;
   h.look = look;
   memcpy(h.toks, toks, sizeof h.toks);
@@ -1096,10 +1118,10 @@ static bool page_image(GpuModel& m, const Geo& G, bool mtp, int i, uint64_t key,
   const int r0 = i * KV_PAGE, k0 = i * KV_PAGE_BLOCKS;
   bool ok = true;
   for (int l = l0; l < l0 + nl && ok; l++, p += lb)
-    ok = xfer(m, false, kv_layer(m, 0, l), p, r0, r0 + KV_PAGE, KV_PAGE, G.row_b) &&
-         xfer(m, false, kv_layer(m, 1, l), p + (size_t)KV_PAGE * G.row_b, r0,
-              r0 + KV_PAGE, KV_PAGE, G.row_b) &&
-         xfer_ik(m, false, G.has_ik, l, p + 2 * (size_t)KV_PAGE * G.row_b,
+    ok = xfer(m, false, kv_layer(m, 0, l), p, r0, r0 + KV_PAGE, KV_PAGE, rb) &&
+         xfer(m, false, kv_layer(m, 1, l), p + (size_t)KV_PAGE * rb, r0,
+              r0 + KV_PAGE, KV_PAGE, rb) &&
+         xfer_ik(m, false, G.has_ik, l, p + 2 * (size_t)KV_PAGE * rb,
                  k0, k0 + KV_PAGE_BLOCKS, KV_PAGE_BLOCKS);
   return ok;
 }
@@ -1442,6 +1464,7 @@ static int restore_body(GpuModel& m, const CkEnt& e, const std::vector<int>& pro
   if (memcmp(p, prompt.data() + (size_t)nc * KV_PAGE, (size_t)nt * 4)) return RS_CKPT;
   p += (size_t)nt * 4;
   bool want_mtp = h.mtp && h.nl == G.nqsa + 1 && m.kv_nl > G.nqsa &&
+                  ck_mtp_kvb(h) == G.mtp_kvb &&
                   h.mtp_pos == n - 1 &&
                   h.mR_b == (uint64_t)g_cfg.branches * g_cfg.d * 4 &&
                   h.miraw_b == (m.d_miraw ? 4 * 128 * 4u : 0u);
@@ -1464,7 +1487,8 @@ static int restore_body(GpuModel& m, const CkEnt& e, const std::vector<int>& pro
     return std::async(std::launch::async, read_page,
                       mt ? mt_name(mtps[(size_t)i]) : ch_name(chunks[(size_t)i]), mt,
                       mt ? mtps[(size_t)i] : chunks[(size_t)i],
-                      mt ? chunks[(size_t)i] : ch[(size_t)i], mt ? 1 : G.nqsa, G.kvb,
+                      mt ? chunks[(size_t)i] : ch[(size_t)i], mt ? 1 : G.nqsa,
+                      mt ? G.mtp_kvb : G.kvb,
                       G.has_ik, toks, mt ? prompt[(size_t)(i + 1) * KV_PAGE] : -1);
   };
   // g_readers pages in flight: a network share is latency bound (one file
@@ -1480,7 +1504,6 @@ static int restore_body(GpuModel& m, const CkEnt& e, const std::vector<int>& pro
     win.clear();
   };
   refill();
-  const size_t lb = page_layer_b(G.kvb, G.has_ik);
   for (int j = 0; j < njobs; j++) {
     const auto tw = std::chrono::steady_clock::now();
     Rd r = win.front().get();
@@ -1505,14 +1528,16 @@ static int restore_body(GpuModel& m, const CkEnt& e, const std::vector<int>& pro
     }
     char* q = r.b.data() + sizeof(ChHdr);
     const int l0 = mt ? G.nqsa : 0, nl = mt ? 1 : G.nqsa;
+    const size_t rb = mt ? G.mtp_row_b : G.row_b;
+    const size_t lb = page_layer_b(mt ? G.mtp_kvb : G.kvb, G.has_ik);
     const int r0 = i * KV_PAGE, k0 = i * KV_PAGE_BLOCKS;
     bool ok = true;
     const auto th = std::chrono::steady_clock::now();
     for (int l = l0; l < l0 + nl && ok; l++, q += lb)
-      ok = xfer(m, true, kv_layer(m, 0, l), q, r0, r0 + KV_PAGE, KV_PAGE, G.row_b) &&
-           xfer(m, true, kv_layer(m, 1, l), q + (size_t)KV_PAGE * G.row_b, r0,
-                r0 + KV_PAGE, KV_PAGE, G.row_b) &&
-           xfer_ik(m, true, G.has_ik, l, q + 2 * (size_t)KV_PAGE * G.row_b,
+      ok = xfer(m, true, kv_layer(m, 0, l), q, r0, r0 + KV_PAGE, KV_PAGE, rb) &&
+           xfer(m, true, kv_layer(m, 1, l), q + (size_t)KV_PAGE * rb, r0,
+                r0 + KV_PAGE, KV_PAGE, rb) &&
+           xfer_ik(m, true, G.has_ik, l, q + 2 * (size_t)KV_PAGE * rb,
                    k0, k0 + KV_PAGE_BLOCKS, KV_PAGE_BLOCKS);
     tm.h2d_s += secs_since(th);
     buf_put(std::move(r.b));
@@ -1548,12 +1573,12 @@ static int restore_body(GpuModel& m, const CkEnt& e, const std::vector<int>& pro
                                   m.index_blocks) - k0));
   const int nl = want_mtp ? h.nl : G.nqsa;
   for (int l = 0; l < nl && ok; l++) {
-    ok = xfer(m, true, kv_layer(m, 0, l), src, r0, n, KV_PAGE, G.row_b) &&
-         xfer(m, true, kv_layer(m, 1, l), src + (size_t)nt * G.row_b, r0, n, KV_PAGE,
-              G.row_b) &&
-         xfer_ik(m, true, G.has_ik, l, src + 2 * (size_t)nt * G.row_b, k0,
+    const size_t rb = (l == G.nqsa) ? G.mtp_row_b : G.row_b;
+    ok = xfer(m, true, kv_layer(m, 0, l), src, r0, n, KV_PAGE, rb) &&
+         xfer(m, true, kv_layer(m, 1, l), src + (size_t)nt * rb, r0, n, KV_PAGE, rb) &&
+         xfer_ik(m, true, G.has_ik, l, src + 2 * (size_t)nt * rb, k0,
                  k0 + nik, h.nik);
-    src += 2 * (size_t)nt * G.row_b + (size_t)h.nik * ik_blk_b(G.has_ik);
+    src += 2 * (size_t)nt * rb + (size_t)h.nik * ik_blk_b(G.has_ik);
   }
   if (!ok) return RS_OTHER;
   if (want_mtp) {
@@ -4734,7 +4759,9 @@ static std::string build_weights_json(const GpuModel& m, const kvsnap::Cfg& kvs)
   // 8. KV cache precision & paging
   {
     const char* kv_dt = m.qsa_kv_nvfp4 ? "NVFP4" : m.qsa_kv_q8 ? "Q8" : m.qsa_kv_fp16 ? "FP16" : m.qsa_kv_fp32 ? "FP32" : "BF16";
-    std::string det = std::string(kv_dt) + (m.kv_paged ? " · paged" : " · linear");
+    const char* mtp_dt = m.mtp_kv_nvfp4 ? "NVFP4" : m.mtp_kv_q8 ? "Q8" : m.mtp_kv_fp16 ? "FP16" : m.mtp_kv_fp32 ? "FP32" : "BF16";
+    std::string det = std::string(kv_dt) + (m.mtp_avail ? std::string(" (MTP ") + mtp_dt + ")" : "") +
+                      (m.kv_paged ? " · paged" : " · linear");
     if (!kvs.dir.empty()) det += " · SSD cache";
     accels.push_back({"kv_cache", m.qsa_kv_nvfp4 || m.qsa_kv_q8 || m.kv_paged, det});
   }

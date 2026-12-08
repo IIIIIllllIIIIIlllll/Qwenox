@@ -553,8 +553,9 @@ const FIELDS = [
   {k:"PARALLEL", tab:"i", grp:"ctx", type:"par", nameZh:"并发请求数", nameEn:"Concurrency",
    helpZh:"同时处理的请求数；大于 1 需要分页 KV", helpEn:"Requests served at once; >1 needs paged KV"},
   {k:"KV_PAGED", tab:"i", grp:"ctx", type:"check", nameZh:"分页 KV", nameEn:"Paged KV", helpZh:"推荐开启", helpEn:"Recommended"},
-  {k:"KV_TYPE", tab:"i", grp:"ctx", type:"select", nameZh:"KV 缓存类型", nameEn:"KV cache type",
-   helpZh:"fp16 尾数更精细、范围较小；q8 / nvfp4（4-bit E2M1）逐级省显存", helpEn:"fp16: finer mantissa, narrower range; q8 / nvfp4 (4-bit E2M1): lower memory",
+  {k:"KV_TYPE", tab:"i", grp:"ctx", type:"select", nameZh:"KV 缓存类型（模型本体）", nameEn:"KV cache type (main model)",
+   helpZh:"仅控主模型；fp16 尾数更精细、范围较小；q8 / nvfp4（4-bit E2M1）逐级省显存（MTP 精度在下方「推理选项」单独设置）",
+   helpEn:"Main model only; fp16: finer mantissa, narrower range; q8 / nvfp4 (4-bit E2M1): lower memory (MTP KV is set separately under Inference options)",
    opts:[["bf16","BF16（默认）","BF16 (default)"],["fp16","FP16（半精度）","FP16 (half precision)"],["q8","Q8（省显存）","Q8 (saves memory)"],["nvfp4","NVFP4（4-bit 极限省显存）","NVFP4 (4-bit ultra-low memory)"]]},
   {k:"KV_POOL_TOKENS", tab:"i", grp:"ctx", type:"int", unit:"tokens", nameZh:"KV 池总量", nameEn:"KV pool size",
    helpZh:"全部并发共享；0 = 一条最大上下文，小于最大上下文时按最大上下文算", helpEn:"Shared by all requests; 0 = one max context; smaller values round up"},
@@ -590,6 +591,10 @@ const FIELDS = [
    helpEn:"GGUF only: requant dense weights to q6g64 at load (~0.76x bytes) for decode bandwidth; measured +1.2% PPL, ~10s extra per start"},
   {k:"MTP", tab:"i", grp:"misc", type:"check", nameZh:"启用 MTP 投机草稿", nameEn:"MTP speculative draft",
    helpZh:"关闭后完全不跑 MTP（ngram 轮保留，重启生效）", helpEn:"Off = no MTP at all (ngram rounds kept; applies after restart)"},
+  {k:"MTP_KV_TYPE", tab:"i", grp:"misc", type:"select", nameZh:"MTP KV 缓存类型", nameEn:"MTP KV cache type",
+   helpZh:"独立于模型本体 KV；仅 1 层（1M 池 BF16/FP16 约 2.0 GiB、Q8 约 1.0 GiB），关闭 MTP 时不生效",
+   helpEn:"Independent of main model KV; 1 layer only (~2.0 GiB BF16/FP16 or ~1.0 GiB Q8 per 1M pool); unused when MTP is off",
+   opts:[["bf16","BF16（默认）","BF16 (default)"],["fp16","FP16（半精度）","FP16 (half precision)"],["q8","Q8（省显存）","Q8 (saves memory)"]]},
   {k:"NGRAM", tab:"i", grp:"misc", type:"check", nameZh:"启用 n-gram 草稿", nameEn:"n-gram draft",
    helpZh:"默认关闭：MTP 草稿头已覆盖多数重复内容（纯 MTP 实测更快）；仅合成周期序列等 MTP 学不了的内容才值得开（重启生效）",
    helpEn:"Off by default: the MTP draft head already covers most repetitive content (pure MTP measured faster); only enable for synthetic periodic sequences MTP cannot learn (applies after restart)"},
@@ -1122,6 +1127,12 @@ function refreshMarks(){
     const k = row.dataset.k, f = FMAP[k];
     row.classList.toggle("dirty", dk.has(k));
     row.classList.toggle("bad", !!errs[k]);
+    if (k === "MTP_KV_TYPE"){
+      const mtpOff = eff(S.draft, "MTP") !== "1";
+      row.style.opacity = mtpOff ? "0.5" : "";
+      const sel = row.querySelector("select");
+      if (sel) sel.disabled = isEnv(k) || mtpOff;
+    }
     const msg = row.querySelector(".fmsg");
     msg.className = "fmsg"; msg.textContent = "";
     if (errs[k]){ msg.className = "fmsg err"; msg.textContent = errs[k]; }

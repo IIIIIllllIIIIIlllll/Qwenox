@@ -593,8 +593,8 @@ const std::vector<Field>& field_specs() {
          FieldKind::kText, FieldGroup::kAlways, {}},
         {1, "KV_PAGED", "分页 KV", "并发模式必须开启",
          "Paged KV", "Required for parallel mode", FieldKind::kBool, FieldGroup::kAlways, {}},
-        {1, "KV_TYPE", "KV 缓存类型", "bf16 默认；fp16 同为 16 位、尾数更精细；q8 / nvfp4 逐级省显存",
-         "KV cache type", "bf16 = default; fp16 = finer mantissa, same row size; q8 / nvfp4 = lower memory",
+        {1, "KV_TYPE", "KV 缓存类型（模型本体）", "仅控主模型；bf16 默认；fp16 尾数更精细；q8 / nvfp4 逐级省显存",
+         "KV cache type (main)", "Main model only; bf16 = default; fp16 = finer mantissa; q8 / nvfp4 = lower memory",
          FieldKind::kChoice, FieldGroup::kAlways,
          {{"bf16", "bf16（默认）", "bf16 (default)"}, {"fp16", "fp16（半精度）", "fp16 (half precision)"}, {"q8", "q8（省显存）", "q8 (saves memory)"}, {"nvfp4", "nvfp4（4-bit 省显存）", "nvfp4 (4-bit low memory)"}}},
         {0, "CVEC", "控制向量", "llama.cpp 控制向量 GGUF；留空表示关闭（见 docs/CVEC.md）",
@@ -629,6 +629,10 @@ const std::vector<Field>& field_specs() {
           {"2", "2（down）", "2 (down)"}, {"3", "3（两者）", "3 (both)"}}},
         {1, "MTP_GAMMA", "MTP gamma", "0 自动；1–8 固定草稿长度",
          "MTP gamma", "0 = auto; 1-8 fixes the draft length", FieldKind::kText, FieldGroup::kAlways, {}},
+        {1, "MTP_KV_TYPE", "MTP KV 缓存类型", "独立于模型本体；仅 1 层（默认 bf16，可选 fp16 / q8）",
+         "MTP KV cache type", "Independent of main model; 1 layer only (bf16 default, or fp16 / q8)",
+         FieldKind::kChoice, FieldGroup::kAlways,
+         {{"bf16", "bf16（默认）", "bf16 (default)"}, {"fp16", "fp16（半精度）", "fp16 (half precision)"}, {"q8", "q8（省显存）", "q8 (saves memory)"}}},
         {1, "MAX_IMAGES", "单请求图片上限", "1–256，按整个 messages 历史累计",
          "Max images/request", "1-256, counted across the whole messages history",
          FieldKind::kText, FieldGroup::kAlways, {}},
@@ -753,6 +757,7 @@ struct Model {
         values["ROPE_FACTOR"] = svcconf::cfg(conf, "ROPE_FACTOR", "1");
         values["MOE_A4"] = svcconf::cfg(conf, "MOE_A4", "0");
         values["MTP_GAMMA"] = svcconf::cfg(conf, "MTP_GAMMA", "0");
+        values["MTP_KV_TYPE"] = svcconf::cfg(conf, "MTP_KV_TYPE", "bf16");
         values["MAX_IMAGES"] = svcconf::cfg(conf, "MAX_IMAGES", "8");
 
         values["KVSNAP_MAX_GB"] = svcconf::cfg(conf, "KVSNAP_MAX_GB", "20");
@@ -1051,6 +1056,8 @@ std::vector<Check> validate(const Model& model) {
                 "QSA_INDEXER_BUDGET only accepts 0 (default 2048) or 4096"));
     if (model.get("KV_TYPE") != "bf16" && model.get("KV_TYPE") != "fp16" && model.get("KV_TYPE") != "q8" && model.get("KV_TYPE") != "nvfp4")
         fail(TR("KV_TYPE 只允许 bf16、fp16、q8 或 nvfp4", "KV_TYPE only accepts bf16, fp16, q8 or nvfp4"));
+    if (model.get("MTP_KV_TYPE") != "bf16" && model.get("MTP_KV_TYPE") != "fp16" && model.get("MTP_KV_TYPE") != "q8")
+        fail(TR("MTP_KV_TYPE 只允许 bf16、fp16 或 q8", "MTP_KV_TYPE only accepts bf16, fp16 or q8"));
     // 控制向量（CVEC，见 docs/CVEC.md）：留空 = 关闭；非空时校验文件/模式/scale/层区间。
     if (!model.get("CVEC").empty()) {
         check_file(TR("控制向量", "Control vector"), model.get("CVEC"), false, false, "GGUF");

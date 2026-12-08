@@ -1,15 +1,14 @@
 # KV cache precisions
 
-The engine stores the trunk and MTP layer K/V cache in one of four
-precisions, selected at engine start:
+The engine selects storage precisions for the **main model trunk** and the **MTP draft head** K/V cache independently at engine start:
 
-- `bf16` (default), `fp16`, `q8`, or `nvfp4` (4-bit E2M1, experimental).
-- Set `KV_TYPE=<precision>` in `service.conf` or select it in the web
-  launcher, Windows settings panel or terminal settings, then restart the
-  engine. Rebuild the engine and launcher/API together.
-- For direct engine invocation, set `QWENOX_KV_TYPE=bf16|fp16|q8|nvfp4`
-  (`f16`/`fp32`/`q8_0`/`fp4` spellings are also accepted). `QWENOX_KV_TYPE` is the
-  sole KV precision selector.
+- **Main model trunk (`KV_TYPE` / `QWENOX_KV_TYPE`)**: `bf16` (engine default), `fp16`, `q8`, or `nvfp4` (4-bit E2M1, experimental).
+  - Set `KV_TYPE=<precision>` in `service.conf` or select it in the web launcher, Windows settings panel, or terminal settings, then restart the engine.
+  - For direct engine invocation, set `QWENOX_KV_TYPE=bf16|fp16|q8|nvfp4` (`f16`/`fp32`/`q8_0`/`fp4` spellings are also accepted).
+- **MTP draft head (`MTP_KV_TYPE` / `QWENOX_MTP_KV_TYPE`)**: `bf16` by default, decoupled from the trunk `KV_TYPE`.
+  - Covers only 1 QSA layer with no transposed-V twin (~`2.00 GiB` for `bf16`/`fp16` or ~`1.01 GiB` for `q8` at a 1M-token pool), allowing the trunk to use `nvfp4`/`q8` for memory savings without degrading draft-head KV precision.
+  - Set `MTP_KV_TYPE=bf16|fp16|q8` in `service.conf` or in the web launcher (next to the MTP toggle under Inference options) and terminal settings (unused when MTP is disabled).
+  - For direct engine invocation, `QWENOX_MTP_KV_TYPE` also accepts `bf16`/`fp16`/`f16`/`fp32`/`f32`/`q8`/`q8_0`/`nvfp4`/`fp4`.
 
 ## Common semantics
 
@@ -17,11 +16,15 @@ precisions, selected at engine start:
   store time. Decode expands them back to FP32 in the split attention
   kernel.
 - Paging, scrambled physical pages, shared-prefix copy-on-write, dynamic
-  graph bases, MTP views and SSD snapshot payloads preserve the native
-  encoding bytes. Snapshot format tags and schema fingerprints isolate the
-  encodings (BF16 tag 2, FP32 tag 4, Q8 tag 8, FP16 tag 16, NVFP4 tag 32):
-  equal row sizes never authorize reuse, and snapshots of different encodings
-  cannot be restored into one another.
+  graph bases, the standalone MTP layer, and SSD snapshot payloads preserve
+  each layer's native encoding bytes (trunk and MTP share the same physical
+  page table `ptab` while allocating separate storage per precision).
+  Snapshot format tags and schema fingerprints isolate encodings (BF16 tag 2,
+  FP32 tag 4, Q8 tag 8, FP16 tag 16, NVFP4 tag 32): equal row sizes never
+  authorize reuse, and trunk snapshots of different encodings cannot be
+  restored into one another. Checkpoint headers additionally record `mtp_kvb`
+  (0 in legacy files defaults to trunk `kvb`); when only `MTP_KV_TYPE` changes,
+  trunk snapshots still restore intact while skipping the mismatched MTP tail.
 - The sparse indexer and GDN states keep their own storage precisions
   regardless of the KV choice. By default the indexer uses `q8_128` 8-bit
   quantization (symmetric INT8 per 128-dim block plus one FP32 scale,

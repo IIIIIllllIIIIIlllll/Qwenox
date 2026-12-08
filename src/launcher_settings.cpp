@@ -192,7 +192,7 @@ const std::pair<const char*, const char*> kDefaults[] = {
     {"ENGINE_HOST", "127.0.0.1"}, {"ENGINE_PORT", "8730"},
     {"API_HOST", "0.0.0.0"}, {"API_PORT", "8731"},
     {"MAX_CONTEXT", "262144"}, {"PARALLEL", "4"},
-    {"KV_PAGED", "1"}, {"KV_POOL_TOKENS", "0"}, {"KV_TYPE", "bf16"},
+    {"KV_PAGED", "1"}, {"KV_POOL_TOKENS", "0"}, {"KV_TYPE", "bf16"}, {"MTP_KV_TYPE", "bf16"},
     {"PREFILL_CHUNK", "0"}, {"CONC_PREFILL_CHUNK", "8192"},
     {"ROPE_FACTOR", "1"}, {"QSA_INDEXER_BUDGET", "0"},
     {"KVSNAP_MAX_GB", "20"}, {"KVSNAP_DIR", ""}, {"RCKPT_MAX", "8"},
@@ -1299,7 +1299,7 @@ const char* kProfileKeys[] = {
     // 推理设置
     "MAX_CONTEXT", "PARALLEL", "KV_PAGED", "KV_POOL_TOKENS", "KV_TYPE", "PREFILL_CHUNK",
     "CONC_PREFILL_CHUNK", "QSA_INDEXER_BUDGET", "KVSNAP_MAX_GB", "KVSNAP_DIR",
-    "MOE_A4", "GGUF_DENSE_Q6", "MTP", "NGRAM", "MAX_IMAGES", "VIZ", "AFFINITY", "PLE_URING", "MEMORY_CAP_GB",
+    "MOE_A4", "GGUF_DENSE_Q6", "MTP", "MTP_KV_TYPE", "NGRAM", "MAX_IMAGES", "VIZ", "AFFINITY", "PLE_URING", "MEMORY_CAP_GB",
     "MIN_AVAILABLE_GB", "START_TIMEOUT", "STALL_TIMEOUT",
     "CVEC", "CVEC_MODE", "CVEC_SCALE", "CVEC_LAYERS",
 };
@@ -1928,6 +1928,13 @@ static json estimate_memory_json(const svcconf::Conf& conf, const std::string& m
     const bool kv_q8 = (kv_type == "q8");
     const bool kv_nvfp4 = (kv_type == "nvfp4" || kv_type == "fp4");
     const bool kv_fp32 = (kv_type == "fp32");
+    std::string mtp_kv_type = cfg_str("MTP_KV_TYPE");
+    for (char& c : mtp_kv_type) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (mtp_kv_type.empty()) mtp_kv_type = "bf16";
+    const double mtp_kv_row_b = (mtp_kv_type == "nvfp4" || mtp_kv_type == "fp4") ? 320.0
+                                : (mtp_kv_type == "q8")                          ? 544.0
+                                : (mtp_kv_type == "fp32")                        ? 2048.0
+                                                                                 : 1024.0;
     const bool mtp_on = cfg_int("MTP", 1) != 0;
     const bool dense_q6 = cfg_int("GGUF_DENSE_Q6", 0) != 0;
 
@@ -2027,13 +2034,16 @@ static json estimate_memory_json(const svcconf::Conf& conf, const std::string& m
         double b = 0.0;
         if (q8_mode || nvfp4_mode) {
             const double row_b = nvfp4_mode ? 320.0 : 544.0;
-            b += 2.0 * nkv * pool_rows * row_b;
+            b += 2.0 * nqsa * pool_rows * row_b;
             b += 2.0 * mc * 512.0 * 2.0;  // expand scratch
         } else if (fp32_mode) {
-            b += 2.0 * nkv * pool_rows * 512.0 * 4.0;
+            b += 2.0 * nqsa * pool_rows * 512.0 * 4.0;
         } else {
-            b += 2.0 * nkv * pool_rows * 512.0 * 2.0;        // K + V
+            b += 2.0 * nqsa * pool_rows * 512.0 * 2.0;       // trunk K + V
             b += 1.0 * nqsa * pool_rows * 512.0 * 2.0;       // BTV transposed V
+        }
+        if (mtp_on) {
+            b += 2.0 * pool_rows * mtp_kv_row_b;             // standalone MTP K + V (no BTV)
         }
         // Indexer: q8_128 (132 B/block) + d_iscores + d_iselected + union
         b += static_cast<double>(nkv) * pool_ik_rows * 132.0;
@@ -2351,6 +2361,11 @@ bool extra_validate(const svcconf::Conf& conf, std::string* err) {
     const std::string kvt = svcconf::cfg(conf, "KV_TYPE", "bf16");
     if (kvt != "bf16" && kvt != "fp16" && kvt != "q8" && kvt != "nvfp4") {
         *err = "KV_TYPE must be bf16, fp16, q8 or nvfp4";
+        return false;
+    }
+    const std::string mkvt = svcconf::cfg(conf, "MTP_KV_TYPE", "bf16");
+    if (mkvt != "bf16" && mkvt != "fp16" && mkvt != "q8") {
+        *err = "MTP_KV_TYPE must be bf16, fp16 or q8";
         return false;
     }
     // 控制向量（CVEC，见 docs/CVEC.md）：非空文件时才校验模式/scale/层区间。

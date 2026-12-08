@@ -182,6 +182,8 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
   const bool kv_nvfp4 = kv_type_env() == KvType::NVFP4;
   const bool kv_fp16 = kv_type_env() == KvType::F16;
   const bool kv_fp32 = kv_type_env() == KvType::F32;
+  const KvType mtp_kvt = mtp_kv_type_env();
+  const bool mtp_kv_bf16 = mtp_kvt == KvType::BF16;
   const bool index_f32 = getenv("QWENOX_INDEX_BF16") == nullptr;
   const bool btv = !kv_q8 && !kv_nvfp4 && !kv_fp32;
   const bool fused = getenv("QWENOX_PREFILL_UNFUSED") == nullptr;
@@ -217,13 +219,6 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
   const char* kvpe = getenv("QWENOX_KV_PAGED");
   const bool kv_bf16_pg_ok =
       qsa_dense || !(btv && getenv("QWENOX_QSA_WMMA6"));
-  const bool kv_paged = (kv_q8 || kv_nvfp4 || kv_fp16 || kv_fp32 || kv_bf16_pg_ok) && kvpe && atoi(kvpe) != 0;
-  const size_t kvpg = (mc + KV_PAGE - 1) / KV_PAGE;
-  // A2/A3：物理页池 = kv_pool_pages_for(mc) 页（默认 kvpg，QWENOX_KV_POOL_TOKENS 可加大）
-  // + 1 个 guard 页；页表仍是每序列 kvpg 项
-  const size_t kvpool = (size_t)kv_pool_pages_for((int)mc);
-  const size_t kv_rows = kv_paged ? (kvpool + 1) * KV_PAGE : mc;
-  const size_t ik_rows = kv_paged ? (kvpool + 1) * KV_PAGE_BLOCKS : ib;
   // MTP draft head（构造函数同款开启条件）
   const char* nospec_e = getenv("QWENOX_NOSPEC");
   const bool nospec = nospec_e != nullptr && strcmp(nospec_e, "0") != 0;
@@ -232,7 +227,16 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
                            !getenv("QWENOX_MOE_UNTILED") &&
                            !getenv("QWENOX_MOE_FP32_IO");
   const bool mtp_on = ck.find("mtp.fc_hidden.weight") && moe_default;
-  // B0：MTP 层是 KV/ik 数组的第 nqsa 层（与 trunk 共用页池，无 d_vcbt）
+  const bool need_bf16_pg = (!kv_q8 && !kv_nvfp4 && !kv_fp16 && !kv_fp32) ||
+                            (mtp_on && mtp_kv_bf16);
+  const bool kv_paged = (!need_bf16_pg || kv_bf16_pg_ok) && kvpe && atoi(kvpe) != 0;
+  const size_t kvpg = (mc + KV_PAGE - 1) / KV_PAGE;
+  // A2/A3：物理页池 = kv_pool_pages_for(mc) 页（默认 kvpg，QWENOX_KV_POOL_TOKENS 可加大）
+  // + 1 个 guard 页；页表仍是每序列 kvpg 项
+  const size_t kvpool = (size_t)kv_pool_pages_for((int)mc);
+  const size_t kv_rows = kv_paged ? (kvpool + 1) * KV_PAGE : mc;
+  const size_t ik_rows = kv_paged ? (kvpool + 1) * KV_PAGE_BLOCKS : ib;
+  // B0：MTP 层共用页池与 ik 数组（第 nqsa 层），KV 独立按 QWENOX_MTP_KV_TYPE 分配（无 d_vcbt）
   const size_t nkv = nqsa + (mtp_on ? 1 : 0);
   if (kv_paged) add(kvpg * 4);  // d_ptab
   add((size_t)64 << 20);  // decode 单行小缓冲合计（d_R..d_logits 等）
@@ -302,8 +306,8 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
   }
   if (kv_q8 || kv_nvfp4) {
     const size_t row_b = kv_nvfp4 ? KV_NVFP4_ROW_BYTES : KV_Q8_ROW_BYTES;
-    add(nkv * kv_rows * row_b);  // K, including per-group scales
-    add(nkv * kv_rows * row_b);  // V; no full-size BF16 twin
+    add(nqsa * kv_rows * row_b);  // trunk K, including per-group scales
+    add(nqsa * kv_rows * row_b);  // trunk V; no full-size BF16 twin
     if (q8_prefill_expand_env()) {
       const size_t rows = (mc + 3) & ~(size_t)3;
       add(rows * 512 * 2);  // one layer's BF16 K
@@ -318,9 +322,9 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
       }
     }
   } else if (kv_fp32) {
-    add(2 * nkv * kv_rows * 512 * 4);       // d_kc + d_vc（含 MTP 层）
+    add(2 * nqsa * kv_rows * 512 * 4);      // trunk d_kc + d_vc
   } else {
-    add(2 * nkv * kv_rows * 512 * 2);       // d_kcb + d_vcb（含 MTP 层）
+    add(2 * nqsa * kv_rows * 512 * 2);      // trunk d_kcb + d_vcb
     if (btv) add(nqsa * ((kv_rows + 3) / 4) * 2 * 256 * 4 * 2);  // d_vcbt
     // QSA union: d_ublk (uint32) + d_umask (uint16 / uint32) + d_ucount（按单 chunk 组数）
     if (btv && g_index_budget == 512) {
@@ -331,6 +335,13 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
       add(u8 ? std::max(ng * QSA_UCAP * 2, ng8 * QSA_UCAP8 * 4) : ng * QSA_UCAP * 2);
       add(ng * 4);
     }
+  }
+  if (mtp_on) {
+    const size_t mtp_row_b = mtp_kvt == KvType::NVFP4 ? KV_NVFP4_ROW_BYTES
+                             : mtp_kvt == KvType::Q8  ? KV_Q8_ROW_BYTES
+                             : mtp_kvt == KvType::F32 ? (size_t)512 * 4
+                                                      : (size_t)512 * 2;
+    add(2 * kv_rows * mtp_row_b);  // standalone MTP K + V layer (no BTV)
   }
   add(2 * mc * 4);                          // d_posarr + d_ringarr
   // prefill 批缓冲（BP 维）

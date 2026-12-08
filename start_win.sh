@@ -74,6 +74,7 @@ RCKPT_MAX="${RCKPT_MAX:-8}"
 # w4b 只放得下 256K。
 KV_PAGED="${KV_PAGED:-1}"
 KV_TYPE="${KV_TYPE:-bf16}"
+MTP_KV_TYPE="${MTP_KV_TYPE:-bf16}"
 # 控制向量（CVEC，见 docs/CVEC.md）：留空 = 关闭。
 CVEC="${CVEC-}"
 CVEC_MODE="${CVEC_MODE:-project}"
@@ -100,6 +101,7 @@ if [[ "$engine_connect_host" == 0.0.0.0 ]]; then engine_connect_host=127.0.0.1; 
 [[ "$KVSNAP_MAX_GB" =~ ^(0|[1-9][0-9]*)$ ]] || fail 'KVSNAP_MAX_GB 必须为非负整数'
 [[ "$RCKPT_MAX" =~ ^(0|[1-9][0-9]*)$ ]] || fail 'RCKPT_MAX 必须为非负整数'
 [[ "$KV_TYPE" == bf16 || "$KV_TYPE" == fp16 || "$KV_TYPE" == q8 || "$KV_TYPE" == nvfp4 ]] || fail "KV_TYPE must be bf16, fp16, q8 or nvfp4"
+[[ "$MTP_KV_TYPE" == bf16 || "$MTP_KV_TYPE" == fp16 || "$MTP_KV_TYPE" == q8 ]] || fail "MTP_KV_TYPE must be bf16, fp16 or q8"
 # 控制向量：只在启用（CVEC 非空）时校验模式/scale/层区间。
 if [[ -n "$CVEC" ]]; then
   [[ "$CVEC_MODE" == project || "$CVEC_MODE" == add ]] || fail 'CVEC_MODE 只允许 project 或 add'
@@ -172,6 +174,7 @@ fi
 # Windows 默认 8192（8K 单块无尾块，比 6144 快 +5.3%/+0.7%，工作区多 ~1.7 GiB；
 # 256K 下 16384 会顶破 95 GiB arena 上限）。
 export QWENOX_KV_TYPE="$KV_TYPE"
+export QWENOX_MTP_KV_TYPE="$MTP_KV_TYPE"
 # 控制向量（CVEC）：留空时清掉外部残留，其余参数只在开启时导出。
 unset QWENOX_CVEC QWENOX_CVEC_MODE QWENOX_CVEC_SCALE QWENOX_CVEC_LAYERS
 if [[ -n "$CVEC" ]]; then

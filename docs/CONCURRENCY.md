@@ -22,7 +22,8 @@
 | `KV_PAGED` | 1 | `PARALLEL>1` 必须；启动器拒绝 `KV_PAGED=0` + `PARALLEL>1`（引擎侧会降级为 1 槽并告警） |
 | `KV_POOL_TOKENS` | 1048576 | 全部槽位共享的 KV 页池大小（token）。取 `max(KV_POOL_TOKENS, MAX_CONTEXT)`；0 = 正好一条 `MAX_CONTEXT` 序列 |
 | `MAX_CONTEXT` | 262144 | 单条请求的输入+输出上限，同时是池的默认大小 |
-| `KV_TYPE` | q8 | KV 数据类型（bf16 每 token 约 37.5 KiB，q8 约减半，nvfp4 再减约 41%；1M 池 q8 约 13.8 GiB、nvfp4 约 8.1 GiB，10+1 层 35B 更低） |
+| `KV_TYPE` | q8 | 主模型本体 KV 数据类型（bf16 每 token 约 37.5 KiB，q8 约减半，nvfp4 再减约 41%；1M 池 12 层本体 q8 约 12.7 GiB、nvfp4 约 7.5 GiB，10 层 35B 更低） |
+| `MTP_KV_TYPE` | bf16 | MTP 草稿头独立 KV 数据类型（默认 `bf16`，可选 `fp16` / `q8`；仅 1 层，1M 池 `bf16`/`fp16` 约 2.0 GiB、`q8` 约 1.0 GiB；与本体解耦，关闭 MTP 时不生效） |
 | `RCKPT_MAX` | 8 | RAM 检查点（GDN 状态）个数上限，单个约 118 MB |
 | `KVSNAP_MAX_GB` | 0 | SSD KV 快照容量上限，0 = 关闭 |
 
@@ -40,8 +41,8 @@ API（槽位守卫队列）和引擎（FIFO 准入队列）里排队，直到有
 构成：每槽一份 GDN 状态 `d_S`（113 MB）+ verify 回滚检查点 `d_ckpt`（约 118 MB）
 + conv/ring/indexer raw + MTP 流状态（`d_mR` 池的一行）+ 页表；另外会合 verify
 的共享行窗口按槽备份一份（9 行 ≈ 50 MB，`QWENOX_VR_RESTORE`，见确定性一节）。
-MTP 层的 KV / indexer keys 是共享页池里的一层（pool layer nqsa，B0），和主干 KV
-一样按页取用，不按 `MAX_CONTEXT` 每路预分配。
+MTP 层的 KV（独立 1 层按 `QWENOX_MTP_KV_TYPE` 分配）与 indexer keys（pool layer nqsa）
+共用同一份分页表，和主干 KV 一样按页取用，不按 `MAX_CONTEXT` 每路预分配。
 
 ## decode：会合合批（聚合）
 

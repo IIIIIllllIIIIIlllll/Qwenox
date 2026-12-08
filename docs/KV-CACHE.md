@@ -1,21 +1,24 @@
 # KV 缓存精度
 
-引擎在启动时选定主干与 MTP 层 K/V 缓存的存储精度，四种之一：
+引擎在启动时分别选定**主模型本体**与 **MTP 草稿头**的 K/V 缓存存储精度，两者相互独立：
 
-- `bf16`（默认）、`fp16`、`q8` 或 `nvfp4`（4-bit E2M1，实验性）。
-- 在 `service.conf` 里设 `KV_TYPE=<精度>`，或在网页启动器、Windows
-  设置面板、终端设置里选择，然后重启引擎。引擎与启动器/API 一起重新编译。
-- 直接运行引擎时设 `QWENOX_KV_TYPE=bf16|fp16|q8|nvfp4`（也接受
-  `f16`/`fp32`/`q8_0`/`fp4` 写法）。`QWENOX_KV_TYPE` 是唯一的 KV 精度选择项。
+- **主模型本体（`KV_TYPE` / `QWENOX_KV_TYPE`）**：`bf16`（引擎默认）、`fp16`、`q8` 或 `nvfp4`（4-bit E2M1，实验性）。
+  - 在 `service.conf` 里设 `KV_TYPE=<精度>`，或在网页启动器、Windows 设置面板、终端设置里选择，然后重启引擎。
+  - 直接运行引擎时设 `QWENOX_KV_TYPE=bf16|fp16|q8|nvfp4`（也接受 `f16`/`fp32`/`q8_0`/`fp4` 写法）。
+- **MTP 草稿头（`MTP_KV_TYPE` / `QWENOX_MTP_KV_TYPE`）**：默认 `bf16`，不随本体 `KV_TYPE` 变化。
+  - 仅 1 层 QSA（不分配转置 V 孪生；1M 页池下 `bf16`/`fp16` 约 `2.00 GiB`、`q8` 约 `1.01 GiB`），便于在本体使用 `nvfp4`/`q8` 省显存时保持 MTP 草稿质量。
+  - 在 `service.conf` 里设 `MTP_KV_TYPE=bf16|fp16|q8`，或在网页启动器「推理选项」的 MTP 开关旁及终端设置中选择（关闭 MTP 时不生效）。
+  - 直接运行引擎时设 `QWENOX_MTP_KV_TYPE`（同样接受 `bf16`/`fp16`/`f16`/`fp32`/`f32`/`q8`/`q8_0`/`nvfp4`/`fp4`）。
 
 ## 通用语义
 
 - K、V 行在写入时从 FP32 按 round-to-nearest-even 直接舍入；decode 在
   split attention 内核里把它们展开回 FP32。
-- 分页、乱序物理页、共享前缀写时复制、动态图基址、MTP 视图和 SSD 快照
-  载荷都保留原始编码字节。快照格式标签与 schema 指纹隔离各编码
-  （BF16 标签 2、FP32 标签 4、Q8 标签 8、FP16 标签 16、NVFP4 标签 32）：行大小相同不构成复用授权，
-  不同编码的快照不能互相恢复。
+- 分页、乱序物理页、共享前缀写时复制、动态图基址、独立 MTP 层与 SSD 快照
+  载荷都保留各自原始编码字节（主模型与 MTP 共享同一份物理页表 `ptab`，但各自按独立格式分配存储）。
+  快照格式标签与 schema 指纹隔离各编码（BF16 标签 2、FP32 标签 4、Q8 标签 8、FP16 标签 16、NVFP4 标签 32）：
+  行大小相同不构成复用授权，不同编码的主干快照不能互相恢复；检查点头另记录 `mtp_kvb`（旧快照为 0 时等同主干 `kvb`），
+  主干格式一致而仅 MTP KV 格式变化时，主干前缀仍可完整命中恢复、仅跳过旧 MTP 层缓存。
 - 稀疏 indexer 与 GDN 状态保持各自的存储精度，与 KV 选择无关。indexer 默认采用
   `q8_128` 8-bit 量化（按 128 维块对称 INT8 + 每块 1 个 FP32 scale，`132 B/block`）：
   decode 使用 8-lane `uint4` + `sudot4` 评分与 16-block 组最大值（`tmax16`）精确剪枝

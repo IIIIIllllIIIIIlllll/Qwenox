@@ -27,6 +27,7 @@ serve_init() {
   # 旧版 service.conf 没有这几项时的缺省值（与 service.conf 相同）
   KV_PAGED="${KV_PAGED:-1}"
   KV_TYPE="${KV_TYPE:-bf16}"
+  MTP_KV_TYPE="${MTP_KV_TYPE:-bf16}"
   # MTP 投机草稿总开关：0 = 导出 QWENOX_NOSPEC=1，引擎完全不跑 MTP 草稿轮
   # （chain 退化为纯 ngram 轮 + 串行，见 51_host_cfg.inc 的 chain_mtp/use_spec）。
   # 引擎只查 QWENOX_NOSPEC 的存在性，用户已 export 的值不覆盖（同名环境变量优先）。
@@ -93,6 +94,7 @@ serve_init() {
   done
   [[ "$PLE_URING" =~ ^[01]$ ]] || fail 'PLE_URING 必须为 0 或 1'
   [[ "$KV_TYPE" == bf16 || "$KV_TYPE" == fp16 || "$KV_TYPE" == q8 || "$KV_TYPE" == nvfp4 ]] || fail "KV_TYPE must be bf16, fp16, q8 or nvfp4"
+  [[ "$MTP_KV_TYPE" == bf16 || "$MTP_KV_TYPE" == fp16 || "$MTP_KV_TYPE" == q8 ]] || fail "MTP_KV_TYPE must be bf16, fp16 or q8"
   # 控制向量：只在启用（CVEC 非空）时校验模式/scale/层区间，关闭时不理会残留参数。
   if [[ -n "$CVEC" ]]; then
     [[ "$CVEC_MODE" == project || "$CVEC_MODE" == add ]] || fail 'CVEC_MODE 只允许 project 或 add'
@@ -172,6 +174,7 @@ serve_run() {
   # Existing production options; no closed-source modules or experimental paths.
   # （放在 --check 之前：--check 会打印这些变量，验证脚本据此复现生产环境）
   export QWENOX_KV_TYPE="$KV_TYPE"
+  export QWENOX_MTP_KV_TYPE="$MTP_KV_TYPE"
   # 控制向量（CVEC）：留空时清掉外部残留，其余参数只在开启时导出。
   unset QWENOX_CVEC QWENOX_CVEC_MODE QWENOX_CVEC_SCALE QWENOX_CVEC_LAYERS
   if [[ -n "$CVEC" ]]; then

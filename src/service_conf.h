@@ -27,7 +27,7 @@ inline const char* kManagedKeys[] = {
     "MODEL_FILE", "NGRAM_FILE", "OVERLAY_FILE", "MTP_FILE", "VISION_FILE",
     "GGUF_FILE", "GGUF_MTP_FILE", "GGUF_VISION_FILE", "GGUF_PLE_FILE",
     "TOKENIZER_DIR", "MAX_CONTEXT", "PARALLEL", "KV_POOL_TOKENS", "KV_PAGED", "KV_TYPE",
-    "PREFILL_CHUNK", "ROPE_FACTOR", "MTP", "NGRAM",
+    "PREFILL_CHUNK", "ROPE_FACTOR", "MTP", "MTP_KV_TYPE", "NGRAM",
     "KVSNAP_MAX_GB", "KVSNAP_DIR", "MOE_A4", "GGUF_DENSE_Q6", "QSA_INDEXER_BUDGET", "AFFINITY",
     "CVEC", "CVEC_MODE", "CVEC_SCALE", "CVEC_LAYERS",
     "ENGINE_HOST", "ENGINE_PORT", "API_HOST", "API_PORT",
@@ -382,6 +382,11 @@ inline bool validate_conf(const Conf& conf, std::string* err,
     const std::string kv_type = cfg(conf, "KV_TYPE", "bf16");
     if (kv_type != "bf16" && kv_type != "fp16" && kv_type != "q8" && kv_type != "nvfp4") {
         *err = "KV_TYPE must be bf16, fp16, q8 or nvfp4";
+        return false;
+    }
+    const std::string mtp_kv_type = cfg(conf, "MTP_KV_TYPE", "bf16");
+    if (mtp_kv_type != "bf16" && mtp_kv_type != "fp16" && mtp_kv_type != "q8") {
+        *err = "MTP_KV_TYPE must be bf16, fp16 or q8";
         return false;
     }
     if (!get_int("KV_PAGED", 1, 0, 1, &kv_paged)) return false;

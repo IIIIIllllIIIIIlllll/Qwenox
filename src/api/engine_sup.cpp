@@ -479,6 +479,7 @@ bool start(const std::string& root, const svcconf::Conf& conf, std::string* err)
 
     // 生产加速路径均已在引擎内固化默认常开；此处仅按 service.conf 下发用户配置
     SetEnvironmentVariableA("QWENOX_KV_TYPE", svcconf::cfg(conf, "KV_TYPE", "bf16").c_str());
+    SetEnvironmentVariableA("QWENOX_MTP_KV_TYPE", svcconf::cfg(conf, "MTP_KV_TYPE", "bf16").c_str());
     // 控制向量（CVEC）：空值 = 清除外部残留。
     SetEnvironmentVariableA("QWENOX_CVEC", cvec_file.empty() ? nullptr : cvec_file.c_str());
     SetEnvironmentVariableA("QWENOX_CVEC_MODE",

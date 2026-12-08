@@ -40,16 +40,18 @@ struct Cfg {
 static Cfg g_cfg;
 
 enum class KvType { F32, BF16, F16, Q8, NVFP4 };
-static KvType kv_type_env() {
-  const char* e = getenv("QWENOX_KV_TYPE");
+static KvType parse_kv_type_env(const char* env_name) {
+  const char* e = getenv(env_name);
   if (!e || !*e) return KvType::BF16;
   if (!strcmp(e, "bf16")) return KvType::BF16;
   if (!strcmp(e, "fp16") || !strcmp(e, "f16")) return KvType::F16;
   if (!strcmp(e, "fp32") || !strcmp(e, "f32")) return KvType::F32;
   if (!strcmp(e, "q8") || !strcmp(e, "q8_0")) return KvType::Q8;
   if (!strcmp(e, "nvfp4") || !strcmp(e, "fp4")) return KvType::NVFP4;
-  throw std::runtime_error("QWENOX_KV_TYPE must be bf16, fp16, fp32, q8, or nvfp4");
+  throw std::runtime_error(std::string(env_name) + " must be bf16, fp16, fp32, q8, or nvfp4");
 }
+static KvType kv_type_env() { return parse_kv_type_env("QWENOX_KV_TYPE"); }
+static KvType mtp_kv_type_env() { return parse_kv_type_env("QWENOX_MTP_KV_TYPE"); }
 
 // Native KV formats:
 //   Q8:    symmetric int8, 32 consecutive dimensions per group, FP16 scale (544 B/row).
