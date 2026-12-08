@@ -1200,10 +1200,14 @@ static void gguf_dense_apply(Checkpoint& ck) {
   if (ple) gguf_map::add_ple_table(ck, *g_gguf, g_cfg.ple_row);
   gguf_map::g_keep = nullptr;
   size_t bytes = 0, nbytes = 0;
-  int n8 = 0, nn = 0, n24 = 0;
+  int n0 = 0, n8 = 0, nn = 0, n24 = 0;
   for (auto& kv : ck.tensors()) {
+    if (is_ple_offarena(kv.second)) continue;
     const uint32_t dt = kv.second.dtype;
-    if (dt == 8 || dt == 1 || dt == 24) {
+    if (dt == 0) {
+      bytes += kv.second.data_size;
+      n0++;
+    } else if (dt == 8 || dt == 1 || dt == 24) {
       bytes += kv.second.data_size;
       n8 += dt == 8;
       n24 += dt == 24;
@@ -1218,15 +1222,16 @@ static void gguf_dense_apply(Checkpoint& ck) {
   const char* ple_tag = "; PLE table IQ4_NL";
   if (ple) {
     const Tensor* pt = ck.find("layers.1.ple.ngram_embedding.weight");
-    if (pt && pt->dtype == 12) ple_tag = "; PLE table Q5_0";
+    if (pt && pt->dtype == 0) ple_tag = "; PLE table BF16";
+    else if (pt && pt->dtype == 12) ple_tag = "; PLE table Q5_0";
     else if (pt && pt->dtype == 13) ple_tag = "; PLE table Q8_0";
   }
   double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   fprintf(stderr,
-          "gguf dense: %zu tensors from GGUF%s (%d q8g32, %d q6g64, %d native %.2f GiB, "
-          "%.2f GiB synthetic, %.1f s)%s\n",
+          "gguf dense: %zu tensors from GGUF%s (%d bf16, %d q8g32, %d q6g64, %d native %.2f GiB, "
+          "%.2f GiB total, %.1f s)%s\n",
           n, mtp_src ? (g_gguf_mtp_embedded ? " + embedded MTP" : " + MTP sidecar") : "",
-          n8, n24, nn, nbytes / 1073741824.0,
+          n0, n8, n24, nn, nbytes / 1073741824.0,
           bytes / 1073741824.0, s,
           ple ? ple_tag : g_gguf_ple ? "; PLE table external" : "");
 }
@@ -2706,6 +2711,14 @@ static bool gemv2(const WView& a, const WView& b, const float* x, float* ya, flo
     q8g32_gemv_fused4_st(1, false, a.cols < 1024 ? 8 : 32, m, x, a.cols, a.cols, g_str);
     return true;
   }
+  if (a.dtype == 0 && b.dtype == 0 && a.cols == b.cols && a.rows > 0 && b.rows > 0 &&
+      (a.cols % 8) == 0 && a.cols < 2048 && (((uintptr_t)x & 15) == 0)) {
+    const unsigned b0 = (unsigned)((a.rows + 7) / 8);
+    const unsigned b1 = (unsigned)((b.rows + 7) / 8);
+    launch_k_bf16_gemv_2m(b0 + b1, 1, 1, 256, 0, (const uint16_t*)a.data, ya, a.rows, b0,
+                          (const uint16_t*)b.data, yb, b.rows, x, a.cols, g_str);
+    return true;
+  }
   if (a.dtype == b.dtype && is_ht_dtype(a.dtype)) {
     const WView ws[2] = {a, b};
     float* const ys[2] = {ya, yb};
@@ -2838,8 +2851,14 @@ static void gemv(const WView& w, const float* x, float* y, uint64_t row_off = 0,
   } else if (g_dense_rowfast && w.dtype == 0 && rows < 64 && w.cols % 8 == 0 && w.cols >= 2048) {
     // 8-bit dense only: keeps the 4-bit hgn path bit-exact (g3_verify 3)
     launch_k_bf16_gemv_row((unsigned)rows, 1, 1, 256, 0, (const uint16_t*)w.data + row_off * w.cols, x, y, w.cols, g_str);
+  } else if (w.dtype == 0 && (w.cols % 8) == 0 && w.cols >= 2048 && rows >= 64) {
+    // 1-block-per-row (128t) streams contiguous 2048B/step at ~190-218 GB/s
+    // across every shape (hc_down, k/v, shexp, out_proj, qkv, z, lm_head).
+    bf16_gemv_brow_st(1, false, (const uint16_t*)w.data + row_off * w.cols, x, y, rows, w.cols,
+                      w.cols, g_str);
   } else if (w.dtype == 0) {
-    launch_k_bf16_gemv((unsigned)blocks, 1, 1, threads, 0, (const uint16_t*)w.data + row_off * w.cols, x, y, rows, w.cols, g_str);
+    uint64_t blocks_bf16 = (rows + 7) / 8;
+    launch_k_bf16_gemv((unsigned)blocks_bf16, 1, 1, 256, 0, (const uint16_t*)w.data + row_off * w.cols, x, y, rows, w.cols, g_str);
   } else if (w.dtype == 25) {
     if ((row_off & 3) || (rows & 3) || (w.cols & 127))
       throw std::runtime_error("gemv: q8g32_g4 shape/offset");
@@ -2905,15 +2924,25 @@ static void gemv_silu(const WView& w, const float* x, float* y) {
                              w.cols, g_str);
     return;
   }
+  if (on && w.dtype == 0 && (w.cols % 8) == 0 && w.cols >= 1024) {
+    bf16_gemv_brow_silu_st(1, false, (const uint16_t*)w.data, x, y, w.rows, w.cols, w.cols, g_str);
+    return;
+  }
   gemv(w, x, y);
   launch_k_silu_scale((unsigned)((w.rows + 255) / 256), 1, 1, 256, 0, y, 0.25f, (int)w.rows, g_str);
 }
 
 // Embedding gather for P tokens (d_tok[0..P)): fp32 rows at out + p*outstride,
-// or (hc4) four bf16 branch copies per token at out + p*4*cols. dtype 5 q4cp
-// (hgn) or 8 q8g32 (GGUF Q8_0).
+// or (hc4) four bf16 branch copies per token at out + p*4*cols. dtype 0 bf16,
+// 5 q4cp (hgn), or 8 q8g32 (GGUF Q8_0).
 static void embed_rows(const WView& et, const int* d_tok, int P, void* out,
                        uint64_t outstride, bool hc4 = false) {
+  if (et.dtype == 0) {
+    if ((et.cols % 8) != 0) throw std::runtime_error("embed: bf16 cols not a multiple of 8");
+    bf16_row_b_st(hc4, (const uint16_t*)et.data, d_tok, et.cols, out, hc4 ? 0 : outstride, P,
+                  g_str);
+    return;
+  }
   if (et.dtype == 8) {
     const int8_t* q = (const int8_t*)et.data;
     const __half* s = (const __half*)(et.data + et.rows * et.cols);
@@ -2974,10 +3003,19 @@ static bool gemv_multi_q4cp_le8(const WView& w, const void* x, float* y, int P,
     return bf16_gemv_row_mp_st(P, xbf16, (const uint16_t*)w.data, x, y, w.rows,
                                w.cols, xstride, g_str);
   }
-  if (w.dtype == 0 && !xbf16 && w.cols % 8 == 0) {
+  if (w.dtype == 0 && (w.cols % 8) == 0 && w.cols >= 2048 && w.rows >= 64 &&
+      (xbf16 ? (xstride % 8 == 0) : (xstride % 4 == 0))) {
+    // 1-block-per-row (128t) avoids k_bf16_gemv_mr's P=8 VGPR spill cliff
+    // (29 GB/s -> 190-218 GB/s on qkv/z/q/out_proj/lm_head across P=1..8).
+    return bf16_gemv_brow_st(P, xbf16, (const uint16_t*)w.data, x, y, w.rows, w.cols, xstride,
+                             g_str);
+  }
+  if (w.dtype == 0 && w.cols % 8 == 0) {
     if (P >= 1 && P <= 8) {
-      bf16_gemv_mr_st(P, (const uint16_t*)w.data, (const float*)x, y, w.rows,
-                      w.cols, xstride, (int)blocks, threads, g_str);
+      const int bf_threads = 256;
+      const uint64_t bf_blocks = (w.rows + 15) / 16;
+      bf16_gemv_mr_st(P, xbf16, (const uint16_t*)w.data, x, y, w.rows,
+                      w.cols, xstride, (int)bf_blocks, bf_threads, g_str);
       return true;
     }
     return false;

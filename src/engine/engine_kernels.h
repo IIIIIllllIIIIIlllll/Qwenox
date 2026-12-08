@@ -1052,7 +1052,7 @@ void q8g32_gemv_multi_st(int P, bool xbf16, int lpr, const int8_t* q,
 void q8g32_gemv_small_st(int lpr, bool silu, const int8_t* q, const __half* s,
                          const float* x, float* y, uint64_t rows,
                          uint64_t cols, hipStream_t st);
-void bf16_gemv_mr_st(int P, const uint16_t* w, const float* x, float* y,
+void bf16_gemv_mr_st(int P, bool xbf16, const uint16_t* w, const void* x, float* y,
                      uint64_t rows, uint64_t cols, uint64_t xstride, int blocks,
                      int threads, hipStream_t st);
 void q8g64_gemv_mr_st(int P, bool xbf16, const uint8_t* w, const void* x, float* y,
@@ -1061,9 +1061,23 @@ void q8g64_gemv_mr_st(int P, bool xbf16, const uint8_t* w, const void* x, float*
 bool bf16_gemv_row_mp_st(int P, bool xbf16, const uint16_t* w, const void* x,
                          float* y, uint64_t rows, uint64_t cols, uint64_t xstride,
                          hipStream_t st);
+bool bf16_gemv_brow_st(int P, bool xbf16, const uint16_t* w, const void* x,
+                       float* y, uint64_t rows, uint64_t cols, uint64_t xstride,
+                       hipStream_t st);
+bool bf16_gemv_brow_silu_st(int P, bool xbf16, const uint16_t* w, const void* x,
+                            float* y, uint64_t rows, uint64_t cols, uint64_t xstride,
+                            hipStream_t st);
+void bf16_hc_up_combine_st(int P, const uint16_t* w, const float* t,
+                           const uint16_t* Rhat, float* x, uint16_t* xbf16,
+                           uint64_t d, uint64_t gr, hipStream_t st);
+void bf16_hc_up_combine_f32_st(const uint16_t* w, const float* t, const float* Rhat,
+                               float* x, uint64_t d, uint64_t gr, hipStream_t st);
 void q8g32_row_b_st(bool hc4, const int8_t* q, const __half* s,
                     const int* d_tokens, uint64_t cols, void* out,
                     uint64_t outstride, int P, hipStream_t st);
+void bf16_row_b_st(bool hc4, const uint16_t* w, const int* d_tokens,
+                   uint64_t cols, void* out, uint64_t outstride, int P,
+                   hipStream_t st);
 
 #ifdef QWENOX_PHASE_PROF
 void gdn_ph_write(const unsigned long long* z);

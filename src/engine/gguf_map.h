@@ -416,6 +416,47 @@ inline void add_q8(hgn::Checkpoint& ck, const std::string& name, const gguf::Ten
       return;
     }
   }
+  // Native BF16 dense (when g_native_dense is on and not overridden by q4/q6):
+  // keep raw BF16 weights as HGN dtype 0 without q8g32 requantization. Unmapped
+  // tensors are zero-copy views into the GGUF mmap; row/block-remapped tensors
+  // copy raw 16-bit BF16 entries losslessly.
+  if (g_native_dense && t.type == gguf::BF16) {
+    const uint64_t C = t.ne[0], R = t.rows();
+    const uint64_t Ro = rows.empty() ? R : rows.size();
+    const uint64_t nbs = C / 32;
+    const uint64_t nbo = blks.empty() ? nbs : blks.size();
+    const uint64_t Co = blks.empty() ? C : nbo * 32;
+    if (Co % 8 == 0 && (blks.empty() || C % 32 == 0)) {
+      hgn::Tensor d = desc(name, 0, dims);
+      need(d.numel() == Ro * Co, name + ": shape mismatch vs " + t.name);
+      for (uint32_t r : rows) need(r < R, name + ": row map out of range");
+      for (uint32_t b : blks) need(b < nbs, name + ": block map out of range");
+      if (rows.empty() && blks.empty()) {
+        if (!g_keep || g_keep(d.name)) {
+          d.data = t.data;
+          d.data_size = t.nbytes;
+          ck.add_view(d);
+        }
+        return;
+      }
+      const uint64_t rb = C * 2, out_rb = Co * 2;
+      std::vector<uint8_t> buf(Ro * out_rb);
+      par_for(Ro, [&](uint64_t r0, uint64_t r1) {
+        for (uint64_t r = r0; r < r1; r++) {
+          const uint8_t* src = t.data + (uint64_t)(rows.empty() ? r : rows[r]) * rb;
+          uint8_t* dst = buf.data() + r * out_rb;
+          if (blks.empty()) {
+            memcpy(dst, src, out_rb);
+          } else {
+            for (uint64_t b = 0; b < nbo; b++)
+              memcpy(dst + b * 64, src + (uint64_t)blks[b] * 64, 64);
+          }
+        }
+      }, 256);
+      put(ck, d, std::move(buf));
+      return;
+    }
+  }
   if (native_dense_ok(name, t, blks)) {
     const uint64_t C = t.ne[0], R = t.rows(), rb = t.row_bytes();
     const uint64_t Ro = rows.empty() ? R : rows.size();
@@ -938,17 +979,26 @@ inline size_t build_ht4r(hgn::Checkpoint& ck, const gguf::File& g) {
   return ck.synthetic_count() - n0;
 }
 
-// PLE n-gram table: per_layer_token_embd.weight (IQ4_NL / Q5_0 / Q8_0
-// [rows][ple_row]) as a zero-copy dtype 11 (IQ4_NL) / dtype 12 (Q5_0) /
-// dtype 13 (Q8_0) view of the mmap; the engine streams rows from it
-// (40_model.inc ple_rows*, 10_ple_io.inc).
+// PLE n-gram table: per_layer_token_embd.weight (BF16 / IQ4_NL / Q5_0 / Q8_0
+// [rows][ple_row]) as a zero-copy dtype 0 (BF16) / dtype 11 (IQ4_NL) /
+// dtype 12 (Q5_0) / dtype 13 (Q8_0) view of the mmap; the engine streams rows
+// from it (40_model.inc ple_rows*, 10_ple_io.inc).
 inline void add_ple_table(hgn::Checkpoint& ck, const gguf::File& g, uint64_t ple_row = 160) {
   const std::string name = "layers.1.ple.ngram_embedding.weight";
   if (g_keep && !g_keep(name)) return;
   const gguf::Tensor& t = g.at("per_layer_token_embd.weight");
+  if (t.type == gguf::BF16) {
+    need(t.ne[0] == ple_row && t.rows() % 128 == 0,
+         "per_layer_token_embd: expected BF16 [128*R][" + std::to_string(ple_row) + "]");
+    hgn::Tensor d = desc(name, 0, {128, t.rows() / 128, ple_row});
+    d.data = t.data;
+    d.data_size = t.nbytes;
+    ck.add_view(d);
+    return;
+  }
   need(t.ne[0] == ple_row &&
            (t.type == gguf::IQ4_NL || t.type == gguf::Q5_0 || t.type == gguf::Q8_0),
-       "per_layer_token_embd: expected IQ4_NL, Q5_0, or Q8_0 [rows][" +
+       "per_layer_token_embd: expected BF16, IQ4_NL, Q5_0, or Q8_0 [rows][" +
            std::to_string(ple_row) + "]");
   const uint64_t expect_rb =
       t.type == gguf::IQ4_NL ? ple_row / 32 * 18
@@ -966,20 +1016,7 @@ inline void add_ple_table(hgn::Checkpoint& ck, const gguf::File& g, uint64_t ple
 // per_layer_token_embd.weight on its own, either BF16 [rows][ple_row] or
 // IQ4_NL/Q5_0/Q8_0 like the built-in table.
 inline void add_ple_table_file(hgn::Checkpoint& ck, const gguf::File& g, uint64_t ple_row = 160) {
-  const std::string name = "layers.1.ple.ngram_embedding.weight";
-  if (g_keep && !g_keep(name)) return;
-  const gguf::Tensor& t = g.at("per_layer_token_embd.weight");
-  if (t.type == gguf::IQ4_NL || t.type == gguf::Q5_0 || t.type == gguf::Q8_0) {
-    add_ple_table(ck, g, ple_row);
-    return;
-  }
-  need(t.type == gguf::BF16 && t.ne[0] == ple_row && t.rows() % 128 == 0,
-       "external PLE: expected BF16 [128*R][" + std::to_string(ple_row) +
-           "] or IQ4_NL/Q5_0/Q8_0");
-  hgn::Tensor d = desc(name, 0, {128, t.rows() / 128, ple_row});
-  d.data = t.data;
-  d.data_size = t.nbytes;
-  ck.add_view(d);
+  add_ple_table(ck, g, ple_row);
 }
 
 // mmproj GGUF (general.architecture clip, projector qwen3vl_merger, e.g.

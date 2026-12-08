@@ -5119,6 +5119,378 @@ int main() {
     TCK(hipFree(dbf1));
   }
 
+  // Native BF16 GGUF support: BF16 embedding gather (FP32 + HC4 BF16),
+  // BF16 multi-row GEMV with BF16 activations (row-invariant), and
+  // gguf_map::add_q8 native BF16 passthrough (view + row/block remap).
+  {
+    constexpr int V = 16, C = 2048, P = 5, outstride = C * 4;
+    std::vector<uint16_t> hw((size_t)V * C);
+    for (size_t i = 0; i < hw.size(); i++) hw[i] = gguf_map::f2bf(frand());
+    std::vector<int> htok = {3, 0, 15, 7, 11};
+    uint16_t* dw = nullptr;
+    int* dtok = nullptr;
+    float* dout_f = nullptr;
+    uint16_t* dout_hc4 = nullptr;
+    TCK(hipMalloc(&dw, hw.size() * 2));
+    TCK(hipMalloc(&dtok, P * sizeof(int)));
+    TCK(hipMalloc(&dout_f, (size_t)P * outstride * 4));
+    TCK(hipMalloc(&dout_hc4, (size_t)P * 4 * C * 2));
+    TCK(hipMemcpy(dw, hw.data(), hw.size() * 2, hipMemcpyHostToDevice));
+    TCK(hipMemcpy(dtok, htok.data(), P * sizeof(int), hipMemcpyHostToDevice));
+    TCK(hipMemset(dout_f, 0, (size_t)P * outstride * 4));
+    TCK(hipMemset(dout_hc4, 0, (size_t)P * 4 * C * 2));
+
+    bf16_row_b_st(false, dw, dtok, C, dout_f, outstride, P, g_str);
+    bf16_row_b_st(true, dw, dtok, C, dout_hc4, 0, P, g_str);
+    TCK(hipStreamSynchronize(g_str));
+
+    std::vector<float> hof((size_t)P * outstride);
+    std::vector<uint16_t> hoh((size_t)P * 4 * C);
+    TCK(hipMemcpy(hof.data(), dout_f, hof.size() * 4, hipMemcpyDeviceToHost));
+    TCK(hipMemcpy(hoh.data(), dout_hc4, hoh.size() * 2, hipMemcpyDeviceToHost));
+
+    double emb_f_diff = 0.0, emb_hc_diff = 0.0;
+    for (int p = 0; p < P; p++) {
+      const int tid = htok[p];
+      for (int c = 0; c < C; c++) {
+        const uint16_t bits = hw[(size_t)tid * C + c];
+        const uint32_t u = (uint32_t)bits << 16;
+        float ref;
+        memcpy(&ref, &u, 4);
+        if (hof[(size_t)p * outstride + c] != ref) emb_f_diff = 1.0;
+        for (int b = 0; b < 4; b++) {
+          if (hoh[((size_t)p * 4 + b) * C + c] != bits) emb_hc_diff = 1.0;
+        }
+      }
+    }
+    check("bf16_row_b_f32_exact", emb_f_diff, 0.0);
+    check("bf16_row_b_hc4_exact", emb_hc_diff, 0.0);
+
+    // bf16_gemv_mr_st with XBF16=true: accuracy vs FP32 ref + row-invariance
+    constexpr int R = 128, K = 512;
+    std::vector<uint16_t> hwm((size_t)R * K), hxb((size_t)P * K);
+    std::vector<float> hxf((size_t)P * K);
+    for (auto& v : hwm) v = gguf_map::f2bf(frand());
+    for (size_t i = 0; i < hxb.size(); i++) {
+      hxb[i] = gguf_map::f2bf(frand());
+      uint32_t u = (uint32_t)hxb[i] << 16;
+      memcpy(&hxf[i], &u, 4);
+    }
+    uint16_t *dwm = nullptr, *dxb = nullptr;
+    float *dxf = nullptr, *dy_bf = nullptr, *dy_f32 = nullptr, *dy_p1 = nullptr;
+    TCK(hipMalloc(&dwm, hwm.size() * 2));
+    TCK(hipMalloc(&dxb, hxb.size() * 2));
+    TCK(hipMalloc(&dxf, hxf.size() * 4));
+    TCK(hipMalloc(&dy_bf, (size_t)P * R * 4));
+    TCK(hipMalloc(&dy_f32, (size_t)P * R * 4));
+    TCK(hipMalloc(&dy_p1, (size_t)R * 4));
+    TCK(hipMemcpy(dwm, hwm.data(), hwm.size() * 2, hipMemcpyHostToDevice));
+    TCK(hipMemcpy(dxb, hxb.data(), hxb.size() * 2, hipMemcpyHostToDevice));
+    TCK(hipMemcpy(dxf, hxf.data(), hxf.size() * 4, hipMemcpyHostToDevice));
+    const int blocks = (R + 31) / 32;
+    bf16_gemv_mr_st(P, true, dwm, dxb, dy_bf, R, K, K, blocks, 512, g_str);
+    bf16_gemv_mr_st(P, false, dwm, dxf, dy_f32, R, K, K, blocks, 512, g_str);
+    bf16_gemv_mr_st(1, true, dwm, dxb + 2 * K, dy_p1, R, K, K, blocks, 512, g_str);
+    TCK(hipStreamSynchronize(g_str));
+    std::vector<float> hy_bf((size_t)P * R), hy_f32((size_t)P * R), hy_p1(R);
+    TCK(hipMemcpy(hy_bf.data(), dy_bf, hy_bf.size() * 4, hipMemcpyDeviceToHost));
+    TCK(hipMemcpy(hy_f32.data(), dy_f32, hy_f32.size() * 4, hipMemcpyDeviceToHost));
+    TCK(hipMemcpy(hy_p1.data(), dy_p1, hy_p1.size() * 4, hipMemcpyDeviceToHost));
+    double mr_xbf_diff = 0.0, mr_ri_diff = 0.0;
+    for (size_t i = 0; i < hy_bf.size(); i++)
+      mr_xbf_diff = std::max(mr_xbf_diff, (double)fabsf(hy_bf[i] - hy_f32[i]));
+    for (int r = 0; r < R; r++)
+      if (hy_bf[2 * R + r] != hy_p1[r]) mr_ri_diff = 1.0;
+    check("bf16_gemv_mr_xbf16_vs_f32", mr_xbf_diff, 0.0);
+    check("bf16_gemv_mr_xbf16_rowinv", mr_ri_diff, 0.0);
+
+    // gguf_map::add_q8 BF16 native passthrough (zero-copy view + row/block remap)
+    const bool prev_nat = gguf_map::g_native_dense;
+    const bool prev_q6 = gguf_map::g_dense_q6;
+    const int prev_q4 = gguf_map::g_dense_q4;
+    gguf_map::g_native_dense = true;
+    gguf_map::g_dense_q6 = false;
+    gguf_map::g_dense_q4 = 0;
+    std::vector<uint16_t> raw_bf(4 * 64);
+    for (size_t i = 0; i < raw_bf.size(); i++) raw_bf[i] = (uint16_t)(0x3f80u + (uint16_t)i);
+    gguf::Tensor gt{};
+    gt.name = "test.bf16";
+    gt.type = gguf::BF16;
+    gt.nd = 2;
+    gt.ne[0] = 64;
+    gt.ne[1] = 4;
+    gt.data = reinterpret_cast<const uint8_t*>(raw_bf.data());
+    gt.nbytes = raw_bf.size() * 2;
+    hgn::Checkpoint ck;
+    gguf_map::add_q8(ck, "m.view", gt, {4, 64});
+    gguf_map::add_q8(ck, "m.remap", gt, {2, 64}, {3, 1}, {1, 0});
+    gguf_map::g_native_dense = false;
+    gguf_map::add_q8(ck, "m.q8", gt, {4, 64});
+    gguf_map::g_native_dense = prev_nat;
+    gguf_map::g_dense_q6 = prev_q6;
+    gguf_map::g_dense_q4 = prev_q4;
+    const hgn::Tensor& tv = ck.at("m.view");
+    const hgn::Tensor& tr = ck.at("m.remap");
+    const hgn::Tensor& tq = ck.at("m.q8");
+    bool map_ok = (tv.dtype == 0 && tv.data == gt.data && tv.data_size == gt.nbytes &&
+                   tr.dtype == 0 && tr.data_size == 2 * 64 * 2 && tq.dtype == 8);
+    if (map_ok) {
+      const uint16_t* p = reinterpret_cast<const uint16_t*>(tr.data);
+      const uint32_t rm[2] = {3, 1}, bm[2] = {1, 0};
+      for (int r = 0; r < 2; r++)
+        for (int b = 0; b < 2; b++)
+          for (int j = 0; j < 32; j++)
+            if (p[r * 64 + b * 32 + j] != raw_bf[rm[r] * 64 + bm[b] * 32 + j]) map_ok = false;
+    }
+    check("gguf_map_bf16_native", map_ok ? 0.0 : 1.0, 0.0);
+
+    // bf16_gemv_brow (with & without kSilu) on non-power-of-two K=2560
+    {
+      const int BR = 128, BK = 2560, BP = 5;
+      std::vector<uint16_t> hwb((size_t)BR * BK), hxb2((size_t)BP * BK);
+      std::vector<float> hxf2((size_t)BP * BK);
+      for (size_t i = 0; i < hwb.size(); i++)
+        hwb[i] = gguf_map::f2bf((float)(((int)(i * 19 + 5) % 41) - 20) * 0.03f);
+      for (size_t i = 0; i < hxb2.size(); i++) {
+        uint16_t b = gguf_map::f2bf((float)(((int)(i * 11 + 3) % 29) - 14) * 0.04f);
+        hxb2[i] = b;
+        uint32_t u = (uint32_t)b << 16;
+        memcpy(&hxf2[i], &u, 4);
+      }
+      uint16_t *dwb = nullptr, *dxb2 = nullptr;
+      float *dxf2 = nullptr, *dy_b = nullptr, *dy_f = nullptr, *dy_1 = nullptr, *dy_s = nullptr;
+      TCK(hipMalloc(&dwb, hwb.size() * 2));
+      TCK(hipMalloc(&dxb2, hxb2.size() * 2));
+      TCK(hipMalloc(&dxf2, hxf2.size() * 4));
+      TCK(hipMalloc(&dy_b, (size_t)BP * BR * 4));
+      TCK(hipMalloc(&dy_f, (size_t)BP * BR * 4));
+      TCK(hipMalloc(&dy_1, (size_t)BR * 4));
+      TCK(hipMalloc(&dy_s, (size_t)BP * BR * 4));
+      TCK(hipMemcpy(dwb, hwb.data(), hwb.size() * 2, hipMemcpyHostToDevice));
+      TCK(hipMemcpy(dxb2, hxb2.data(), hxb2.size() * 2, hipMemcpyHostToDevice));
+      TCK(hipMemcpy(dxf2, hxf2.data(), hxf2.size() * 4, hipMemcpyHostToDevice));
+      bf16_gemv_brow_st(BP, true, dwb, dxb2, dy_b, BR, BK, BK, g_str);
+      bf16_gemv_brow_st(BP, false, dwb, dxf2, dy_f, BR, BK, BK, g_str);
+      bf16_gemv_brow_st(1, true, dwb, dxb2 + 2 * BK, dy_1, BR, BK, BK, g_str);
+      bf16_gemv_brow_silu_st(BP, true, dwb, dxb2, dy_s, BR, BK, BK, g_str);
+      launch_k_silu_scale((unsigned)((BP * BR + 255) / 256), 1, 1, 256, 0, dy_f, 0.25f, BP * BR,
+                          g_str);
+      TCK(hipStreamSynchronize(g_str));
+      std::vector<float> hy_b((size_t)BP * BR), hy_f((size_t)BP * BR), hy_1(BR),
+          hy_s((size_t)BP * BR);
+      TCK(hipMemcpy(hy_b.data(), dy_b, hy_b.size() * 4, hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(hy_f.data(), dy_f, hy_f.size() * 4, hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(hy_1.data(), dy_1, hy_1.size() * 4, hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(hy_s.data(), dy_s, hy_s.size() * 4, hipMemcpyDeviceToHost));
+      double ref_err = 0.0, ri_err = 0.0, silu_err = 0.0;
+      for (int p = 0; p < BP; p++) {
+        for (int r = 0; r < BR; r++) {
+          double acc = 0.0;
+          for (int k = 0; k < BK; k++) {
+            uint32_t wu = (uint32_t)hwb[(size_t)r * BK + k] << 16;
+            float wf;
+            memcpy(&wf, &wu, 4);
+            acc += (double)wf * (double)hxf2[(size_t)p * BK + k];
+          }
+          ref_err = std::max(ref_err, fabs((double)hy_b[(size_t)p * BR + r] - acc) /
+                                          std::max(1.0, fabs(acc)));
+          if (hy_s[(size_t)p * BR + r] != hy_f[(size_t)p * BR + r]) silu_err = 1.0;
+        }
+      }
+      for (int r = 0; r < BR; r++)
+        if (hy_b[2 * BR + r] != hy_1[r]) ri_err = 1.0;
+      check("bf16_gemv_brow_vs_ref", ref_err, 1e-5);
+      check("bf16_gemv_brow_rowinv", ri_err, 0.0);
+      check("bf16_gemv_brow_silu_exact", silu_err, 0.0);
+      TCK(hipFree(dwb)); TCK(hipFree(dxb2)); TCK(hipFree(dxf2));
+      TCK(hipFree(dy_b)); TCK(hipFree(dy_f)); TCK(hipFree(dy_1)); TCK(hipFree(dy_s));
+    }
+
+    // bf16_hc_up_combine (verify BF16 Rhat + P=1 FP32 Rhat)
+    {
+      const int HD = 256, HGR = 256, HP = 5;
+      std::vector<uint16_t> hw_up((size_t)4 * HD * HGR), h_rhb((size_t)HP * 4 * HD);
+      std::vector<float> h_t((size_t)HP * HGR), h_rhf((size_t)4 * HD);
+      for (size_t i = 0; i < hw_up.size(); i++)
+        hw_up[i] = gguf_map::f2bf((float)(((int)(i * 17 + 7) % 31) - 15) * 0.03f);
+      for (size_t i = 0; i < h_t.size(); i++)
+        h_t[i] = (float)(((int)(i * 13 + 1) % 23) - 11) * 0.05f;
+      for (size_t i = 0; i < h_rhb.size(); i++)
+        h_rhb[i] = gguf_map::f2bf((float)(((int)(i * 23 + 3) % 37) - 18) * 0.04f);
+      for (int i = 0; i < 4 * HD; i++) {
+        uint32_t u = (uint32_t)h_rhb[2 * 4 * HD + i] << 16;
+        memcpy(&h_rhf[i], &u, 4);
+      }
+      uint16_t *dwu = nullptr, *drhb = nullptr, *dxbf = nullptr;
+      float *dt = nullptr, *drhf = nullptr, *dxf_out = nullptr, *dx1_out = nullptr;
+      TCK(hipMalloc(&dwu, hw_up.size() * 2));
+      TCK(hipMalloc(&drhb, h_rhb.size() * 2));
+      TCK(hipMalloc(&dxbf, (size_t)HP * HD * 2));
+      TCK(hipMalloc(&dt, h_t.size() * 4));
+      TCK(hipMalloc(&drhf, h_rhf.size() * 4));
+      TCK(hipMalloc(&dxf_out, (size_t)HP * HD * 4));
+      TCK(hipMalloc(&dx1_out, (size_t)HD * 4));
+      TCK(hipMemcpy(dwu, hw_up.data(), hw_up.size() * 2, hipMemcpyHostToDevice));
+      TCK(hipMemcpy(drhb, h_rhb.data(), h_rhb.size() * 2, hipMemcpyHostToDevice));
+      TCK(hipMemcpy(dt, h_t.data(), h_t.size() * 4, hipMemcpyHostToDevice));
+      TCK(hipMemcpy(drhf, h_rhf.data(), h_rhf.size() * 4, hipMemcpyHostToDevice));
+      bf16_hc_up_combine_st(HP, dwu, dt, drhb, dxf_out, dxbf, HD, HGR, g_str);
+      bf16_hc_up_combine_f32_st(dwu, dt + 2 * HGR, drhf, dx1_out, HD, HGR, g_str);
+      TCK(hipStreamSynchronize(g_str));
+      std::vector<float> hx_out((size_t)HP * HD), hx1_out(HD);
+      std::vector<uint16_t> hx_bf((size_t)HP * HD);
+      TCK(hipMemcpy(hx_out.data(), dxf_out, hx_out.size() * 4, hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(hx1_out.data(), dx1_out, hx1_out.size() * 4, hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(hx_bf.data(), dxbf, hx_bf.size() * 2, hipMemcpyDeviceToHost));
+      double hc_ref_err = 0.0, hc_ri_err = 0.0;
+      for (int p = 0; p < HP; p++) {
+        for (int j = 0; j < HD; j++) {
+          double sum = 0.0;
+          for (int b = 0; b < 4; b++) {
+            double g = 0.0;
+            for (int c = 0; c < HGR; c++) {
+              uint32_t wu = (uint32_t)hw_up[(size_t)(b * HD + j) * HGR + c] << 16;
+              float wf;
+              memcpy(&wf, &wu, 4);
+              g += (double)wf * (double)h_t[(size_t)p * HGR + c];
+            }
+            uint32_t ru = (uint32_t)h_rhb[(size_t)p * 4 * HD + b * HD + j] << 16;
+            float rf;
+            memcpy(&rf, &ru, 4);
+            sum += (1.0 / (1.0 + exp(-g))) * (double)rf;
+          }
+          double ref = sum * 0.25;
+          hc_ref_err = std::max(hc_ref_err, fabs((double)hx_out[(size_t)p * HD + j] - ref) /
+                                                std::max(1.0, fabs(ref)));
+          if (hx_bf[(size_t)p * HD + j] != gguf_map::f2bf(hx_out[(size_t)p * HD + j]))
+            hc_ref_err = 1.0;
+        }
+      }
+      for (int j = 0; j < HD; j++)
+        if (hx_out[2 * HD + j] != hx1_out[j]) hc_ri_err = 1.0;
+      check("bf16_hc_up_combine_vs_ref", hc_ref_err, 1e-5);
+      check("bf16_hc_up_combine_rowinv", hc_ri_err, 0.0);
+      TCK(hipFree(dwu)); TCK(hipFree(drhb)); TCK(hipFree(dxbf));
+      TCK(hipFree(dt)); TCK(hipFree(drhf)); TCK(hipFree(dxf_out)); TCK(hipFree(dx1_out));
+    }
+
+    // Coalesced BF16 MoE GEMV: P=1 vs CPU ref, and P=12 dedup (cnt=1,2,3..4,>4) bit-exact vs P=1
+    {
+      const int ME = 16, MD = 256, MMID = 64, MK = 8, MSTR = 16, MP = 12;
+      std::vector<uint16_t> hgate((size_t)ME * MMID * MD), hup((size_t)ME * MMID * MD),
+          hdn((size_t)ME * MD * MMID);
+      for (size_t i = 0; i < hgate.size(); i++) {
+        hgate[i] = gguf_map::f2bf((float)(((int)(i * 13 + 3) % 31) - 15) * 0.02f);
+        hup[i] = gguf_map::f2bf((float)(((int)(i * 17 + 5) % 29) - 14) * 0.02f);
+        hdn[i] = gguf_map::f2bf((float)(((int)(i * 19 + 7) % 23) - 11) * 0.02f);
+      }
+      std::vector<float> hx((size_t)MP * MD), hws((size_t)MP * MSTR, 0.f);
+      std::vector<int> hids((size_t)MP * MSTR, -1);
+      for (size_t i = 0; i < hx.size(); i++)
+        hx[i] = (float)(((int)(i * 11 + 1) % 19) - 9) * 0.05f;
+      // Craft routing so experts hit cnt=1, cnt=2, cnt=3..4, and cnt>=6 (tests all fast paths)
+      for (int p = 0; p < MP; p++) {
+        int e0 = 0;                     // cnt = 12 (>4 -> CH=8 path)
+        int e1 = (p < 6) ? 1 : 2;       // cnt = 6 (>4)
+        int e2 = 3 + (p / 3);           // cnt = 3 (<=4 path)
+        int e3 = 7 + (p / 2);           // cnt = 2 (cnt==2 path)
+        int e4 = (p < 3) ? (13 + p) : (4 + (p % 3));  // e=13,14,15 -> cnt=1 (cnt==1 path)
+        int row_e[8] = {e0, e1, e2, e3, e4, 0, 1, 2};
+        // Ensure 8 distinct expert IDs per token
+        int used = 0;
+        for (int s = 0; s < MK; s++) {
+          int cand = row_e[s];
+          while (used & (1 << cand)) cand = (cand + 1) % ME;
+          used |= (1 << cand);
+          hids[p * MSTR + s] = cand;
+          hws[p * MSTR + s] = 0.05f + 0.02f * (float)s;
+        }
+      }
+      uint8_t *dgate = nullptr, *dup = nullptr, *ddn = nullptr;
+      float *dx = nullptr, *dws = nullptr, *dhid = nullptr, *dout_uq = nullptr, *dout_p1 = nullptr,
+            *dpairs = nullptr;
+      int *dids = nullptr, *dmeta = nullptr;
+      TCK(hipMalloc(&dgate, hgate.size() * 2));
+      TCK(hipMalloc(&dup, hup.size() * 2));
+      TCK(hipMalloc(&ddn, hdn.size() * 2));
+      TCK(hipMalloc(&dx, hx.size() * 4));
+      TCK(hipMalloc(&dids, hids.size() * 4));
+      TCK(hipMalloc(&dws, hws.size() * 4));
+      TCK(hipMalloc(&dhid, (size_t)MP * MK * MMID * 4));
+      TCK(hipMalloc(&dout_uq, (size_t)MP * MD * 4));
+      TCK(hipMalloc(&dout_p1, (size_t)MP * MD * 4));
+      TCK(hipMalloc(&dmeta, (size_t)moegg::kUqInts * 4));
+      TCK(hipMalloc(&dpairs, (size_t)MP * MK * MD * 4));
+      TCK(hipMemcpy(dgate, hgate.data(), hgate.size() * 2, hipMemcpyHostToDevice));
+      TCK(hipMemcpy(dup, hup.data(), hup.size() * 2, hipMemcpyHostToDevice));
+      TCK(hipMemcpy(ddn, hdn.data(), hdn.size() * 2, hipMemcpyHostToDevice));
+      TCK(hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice));
+      TCK(hipMemcpy(dids, hids.data(), hids.size() * 4, hipMemcpyHostToDevice));
+      TCK(hipMemcpy(dws, hws.data(), hws.size() * 4, hipMemcpyHostToDevice));
+      bool ok_uq = moe_gg_gemv(moegg::kBf16, moegg::kBf16, dgate, dup, ddn, dx, dids, dws, dhid,
+                               dout_uq, MP, MD, MMID, MSTR, g_str, dmeta, dpairs, MK);
+      bool ok_p1 = true;
+      for (int p = 0; p < MP; p++) {
+        ok_p1 = ok_p1 && moe_gg_gemv(moegg::kBf16, moegg::kBf16, dgate, dup, ddn, dx + (size_t)p * MD,
+                                     dids + (size_t)p * MSTR, dws + (size_t)p * MSTR, dhid,
+                                     dout_p1 + (size_t)p * MD, 1, MD, MMID, MSTR, g_str, nullptr,
+                                     nullptr, MK);
+      }
+      TCK(hipStreamSynchronize(g_str));
+      std::vector<float> ho_uq((size_t)MP * MD), ho_p1((size_t)MP * MD);
+      TCK(hipMemcpy(ho_uq.data(), dout_uq, ho_uq.size() * 4, hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(ho_p1.data(), dout_p1, ho_p1.size() * 4, hipMemcpyDeviceToHost));
+      double moe_ref_err = ok_p1 ? 0.0 : 1.0, moe_uq_err = (ok_uq && ok_p1) ? 0.0 : 1.0;
+      // CPU reference on token 0
+      for (int r = 0; r < MD; r++) {
+        double yref = 0.0;
+        for (int s = 0; s < MK; s++) {
+          int e = hids[s];
+          double acc_dn = 0.0;
+          for (int m = 0; m < MMID; m++) {
+            double ag = 0.0, au = 0.0;
+            for (int c = 0; c < MD; c++) {
+              uint32_t gu = (uint32_t)hgate[((size_t)e * MMID + m) * MD + c] << 16;
+              uint32_t uu = (uint32_t)hup[((size_t)e * MMID + m) * MD + c] << 16;
+              float gf, uf;
+              memcpy(&gf, &gu, 4);
+              memcpy(&uf, &uu, 4);
+              ag += (double)gf * (double)hx[c];
+              au += (double)uf * (double)hx[c];
+            }
+            double hv = au * ag / (1.0 + exp(-ag));
+            uint32_t du = (uint32_t)hdn[((size_t)e * MD + r) * MMID + m] << 16;
+            float df;
+            memcpy(&df, &du, 4);
+            acc_dn += (double)df * hv;
+          }
+          yref += (double)hws[s] * acc_dn;
+        }
+        moe_ref_err = std::max(moe_ref_err, fabs((double)ho_p1[r] - yref) /
+                                                std::max(1.0, fabs(yref)));
+      }
+      for (size_t i = 0; i < ho_uq.size(); i++)
+        if (ho_uq[i] != ho_p1[i]) moe_uq_err = 1.0;
+      check("moe_bf16_gemv_p1_vs_ref", moe_ref_err, 1e-5);
+      check("moe_bf16_gemv_uq_bitexact", moe_uq_err, 0.0);
+      TCK(hipFree(dgate)); TCK(hipFree(dup)); TCK(hipFree(ddn));
+      TCK(hipFree(dx)); TCK(hipFree(dids)); TCK(hipFree(dws));
+      TCK(hipFree(dhid)); TCK(hipFree(dout_uq)); TCK(hipFree(dout_p1));
+      TCK(hipFree(dmeta)); TCK(hipFree(dpairs));
+    }
+
+    TCK(hipFree(dw));
+    TCK(hipFree(dtok));
+    TCK(hipFree(dout_f));
+    TCK(hipFree(dout_hc4));
+    TCK(hipFree(dwm));
+    TCK(hipFree(dxb));
+    TCK(hipFree(dxf));
+    TCK(hipFree(dy_bf));
+    TCK(hipFree(dy_f32));
+    TCK(hipFree(dy_p1));
+  }
+
   printf(fails ? "== %d FAILURES ==\n" : "== ALL PASS ==\n", fails);
   return fails ? 1 : 0;
 }

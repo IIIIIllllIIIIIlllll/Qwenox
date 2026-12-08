@@ -116,7 +116,7 @@ round-trip (`tools/gguf/gguf_i4r_embed_test.py`), whose expected output ends wit
 `GGUF I4R EMBED TEST: PASS`. The router Q8 cases cover 256/512-expert shapes and
 validate quantization and GEMM numerics at `P=2` and `P=16`; the GDN verify replay
 cases cover `hv=32/48/64` dynamic row widths (`gdn_row_f`) across `rowsave`,
-`bf16_verify_pre_b`, and `commit` (FP32/BF16 with out-of-bounds canary checks). These tests do not
+`bf16_verify_pre_b`, and `commit` (FP32/BF16 with out-of-bounds canary checks); the native BF16 GGUF cases cover BF16 embedding gather (FP32 and 4-branch HC BF16), BF16 multi-row and block-per-row GEMV (including `kSilu` fusion and row invariance), fused BF16 HC up+combine, coalesced BF16 MoE GEMV (`P=1` accuracy and `P=12` dedup bit-exactness), and `gguf_map::add_q8` zero-copy and row/block-remapped BF16 passthrough. These tests do not
 replace full-model numerical and performance regression (for the full regression
 see the "Reproduction" section of NGRAM_EN.md).
 

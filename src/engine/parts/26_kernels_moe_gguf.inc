@@ -1630,6 +1630,204 @@ inline void with_dn_type(int t, F&& f) {
 }
 }  // namespace moegg
 
+// --- Dedicated full-warp BF16 MoE gate+up GEMV (P=1 and P=2..48 dedup) ------
+// Splitting one wave32 across gate (lanes 0..15) and up (lanes 16..31) caps
+// mmap bandwidth at ~144 GB/s. Giving gate and up 4 dedicated full warps each
+// (1 block of 256 threads per (expert, row): 128t gate + 128t up, 1024 B/step
+// contiguous coalesced loads) reaches ~183 GB/s on gfx1151 host-registered
+// mmap. Down keeps UnitW<kBf16> (4 x uint4/lane, already ~190 GB/s).
+// Same explicit fmaf + warp/block reduce order in P=1 and P=2..48 -> bit-exact.
+namespace moegg {
+__device__ __forceinline__ void bf16_unpack8(uint4 pk, float w[8]) {
+  w[0] = __uint_as_float(pk.x << 16);
+  w[1] = __uint_as_float(pk.x & 0xFFFF0000u);
+  w[2] = __uint_as_float(pk.y << 16);
+  w[3] = __uint_as_float(pk.y & 0xFFFF0000u);
+  w[4] = __uint_as_float(pk.z << 16);
+  w[5] = __uint_as_float(pk.z & 0xFFFF0000u);
+  w[6] = __uint_as_float(pk.w << 16);
+  w[7] = __uint_as_float(pk.w & 0xFFFF0000u);
+}
+__device__ __forceinline__ float bf16_fma8(const float w[8], const float* __restrict__ xp,
+                                           float acc) {
+  const float4 xa = *(const float4*)(xp);
+  const float4 xb = *(const float4*)(xp + 4);
+  acc = fmaf(w[0], xa.x, acc);
+  acc = fmaf(w[1], xa.y, acc);
+  acc = fmaf(w[2], xa.z, acc);
+  acc = fmaf(w[3], xa.w, acc);
+  acc = fmaf(w[4], xb.x, acc);
+  acc = fmaf(w[5], xb.y, acc);
+  acc = fmaf(w[6], xb.z, acc);
+  acc = fmaf(w[7], xb.w, acc);
+  return acc;
+}
+}  // namespace moegg
+
+__launch_bounds__(256) __global__
+void k_moe_bf16_gemv_gu_brow(const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu,
+                             const float* __restrict__ x, const int* __restrict__ ids,
+                             float* __restrict__ hid, int m, int k, int kpt, int id_stride,
+                             int P) {
+  const int bid = (int)blockIdx.x;
+  const int r = bid % m, slot = bid / m, tok = slot / kpt, s = slot - tok * kpt;
+  if (tok >= P) return;
+  const int e = ids[tok * id_stride + s];
+  if (e < 0) return;
+  const int is_up = threadIdx.x >> 7;
+  const int tid128 = threadIdx.x & 127;
+  const uint16_t* w = (const uint16_t*)(is_up ? wu : wg) + ((size_t)e * m + r) * (size_t)k;
+  const float* xt = x + (size_t)tok * k;
+  float acc = 0.f;
+  for (int c = tid128 * 8; c < k; c += 1024) {
+    float wv[8];
+    moegg::bf16_unpack8(*(const uint4*)(w + c), wv);
+    acc = moegg::bf16_fma8(wv, xt + c, acc);
+  }
+  __shared__ float red[8];
+  const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(~0ull, acc, off);
+  if (lane == 0) red[wid] = acc;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const float g = red[0] + red[1] + red[2] + red[3];
+    const float up = red[4] + red[5] + red[6] + red[7];
+    hid[(size_t)slot * m + r] = up * g * moegg::sigmoidf_(g);
+  }
+}
+
+__launch_bounds__(256) __global__
+void k_moe_bf16_gemv_gu_brow_uq(const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu,
+                                const float* __restrict__ x, const int* __restrict__ meta,
+                                float* __restrict__ hid, int m, int k, int kpt) {
+  constexpr int NM = moegg::kUqNM, MP = moegg::kUqMaxP, CH = moegg::kUqChunk;
+  const int bid = (int)blockIdx.x;
+  const int u = bid / m, r = bid - u * m;
+  if (u >= meta[0]) return;
+  const int e = meta[1 + u], cnt = meta[1 + NM + u];
+  const int* mem = meta + 1 + 2 * NM + MP * u;
+  const int is_up = threadIdx.x >> 7;
+  const int tid128 = threadIdx.x & 127;
+  const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+  const uint16_t* w = (const uint16_t*)(is_up ? wu : wg) + ((size_t)e * m + r) * (size_t)k;
+  __shared__ float red[CH][8];
+  if (cnt == 1) {
+    const int sl0 = mem[0];
+    const float* x0 = x + (size_t)(sl0 / kpt) * k;
+    float a0 = 0.f;
+    for (int c = tid128 * 8; c < k; c += 1024) {
+      float wv[8];
+      moegg::bf16_unpack8(*(const uint4*)(w + c), wv);
+      a0 = moegg::bf16_fma8(wv, x0 + c, a0);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) a0 += __shfl_down_sync(~0ull, a0, off);
+    if (lane == 0) red[0][wid] = a0;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      const float g = red[0][0] + red[0][1] + red[0][2] + red[0][3];
+      const float up = red[0][4] + red[0][5] + red[0][6] + red[0][7];
+      hid[(size_t)sl0 * m + r] = up * g * moegg::sigmoidf_(g);
+    }
+    return;
+  }
+  if (cnt == 2) {
+    const int sl0 = mem[0], sl1 = mem[1];
+    const float* x0 = x + (size_t)(sl0 / kpt) * k;
+    const float* x1 = x + (size_t)(sl1 / kpt) * k;
+    float a0 = 0.f, a1 = 0.f;
+    for (int c = tid128 * 8; c < k; c += 1024) {
+      float wv[8];
+      moegg::bf16_unpack8(*(const uint4*)(w + c), wv);
+      a0 = moegg::bf16_fma8(wv, x0 + c, a0);
+      a1 = moegg::bf16_fma8(wv, x1 + c, a1);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      a0 += __shfl_down_sync(~0ull, a0, off);
+      a1 += __shfl_down_sync(~0ull, a1, off);
+    }
+    if (lane == 0) {
+      red[0][wid] = a0;
+      red[1][wid] = a1;
+    }
+    __syncthreads();
+    if (threadIdx.x < 2) {
+      const int j = (int)threadIdx.x;
+      const float g = red[j][0] + red[j][1] + red[j][2] + red[j][3];
+      const float up = red[j][4] + red[j][5] + red[j][6] + red[j][7];
+      hid[(size_t)(j == 0 ? sl0 : sl1) * m + r] = up * g * moegg::sigmoidf_(g);
+    }
+    return;
+  }
+  if (cnt <= 4) {
+    int sl[4];
+    uint32_t xoff[4];
+    float acc[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      sl[j] = mem[j < cnt ? j : 0];
+      xoff[j] = (uint32_t)(sl[j] / kpt) * (uint32_t)k;
+      acc[j] = 0.f;
+    }
+    for (int c = tid128 * 8; c < k; c += 1024) {
+      float wv[8];
+      moegg::bf16_unpack8(*(const uint4*)(w + c), wv);
+#pragma unroll
+      for (int j = 0; j < 4; j++)
+        if (j < cnt) acc[j] = moegg::bf16_fma8(wv, x + xoff[j] + c, acc[j]);
+    }
+    for (int j = 0; j < cnt; j++) {
+      float a = acc[j];
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(~0ull, a, off);
+      if (lane == 0) red[j][wid] = a;
+    }
+    __syncthreads();
+    if ((int)threadIdx.x < cnt) {
+      const int j = (int)threadIdx.x;
+      const float g = red[j][0] + red[j][1] + red[j][2] + red[j][3];
+      const float up = red[j][4] + red[j][5] + red[j][6] + red[j][7];
+      hid[(size_t)sl[j] * m + r] = up * g * moegg::sigmoidf_(g);
+    }
+    return;
+  }
+  for (int c0 = 0; c0 < cnt; c0 += CH) {
+    const int cn = min(CH, cnt - c0);
+    int sl[CH];
+    uint32_t xoff[CH];
+    float acc[CH];
+#pragma unroll
+    for (int j = 0; j < CH; j++) {
+      sl[j] = mem[c0 + (j < cn ? j : 0)];
+      xoff[j] = (uint32_t)(sl[j] / kpt) * (uint32_t)k;
+      acc[j] = 0.f;
+    }
+    for (int c = tid128 * 8; c < k; c += 1024) {
+      float wv[8];
+      moegg::bf16_unpack8(*(const uint4*)(w + c), wv);
+#pragma unroll
+      for (int j = 0; j < CH; j++)
+        if (j < cn) acc[j] = moegg::bf16_fma8(wv, x + xoff[j] + c, acc[j]);
+    }
+    for (int j = 0; j < cn; j++) {
+      float a = acc[j];
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(~0ull, a, off);
+      if (lane == 0) red[j][wid] = a;
+    }
+    __syncthreads();
+    if ((int)threadIdx.x < cn) {
+      const int j = (int)threadIdx.x;
+      const float g = red[j][0] + red[j][1] + red[j][2] + red[j][3];
+      const float up = red[j][4] + red[j][5] + red[j][6] + red[j][7];
+      hid[(size_t)sl[j] * m + r] = up * g * moegg::sigmoidf_(g);
+    }
+    if (c0 + CH < cnt) __syncthreads();
+  }
+}
+
 QWENOX_TU_API bool moe_gg_gemv(int tgu, int tdn, const uint8_t* gate, const uint8_t* up,
                         const uint8_t* down, const float* x, const int* ids, const float* ws,
                         float* hid, float* out, int P, int d, int mid, int id_stride,
@@ -1647,11 +1845,16 @@ QWENOX_TU_API bool moe_gg_gemv(int tgu, int tdn, const uint8_t* gate, const uint
     if (uq_meta && uq_pairs && P >= 2 && P <= moegg::kUqMaxP) {
       // expert dedup (meta/pairs scratch: kUqInts ints, P*KPT*d floats)
       k_moe_gg_uniq<<<1, 512, 0, st>>>(ids, uq_meta, P, KPT, id_stride);  // P*KPT <= 480
-      const unsigned gb = (unsigned)(((size_t)P * KPT * mid + 7) / 8);
-      moegg::with_gu_type(tgu, [&](auto tc_) {
-        constexpr int T = decltype(tc_)::value;
-        k_moe_gg_gemv_gu_uq<T><<<gb, 256, 0, st>>>(gate, up, x, uq_meta, hid, mid, d, KPT);
-      });
+      if (tgu == moegg::kBf16) {
+        const unsigned gb_bf = (unsigned)((size_t)P * KPT * mid);
+        k_moe_bf16_gemv_gu_brow_uq<<<gb_bf, 256, 0, st>>>(gate, up, x, uq_meta, hid, mid, d, KPT);
+      } else {
+        const unsigned gb = (unsigned)(((size_t)P * KPT * mid + 7) / 8);
+        moegg::with_gu_type(tgu, [&](auto tc_) {
+          constexpr int T = decltype(tc_)::value;
+          k_moe_gg_gemv_gu_uq<T><<<gb, 256, 0, st>>>(gate, up, x, uq_meta, hid, mid, d, KPT);
+        });
+      }
       const unsigned db = (unsigned)(((size_t)P * KPT * ((d + RPW - 1) / RPW) + 7) / 8);
       moegg::with_dn_type(tdn, [&](auto tc_) {
         constexpr int T = decltype(tc_)::value;
@@ -1662,11 +1865,16 @@ QWENOX_TU_API bool moe_gg_gemv(int tgu, int tdn, const uint8_t* gate, const uint
           uq_pairs, ws, out, d, id_stride, ey, sg);
       return true;
     }
-    const unsigned gu_blocks = (unsigned)(((size_t)P * KPT * mid + 7) / 8);
-    moegg::with_gu_type(tgu, [&](auto tc_) {
-      constexpr int T = decltype(tc_)::value;
-      k_moe_gg_gemv_gu<T><<<gu_blocks, 256, 0, st>>>(gate, up, x, ids, hid, mid, d, KPT, id_stride, P);
-    });
+    if (tgu == moegg::kBf16) {
+      const unsigned gu_bf = (unsigned)((size_t)P * KPT * mid);
+      k_moe_bf16_gemv_gu_brow<<<gu_bf, 256, 0, st>>>(gate, up, x, ids, hid, mid, d, KPT, id_stride, P);
+    } else {
+      const unsigned gu_blocks = (unsigned)(((size_t)P * KPT * mid + 7) / 8);
+      moegg::with_gu_type(tgu, [&](auto tc_) {
+        constexpr int T = decltype(tc_)::value;
+        k_moe_gg_gemv_gu<T><<<gu_blocks, 256, 0, st>>>(gate, up, x, ids, hid, mid, d, KPT, id_stride, P);
+      });
+    }
     const unsigned dn_blocks = (unsigned)(((size_t)P * ((d + RPW - 1) / RPW) + 7) / 8);
     moegg::with_dn_type(tdn, [&](auto tc_) {
       constexpr int T = decltype(tc_)::value;

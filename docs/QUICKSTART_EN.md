@@ -39,7 +39,7 @@ The engine infers model dimensions automatically from `.hgn` tensor shapes, supp
 
 ### Using GGUF Weights
 
-The engine reads `qwen4exp.*` GGUF metadata to detect model dimensions automatically, supporting both Qwen3.8-Flash-Next (`d=2560`, 48 layers, 512 experts / top-10) and Qwen4-35B-A3B (`d=2048`, 40 layers, 256 experts / top-8, including merged tensor layouts, `Q8_0` PLE tables, matching MTP sidecars, and `mmproj` vision towers), across common Q4/Q8-quantized GGUF weights such as Unsloth releases. Some less common quantization formats may not run; this is expected within the current support scope.
+The engine reads `qwen4exp.*` GGUF metadata to detect model dimensions automatically, supporting both Qwen3.8-Flash-Next (`d=2560`, 48 layers, 512 experts / top-10) and Qwen4-35B-A3B (`d=2048`, 40 layers, 256 experts / top-8, including merged tensor layouts, built-in `BF16`/`Q8_0`/`Q5_0`/`IQ4_NL` PLE tables, embedded or external matching MTP heads, and `mmproj` vision towers), across full-precision BF16 and common Q4/Q8-quantized GGUF weights such as Unsloth releases. Native BF16 GGUFs preserve BF16 end-to-end by default (`QWENOX_GGUF_NATIVE=1`) across dense projections, token embeddings, `lm_head`, routed experts, embedded MTP, and disk-resident PLE tables without `q8g32` requantization (set `QWENOX_GGUF_NATIVE=0` to fall back to `q8g32` dense requantization). Some less common quantization formats may not run; this is expected within the current support scope.
 
 Before choosing GGUF, note the following:
 

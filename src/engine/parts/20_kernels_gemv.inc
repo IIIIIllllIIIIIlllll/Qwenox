@@ -166,11 +166,12 @@ __global__ void k_q4cp_gemv_mr(const uint8_t* __restrict__ codes,
 }
 
 // --- bf16-weight multi-row GEMV: y[P,N] = x[P,K] . W[N,K]^T (bf16 weights) ---
-template <int P>
-__global__ void k_bf16_gemv_mr(const uint16_t* __restrict__ w,
-                               const float* __restrict__ x,
-                               float* __restrict__ y, uint64_t rows,
-                               uint64_t cols, uint64_t xstride) {
+template <int P, bool XBF16 = false>
+__launch_bounds__(512) __global__
+void k_bf16_gemv_mr(const uint16_t* __restrict__ w,
+                    const void* __restrict__ x,
+                    float* __restrict__ y, uint64_t rows,
+                    uint64_t cols, uint64_t xstride) {
   uint64_t row0 =
       (blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize) * 2;
   if (row0 >= rows) return;
@@ -184,29 +185,55 @@ __global__ void k_bf16_gemv_mr(const uint16_t* __restrict__ w,
     acc0[p] = 0.f;
     acc1[p] = 0.f;
   }
-  for (uint64_t c = lane * 8; c < cols; c += warpSize * 8) {
-    uint4 pk0 = *(const uint4*)(r0 + c);
-    uint4 pk1 = make_uint4(0, 0, 0, 0);
-    if (has1) pk1 = *(const uint4*)(r1 + c);
-    const uint16_t* h0 = (const uint16_t*)&pk0;
-    const uint16_t* h1 = (const uint16_t*)&pk1;
-    float w0[8], w1[8];
-#pragma unroll
-    for (int j = 0; j < 8; j++) {
-      w0[j] = __bfloat162float(*(__hip_bfloat16*)(&h0[j]));
-      w1[j] = __bfloat162float(*(__hip_bfloat16*)(&h1[j]));
-    }
+  for (uint64_t c = (uint64_t)lane * 8; c < cols; c += (uint64_t)warpSize * 8) {
+    const uint4 pk0 = *(const uint4*)(r0 + c);
+    const uint4 pk1 = has1 ? *(const uint4*)(r1 + c) : make_uint4(0, 0, 0, 0);
+    const float w0[8] = {
+        __uint_as_float(pk0.x << 16), __uint_as_float(pk0.x & 0xFFFF0000u),
+        __uint_as_float(pk0.y << 16), __uint_as_float(pk0.y & 0xFFFF0000u),
+        __uint_as_float(pk0.z << 16), __uint_as_float(pk0.z & 0xFFFF0000u),
+        __uint_as_float(pk0.w << 16), __uint_as_float(pk0.w & 0xFFFF0000u)};
+    const float w1[8] = {
+        __uint_as_float(pk1.x << 16), __uint_as_float(pk1.x & 0xFFFF0000u),
+        __uint_as_float(pk1.y << 16), __uint_as_float(pk1.y & 0xFFFF0000u),
+        __uint_as_float(pk1.z << 16), __uint_as_float(pk1.z & 0xFFFF0000u),
+        __uint_as_float(pk1.w << 16), __uint_as_float(pk1.w & 0xFFFF0000u)};
 #pragma unroll
     for (int p = 0; p < P; p++) {
-      const float* xg = x + (size_t)p * xstride + c;
-      float4 xa = *(const float4*)xg;
-      float4 xb = *(const float4*)(xg + 4);
-      float b0 = w0[0] * xa.x + w0[1] * xa.y + w0[2] * xa.z + w0[3] * xa.w +
-                 w0[4] * xb.x + w0[5] * xb.y + w0[6] * xb.z + w0[7] * xb.w;
-      float b1 = w1[0] * xa.x + w1[1] * xa.y + w1[2] * xa.z + w1[3] * xa.w +
-                 w1[4] * xb.x + w1[5] * xb.y + w1[6] * xb.z + w1[7] * xb.w;
-      acc0[p] += b0;
-      acc1[p] += b1;
+      float a0 = acc0[p], a1 = acc1[p];
+      if constexpr (XBF16) {
+        const uint4 xpk = *(const uint4*)((const uint16_t*)x + (size_t)p * xstride + c);
+        const float x0 = __uint_as_float(xpk.x << 16);
+        const float x1 = __uint_as_float(xpk.x & 0xFFFF0000u);
+        const float x2 = __uint_as_float(xpk.y << 16);
+        const float x3 = __uint_as_float(xpk.y & 0xFFFF0000u);
+        const float x4 = __uint_as_float(xpk.z << 16);
+        const float x5 = __uint_as_float(xpk.z & 0xFFFF0000u);
+        const float x6 = __uint_as_float(xpk.w << 16);
+        const float x7 = __uint_as_float(xpk.w & 0xFFFF0000u);
+        a0 = fmaf(w0[0], x0, a0); a1 = fmaf(w1[0], x0, a1);
+        a0 = fmaf(w0[1], x1, a0); a1 = fmaf(w1[1], x1, a1);
+        a0 = fmaf(w0[2], x2, a0); a1 = fmaf(w1[2], x2, a1);
+        a0 = fmaf(w0[3], x3, a0); a1 = fmaf(w1[3], x3, a1);
+        a0 = fmaf(w0[4], x4, a0); a1 = fmaf(w1[4], x4, a1);
+        a0 = fmaf(w0[5], x5, a0); a1 = fmaf(w1[5], x5, a1);
+        a0 = fmaf(w0[6], x6, a0); a1 = fmaf(w1[6], x6, a1);
+        a0 = fmaf(w0[7], x7, a0); a1 = fmaf(w1[7], x7, a1);
+      } else {
+        const float* xg = (const float*)x + (size_t)p * xstride + c;
+        const float4 xa = *(const float4*)xg;
+        const float4 xb = *(const float4*)(xg + 4);
+        a0 = fmaf(w0[0], xa.x, a0); a1 = fmaf(w1[0], xa.x, a1);
+        a0 = fmaf(w0[1], xa.y, a0); a1 = fmaf(w1[1], xa.y, a1);
+        a0 = fmaf(w0[2], xa.z, a0); a1 = fmaf(w1[2], xa.z, a1);
+        a0 = fmaf(w0[3], xa.w, a0); a1 = fmaf(w1[3], xa.w, a1);
+        a0 = fmaf(w0[4], xb.x, a0); a1 = fmaf(w1[4], xb.x, a1);
+        a0 = fmaf(w0[5], xb.y, a0); a1 = fmaf(w1[5], xb.y, a1);
+        a0 = fmaf(w0[6], xb.z, a0); a1 = fmaf(w1[6], xb.z, a1);
+        a0 = fmaf(w0[7], xb.w, a0); a1 = fmaf(w1[7], xb.w, a1);
+      }
+      acc0[p] = a0;
+      acc1[p] = a1;
     }
   }
 #pragma unroll
@@ -488,37 +515,69 @@ __global__ void k_q8g32_row_b(const int8_t* __restrict__ q, const __half* __rest
     }
 }
 
+// --- bf16 embedding gather: block b copies row tok[b] into
+// out + b*outstride (fp32), or with HC4 into four bf16 branch copies at
+// out + b*4*cols (same layout as k_q8g32_row_b). cols % 8 == 0.
+template <bool HC4>
+__global__ void k_bf16_row_b(const uint16_t* __restrict__ w,
+                             const int* __restrict__ d_tokens, uint64_t cols,
+                             void* __restrict__ out, uint64_t outstride) {
+  const uint64_t row = (uint64_t)d_tokens[blockIdx.x];
+  const uint16_t* src = w + row * cols;
+  for (uint64_t c = (uint64_t)threadIdx.x * 8; c < cols; c += (uint64_t)blockDim.x * 8) {
+    const uint4 pk = *(const uint4*)(src + c);
+    if constexpr (HC4) {
+      uint16_t* o = (uint16_t*)out + (size_t)blockIdx.x * 4 * cols + c;
+      *(uint4*)(o) = pk;
+      *(uint4*)(o + cols) = pk;
+      *(uint4*)(o + 2 * cols) = pk;
+      *(uint4*)(o + 3 * cols) = pk;
+    } else {
+      const uint16_t* h = (const uint16_t*)&pk;
+      float* o = (float*)out + (size_t)blockIdx.x * outstride + c;
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        const uint32_t u = (uint32_t)h[j] << 16;
+        float v;
+        memcpy(&v, &u, 4);
+        o[j] = v;
+      }
+    }
+  }
+}
+
 // --- BF16 GEMV: one warp per row, float4 (8 bf16) loads
-__global__ void k_bf16_gemv(const uint16_t* __restrict__ w, const float* __restrict__ x,
-                            float* __restrict__ y, uint64_t rows, uint64_t cols) {
+__launch_bounds__(512) __global__
+void k_bf16_gemv(const uint16_t* __restrict__ w, const float* __restrict__ x,
+                 float* __restrict__ y, uint64_t rows, uint64_t cols) {
   uint64_t row = blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
   if (row >= rows) return;
   int lane = threadIdx.x % warpSize;
   const uint16_t* rw = w + row * cols;
   float acc = 0.f;
-  for (uint64_t c = lane * 8; c < cols; c += warpSize * 8) {
-    uint4 pk = *(const uint4*)(rw + c);  // 8 bf16
-    float4 xa = *(const float4*)(x + c);
-    float4 xb = *(const float4*)(x + c + 4);
-    const uint16_t* h = (const uint16_t*)&pk;
-    float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
-#pragma unroll
-    for (int j = 0; j < 8; j++) {
-      uint32_t u = (uint32_t)h[j] << 16;
-      float wf;
-      memcpy(&wf, &u, 4);
-      acc += wf * xv[j];
-    }
+  for (uint64_t c = (uint64_t)lane * 8; c < cols; c += (uint64_t)warpSize * 8) {
+    const uint4 pk = *(const uint4*)(rw + c);  // 8 bf16
+    const float4 xa = *(const float4*)(x + c);
+    const float4 xb = *(const float4*)(x + c + 4);
+    acc = fmaf(__uint_as_float(pk.x << 16), xa.x, acc);
+    acc = fmaf(__uint_as_float(pk.x & 0xFFFF0000u), xa.y, acc);
+    acc = fmaf(__uint_as_float(pk.y << 16), xa.z, acc);
+    acc = fmaf(__uint_as_float(pk.y & 0xFFFF0000u), xa.w, acc);
+    acc = fmaf(__uint_as_float(pk.z << 16), xb.x, acc);
+    acc = fmaf(__uint_as_float(pk.z & 0xFFFF0000u), xb.y, acc);
+    acc = fmaf(__uint_as_float(pk.w << 16), xb.z, acc);
+    acc = fmaf(__uint_as_float(pk.w & 0xFFFF0000u), xb.w, acc);
   }
   for (int off = warpSize / 2; off > 0; off >>= 1)
     acc += __shfl_down_sync(~0ull, acc, off);
   if (lane == 0) y[row] = acc;
 }
 
-__global__ void k_bf16_gemv_2m(const uint16_t* __restrict__ w0, float* __restrict__ y0,
-                               uint64_t rows0, unsigned b0,
-                               const uint16_t* __restrict__ w1, float* __restrict__ y1,
-                               uint64_t rows1, const float* __restrict__ x, uint64_t cols) {
+__launch_bounds__(512) __global__
+void k_bf16_gemv_2m(const uint16_t* __restrict__ w0, float* __restrict__ y0,
+                    uint64_t rows0, unsigned b0,
+                    const uint16_t* __restrict__ w1, float* __restrict__ y1,
+                    uint64_t rows1, const float* __restrict__ x, uint64_t cols) {
   const bool second = blockIdx.x >= b0;
   const unsigned bx = second ? (blockIdx.x - b0) : blockIdx.x;
   const uint64_t rows = second ? rows1 : rows0;
@@ -527,19 +586,18 @@ __global__ void k_bf16_gemv_2m(const uint16_t* __restrict__ w0, float* __restric
   int lane = threadIdx.x % warpSize;
   const uint16_t* rw = (second ? w1 : w0) + row * cols;
   float acc = 0.f;
-  for (uint64_t c = lane * 8; c < cols; c += warpSize * 8) {
-    uint4 pk = *(const uint4*)(rw + c);
-    float4 xa = *(const float4*)(x + c);
-    float4 xb = *(const float4*)(x + c + 4);
-    const uint16_t* h = (const uint16_t*)&pk;
-    float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
-#pragma unroll
-    for (int j = 0; j < 8; j++) {
-      uint32_t u = (uint32_t)h[j] << 16;
-      float wf;
-      memcpy(&wf, &u, 4);
-      acc += wf * xv[j];
-    }
+  for (uint64_t c = (uint64_t)lane * 8; c < cols; c += (uint64_t)warpSize * 8) {
+    const uint4 pk = *(const uint4*)(rw + c);
+    const float4 xa = *(const float4*)(x + c);
+    const float4 xb = *(const float4*)(x + c + 4);
+    acc = fmaf(__uint_as_float(pk.x << 16), xa.x, acc);
+    acc = fmaf(__uint_as_float(pk.x & 0xFFFF0000u), xa.y, acc);
+    acc = fmaf(__uint_as_float(pk.y << 16), xa.z, acc);
+    acc = fmaf(__uint_as_float(pk.y & 0xFFFF0000u), xa.w, acc);
+    acc = fmaf(__uint_as_float(pk.z << 16), xb.x, acc);
+    acc = fmaf(__uint_as_float(pk.z & 0xFFFF0000u), xb.y, acc);
+    acc = fmaf(__uint_as_float(pk.w << 16), xb.z, acc);
+    acc = fmaf(__uint_as_float(pk.w & 0xFFFF0000u), xb.w, acc);
   }
   for (int off = warpSize / 2; off > 0; off >>= 1)
     acc += __shfl_down_sync(~0ull, acc, off);
@@ -1605,6 +1663,153 @@ void k_bf16_gemv_row_mp(const uint16_t* __restrict__ w, const void* __restrict__
     float t = 0.f;
     for (int i = 0; i < (int)(blockDim.x / warpSize); i++) t += red[threadIdx.x][i];
     y[(uint64_t)threadIdx.x * rows + blockIdx.x] = t;
+  }
+}
+
+// --- BF16 1-block-per-row GEMV (TPB=128) for few/medium long rows -----------
+// Covers hc_down (256x8192 -> 256 blocks instead of 8), PLE proj (256x2048),
+// k/v & shexp gate/up (512x2048 -> 512 blocks instead of 16), and out_proj /
+// o_proj (2048x4096 -> 2048 blocks, no tail wave). Row-invariant across P=1..8
+// (and chunked P>8); optional kSilu folds k_silu_scale(v * 0.25) for HC down.
+template <int P, bool XBF16, int TPB = 128, bool kSilu = false>
+__launch_bounds__(TPB) __global__
+void k_bf16_gemv_brow(const uint16_t* __restrict__ w, const void* __restrict__ x,
+                      float* __restrict__ y, uint64_t rows, uint64_t cols, uint64_t xstride) {
+  const uint64_t row = (uint64_t)blockIdx.x;
+  const uint16_t* rw = w + row * cols;
+  float acc[P];
+#pragma unroll
+  for (int p = 0; p < P; p++) acc[p] = 0.f;
+  for (uint64_t c = (uint64_t)threadIdx.x * 8; c < cols; c += (uint64_t)TPB * 8) {
+    const uint4 pk = *(const uint4*)(rw + c);
+    const float wv[8] = {
+        __uint_as_float(pk.x << 16), __uint_as_float(pk.x & 0xFFFF0000u),
+        __uint_as_float(pk.y << 16), __uint_as_float(pk.y & 0xFFFF0000u),
+        __uint_as_float(pk.z << 16), __uint_as_float(pk.z & 0xFFFF0000u),
+        __uint_as_float(pk.w << 16), __uint_as_float(pk.w & 0xFFFF0000u)};
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+      float a = acc[p];
+      if constexpr (XBF16) {
+        const uint4 xpk = *(const uint4*)((const uint16_t*)x + (size_t)p * xstride + c);
+        a = fmaf(wv[0], __uint_as_float(xpk.x << 16), a);
+        a = fmaf(wv[1], __uint_as_float(xpk.x & 0xFFFF0000u), a);
+        a = fmaf(wv[2], __uint_as_float(xpk.y << 16), a);
+        a = fmaf(wv[3], __uint_as_float(xpk.y & 0xFFFF0000u), a);
+        a = fmaf(wv[4], __uint_as_float(xpk.z << 16), a);
+        a = fmaf(wv[5], __uint_as_float(xpk.z & 0xFFFF0000u), a);
+        a = fmaf(wv[6], __uint_as_float(xpk.w << 16), a);
+        a = fmaf(wv[7], __uint_as_float(xpk.w & 0xFFFF0000u), a);
+      } else {
+        const float* xp = (const float*)x + (size_t)p * xstride + c;
+        const float4 xa = *(const float4*)xp;
+        const float4 xb = *(const float4*)(xp + 4);
+        a = fmaf(wv[0], xa.x, a);
+        a = fmaf(wv[1], xa.y, a);
+        a = fmaf(wv[2], xa.z, a);
+        a = fmaf(wv[3], xa.w, a);
+        a = fmaf(wv[4], xb.x, a);
+        a = fmaf(wv[5], xb.y, a);
+        a = fmaf(wv[6], xb.z, a);
+        a = fmaf(wv[7], xb.w, a);
+      }
+      acc[p] = a;
+    }
+  }
+  __shared__ float red[P][TPB / 32];
+  const int lane = threadIdx.x % warpSize, wid = threadIdx.x / warpSize;
+#pragma unroll
+  for (int p = 0; p < P; p++) {
+    for (int off = warpSize / 2; off > 0; off >>= 1) acc[p] += __shfl_down_sync(~0ull, acc[p], off);
+    if (lane == 0) red[p][wid] = acc[p];
+  }
+  __syncthreads();
+  if (threadIdx.x < P) {
+    float t = 0.f;
+#pragma unroll
+    for (int i = 0; i < TPB / 32; i++) t += red[threadIdx.x][i];
+    if constexpr (kSilu) {
+      const float z = t * 0.25f;
+      t = z / (1.f + expf(-z));
+    }
+    y[(size_t)threadIdx.x * rows + row] = t;
+  }
+}
+
+// --- Fused BF16 HC up ([4*d, gr]) + sigmoid + 4-branch combine --------------
+// 1 wave32 per output col j (4 cols per 128-thread block -> 512 blocks for
+// d=2048); issues all 4 branch uint4 loads back-to-back (4x MLP, 512 B
+// contiguous per branch -> 1 iteration for gr=256), folds sigmoid(g)*Rhat*0.25
+// directly into x (+ optional xbf16), eliminating d_Gb global traffic.
+template <int P, typename TRhat = uint16_t>
+__launch_bounds__(128) __global__
+void k_bf16_hc_up_combine(const uint16_t* __restrict__ w, const float* __restrict__ t,
+                          const TRhat* __restrict__ Rhat, float* __restrict__ x,
+                          uint16_t* __restrict__ xbf16, uint64_t d, uint64_t gr) {
+  const uint64_t j = (uint64_t)blockIdx.x * 4 + (uint64_t)(threadIdx.x >> 5);
+  if (j >= d) return;
+  const int lane = threadIdx.x & 31;
+
+  float acc[4][P];
+#pragma unroll
+  for (int b = 0; b < 4; b++)
+#pragma unroll
+    for (int p = 0; p < P; p++) acc[b][p] = 0.f;
+
+  for (uint64_t c = (uint64_t)lane * 8; c < gr; c += 256) {
+    const uint4 pks[4] = {
+        *(const uint4*)(w + (0 * d + j) * gr + c),
+        *(const uint4*)(w + (1 * d + j) * gr + c),
+        *(const uint4*)(w + (2 * d + j) * gr + c),
+        *(const uint4*)(w + (3 * d + j) * gr + c)};
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+      const float* tp = t + (size_t)p * gr + c;
+      const float4 ta = *(const float4*)tp;
+      const float4 tb = *(const float4*)(tp + 4);
+#pragma unroll
+      for (int b = 0; b < 4; b++) {
+        const uint4 pk = pks[b];
+        float a = acc[b][p];
+        a = fmaf(__uint_as_float(pk.x << 16), ta.x, a);
+        a = fmaf(__uint_as_float(pk.x & 0xFFFF0000u), ta.y, a);
+        a = fmaf(__uint_as_float(pk.y << 16), ta.z, a);
+        a = fmaf(__uint_as_float(pk.y & 0xFFFF0000u), ta.w, a);
+        a = fmaf(__uint_as_float(pk.z << 16), tb.x, a);
+        a = fmaf(__uint_as_float(pk.z & 0xFFFF0000u), tb.y, a);
+        a = fmaf(__uint_as_float(pk.w << 16), tb.z, a);
+        a = fmaf(__uint_as_float(pk.w & 0xFFFF0000u), tb.w, a);
+        acc[b][p] = a;
+      }
+    }
+  }
+#pragma unroll
+  for (int b = 0; b < 4; b++)
+#pragma unroll
+    for (int p = 0; p < P; p++)
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1)
+        acc[b][p] += __shfl_down_sync(~0ull, acc[b][p], off);
+
+  if (lane == 0) {
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+      float sum = 0.f;
+      const TRhat* Rt = Rhat + (size_t)p * 4 * d;
+#pragma unroll
+      for (int b = 0; b < 4; b++) {
+        const float gate = 1.f / (1.f + expf(-acc[b][p]));
+        float rh;
+        if constexpr (sizeof(TRhat) == 2)
+          rh = __uint_as_float((uint32_t)Rt[(size_t)b * d + j] << 16);
+        else
+          rh = Rt[(size_t)b * d + j];
+        sum += gate * rh;
+      }
+      const float val = sum * 0.25f;
+      x[(size_t)p * d + j] = val;
+      if (xbf16) xbf16[(size_t)p * d + j] = f2bf_hc_rne(val);
+    }
   }
 }
 

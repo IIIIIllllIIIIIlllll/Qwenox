@@ -1945,20 +1945,22 @@ struct GpuModel {
       // from offset 0. QWENOX_GGUF_PLE=<path>: the table views the external
       // GGUF's mapping, which ckpt.mapping_of cannot see — same re-point.
       bool ple_ext = false;
-      if (g_gguf_ple)
-        for (const auto& mp : g_gguf_ple->mappings())
-          if (ple_table->data >= mp.base && ple_table->data < mp.base + mp.len) {
-            ple_uring_open(mp.path.c_str());
-            g_ple_foff = (uint64_t)(ple_table->data - mp.base);
+      for (const gguf::File* pf : {g_gguf, g_gguf_ple})
+        if (pf)
+          for (const auto& mp : pf->mappings())
+            if (ple_table->data >= mp.base && ple_table->data < mp.base + mp.len) {
+              ple_uring_open(mp.path.c_str());
+              g_ple_foff = (uint64_t)(ple_table->data - mp.base);
 #ifdef _WIN32
-            g_ple_off_ok = g_ple_win.fh != INVALID_HANDLE_VALUE;
+              g_ple_off_ok = g_ple_win.fh != INVALID_HANDLE_VALUE;
 #else
-            g_ple_off_ok = g_ple_fd >= 0;
+              g_ple_off_ok = g_ple_fd >= 0;
 #endif
-            fprintf(stderr, "ple: n-gram table from %s%s\n", mp.path.c_str(),
-                    g_ple_off_ok ? "" : " (batch reader unavailable: mapped reads)");
-            ple_ext = true;
-          }
+              fprintf(stderr, "ple: %sn-gram table from %s%s\n",
+                      ple_bf16 ? "BF16 " : "", mp.path.c_str(),
+                      g_ple_off_ok ? "" : " (batch reader unavailable: mapped reads)");
+              ple_ext = true;
+            }
       if (!ple_ext)
       if (const auto* mp = ckpt.mapping_of(ple_table->data)) {
 #ifdef _WIN32
@@ -2462,6 +2464,10 @@ struct GpuModel {
       q8g32_hc_up_combine_f32_st((const int8_t*)up.data,
                                  (const __half*)(up.data + up.rows * up.cols), d_t320, d_Rhat,
                                  x_out, (uint64_t)g_cfg.d, up.cols, g_str);
+    } else if (gr_sig && hc_upc_q8 && up.dtype == 0 && g_cfg.branches == 4 &&
+               up.rows == (uint64_t)4 * g_cfg.d && (up.cols % 8) == 0 && up.cols < 1024) {
+      bf16_hc_up_combine_f32_st((const uint16_t*)up.data, d_t320, d_Rhat, x_out, (uint64_t)g_cfg.d,
+                                up.cols, g_str);
     } else if (gr_sig) {
       gemv(up, d_t320, d_G);
       launch_k_gr_combine_v1((g_cfg.d + 255) / 256, 1, 1, 256, 0, d_G, d_Rhat, x_out, g_cfg.d, g_cfg.branches, g_str);
@@ -5822,6 +5828,29 @@ struct GpuModel {
                                  (const __half*)(wup.data + wup.rows * wup.cols),
                                  d_t320b, d_Rhatbf16, d_xb, d_xbf16, (uint64_t)gd, (uint64_t)gr,
                                  g_str);
+          xf16_src = d_xb;
+          xf16_xs = xf16_K = gd;
+          xf16_P = P;
+          return;
+        }
+      }
+      static const bool bf16_hc_fuse = !env_zero("QWENOX_HC_FUSE");
+      if (q8_fuse && bf16_hc_fuse && prefill_fused && gr_bf16 && P >= 1 && P <= gemvmr_maxp() &&
+          br == 4 && wdn.dtype == 0 && wdn.cols == (uint64_t)rb && wdn.rows == (uint64_t)gr &&
+          (gr % 8) == 0 && (rb % 8) == 0 && rb >= 1024 &&
+          ((((uintptr_t)d_Rhatbf16 | (uintptr_t)d_t320b | (uintptr_t)d_xb | (uintptr_t)d_xbf16) & 15) == 0)) {
+        snprintf(buf, sizeof buf, "%s.input_mix_weight_up.weight", prefix.c_str());
+        const WView wup = wview(ckpt.at(buf));
+        if (wup.dtype == 0 && wup.rows == (uint64_t)rb && wup.cols == (uint64_t)gr) {
+          for (int off = 0; off < P; off += 8) {
+            const int pn = std::min(8, P - off);
+            bf16_gemv_brow_silu_st(pn, true, (const uint16_t*)wdn.data,
+                                   d_Rhatbf16 + (size_t)off * rb, d_t320b + (size_t)off * gr,
+                                   wdn.rows, wdn.cols, (uint64_t)rb, g_str);
+            bf16_hc_up_combine_st(pn, (const uint16_t*)wup.data, d_t320b + (size_t)off * gr,
+                                  d_Rhatbf16 + (size_t)off * rb, d_xb + (size_t)off * gd,
+                                  d_xbf16 + (size_t)off * gd, (uint64_t)gd, (uint64_t)gr, g_str);
+          }
           xf16_src = d_xb;
           xf16_xs = xf16_K = gd;
           xf16_P = P;

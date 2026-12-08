@@ -1,26 +1,168 @@
 // P-dispatch wrappers for 20_kernels_gemv.inc (shared by tu_gemv.hip and single-TU qwenox.cpp).
 
-QWENOX_TU_API void bf16_gemv_mr_st(int P, const uint16_t* w, const float* x, float* y,
+QWENOX_TU_API void bf16_gemv_mr_st(int P, bool xbf16, const uint16_t* w, const void* x, float* y,
                                    uint64_t rows, uint64_t cols, uint64_t xstride, int blocks,
                                    int threads, hipStream_t st) {
-#define QWENOX_GMR(PP)                                                               \
-  case PP:                                                                           \
-    k_bf16_gemv_mr<PP><<<(unsigned)blocks, threads, 0, st>>>(w, x, y, rows, cols,    \
-                                                             xstride);               \
+  if (xbf16) {
+#define QWENOX_GMR(PP)                                                                   \
+  case PP:                                                                               \
+    k_bf16_gemv_mr<PP, true><<<(unsigned)blocks, threads, 0, st>>>(w, x, y, rows, cols,  \
+                                                                   xstride);             \
+    break;
+    switch (P) {
+      QWENOX_GMR(1)
+      QWENOX_GMR(2)
+      QWENOX_GMR(3)
+      QWENOX_GMR(4)
+      QWENOX_GMR(5)
+      QWENOX_GMR(6)
+      QWENOX_GMR(7)
+      QWENOX_GMR(8)
+      default:
+        break;
+    }
+#undef QWENOX_GMR
+  } else {
+#define QWENOX_GMR(PP)                                                                    \
+  case PP:                                                                                \
+    k_bf16_gemv_mr<PP, false><<<(unsigned)blocks, threads, 0, st>>>(w, x, y, rows, cols,  \
+                                                                    xstride);             \
+    break;
+    switch (P) {
+      QWENOX_GMR(1)
+      QWENOX_GMR(2)
+      QWENOX_GMR(3)
+      QWENOX_GMR(4)
+      QWENOX_GMR(5)
+      QWENOX_GMR(6)
+      QWENOX_GMR(7)
+      QWENOX_GMR(8)
+      default:
+        break;
+    }
+#undef QWENOX_GMR
+  }
+}
+
+QWENOX_TU_API bool bf16_gemv_brow_st(int P, bool xbf16, const uint16_t* w, const void* x,
+                                     float* y, uint64_t rows, uint64_t cols, uint64_t xstride,
+                                     hipStream_t st) {
+  if (xbf16) {
+#define QWENOX_BFBR(PP)                                                                   \
+  case PP:                                                                                \
+    k_bf16_gemv_brow<PP, true, 128, false><<<(unsigned)rows, 128, 0, st>>>(               \
+        w, x, y, rows, cols, xstride);                                                    \
+    return true;
+    switch (P) {
+      QWENOX_BFBR(1)
+      QWENOX_BFBR(2)
+      QWENOX_BFBR(3)
+      QWENOX_BFBR(4)
+      QWENOX_BFBR(5)
+      QWENOX_BFBR(6)
+      QWENOX_BFBR(7)
+      QWENOX_BFBR(8)
+      default:
+        return false;
+    }
+#undef QWENOX_BFBR
+  } else {
+#define QWENOX_BFBR(PP)                                                                   \
+  case PP:                                                                                \
+    k_bf16_gemv_brow<PP, false, 128, false><<<(unsigned)rows, 128, 0, st>>>(              \
+        w, x, y, rows, cols, xstride);                                                    \
+    return true;
+    switch (P) {
+      QWENOX_BFBR(1)
+      QWENOX_BFBR(2)
+      QWENOX_BFBR(3)
+      QWENOX_BFBR(4)
+      QWENOX_BFBR(5)
+      QWENOX_BFBR(6)
+      QWENOX_BFBR(7)
+      QWENOX_BFBR(8)
+      default:
+        return false;
+    }
+#undef QWENOX_BFBR
+  }
+}
+
+QWENOX_TU_API bool bf16_gemv_brow_silu_st(int P, bool xbf16, const uint16_t* w, const void* x,
+                                          float* y, uint64_t rows, uint64_t cols, uint64_t xstride,
+                                          hipStream_t st) {
+  if (xbf16) {
+#define QWENOX_BFBS(PP)                                                                   \
+  case PP:                                                                                \
+    k_bf16_gemv_brow<PP, true, 128, true><<<(unsigned)rows, 128, 0, st>>>(                \
+        w, x, y, rows, cols, xstride);                                                    \
+    return true;
+    switch (P) {
+      QWENOX_BFBS(1)
+      QWENOX_BFBS(2)
+      QWENOX_BFBS(3)
+      QWENOX_BFBS(4)
+      QWENOX_BFBS(5)
+      QWENOX_BFBS(6)
+      QWENOX_BFBS(7)
+      QWENOX_BFBS(8)
+      default:
+        return false;
+    }
+#undef QWENOX_BFBS
+  } else {
+#define QWENOX_BFBS(PP)                                                                   \
+  case PP:                                                                                \
+    k_bf16_gemv_brow<PP, false, 128, true><<<(unsigned)rows, 128, 0, st>>>(               \
+        w, x, y, rows, cols, xstride);                                                    \
+    return true;
+    switch (P) {
+      QWENOX_BFBS(1)
+      QWENOX_BFBS(2)
+      QWENOX_BFBS(3)
+      QWENOX_BFBS(4)
+      QWENOX_BFBS(5)
+      QWENOX_BFBS(6)
+      QWENOX_BFBS(7)
+      QWENOX_BFBS(8)
+      default:
+        return false;
+    }
+#undef QWENOX_BFBS
+  }
+}
+
+QWENOX_TU_API void bf16_hc_up_combine_st(int P, const uint16_t* w, const float* t,
+                                         const uint16_t* Rhat, float* x, uint16_t* xbf16,
+                                         uint64_t d, uint64_t gr, hipStream_t st) {
+  constexpr int TPB = 128;
+  constexpr uint64_t rpb = TPB / 32;  // 1 warp/col -> 4 cols/block
+  const unsigned grid = (unsigned)((d + rpb - 1) / rpb);
+#define QWENOX_BFHCU(PP)                                                                  \
+  case PP:                                                                                \
+    k_bf16_hc_up_combine<PP><<<grid, TPB, 0, st>>>(w, t, Rhat, x, xbf16, d, gr);          \
     break;
   switch (P) {
-    QWENOX_GMR(1)
-    QWENOX_GMR(2)
-    QWENOX_GMR(3)
-    QWENOX_GMR(4)
-    QWENOX_GMR(5)
-    QWENOX_GMR(6)
-    QWENOX_GMR(7)
-    QWENOX_GMR(8)
+    QWENOX_BFHCU(1)
+    QWENOX_BFHCU(2)
+    QWENOX_BFHCU(3)
+    QWENOX_BFHCU(4)
+    QWENOX_BFHCU(5)
+    QWENOX_BFHCU(6)
+    QWENOX_BFHCU(7)
+    QWENOX_BFHCU(8)
     default:
       break;
   }
-#undef QWENOX_GMR
+#undef QWENOX_BFHCU
+}
+
+QWENOX_TU_API void bf16_hc_up_combine_f32_st(const uint16_t* w, const float* t, const float* Rhat,
+                                             float* x, uint64_t d, uint64_t gr, hipStream_t st) {
+  constexpr int TPB = 128;
+  constexpr uint64_t rpb = TPB / 32;
+  const unsigned grid = (unsigned)((d + rpb - 1) / rpb);
+  k_bf16_hc_up_combine<1, float><<<grid, TPB, 0, st>>>(w, t, Rhat, x, nullptr, d, gr);
 }
 
 QWENOX_TU_API void q8g64_gemv_mr_st(int P, bool xbf16, const uint8_t* w, const void* x,
@@ -118,6 +260,15 @@ QWENOX_TU_API void q8g32_row_b_st(bool hc4, const int8_t* q, const __half* s,
     k_q8g32_row_b<true><<<P, 128, 0, st>>>(q, s, d_tokens, cols, out, outstride);
   else
     k_q8g32_row_b<false><<<P, 128, 0, st>>>(q, s, d_tokens, cols, out, outstride);
+}
+
+QWENOX_TU_API void bf16_row_b_st(bool hc4, const uint16_t* w, const int* d_tokens,
+                                 uint64_t cols, void* out, uint64_t outstride, int P,
+                                 hipStream_t st) {
+  if (hc4)
+    k_bf16_row_b<true><<<P, 256, 0, st>>>(w, d_tokens, cols, out, outstride);
+  else
+    k_bf16_row_b<false><<<P, 256, 0, st>>>(w, d_tokens, cols, out, outstride);
 }
 
 QWENOX_TU_API bool q4cp_gemv_mr_st(int P, bool xbf16, const uint8_t* codes,

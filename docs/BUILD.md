@@ -94,7 +94,7 @@ bash build.sh test
 2. 运行服务进程识别、CVEC 启动配置、GGUF i4r 嵌入/加载、KV 准入和 KV 页记账回归。
 3. 编译并运行 `tools/pipeline/ktest.cu` 中的 GPU kernel 单测，预期末尾为 `== ALL PASS ==`。
 
-这些测试不加载模型权重；CVEC、KV 等主机侧测试不需要 GPU，但 `ktest` 需要可用的 `gfx1151` GPU。router Q8 用例覆盖 256/512 专家形状以及 `P=2`、`P=16` 的量化与 GEMM 数值校验；GDN verify 回放用例覆盖 `hv=32/48/64` 动态行宽（`gdn_row_f`）下的 `rowsave`/`bf16_verify_pre_b`/`commit`（含 FP32/BF16 与越界哨兵校验）。kernel 单测不能代替完整模型的数值和性能回归，完整回归见 [NGRAM.md](NGRAM.md) 的“复现”一节。
+这些测试不加载模型权重；CVEC、KV 等主机侧测试不需要 GPU，但 `ktest` 需要可用的 `gfx1151` GPU。router Q8 用例覆盖 256/512 专家形状以及 `P=2`、`P=16` 的量化与 GEMM 数值校验；GDN verify 回放用例覆盖 `hv=32/48/64` 动态行宽（`gdn_row_f`）下的 `rowsave`/`bf16_verify_pre_b`/`commit`（含 FP32/BF16 与越界哨兵校验）；原生 BF16 GGUF 用例覆盖 BF16 词嵌入查表（FP32 与 4-branch HC BF16）、BF16 多行/单行单块 GEMV（含 `kSilu` 融合与行不变性）、BF16 融合 HC up+combine、合并访存 BF16 MoE GEMV（`P=1` 精度与 `P=12` 去重位级一致）以及 `gguf_map::add_q8` 零拷贝/行列重排 BF16 直通。kernel 单测不能代替完整模型的数值和性能回归，完整回归见 [NGRAM.md](NGRAM.md) 的“复现”一节。
 
 ### 单独编译和运行组件测试
 
