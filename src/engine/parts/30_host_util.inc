@@ -1181,10 +1181,20 @@ static void gguf_dense_apply(Checkpoint& ck) {
     };
   }
   // QWENOX_GGUF_NATIVE=0: every non-Q8_0 dense matrix is requantized to q8g32
-  // (the earlier layout). Default: K-quant / IQ4 matrices stay native.
+  // (the earlier layout). Default (1 / unset): K-quant / IQ4 matrices stay
+  // native, and BF16 dense passthrough activates automatically for full-BF16
+  // GGUF models (all trunk routed experts BF16); quantized-expert GGUFs (such
+  // as UD-Q8_K_XL) requantize BF16 dense matrices to q8g32 by default.
+  // QWENOX_GGUF_NATIVE=bf16 (or 2) forces BF16 dense passthrough on quantized
+  // models as well.
   {
     const char* ne = getenv("QWENOX_GGUF_NATIVE");
-    gguf_map::g_native_dense = !(ne && ne[0] == '0' && ne[1] == 0);
+    const bool off = ne && ne[0] == '0' && ne[1] == 0;
+    const bool force_bf16 = ne && (!strcmp(ne, "bf16") || !strcmp(ne, "BF16") ||
+                                   (ne[0] == '2' && ne[1] == 0));
+    gguf_map::g_native_dense = !off;
+    gguf_map::g_native_bf16_dense =
+        !off && (force_bf16 || gguf_map::is_bf16_model(*g_gguf, g_cfg.layers));
   }
   // QWENOX_GGUF_DENSE_Q6=1: dense matrices that would requantize to q8g32 go
   // to dtype 24 q6g64 (~0.76x the bytes, decode GEMV is bandwidth-bound).

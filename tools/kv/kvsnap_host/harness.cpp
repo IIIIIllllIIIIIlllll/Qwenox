@@ -96,6 +96,7 @@ static int g_str = 0;
 static bool g_gguf_dense = false;
 namespace gguf_map {
 static bool g_native_dense = false;
+static bool g_native_bf16_dense = false;
 static bool g_dense_q6 = false;
 static int g_dense_q4 = 0;
 }

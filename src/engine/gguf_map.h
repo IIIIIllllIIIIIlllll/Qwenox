@@ -148,6 +148,25 @@ inline uint16_t f2h(float f) {
 // requant (1.3-2.0x the bytes; decode GEMV is bandwidth-bound). The token
 // embedding stays q8g32 (gather kernels). Read by 26_kernels_dense_gguf.inc.
 inline bool g_native_dense = false;
+// Native BF16 dense passthrough (keep GGUF BF16 dense weights as dtype 0
+// instead of requantizing to q8g32). Enabled by default only for full-BF16
+// GGUF models (where trunk routed experts are BF16), or explicitly via
+// QWENOX_GGUF_NATIVE=bf16 / 2. Quantized-expert GGUFs (e.g. UD-Q8_K_XL)
+// requantize BF16 dense tensors to q8g32 by default for memory bandwidth,
+// q8g32_g4 WMMA, and 1-launch HC/VHC fusion.
+inline bool g_native_bf16_dense = false;
+inline bool is_bf16_model(const gguf::File& g, int layers) {
+  int found = 0;
+  for (int l = 0; l < layers; l++) {
+    const std::string p = "blk." + std::to_string(l) + ".ffn_";
+    const gguf::Tensor* tg = g.find(p + "gate_exps.weight");
+    const gguf::Tensor* td = g.find(p + "down_exps.weight");
+    if (!tg || !td) continue;
+    found++;
+    if (tg->type != gguf::BF16 || td->type != gguf::BF16) return false;
+  }
+  return found > 0;
+}
 // QWENOX_GGUF_DENSE_Q6=1: dense matrices that would be requantized to q8g32
 // go to dtype 24 q6g64 instead (~0.76x the bytes; decode GEMV is
 // bandwidth-bound). The token embedding stays q8g32 (gather kernels), MTP
@@ -416,11 +435,11 @@ inline void add_q8(hgn::Checkpoint& ck, const std::string& name, const gguf::Ten
       return;
     }
   }
-  // Native BF16 dense (when g_native_dense is on and not overridden by q4/q6):
+  // Native BF16 dense (when g_native_bf16_dense is on and not overridden by q4/q6):
   // keep raw BF16 weights as HGN dtype 0 without q8g32 requantization. Unmapped
   // tensors are zero-copy views into the GGUF mmap; row/block-remapped tensors
   // copy raw 16-bit BF16 entries losslessly.
-  if (g_native_dense && t.type == gguf::BF16) {
+  if (g_native_bf16_dense && t.type == gguf::BF16) {
     const uint64_t C = t.ne[0], R = t.rows();
     const uint64_t Ro = rows.empty() ? R : rows.size();
     const uint64_t nbs = C / 32;

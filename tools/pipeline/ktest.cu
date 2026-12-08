@@ -5404,9 +5404,11 @@ int main() {
 
     // gguf_map::add_q8 BF16 native passthrough (zero-copy view + row/block remap)
     const bool prev_nat = gguf_map::g_native_dense;
+    const bool prev_nat_bf16 = gguf_map::g_native_bf16_dense;
     const bool prev_q6 = gguf_map::g_dense_q6;
     const int prev_q4 = gguf_map::g_dense_q4;
     gguf_map::g_native_dense = true;
+    gguf_map::g_native_bf16_dense = true;
     gguf_map::g_dense_q6 = false;
     gguf_map::g_dense_q4 = 0;
     std::vector<uint16_t> raw_bf(4 * 64);
@@ -5422,9 +5424,10 @@ int main() {
     hgn::Checkpoint ck;
     gguf_map::add_q8(ck, "m.view", gt, {4, 64});
     gguf_map::add_q8(ck, "m.remap", gt, {2, 64}, {3, 1}, {1, 0});
-    gguf_map::g_native_dense = false;
+    gguf_map::g_native_bf16_dense = false;
     gguf_map::add_q8(ck, "m.q8", gt, {4, 64});
     gguf_map::g_native_dense = prev_nat;
+    gguf_map::g_native_bf16_dense = prev_nat_bf16;
     gguf_map::g_dense_q6 = prev_q6;
     gguf_map::g_dense_q4 = prev_q4;
     const hgn::Tensor& tv = ck.at("m.view");

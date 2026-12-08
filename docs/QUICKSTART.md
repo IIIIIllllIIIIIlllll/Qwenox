@@ -39,7 +39,7 @@ models/
 
 ### 使用 GGUF 权重
 
-引擎按 GGUF 元数据（`qwen4exp.*`）自动识别同架构模型维度，支持 Qwen3.8-Flash-Next（`d=2560`、48 层、512 专家/top-10）和 Qwen4-35B-A3B（`d=2048`、40 层、256 专家/top-8，支持合并张量布局、`BF16`/`Q8_0`/`Q5_0`/`IQ4_NL` 内置 PLE 表、内置/外置同维度 MTP 及 `mmproj` 视觉塔），并支持全精度 BF16 以及常见 Q4/Q8 量化的 GGUF 权重（例如 Unsloth 发布的权重）。原生 BF16 GGUF 默认（`QWENOX_GGUF_NATIVE=1`）全链路保留 BF16（稠密投影、词嵌入、`lm_head`、路由专家、内置 MTP 与留盘 PLE 表均不经过 `q8g32` 重压缩；设 `QWENOX_GGUF_NATIVE=0` 可回退为稠密层 `q8g32` 重量化）。少数特殊量化格式可能无法运行，这是符合当前支持范围的预期行为。
+引擎按 GGUF 元数据（`qwen4exp.*`）自动识别同架构模型维度，支持 Qwen3.8-Flash-Next（`d=2560`、48 层、512 专家/top-10）和 Qwen4-35B-A3B（`d=2048`、40 层、256 专家/top-8，支持合并张量布局、`BF16`/`Q8_0`/`Q5_0`/`IQ4_NL` 内置 PLE 表、内置/外置同维度 MTP 及 `mmproj` 视觉塔），并支持全精度 BF16 以及常见 Q4/Q8 量化的 GGUF 权重（例如 Unsloth 发布的权重）。原生全精度 BF16 GGUF（主干路由专家均为 BF16）默认（`QWENOX_GGUF_NATIVE=1`）全链路保留 BF16（稠密投影、词嵌入、`lm_head`、路由专家、内置 MTP 与留盘 PLE 表均不经过 `q8g32` 重压缩）；路由专家已量化的混合 GGUF（如 `UD-Q8_K_XL`）默认将稠密 BF16 投影重量化为 `q8g32` 以保持低读取带宽、`q8g32_g4` 融合与单发射 HC/VHC 路径（设 `QWENOX_GGUF_NATIVE=bf16` 或 `2` 可强制直通原生 BF16 稠密层，设 `QWENOX_GGUF_NATIVE=0` 则将全部非 `Q8_0` 稠密层回退为 `q8g32`）。少数特殊量化格式可能无法运行，这是符合当前支持范围的预期行为。
 
 选择 GGUF 前需要注意：
 
