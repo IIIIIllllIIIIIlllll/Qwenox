@@ -783,9 +783,9 @@ void check_context_page(CheckLines& c, const PanelVals& v) {
                    TR("QSA 检索预算 4096 已开启：长上下文检索可能改善，prefill 会变慢",
                       "QSA indexer budget 4096 enabled: long-context retrieval may improve; prefill will be slower"));
     }
-    if (v.kv_type != "bf16" && v.kv_type != "fp16" && v.kv_type != "q8") {
+    if (v.kv_type != "bf16" && v.kv_type != "fp16" && v.kv_type != "q8" && v.kv_type != "nvfp4") {
         check_line(c, kLvFail,
-                   TR("KV_TYPE 只允许 bf16、fp16 或 q8", "KV_TYPE must be bf16, fp16 or q8"));
+                   TR("KV_TYPE 只允许 bf16、fp16、q8 或 nvfp4", "KV_TYPE must be bf16, fp16, q8 or nvfp4"));
         nums_ok = false;
     }
     if (!nums_ok) return;
@@ -819,8 +819,8 @@ void check_context_page(CheckLines& c, const PanelVals& v) {
     // Windows 设备内存是硬上限 95 GiB 的 arena：v2 权重 512K 池实测用 92.2（2 路）–93.8（8 路）
     // GiB，已是放得下的上限。有效值 = max(池, 上限)
     // （0 = 跟随，上限超上限时跟随逻辑同样会把池顶超）。
-    // q8 的 KV 行只有 bf16 的约一半（544 B 对 1024 B，且不存转置 V），上限翻倍。
-    const long pool_max = v.kv_type == "q8" ? 1048576 : 524288;
+    // q8 / nvfp4 的 KV 行显著小于 bf16（且不存转置 V），上限放宽至 1M。
+    const long pool_max = (v.kv_type == "q8" || v.kv_type == "nvfp4") ? 1048576 : 524288;
     const long pool_eff = kv_pool > maxctx ? kv_pool : maxctx;
     if (pool_eff > pool_max)
         check_line(c, kLvFail,
@@ -1726,7 +1726,7 @@ PanelVals panel_collect() {
     v.kv_paged = get_check(g_pc.kv_paged);
     v.prefill_chunk = get_edit(g_pc.prefill);
     v.qsa_indexer_budget = get_check(g_pc.qsa_budget) ? "4096" : "0";
-    // KV_TYPE：0 = bf16，1 = q8，2 = fp16；3+ 是 conf 里手改的未知值
+    // KV_TYPE：0 = bf16，1 = q8，2 = fp16，3 = nvfp4；4+ 是 conf 里手改的未知值
     const int kvt_sel = static_cast<int>(SendMessageW(g_pc.kv_type, CB_GETCURSEL, 0, 0));
     if (kvt_sel == 0) {
         v.kv_type = "bf16";
@@ -1734,7 +1734,9 @@ PanelVals panel_collect() {
         v.kv_type = "q8";
     } else if (kvt_sel == 2) {
         v.kv_type = "fp16";
-    } else if (kvt_sel >= 3) {
+    } else if (kvt_sel == 3) {
+        v.kv_type = "nvfp4";
+    } else if (kvt_sel >= 4) {
         wchar_t kvt_buf[64] = {};
         SendMessageW(g_pc.kv_type, CB_GETLBTEXT, static_cast<WPARAM>(kvt_sel),
                      reinterpret_cast<LPARAM>(kvt_buf));
@@ -2707,14 +2709,16 @@ PanelResult panel_run() {
                  reinterpret_cast<LPARAM>(TR(L"Q8（约省一半 KV 显存）", L"Q8 (≈ half KV memory)")));
     SendMessageW(g_pc.kv_type, CB_ADDSTRING, 0,
                  reinterpret_cast<LPARAM>(TR(L"FP16（半精度）", L"FP16 (half precision)")));
-    int kvt_sel = init.kv_type == "fp16" ? 2 : init.kv_type == "q8" ? 1 : init.kv_type == "bf16" ? 0 : -1;
+    SendMessageW(g_pc.kv_type, CB_ADDSTRING, 0,
+                 reinterpret_cast<LPARAM>(TR(L"NVFP4（4-bit 省显存）", L"NVFP4 (4-bit low memory)")));
+    int kvt_sel = init.kv_type == "nvfp4" ? 3 : init.kv_type == "fp16" ? 2 : init.kv_type == "q8" ? 1 : init.kv_type == "bf16" ? 0 : -1;
     if (kvt_sel < 0) {  // conf 里手改的未知值：追加显示，保存时原样保留（校验会拦）
         SendMessageW(g_pc.kv_type, CB_ADDSTRING, 0,
                      reinterpret_cast<LPARAM>(to_w(init.kv_type).c_str()));
-        kvt_sel = 3;
+        kvt_sel = 4;
     }
     SendMessageW(g_pc.kv_type, CB_SETCURSEL, static_cast<WPARAM>(kvt_sel), 0);
-    plabel(1, h, kHintX, y2, TR(L"fp16 尾数更精细；q8 省显存", L"fp16: finer mantissa; q8: saves memory"), kHintW);
+    plabel(1, h, kHintX, y2, TR(L"fp16 尾数更精细；q8 / nvfp4 省显存", L"fp16: finer mantissa; q8 / nvfp4: saves memory"), kHintW);
     y2 += 26;
     plabel(1, h, kLblX, y2, TR(L"prefill 分段", L"Prefill chunk"));
     g_pc.prefill = pctl(1, h, L"Edit", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, kEdX, y2, 120,

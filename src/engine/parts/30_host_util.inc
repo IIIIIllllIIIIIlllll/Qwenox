@@ -179,10 +179,11 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
 #endif
   const bool qsa_dense = getenv("QWENOX_QSA_DENSE") != nullptr;
   const bool kv_q8 = kv_type_env() == KvType::Q8;
+  const bool kv_nvfp4 = kv_type_env() == KvType::NVFP4;
   const bool kv_fp16 = kv_type_env() == KvType::F16;
   const bool kv_fp32 = kv_type_env() == KvType::F32;
   const bool index_f32 = getenv("QWENOX_INDEX_BF16") == nullptr;
-  const bool btv = !kv_q8 && !kv_fp32;
+  const bool btv = !kv_q8 && !kv_nvfp4 && !kv_fp32;
   const bool fused = getenv("QWENOX_PREFILL_UNFUSED") == nullptr;
   const char* cut_off = getenv("QWENOX_CUT_INPASS");
   const bool cut_inpass = !(cut_off && cut_off[0] == '0' && cut_off[1] == 0) &&
@@ -216,7 +217,7 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
   const char* kvpe = getenv("QWENOX_KV_PAGED");
   const bool kv_bf16_pg_ok =
       qsa_dense || !(btv && getenv("QWENOX_QSA_WMMA6"));
-  const bool kv_paged = (kv_q8 || kv_fp16 || kv_fp32 || kv_bf16_pg_ok) && kvpe && atoi(kvpe) != 0;
+  const bool kv_paged = (kv_q8 || kv_nvfp4 || kv_fp16 || kv_fp32 || kv_bf16_pg_ok) && kvpe && atoi(kvpe) != 0;
   const size_t kvpg = (mc + KV_PAGE - 1) / KV_PAGE;
   // A2/A3：物理页池 = kv_pool_pages_for(mc) 页（默认 kvpg，QWENOX_KV_POOL_TOKENS 可加大）
   // + 1 个 guard 页；页表仍是每序列 kvpg 项
@@ -299,9 +300,10 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
     add((size_t)std::min(mc, (size_t)INDEX_BATCH) * 4 * ib * 4);  // d_iscores
     add(bc * INDEX_BUDGET * 4);             // d_iselected
   }
-  if (kv_q8) {
-    add(nkv * kv_rows * KV_Q8_ROW_BYTES);  // K, including per-group scales
-    add(nkv * kv_rows * KV_Q8_ROW_BYTES);  // V; no full-size BF16 twin
+  if (kv_q8 || kv_nvfp4) {
+    const size_t row_b = kv_nvfp4 ? KV_NVFP4_ROW_BYTES : KV_Q8_ROW_BYTES;
+    add(nkv * kv_rows * row_b);  // K, including per-group scales
+    add(nkv * kv_rows * row_b);  // V; no full-size BF16 twin
     if (q8_prefill_expand_env()) {
       const size_t rows = (mc + 3) & ~(size_t)3;
       add(rows * 512 * 2);  // one layer's BF16 K

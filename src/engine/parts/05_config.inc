@@ -39,7 +39,7 @@ struct Cfg {
 };
 static Cfg g_cfg;
 
-enum class KvType { F32, BF16, F16, Q8 };
+enum class KvType { F32, BF16, F16, Q8, NVFP4 };
 static KvType kv_type_env() {
   const char* e = getenv("QWENOX_KV_TYPE");
   if (!e || !*e) return KvType::BF16;
@@ -47,12 +47,15 @@ static KvType kv_type_env() {
   if (!strcmp(e, "fp16") || !strcmp(e, "f16")) return KvType::F16;
   if (!strcmp(e, "fp32") || !strcmp(e, "f32")) return KvType::F32;
   if (!strcmp(e, "q8") || !strcmp(e, "q8_0")) return KvType::Q8;
-  throw std::runtime_error("QWENOX_KV_TYPE must be bf16, fp16, fp32, or q8");
+  if (!strcmp(e, "nvfp4") || !strcmp(e, "fp4")) return KvType::NVFP4;
+  throw std::runtime_error("QWENOX_KV_TYPE must be bf16, fp16, fp32, q8, or nvfp4");
 }
 
-// Native KV format: symmetric int8, 32 consecutive dimensions per group,
-// independent K/V scales. Every token owns all its scales: appending or
-// rejecting a draft cannot change the quantization of an accepted prefix.
+// Native KV formats:
+//   Q8:    symmetric int8, 32 consecutive dimensions per group, FP16 scale (544 B/row).
+//   NVFP4: E2M1 codebook {0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6}, 16 consecutive
+//          dimensions per group, independent FP16 block scale (320 B/row, 64B-aligned).
+// Every token owns all its scales: appending or rejecting a draft never re-quantizes history.
 #ifndef QWENOX_ENGINE_KERNELS_H
 struct KvQ8Block {
   __half scale;
@@ -60,11 +63,18 @@ struct KvQ8Block {
 };
 static_assert(sizeof(KvQ8Block) == 34, "Q8 KV block layout");
 static constexpr size_t KV_Q8_ROW_BYTES = 16 * sizeof(KvQ8Block);
+struct KvNvfp4Block {
+  __half scale;
+  uint8_t q[8];  // lo nibble = elem 2j, hi nibble = elem 2j+1
+};
+static_assert(sizeof(KvNvfp4Block) == 10, "NVFP4 KV block layout");
+static constexpr size_t KV_NVFP4_ROW_BYTES = 32 * sizeof(KvNvfp4Block);
 #endif  // QWENOX_ENGINE_KERNELS_H
 // One layer's logical BF16 K + transposed V workspace, reused across layers.
-// Keep this gate shared with the Windows arena estimate.
+// Shared by Q8 and NVFP4; keep this gate synchronized with the Windows arena estimate.
 static bool q8_prefill_expand_env() {
-  return kv_type_env() == KvType::Q8 &&
+  const KvType t = kv_type_env();
+  return (t == KvType::Q8 || t == KvType::NVFP4) &&
          !getenv("QWENOX_QSA_DENSE") && !getenv("QWENOX_QSA_LOOP") &&
          !getenv("QWENOX_QSA_GLOBAL_V");
 }
@@ -74,8 +84,10 @@ static int q8_prefill_min_env() {
 }
 static size_t kv_format_row_bytes(int format) {
   // Snapshot tags are encodings, not element sizes: 16 distinguishes FP16
-  // from the established BF16 tag 2 while retaining the same row size.
-  return format == 8 ? KV_Q8_ROW_BYTES : (size_t)512 * (format == 16 ? 2 : format);
+  // from BF16 tag 2 (same row size); 32 identifies NVFP4 E2M1 group-16 (320 B/row).
+  if (format == 8) return KV_Q8_ROW_BYTES;
+  if (format == 32) return KV_NVFP4_ROW_BYTES;
+  return (size_t)512 * (format == 16 ? 2 : format);
 }
 static int g_index_budget = 512;
 static int g_index_tokens = 2048;

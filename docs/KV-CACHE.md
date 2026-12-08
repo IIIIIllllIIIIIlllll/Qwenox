@@ -1,12 +1,12 @@
 # KV 缓存精度
 
-引擎在启动时选定主干与 MTP 层 K/V 缓存的存储精度，三种之一：
+引擎在启动时选定主干与 MTP 层 K/V 缓存的存储精度，四种之一：
 
-- `bf16`（默认）、`fp16` 或 `q8`（实验性）。
+- `bf16`（默认）、`fp16`、`q8` 或 `nvfp4`（4-bit E2M1，实验性）。
 - 在 `service.conf` 里设 `KV_TYPE=<精度>`，或在网页启动器、Windows
   设置面板、终端设置里选择，然后重启引擎。引擎与启动器/API 一起重新编译。
-- 直接运行引擎时设 `QWENOX_KV_TYPE=bf16|fp16|q8`（也接受
-  `f16`/`fp32`/`q8_0` 写法）。`QWENOX_KV_TYPE` 是唯一的 KV 精度选择项。
+- 直接运行引擎时设 `QWENOX_KV_TYPE=bf16|fp16|q8|nvfp4`（也接受
+  `f16`/`fp32`/`q8_0`/`fp4` 写法）。`QWENOX_KV_TYPE` 是唯一的 KV 精度选择项。
 
 ## 通用语义
 
@@ -14,7 +14,7 @@
   split attention 内核里把它们展开回 FP32。
 - 分页、乱序物理页、共享前缀写时复制、动态图基址、MTP 视图和 SSD 快照
   载荷都保留原始编码字节。快照格式标签与 schema 指纹隔离各编码
-  （BF16 标签 2、FP16 标签 16、Q8 标签 8）：行大小相同不构成复用授权，
+  （BF16 标签 2、FP32 标签 4、Q8 标签 8、FP16 标签 16、NVFP4 标签 32）：行大小相同不构成复用授权，
   不同编码的快照不能互相恢复。
 - 稀疏 indexer 与 GDN 状态保持各自的存储精度，与 KV 选择无关。indexer 默认采用
   `q8_128` 8-bit 量化（按 128 维块对称 INT8 + 每块 1 个 FP32 scale，`132 B/block`）：
@@ -31,11 +31,12 @@
   `QWENOX_QSA_ZONE`（默认 `b_zone = 4096` 块 = 16 MiB/KV 头，为 Q 与输出留出一半 MALL 空间）按 KV 分区逐趟归并并在 FP32 输出缓冲区上按 online softmax 原地合成
   （保持各趟 KV 分区常驻 MALL；`QWENOX_QSA_WMMA=0`、`QWENOX_QSA_UNION=0`、`QWENOX_QSA_UNION8=0`、
   `QWENOX_QSA_ZONE=0` 可分别关闭对应路径，`QWENOX_QSA_ZONE>=512` 指定分区块宽）。
-  Q8 不常驻全上下文转置孪生，普通大块 prefill 按单层工作区展开为 BF16 K 与转置 V 并复用同一路径。
+  Q8 与 NVFP4 均不常驻全上下文转置孪生，普通大块 prefill 按单层工作区展开为 BF16 K 与转置 V 并复用同一路径。
 - 262144 池化 token、12 个主干层加 MTP（不含 guard 页与 indexer）的
   缓存数组体积：BF16 或 FP16 + 转置 V ≈ 9.50 GiB；纯行主序 ≈ 6.50 GiB；
-  Q8 行主序 ≈ 3.45 GiB（单层展开工作区约 0.50 GiB）。这些是缓存体积，
-  不是引擎总内存或性能的估计。
+  Q8 行主序 ≈ 3.45 GiB；NVFP4 行主序 ≈ 2.03 GiB（Q8 / NVFP4 另需单层展开工作区约 0.50 GiB）。
+  （10 层主干 + 1 层 MTP 的 Qwen4-35B-A3B 在 262144 池化 token 下：Q8 ≈ 2.97 GiB，NVFP4 ≈ 1.75 GiB。）
+  这些是缓存体积，不是引擎总内存或性能的估计。
 
 ## BF16（默认）
 
@@ -63,6 +64,21 @@ K、V 按 32 个连续维度一组的对称 INT8 存储，每组一个独立 FP1
 K/V 展开至单层 BF16 K 与转置 V 工作区执行 WMMA 与块并集注意力；小块与
 verify 在行主序 WMMA attention 内部把片段展开到 BF16；decode 在 split
 attention 内核里把值展开到 FP32。
+
+## NVFP4（实验性）
+
+K、V 按 16 个连续维度一组存储为标准 E2M1 非均匀浮点码本
+`{0, ±0.5, ±1.0, ±1.5, ±2.0, ±3.0, ±4.0, ±6.0}`（严格 IEEE ties-to-even 舍入），
+每组带一个独立 FP16 block scale（`amax / 6.0`，夹在 `[0x1p-24, 65504]`）。
+每组占 10 字节（2B scale + 8B 打包半字节）；一个 512 元素行占 320 字节（64B 对齐），
+不跨 token 共享 scale，追加与投机回滚不重算历史。
+
+普通大块 prefill（默认 `P >= 256`，共享 `QWENOX_Q8_PREFILL_MIN`）经
+`k_nvfp4_prefill_expand` 按层展开至单层 BF16 K 与转置 V 工作区复用 WMMA、
+块并集与 `QWENOX_QSA_ZONE` 分区路径；小块与 verify 在行主序 WMMA attention 内通过
+`qw_ld16(KvNvfp4View)` 无 LUT 解码展开至 BF16（`16` 维恰好为 1 个完整 `KvNvfp4Block`）；
+decode 通过 `k_qsa_prep_p1<4>` 融合写入并在 split attention 内核中零 LUT 解码至 FP32。
+SSD 快照标签为 `32`（320 B/行）并带独立 schema 指纹，与 BF16/FP16/Q8/FP32 快照严格隔离。
 
 ## 测试
 
@@ -101,3 +117,9 @@ token。KLD/困惑度、32K 以上上下文、更广并发与性能调优是在�
 - 内核回归：`index_q8_quant_gather` 与 4 组 `index_q8_wmma32_tmax`（含 `nb=16384` 与全平局用例）全部通过（`qbad=0`、`kbad=0`、`p1bad=0`、`selbad=0`、`exact=1`）。
 - 精度与确定性：8K 稀疏 KLD（`kld-ctx 8192`，4 chunk，16,380 稀疏位，相对 FP32 indexer 参照）`mean_kld=0.048827`、`p999_kld=5.3903`、`ppl_q=7.1421`（FP16 indexer 对照 `mean_kld=0.047638`、`p999_kld=6.2868`、`ppl_q=7.1895`）；40K（`QWENOX_KV_PAGED=1`、`QWENOX_QSA_ZONE=1`）3 组不同偏移下 AR 与 MTP-4 greedy 输出逐 token 一致；5120-token SSD `kvsnap` 保存/冷重启/恢复（含 MTP）与 RAM 续写 24/24 token 逐位一致，且 `QWENOX_INDEX_Q8=0` 正确拒绝 `has_ik=2` 快照。
 - 长上下文性能与功耗（`tools/power/power_guard.py --abort-on-violation`）：131K MTP-4（分页 BF16 KV）decode `71.1 tok/s`（FP16 indexer 对照 `66.3 tok/s`，+7.2%），PPT `avg=107.5 W / max=112.1 W`（`0.0 s > 120 W`，PASS），indexer 显存 `0.046 GiB`；262K AR（分页 Q8 KV）decode `68.6 tok/s`（FP16 indexer 对照 `62.3 tok/s`，+10.1%），PPT `max=115.1 W`（`0.0 s > 120 W`），indexer 显存 `0.090 GiB`。
+
+`nvfp4` KV 在目标机 gfx1151（TheRock 10.1 / HIP 7.16，Qwen4-35B-A3B HGN ht4 + ngram + MTP Q8_0），2026-12-08：
+
+- 内核回归：`tools/kv/kv_nvfp4_test.inc` 全部 16 项回归（E2M1 RNE 编解码中点、分页 CPU 对拍、batch vs step、`k_qsa_prep_p1<4>` vs `k_store_kv_nvfp4`、`k_nvfp4_prefill_expand` + union/ragged 参照、稠密/稀疏 decode 与 WMMA、NaN scale 未来行掩码）全部通过（误差 `0` 或 `3.7e-9`）。
+- 精度、确定性与快照：8K 稀疏 KLD（`kld-ctx 8192`，4 chunk = 16,380 稀疏位，相对 BF16 KV 参照）`mean_kld=0.0962`、`median_kld=0.0053`、`same_top=91.70%`、`ppl_q=7.2049`（BF16 参照 `7.1178`，Q8 对照 `mean_kld=0.0501`、`ppl_q=7.1516`）；8K `AR(pg=1) == AR(pg=2 乱序) == MTP-4(pg=2)` 及 40K（`QWENOX_QSA_ZONE=1`）`AR == MTP-4` 均 32/32 token 逐位一致；5120-token SSD `kvsnap`（`kvb=32`，含 MTP，落盘 `99 MB`）冷重启 `0.03 s` 恢复与 RAM 续写 24/24 token 一致，且 `q8` 模式正确拒绝 `kvb=32` 快照。
+- 长上下文性能与功耗（`tools/power/power_guard.py --abort-on-violation`，`QWENOX_KV_PAGED=1`、`QWENOX_QSA_ZONE=1`）：131K MTP-4 K+V 显存 `0.888 GiB`（+`0.258 GiB` 展开区，Q8 为 `1.509 GiB`），prefill `3183.4 → 3012.2 tok/s`，decode `68.8 tok/s`（BF16 `70.5` / Q8 `70.4 tok/s`），PPT `avg=109.8 W / max=116.0 W`（`0.0 s > 120 W`，PASS）；262K MTP-4 K+V 显存 `1.747 GiB`（+`0.508 GiB` 展开区），chunk 8 prefill `2793.2 tok/s`，decode `67.6 tok/s`，PPT `max=116.0 W`（`0.0 s > 120 W`）。

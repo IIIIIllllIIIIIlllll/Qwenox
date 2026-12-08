@@ -113,7 +113,7 @@ static Geo geo(const GpuModel& m) {
   Geo G;
   G.nqsa = g_cfg.layers / 4;
   G.ngdn = g_cfg.layers - G.nqsa;
-  G.kvb = m.qsa_kv_q8 ? 8 : (m.qsa_kv_fp16 ? 16 : (m.qsa_kv_fp32 ? 4 : 2));
+  G.kvb = m.qsa_kv_nvfp4 ? 32 : (m.qsa_kv_q8 ? 8 : (m.qsa_kv_fp16 ? 16 : (m.qsa_kv_fp32 ? 4 : 2)));
   G.has_ik = m.d_ik8 ? 2 : (m.d_ik ? 1 : 0);
   G.row_b = kv_format_row_bytes(G.kvb);
   G.s_b = (size_t)G.ngdn * g_cfg.gdn_hv * 128 * 128 * 4;
@@ -152,7 +152,7 @@ static bool ck_sane(const CkHdr& h) {
   const uint64_t big = 1ull << 36;
   return !memcmp(h.magic, MAG_K, 8) && h.n > 0 && h.n < (1 << 24) &&
          h.nc == (h.n - 1) / KV_PAGE && h.nl > 0 && h.nl <= 64 &&
-         (h.kvb == 2 || h.kvb == 4 || h.kvb == 8 || h.kvb == 16) &&
+         (h.kvb == 2 || h.kvb == 4 || h.kvb == 8 || h.kvb == 16 || h.kvb == 32) &&
          h.nik >= 0 && h.nik <= 2 * KV_PAGE_BLOCKS &&
          h.s_b < big && h.conv_b < big && h.ring_b < big && h.iraw_b < big &&
          h.mR_b < big && h.miraw_b < big;
@@ -168,7 +168,8 @@ static int tail_ik(const GpuModel& m, int n, int nc) {
 
 // Device slices (layer nqsa = the MTP layer, B0).
 static char* kv_layer(GpuModel& m, int half, int l) {
-  char* b = m.qsa_kv_q8 ? (char*)(half ? m.d_vcq : m.d_kcq)
+  char* b = m.qsa_kv_nvfp4 ? (char*)(half ? m.d_vcn : m.d_kcn)
+            : m.qsa_kv_q8  ? (char*)(half ? m.d_vcq : m.d_kcq)
             : m.qsa_kv_fp32 ? (char*)(half ? m.d_vc : m.d_kc)
                             : (char*)(half ? m.d_vcb : m.d_kcb);
   return b + (size_t)l * m.kv_layer_rows * geo(m).row_b;
@@ -1675,7 +1676,8 @@ static uint64_t fingerprint(const GpuModel& m) {
                      bits(g_cfg.rope.beta_fast), bits(g_cfg.rope.beta_slow),
                      bits(g_cfg.rope.attention_factor)})
     add(v);
-  if (m.qsa_kv_q8) add(0x4b56513847333201ULL);  // Q8 group32 schema v1
+  if (m.qsa_kv_q8) add(0x4b56513847333201ULL);     // Q8 group32 schema v1
+  if (m.qsa_kv_nvfp4) add(0x4b56465034473136ULL);  // NVFP4 E2M1 group16 FP16-scale schema v1
   // 控制向量（33_cvec.inc）：只在开启时混入，保留关闭状态的既有指纹；参数或向量
   // 文件变化后旧快照不会被恢复（残差受投影影响，KV/GDN 状态不可混用）。
   if (uint64_t cf = m.cvec_.fingerprint()) add(cf);
@@ -4731,10 +4733,10 @@ static std::string build_weights_json(const GpuModel& m, const kvsnap::Cfg& kvs)
   }
   // 8. KV cache precision & paging
   {
-    const char* kv_dt = m.qsa_kv_q8 ? "Q8" : m.qsa_kv_fp16 ? "FP16" : m.qsa_kv_fp32 ? "FP32" : "BF16";
+    const char* kv_dt = m.qsa_kv_nvfp4 ? "NVFP4" : m.qsa_kv_q8 ? "Q8" : m.qsa_kv_fp16 ? "FP16" : m.qsa_kv_fp32 ? "FP32" : "BF16";
     std::string det = std::string(kv_dt) + (m.kv_paged ? " · paged" : " · linear");
     if (!kvs.dir.empty()) det += " · SSD cache";
-    accels.push_back({"kv_cache", m.qsa_kv_q8 || m.kv_paged, det});
+    accels.push_back({"kv_cache", m.qsa_kv_nvfp4 || m.qsa_kv_q8 || m.kv_paged, det});
   }
   // 9. PLE async gather (io_uring / IOCP)
   if (off_vram_bytes > 0) {

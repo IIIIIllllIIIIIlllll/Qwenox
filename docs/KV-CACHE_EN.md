@@ -1,14 +1,14 @@
 # KV cache precisions
 
-The engine stores the trunk and MTP layer K/V cache in one of three
+The engine stores the trunk and MTP layer K/V cache in one of four
 precisions, selected at engine start:
 
-- `bf16` (default), `fp16`, or `q8` (experimental).
+- `bf16` (default), `fp16`, `q8`, or `nvfp4` (4-bit E2M1, experimental).
 - Set `KV_TYPE=<precision>` in `service.conf` or select it in the web
   launcher, Windows settings panel or terminal settings, then restart the
   engine. Rebuild the engine and launcher/API together.
-- For direct engine invocation, set `QWENOX_KV_TYPE=bf16|fp16|q8`
-  (`f16`/`fp32`/`q8_0` spellings are also accepted). `QWENOX_KV_TYPE` is the
+- For direct engine invocation, set `QWENOX_KV_TYPE=bf16|fp16|q8|nvfp4`
+  (`f16`/`fp32`/`q8_0`/`fp4` spellings are also accepted). `QWENOX_KV_TYPE` is the
   sole KV precision selector.
 
 ## Common semantics
@@ -19,9 +19,9 @@ precisions, selected at engine start:
 - Paging, scrambled physical pages, shared-prefix copy-on-write, dynamic
   graph bases, MTP views and SSD snapshot payloads preserve the native
   encoding bytes. Snapshot format tags and schema fingerprints isolate the
-  encodings (BF16 tag 2, FP16 tag 16, Q8 tag 8): equal row sizes never
-  authorize reuse, and snapshots of different encodings cannot be restored
-  into one another.
+  encodings (BF16 tag 2, FP32 tag 4, Q8 tag 8, FP16 tag 16, NVFP4 tag 32):
+  equal row sizes never authorize reuse, and snapshots of different encodings
+  cannot be restored into one another.
 - The sparse indexer and GDN states keep their own storage precisions
   regardless of the KV choice. By default the indexer uses `q8_128` 8-bit
   quantization (symmetric INT8 per 128-dim block plus one FP32 scale,
@@ -42,15 +42,17 @@ precisions, selected at engine start:
   leaving half of MALL for Q and output traffic) for MALL-pinned zone-split reduction with in-place FP32 online-softmax
   accumulation (`QWENOX_QSA_WMMA=0`, `QWENOX_QSA_UNION=0`,
   `QWENOX_QSA_UNION8=0`, and `QWENOX_QSA_ZONE=0` disable the respective paths;
-  `QWENOX_QSA_ZONE>=512` sets the zone width in blocks). Q8 keeps row-major K/V
-  without a full-context transposed twin and expands one layer at a time into a
-  BF16 K + transposed V scratch workspace to share the same path for ordinary
-  prefill chunks.
+  `QWENOX_QSA_ZONE>=512` sets the zone width in blocks). Both Q8 and NVFP4 keep
+  row-major K/V without a full-context transposed twin and expand one layer at
+  a time into a BF16 K + transposed V scratch workspace to share the same path
+  for ordinary prefill chunks.
 - Cache-array sizes at 262144 pooled tokens, 12 trunk layers plus MTP
   (excluding guard pages and the indexer): BF16 or FP16 + transposed V
-  ≈ 9.50 GiB; row-major alone ≈ 6.50 GiB; Q8 row-major ≈ 3.45 GiB (plus
-  ≈ 0.50 GiB single-layer expand scratch). These are cache sizes, not
-  estimates of total engine memory or performance.
+  ≈ 9.50 GiB; row-major alone ≈ 6.50 GiB; Q8 row-major ≈ 3.45 GiB; NVFP4
+  row-major ≈ 2.03 GiB (Q8 and NVFP4 also allocate ≈ 0.50 GiB single-layer
+  expand scratch). (For 10-trunk + 1-MTP Qwen4-35B-A3B at 262144 pooled tokens:
+  Q8 ≈ 2.97 GiB, NVFP4 ≈ 1.75 GiB.) These are cache sizes, not estimates of
+  total engine memory or performance.
 
 ## BF16 (default)
 
@@ -85,6 +87,25 @@ Ordinary prefill chunks (`P >= 256` by default, tunable via
 and transposed V scratch workspace to run WMMA and block-union attention;
 small chunks and verify expand fragments to BF16 inside row-major WMMA
 attention; decode expands values to FP32 in the split attention kernel.
+
+## NVFP4 (experimental)
+
+K and V are stored in groups of 16 consecutive dimensions using the E2M1
+non-uniform floating-point codebook `{0, ±0.5, ±1.0, ±1.5, ±2.0, ±3.0, ±4.0, ±6.0}`
+with strict IEEE ties-to-even rounding and one independent FP16 block scale per
+group (`amax / 6.0`, clamped to `[0x1p-24, 65504]`). Each group occupies 10 bytes
+(2B scale + 8B packed nibbles); one 512-element row occupies 320 bytes
+(64B-aligned). No scale is shared across tokens, so appends and speculative
+rollbacks do not requantize accepted history.
+
+Ordinary prefill chunks (`P >= 256` by default, sharing `QWENOX_Q8_PREFILL_MIN`)
+expand each layer via `k_nvfp4_prefill_expand` into the single-layer BF16 K and
+transposed V scratch workspace to reuse WMMA, block-union, and `QWENOX_QSA_ZONE`;
+small chunks and verify decode fragments to BF16 in-register via
+`qw_ld16(KvNvfp4View)` without LUT reads (16 dims = 1 complete `KvNvfp4Block`);
+decode fuses writes in `k_qsa_prep_p1<4>` and decodes in-register to FP32 inside
+split attention. SSD snapshots use format tag `32` (320 B/row) with a dedicated
+schema fingerprint, strictly isolated from BF16/FP16/Q8/FP32 snapshots.
 
 ## Testing
 
@@ -131,3 +152,9 @@ quality evaluation. Model weights are unaffected.
 - Kernel regressions: `index_q8_quant_gather` and all four `index_q8_wmma32_tmax` cases (including `nb=16384` and ties) passed (`qbad=0`, `kbad=0`, `p1bad=0`, `selbad=0`, `exact=1`).
 - Quality and determinism: 8K sparse KLD (`kld-ctx 8192`, 4 chunks, 16,380 sparse positions vs FP32 indexer reference) measured `mean_kld=0.048827`, `p999_kld=5.3903`, `ppl_q=7.1421` (FP16 indexer control: `mean_kld=0.047638`, `p999_kld=6.2868`, `ppl_q=7.1895`); 40K (`QWENOX_KV_PAGED=1`, `QWENOX_QSA_ZONE=1`) AR vs MTP-4 greedy outputs matched token-for-token across 3 offsets; 5120-token SSD `kvsnap` save/cold-restart/restore (with MTP) matched RAM continuation 24/24 tokens bit-for-bit, and `QWENOX_INDEX_Q8=0` rejected the `has_ik=2` snapshot cleanly.
 - Long-context throughput and power (`tools/power/power_guard.py --abort-on-violation`): 131K MTP-4 (paged BF16 KV) decode reached `71.1 tok/s` (vs `66.3 tok/s` FP16 indexer, +7.2%) with PPT `avg=107.5 W / max=112.1 W` (`0.0 s > 120 W`, PASS) and `0.046 GiB` indexer VRAM; 262K AR (paged Q8 KV) decode reached `68.6 tok/s` (vs `62.3 tok/s` FP16 indexer, +10.1%) with PPT `max=115.1 W` (`0.0 s > 120 W`) and `0.090 GiB` indexer VRAM.
+
+`nvfp4` KV on target gfx1151 (TheRock 10.1 / HIP 7.16, Qwen4-35B-A3B HGN ht4 + ngram + MTP Q8_0), 2026-12-08:
+
+- Kernel regressions: all 16 checks in `tools/kv/kv_nvfp4_test.inc` (E2M1 RNE codec midpoints, paged CPU reference, batch vs step, `k_qsa_prep_p1<4>` vs `k_store_kv_nvfp4`, `k_nvfp4_prefill_expand` + union/ragged references, dense/sparse decode and WMMA, NaN-scale future-row masking) passed (`0` or `3.7e-9` error).
+- Quality, determinism, and snapshots: 8K sparse KLD (`kld-ctx 8192`, 4 chunks = 16,380 sparse positions vs BF16 KV reference) measured `mean_kld=0.0962`, `median_kld=0.0053`, `same_top=91.70%`, `ppl_q=7.2049` (BF16 ref `7.1178`, Q8 control `mean_kld=0.0501`, `ppl_q=7.1516`); 8K `AR(pg=1) == AR(pg=2 scrambled) == MTP-4(pg=2)` and 40K (`QWENOX_QSA_ZONE=1`) `AR == MTP-4` matched 32/32 tokens bit-for-bit; 5120-token SSD `kvsnap` (`kvb=32`, with MTP, `99 MB` on disk) restored in `0.03 s` after cold restart matching RAM continuation 24/24 tokens, and `q8` mode cleanly rejected the `kvb=32` snapshot.
+- Long-context throughput and power (`tools/power/power_guard.py --abort-on-violation`, `QWENOX_KV_PAGED=1`, `QWENOX_QSA_ZONE=1`): 131K MTP-4 K+V VRAM was `0.888 GiB` (+`0.258 GiB` expand scratch, vs `1.509 GiB` for Q8), prefill `3183.4 -> 3012.2 tok/s`, decode `68.8 tok/s` (vs `70.5` BF16 / `70.4` Q8), PPT `avg=109.8 W / max=116.0 W` (`0.0 s > 120 W`, PASS); 262K MTP-4 K+V VRAM was `1.747 GiB` (+`0.508 GiB` expand scratch), chunk 8 prefill `2793.2 tok/s`, decode `67.6 tok/s`, PPT `max=116.0 W` (`0.0 s > 120 W`).

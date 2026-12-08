@@ -108,14 +108,21 @@ __device__ double g_rope_tab[64];
 __device__ float g_rope_mscale;
 #endif  // __HIPCC__
 
-// Native KV format: symmetric int8, 32 consecutive dimensions per group,
-// independent K/V scales.
+// Native KV formats:
+//   Q8:    symmetric int8, 32 consecutive dimensions per group, FP16 scale (544 B/row).
+//   NVFP4: E2M1 codebook, 16 consecutive dimensions per group, FP16 scale (320 B/row).
 struct KvQ8Block {
   __half scale;
   int8_t q[32];
 };
 static_assert(sizeof(KvQ8Block) == 34, "Q8 KV block layout");
 constexpr size_t KV_Q8_ROW_BYTES = 16 * sizeof(KvQ8Block);
+struct KvNvfp4Block {
+  __half scale;
+  uint8_t q[8];  // lo nibble = elem 2j, hi nibble = elem 2j+1
+};
+static_assert(sizeof(KvNvfp4Block) == 10, "NVFP4 KV block layout");
+constexpr size_t KV_NVFP4_ROW_BYTES = 32 * sizeof(KvNvfp4Block);
 // KV 分页寻址宏与 helper（原 10_ple_io.inc；22/20 的 kernel 也用）
 constexpr int KV_PAGE_SHIFT = 8;
 constexpr int KV_PAGE = 1 << KV_PAGE_SHIFT;          // 256 tokens
@@ -180,9 +187,38 @@ struct KvQ8View {
     return {blocks, offset + n};
   }
 };
+// E2M1 ties-to-even quantization and zero-LUT decode shared by GPU kernels and CPU refs.
+// Positive codepoints: {0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}; even codes {0,2,4,6}.
+__device__ __host__ __forceinline__ uint8_t f32_to_e2m1_rn(float x, float scale) {
+  if (scale == 0.f) return 0u;
+  uint32_t ux;
+  memcpy(&ux, &x, 4);
+  const float u = fabsf(x) / scale;
+  const int c = (u > 0.25f) + (u >= 0.75f) + (u > 1.25f) + (u >= 1.75f) +
+                (u > 2.50f) + (u >= 3.50f) + (u > 5.00f);
+  return (uint8_t)(c | ((c != 0 && (ux >> 31)) ? 8 : 0));
+}
+// 2 * |val| = {0,1,2,3,4,6,8,12} packed in 0xC8643210u; caller folds 0.5f into s_half.
+__device__ __host__ __forceinline__ float e2m1_decode(uint8_t nib, float s_half) {
+  const uint32_t mag = (0xC8643210u >> ((nib & 7u) << 2)) & 0xFu;
+  float v = (float)mag;
+  uint32_t u;
+  memcpy(&u, &v, 4);
+  u |= (uint32_t)(nib & 8u) << 28;
+  memcpy(&v, &u, 4);
+  return v * s_half;
+}
+struct KvNvfp4View {
+  const KvNvfp4Block* blocks;
+  size_t offset;
+  __device__ __forceinline__ KvNvfp4View operator+(size_t n) const {
+    return {blocks, offset + n};
+  }
+};
 template <class T>
 __device__ __forceinline__ const T* kv_view(const T* p) { return p; }
 __device__ __forceinline__ KvQ8View kv_view(const KvQ8Block* p) { return {p, 0}; }
+__device__ __forceinline__ KvNvfp4View kv_view(const KvNvfp4Block* p) { return {p, 0}; }
 __device__ __forceinline__ float kv_ld1(KvQ8View p) {
   const KvQ8Block& b = p.blocks[p.offset / 32];
   return (float)b.q[p.offset % 32] * __half2float(b.scale);
@@ -193,6 +229,23 @@ __device__ __forceinline__ float4 kv_ld4(KvQ8View p) {
   const float s = __half2float(b.scale);
   return make_float4((float)b.q[i] * s, (float)b.q[i+1] * s,
                      (float)b.q[i+2] * s, (float)b.q[i+3] * s);
+}
+__device__ __forceinline__ float kv_ld1(KvNvfp4View p) {
+  const KvNvfp4Block& b = p.blocks[p.offset >> 4];
+  const int i = (int)(p.offset & 15u);
+  const uint8_t byte = b.q[i >> 1];
+  const uint8_t nib = (i & 1) ? (byte >> 4) : (byte & 0xFu);
+  return e2m1_decode(nib, 0.5f * __half2float(b.scale));
+}
+__device__ __forceinline__ float4 kv_ld4(KvNvfp4View p) {
+  const KvNvfp4Block& b = p.blocks[p.offset >> 4];
+  const int i = (int)(p.offset & 15u);  // 4-aligned: byte offset i>>1 is 2B-aligned
+  const uint16_t pk = *reinterpret_cast<const uint16_t*>(&b.q[i >> 1]);
+  const float sh = 0.5f * __half2float(b.scale);
+  return make_float4(e2m1_decode((uint8_t)(pk & 0xFu), sh),
+                     e2m1_decode((uint8_t)((pk >> 4) & 0xFu), sh),
+                     e2m1_decode((uint8_t)((pk >> 8) & 0xFu), sh),
+                     e2m1_decode((uint8_t)((pk >> 12) & 0xFu), sh));
 }
 #endif  // __HIPCC__
 namespace hv2 {
@@ -691,10 +744,11 @@ static inline int mrope_slot_row(int i) {
   return 0;
 }
 template <class KVT> constexpr int qsa_kvt_id() {
-  return std::is_same<KVT, KvQ8Block>::value ? 3
-       : std::is_same<KVT, __half>::value    ? 2
-       : std::is_same<KVT, uint16_t>::value  ? 1
-                                             : 0;
+  return std::is_same<KVT, KvNvfp4Block>::value ? 4
+       : std::is_same<KVT, KvQ8Block>::value    ? 3
+       : std::is_same<KVT, __half>::value       ? 2
+       : std::is_same<KVT, uint16_t>::value     ? 1
+                                                : 0;
 }
 // decode prefetch (QWENOX_DECODE_PF) sweep ranges
 struct DpfRange { const uint4* p; unsigned long long n; };
@@ -1289,6 +1343,7 @@ void launch_k_inj_psum(int gx, int gy, int gz, int nb, int lds, const float* pin
 void launch_k_kv_rows_store_pd(int gx, int gy, int gz, int nb, int lds, float* dst, const float* src, const int* ptab, int P, const int* dvb, hipStream_t st_);
 void launch_k_q4cp_row_b_hc_bf16(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const uint8_t* scales, const float* cb, const int* d_tokens, uint64_t cols, uint64_t scale_stride, uint16_t* out, hipStream_t st_);
 void launch_k_q8_prefill_expand(int gx, int gy, int gz, int nb, int lds, const KvQ8Block* kc, const KvQ8Block* vc, uint16_t* kb, uint16_t* vt, int N, const int* ptab, hipStream_t st_);
+void launch_k_nvfp4_prefill_expand(int gx, int gy, int gz, int nb, int lds, const KvNvfp4Block* kc, const KvNvfp4Block* vc, uint16_t* kb, uint16_t* vt, int N, const int* ptab, hipStream_t st_);
 void launch_k_qsa_flash_combine_v1(int gx, int gy, int gz, int nb, int lds, const float* pml, const float* pacc, float* out, int qpg, int dh, const int* d_pos, const float* gs, int first, int kbase, const int* dvb, hipStream_t st_);
 void launch_k_qsa_flash_combine_v2(int gx, int gy, int gz, int nb, int lds, const float* pml, const float* pacc, float* out, int qpg, int dh, const int* d_pos, const float* gs, int first, int kbase, const int* dvb, hipStream_t st_);
 void launch_k_qsa_kprep_v1(int gx, int gy, int gz, int nb, int lds, const float* kb, const float* knw, float* kout, uint16_t* kc, float eps, int rope_base, const float2* ropecs, const int* dvb, hipStream_t st_);
@@ -1376,10 +1431,12 @@ void launch_k_qsa_prep_p1_v4(int gx, int gy, int gz, int nb, int lds, const floa
 void launch_k_qsa_prep_p1_v2(int gx, int gy, int gz, int nb, int lds, const float* qg, const float* qnw, float* qs, float* gs, float* kb, const float* vb, const float* knw, void* kc, void* vc, uint16_t* vct, const int* ptab, const int* d_pos, const int* d_rdelta, float eps, hipStream_t st_);
 void launch_k_qsa_prep_p1_v3(int gx, int gy, int gz, int nb, int lds, const float* qg, const float* qnw, float* qs, float* gs, float* kb, const float* vb, const float* knw, void* kc, void* vc, uint16_t* vct, const int* ptab, const int* d_pos, const int* d_rdelta, float eps, hipStream_t st_);
 void launch_k_qsa_prep_p1_v1(int gx, int gy, int gz, int nb, int lds, const float* qg, const float* qnw, float* qs, float* gs, float* kb, const float* vb, const float* knw, void* kc, void* vc, uint16_t* vct, const int* ptab, const int* d_pos, const int* d_rdelta, float eps, hipStream_t st_);
+void launch_k_qsa_prep_p1_v5(int gx, int gy, int gz, int nb, int lds, const float* qg, const float* qnw, float* qs, float* gs, float* kb, const float* vb, const float* knw, void* kc, void* vc, uint16_t* vct, const int* ptab, const int* d_pos, const int* d_rdelta, float eps, hipStream_t st_);
 void launch_k_qsa_step_v1(int gx, int gy, int gz, int nb, int lds, const float* q, const KvQ8Block* kc, const KvQ8Block* vc, float* out, const int* d_pos, int dh, int hkv, int hq, const int* selected, bool skip_sparse, const int* ptab, hipStream_t st_);
 void launch_k_qsa_step_v2(int gx, int gy, int gz, int nb, int lds, const float* q, const __half* kc, const __half* vc, float* out, const int* d_pos, int dh, int hkv, int hq, const int* selected, bool skip_sparse, const int* ptab, hipStream_t st_);
 void launch_k_qsa_step_v3(int gx, int gy, int gz, int nb, int lds, const float* q, const float* kc, const float* vc, float* out, const int* d_pos, int dh, int hkv, int hq, const int* selected, bool skip_sparse, const int* ptab, hipStream_t st_);
 void launch_k_qsa_step_v4(int gx, int gy, int gz, int nb, int lds, const float* q, const uint16_t* kc, const uint16_t* vc, float* out, const int* d_pos, int dh, int hkv, int hq, const int* selected, bool skip_sparse, const int* ptab, hipStream_t st_);
+void launch_k_qsa_step_v5(int gx, int gy, int gz, int nb, int lds, const float* q, const KvNvfp4Block* kc, const KvNvfp4Block* vc, float* out, const int* d_pos, int dh, int hkv, int hq, const int* selected, bool skip_sparse, const int* ptab, hipStream_t st_);
 void launch_k_rmsnorm_zc_grouped_v1(int gx, int gy, int gz, int nb, int lds, const float* x, const float* w, float* out, int gsize, float eps, int ngroups, uint16_t* bf16, hipStream_t st_);
 void launch_k_rmsnorm_zc_grouped_v2(int gx, int gy, int gz, int nb, int lds, const float* x, const float* w, float* out, int gsize, float eps, int ngroups, uint16_t* bf16, hipStream_t st_);
 void launch_k_rmsnorm_zc_ring(int gx, int gy, int gz, int nb, int lds, const float* x, const float* w, float* ring, const int* d_ringpos, int gsize, float eps, hipStream_t st_);
@@ -1400,6 +1457,7 @@ void launch_k_store_kv(int gx, int gy, int gz, int nb, int lds, const float* kb,
 void launch_k_store_kv_bf16(int gx, int gy, int gz, int nb, int lds, const float* kb, const float* vb, uint16_t* kc, uint16_t* vc, const int* d_pos, uint16_t* vct, const int* ptab, hipStream_t st_);
 void launch_k_store_kv_fp16(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, __half* kc, __half* vc, int P, int base, const int* ptab, const int* dbase, uint16_t* vct, hipStream_t st_);
 void launch_k_store_kv_q8(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, KvQ8Block* kc, KvQ8Block* vc, int P, int base, const int* ptab, const int* dbase, hipStream_t st_);
+void launch_k_store_kv_nvfp4(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, KvNvfp4Block* kc, KvNvfp4Block* vc, int P, int base, const int* ptab, const int* dbase, hipStream_t st_);
 void launch_k_topk_wsum(int gx, int gy, int gz, int nb, int lds, const float* pairs, const float* ws, float* out, uint64_t rows_per, int id_stride, uint64_t out_stride, int P, hipStream_t st_);
 
 #endif  // QWENOX_SPLIT_TU

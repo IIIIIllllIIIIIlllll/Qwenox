@@ -952,9 +952,35 @@ struct KvQ8View {
     return {blocks, offset + n};
   }
 };
+__device__ __host__ __forceinline__ uint8_t f32_to_e2m1_rn(float x, float scale) {
+  if (scale == 0.f) return 0u;
+  uint32_t ux;
+  memcpy(&ux, &x, 4);
+  const float u = fabsf(x) / scale;
+  const int c = (u > 0.25f) + (u >= 0.75f) + (u > 1.25f) + (u >= 1.75f) +
+                (u > 2.50f) + (u >= 3.50f) + (u > 5.00f);
+  return (uint8_t)(c | ((c != 0 && (ux >> 31)) ? 8 : 0));
+}
+__device__ __host__ __forceinline__ float e2m1_decode(uint8_t nib, float s_half) {
+  const uint32_t mag = (0xC8643210u >> ((nib & 7u) << 2)) & 0xFu;
+  float v = (float)mag;
+  uint32_t u;
+  memcpy(&u, &v, 4);
+  u |= (uint32_t)(nib & 8u) << 28;
+  memcpy(&v, &u, 4);
+  return v * s_half;
+}
+struct KvNvfp4View {
+  const KvNvfp4Block* blocks;
+  size_t offset;
+  __device__ __forceinline__ KvNvfp4View operator+(size_t n) const {
+    return {blocks, offset + n};
+  }
+};
 template <class T>
 __device__ __forceinline__ const T* kv_view(const T* p) { return p; }
 __device__ __forceinline__ KvQ8View kv_view(const KvQ8Block* p) { return {p, 0}; }
+__device__ __forceinline__ KvNvfp4View kv_view(const KvNvfp4Block* p) { return {p, 0}; }
 __device__ __forceinline__ float kv_ld1(KvQ8View p) {
   const KvQ8Block& b = p.blocks[p.offset / 32];
   return (float)b.q[p.offset % 32] * __half2float(b.scale);
@@ -966,6 +992,23 @@ __device__ __forceinline__ float4 kv_ld4(KvQ8View p) {
   const float s = __half2float(b.scale);
   return make_float4((float)b.q[i] * s, (float)b.q[i+1] * s,
                      (float)b.q[i+2] * s, (float)b.q[i+3] * s);
+}
+__device__ __forceinline__ float kv_ld1(KvNvfp4View p) {
+  const KvNvfp4Block& b = p.blocks[p.offset >> 4];
+  const int i = (int)(p.offset & 15u);
+  const uint8_t byte = b.q[i >> 1];
+  const uint8_t nib = (i & 1) ? (byte >> 4) : (byte & 0xFu);
+  return e2m1_decode(nib, 0.5f * __half2float(b.scale));
+}
+__device__ __forceinline__ float4 kv_ld4(KvNvfp4View p) {
+  const KvNvfp4Block& b = p.blocks[p.offset >> 4];
+  const int i = (int)(p.offset & 15u);
+  const uint16_t pk = *reinterpret_cast<const uint16_t*>(&b.q[i >> 1]);
+  const float sh = 0.5f * __half2float(b.scale);
+  return make_float4(e2m1_decode((uint8_t)(pk & 0xFu), sh),
+                     e2m1_decode((uint8_t)((pk >> 4) & 0xFu), sh),
+                     e2m1_decode((uint8_t)((pk >> 8) & 0xFu), sh),
+                     e2m1_decode((uint8_t)((pk >> 12) & 0xFu), sh));
 }
 #endif  // QWENOX_ENGINE_KERNELS_H
 #endif  // QWENOX_INDEX_PLE_KERNELS_ONLY

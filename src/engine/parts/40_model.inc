@@ -160,7 +160,8 @@ struct GpuModel {
   float *d_Alog, *d_dtbias;               // (gdn_layers, 48)
   float* d_gdnnorm = nullptr;             // (gdn_layers, 128)
   float *d_kc = nullptr, *d_vc = nullptr;  // (qsa_layers, maxctx, 512), FP32 mode
-  KvQ8Block *d_kcq = nullptr, *d_vcq = nullptr;  // packed Q8, 16 blocks/row
+  KvQ8Block *d_kcq = nullptr, *d_vcq = nullptr;        // packed Q8, 16 blocks/row
+  KvNvfp4Block *d_kcn = nullptr, *d_vcn = nullptr;     // packed NVFP4, 32 blocks/row
   uint16_t *d_kcb = nullptr, *d_vcb = nullptr;  // 16-bit KV storage (BF16 / FP16 bits)
   uint16_t *d_vcbt = nullptr;  // optional BF16 V cache: [block][kvh][dim][slot]
   uint16_t *d_q8pk = nullptr, *d_q8pvt = nullptr;  // one-layer prefill scratch
@@ -545,6 +546,7 @@ struct GpuModel {
   // BF16 KV cache: measured parity at 32K (QSA is latency-bound, not DRAM-bound)
   // and flips the 8192 oracle -> opt-in experiment, default stays FP32.
   bool qsa_kv_q8 = kv_type_env() == KvType::Q8;
+  bool qsa_kv_nvfp4 = kv_type_env() == KvType::NVFP4;
   bool qsa_kv_fp16 = kv_type_env() == KvType::F16;
   bool qsa_kv_fp32 = kv_type_env() == KvType::F32;  // default: FP32 cache
   // BF16 and FP16 share byte-oriented allocation/copy paths. Attention and
@@ -557,7 +559,7 @@ struct GpuModel {
   // The transposed V twin holds the cache's native 16-bit encoding: bf16
   // bits for KvType::BF16, fp16 bits for KvType::F16 (readers are the
   // KVT-templated k_qsa_wmma<true> / k_qsa_wmma_u).
-  bool qsa_wmma_btv = !qsa_kv_q8 && qsa_wmma && !qsa_kv_fp32;
+  bool qsa_wmma_btv = !qsa_kv_q8 && !qsa_kv_nvfp4 && qsa_wmma && !qsa_kv_fp32;
   // QWENOX_QSA_WMMA6=1: dim-split 128-thread rewrite (k_qsa_wmma6); layered on
   // the transposed-V path since it reads B fragments from that cache.
   // k_qsa_wmma6 is bf16-typed; keep it off the FP16 cache.
@@ -1018,7 +1020,8 @@ struct GpuModel {
   // MTP KV / indexer keys: views of pool layer nqsa (B0), not allocations
   float* d_mkcf = nullptr;     // FP32 mode (kv_layer_rows, 512)
   float* d_mvcf = nullptr;
-  KvQ8Block *d_mkcq = nullptr, *d_mvcq = nullptr;  // MTP views of pool layer nqsa
+  KvQ8Block *d_mkcq = nullptr, *d_mvcq = nullptr;        // MTP views of pool layer nqsa
+  KvNvfp4Block *d_mkcn = nullptr, *d_mvcn = nullptr;     // MTP NVFP4 views of pool layer nqsa
   uint16_t* d_mkcb = nullptr;  // BF16 / FP16 storage view
   uint16_t* d_mvcb = nullptr;
   float* d_mik = nullptr;      // pooled keys (ik_layer_blocks, 128)
@@ -1644,7 +1647,7 @@ struct GpuModel {
       // k_qsa_wmma<*, true> (sparse prefill, with or without BTV) kernels.
       // The union / wmma6 / k_qsa_flash_bf16 sparse kernels are not paged.
       const bool bf16_ok = qsa_dense || (qsa_wmma && !qsa_wmma6);  // union: paged since aggr
-      if (mode && !qsa_kv_q8 && !qsa_kv_fp16 && !qsa_kv_fp32 && !bf16_ok) {
+      if (mode && !qsa_kv_q8 && !qsa_kv_nvfp4 && !qsa_kv_fp16 && !qsa_kv_fp32 && !bf16_ok) {
         fprintf(stderr, "[kvpage] QWENOX_KV_PAGED ignored: with BF16 KV, paging "
                         "needs QWENOX_QSA_DENSE or the WMMA sparse path without "
                         "WMMA6\n");
@@ -1669,7 +1672,7 @@ struct GpuModel {
                 "on-demand alloc=%s, kv=%s\n",
                 kv_pool_pages, KV_PAGE,
                 mode == 2 ? "scrambled+fifo(self-test)" : "lowest-first",
-                qsa_kv_q8 ? "q8g32 (no BF16 twin)" : (qsa_kv_fp16 ? (qsa_wmma_btv ? "fp16+btv" : "fp16") : (qsa_kv_fp32 ? "fp32" : (qsa_wmma_btv ? "bf16+btv" : "bf16"))));
+                qsa_kv_nvfp4 ? "nvfp4 (e2m1 g16, no BF16 twin)" : (qsa_kv_q8 ? "q8g32 (no BF16 twin)" : (qsa_kv_fp16 ? (qsa_wmma_btv ? "fp16+btv" : "fp16") : (qsa_kv_fp32 ? "fp32" : (qsa_wmma_btv ? "bf16+btv" : "bf16")))));
         if (kv_pool_pages > kv_lpages)
           fprintf(stderr, "[kvpage] pool enlarged: %d pages = %.2fx one sequence "
                           "(QWENOX_KV_POOL_TOKENS)\n",
@@ -1731,6 +1734,18 @@ struct GpuModel {
         DALLOC(&d_q8pk, rows * 512 * 2);
         DALLOC(&d_q8pvt, rows * 512 * 2);
         fprintf(stderr, "kv: Q8 prefill expand K+Vt scratch %.3f GiB, min=%d, union=%d\n",
+                2.0 * rows * 512 * 2 / (1ull << 30), q8_prefill_min, (int)q8_prefill_union);
+      }
+    } else if (qsa_kv_nvfp4) {
+      DALLOC(&d_kcn, (size_t)kv_nl * kv_layer_rows * KV_NVFP4_ROW_BYTES);
+      DALLOC(&d_vcn, (size_t)kv_nl * kv_layer_rows * KV_NVFP4_ROW_BYTES);
+      fprintf(stderr, "kv: nvfp4 (e2m1 g16 + fp16 scale), 10 bytes/16 elements (320 B/row), K+V %.3f GiB; dequantize on load\n",
+              2.0 * kv_nl * kv_layer_rows * KV_NVFP4_ROW_BYTES / (1ull << 30));
+      if (q8_prefill_expand) {
+        const size_t rows = ((size_t)maxctx + 3) & ~(size_t)3;
+        DALLOC(&d_q8pk, rows * 512 * 2);
+        DALLOC(&d_q8pvt, rows * 512 * 2);
+        fprintf(stderr, "kv: NVFP4 prefill expand K+Vt scratch %.3f GiB, min=%d, union=%d\n",
                 2.0 * rows * 512 * 2 / (1ull << 30), q8_prefill_min, (int)q8_prefill_union);
       }
     } else if (qsa_kv_fp32) {
@@ -2088,6 +2103,9 @@ struct GpuModel {
         if (qsa_kv_q8) {
           d_mkcq = d_kcq + moff / 32;
           d_mvcq = d_vcq + moff / 32;
+        } else if (qsa_kv_nvfp4) {
+          d_mkcn = d_kcn + moff / 16;
+          d_mvcn = d_vcn + moff / 16;
         } else if (qsa_kv_fp32) {
           d_mkcf = d_kc + moff;
           d_mvcf = d_vc + moff;
@@ -2166,7 +2184,7 @@ struct GpuModel {
         }
         fprintf(stderr,
                 "mtp: draft head enabled (kv=%s fc_hidden dtype=%d%s",
-                qsa_kv_q8 ? "q8g32" : (qsa_kv_fp16 ? "fp16" : (qsa_kv_fp32 ? "fp32" : "bf16")),
+                qsa_kv_nvfp4 ? "nvfp4" : (qsa_kv_q8 ? "q8g32" : (qsa_kv_fp16 ? "fp16" : (qsa_kv_fp32 ? "fp32" : "bf16"))),
                 (int)ckpt.at("mtp.fc_hidden.weight").dtype,
                 spec_cost_.on ? "" : ")\n");
         if (spec_cost_.on)
@@ -3572,6 +3590,11 @@ struct GpuModel {
         auto* vc = d_vcq + (size_t)qi * kv_layer_rows * 16;
         launch_k_qsa_prep_p1_v1(hq + 2, 1, 1, 256, 0, d_qg, qnw, d_qs, d_gs, d_kb, d_vb, knw, kc, vc, nullptr, kvpt(), d_pos, d_rdelta, g_cfg.norm_eps, g_str);
         qsa_attn(kc, vc, kvpt(), d_gs);
+      } else if (qsa_kv_nvfp4) {
+        auto* kc = d_kcn + (size_t)qi * kv_layer_rows * 32;
+        auto* vc = d_vcn + (size_t)qi * kv_layer_rows * 32;
+        launch_k_qsa_prep_p1_v5(hq + 2, 1, 1, 256, 0, d_qg, qnw, d_qs, d_gs, d_kb, d_vb, knw, kc, vc, nullptr, kvpt(), d_pos, d_rdelta, g_cfg.norm_eps, g_str);
+        qsa_attn(kc, vc, kvpt(), d_gs);
       } else if (qsa_kv_fp16) {
         auto* kc = fp16_kc((size_t)qi * kv_layer_rows * 512);
         auto* vc = fp16_vc((size_t)qi * kv_layer_rows * 512);
@@ -3603,6 +3626,11 @@ struct GpuModel {
       auto* kc = d_kcq + (size_t)qi * kv_layer_rows * 16;
       auto* vc = d_vcq + (size_t)qi * kv_layer_rows * 16;
       launch_k_store_kv_q8(4, 1, 1, 128, 0, d_kb, d_vb, kc, vc, 1, 0, kvpt(), d_pos, g_str);
+      qsa_attn(kc, vc, kvpt());
+    } else if (qsa_kv_nvfp4) {
+      auto* kc = d_kcn + (size_t)qi * kv_layer_rows * 32;
+      auto* vc = d_vcn + (size_t)qi * kv_layer_rows * 32;
+      launch_k_store_kv_nvfp4(4, 1, 1, 128, 0, d_kb, d_vb, kc, vc, 1, 0, kvpt(), d_pos, g_str);
       qsa_attn(kc, vc, kvpt());
     } else if (qsa_kv_fp16) {
       auto* kc = fp16_kc((size_t)qi * kv_layer_rows * 512);
@@ -6979,6 +7007,12 @@ struct GpuModel {
                    int row0 = 0, int spec = -1) {
     qsa_flash_native(kc, vc, P, dense_P, base, vt, pt, db, row0, spec);
   }
+  void qsa_flash_b(const KvNvfp4Block* kc, const KvNvfp4Block* vc, int P, int dense_P,
+                   int base = 0, const uint16_t* vt = nullptr,
+                   const int* pt = nullptr, const int* db = nullptr,
+                   int row0 = 0, int spec = -1) {
+    qsa_flash_native(kc, vc, P, dense_P, base, vt, pt, db, row0, spec);
+  }
 
   // QSA prefill flash over the KV cache: dense prefix plus the sparse tail.
   // base = absolute position of batch row 0 (0 for a fresh prefill; > 0 when
@@ -7333,6 +7367,9 @@ struct GpuModel {
       if (qsa_kv_q8) {
         fn(d_kcq + row0 * 16, (size_t)KV_PAGE * KV_Q8_ROW_BYTES, 'k');
         fn(d_vcq + row0 * 16, (size_t)KV_PAGE * KV_Q8_ROW_BYTES, 'v');
+      } else if (qsa_kv_nvfp4) {
+        fn(d_kcn + row0 * 32, (size_t)KV_PAGE * KV_NVFP4_ROW_BYTES, 'k');
+        fn(d_vcn + row0 * 32, (size_t)KV_PAGE * KV_NVFP4_ROW_BYTES, 'v');
       } else if (qsa_kv_fp32) {
         fn(d_kc + row0 * 512, (size_t)KV_PAGE * 512 * 4, 'k');
         fn(d_vc + row0 * 512, (size_t)KV_PAGE * 512 * 4, 'v');
@@ -8088,6 +8125,28 @@ struct GpuModel {
         else if (!defer_attn)
           qsa_flash_b(kc, vc, P, dense_P, base, nullptr, ptabc, dvb, r0, sovr);
         KP_SUB_END();
+      } else if (qsa_kv_nvfp4) {
+        auto* kc = d_kcn + qsa_off / 16;
+        auto* vc = d_vcn + qsa_off / 16;
+        launch_k_qsa_kprep_v1(2, P, 1, 256, 0, kbb, knw, kbb, nullptr, g_cfg.norm_eps, base, ropecs, nullptr, g_str);
+        launch_k_store_kv_nvfp4(P * 4, 1, 1, 128, 0, kbb, vbb, kc, vc, P, base, ptabc, dvb, g_str);
+        KP_SUB_END();
+        const bool expand = q8_prefill_expand && P >= q8_prefill_min &&
+                            !vseg && !dvb && !defer_attn && !state_only &&
+                            !slot_spec_snap(bs) && !slot_ngram_verify_active(bs);
+        if (expand) {
+          KP_SUB("qsa:expand");
+          const int n = base + P;
+          launch_k_nvfp4_prefill_expand(((n + 3) / 4 * 16 + 3) / 4, 1, 1, 128, 0, kc, vc, d_q8pk, d_q8pvt, n, ptabc, g_str);
+          KP_SUB_END();
+        }
+        KP_SUB("qsa:flash");
+        if (expand)
+          qsa_flash_b<uint16_t>(d_q8pk, nullptr, P, dense_P, base,
+                               d_q8pvt, nullptr, nullptr, r0, sovr, true);
+        else if (!defer_attn)
+          qsa_flash_b(kc, vc, P, dense_P, base, nullptr, ptabc, dvb, r0, sovr);
+        KP_SUB_END();
       } else if (qsa_kv_fp16) {
         auto* kc = fp16_kc(qsa_off);
         auto* vc = fp16_vc(qsa_off);
@@ -8235,6 +8294,11 @@ struct GpuModel {
           auto* vc = d_vcq + qsa_off / 32;
           launch_k_store_kv_q8(4, 1, 1, 128, 0, kb, vb, kc, vc, 1, 0, ptabc, pabs, g_str);
           launch_k_qsa_step_v1(hq, 1, 1, 256, 0, qs, kc, vc, att, pabs, 256, 2, hq, qsa_dense ? nullptr : iselb + (size_t)t * g_index_budget, false, ptabc, g_str);
+        } else if (qsa_kv_nvfp4) {
+          auto* kc = d_kcn + qsa_off / 16;
+          auto* vc = d_vcn + qsa_off / 16;
+          launch_k_store_kv_nvfp4(4, 1, 1, 128, 0, kb, vb, kc, vc, 1, 0, ptabc, pabs, g_str);
+          launch_k_qsa_step_v5(hq, 1, 1, 256, 0, qs, kc, vc, att, pabs, 256, 2, hq, qsa_dense ? nullptr : iselb + (size_t)t * g_index_budget, false, ptabc, g_str);
         } else if (qsa_kv_fp16) {
           auto* kc = fp16_kc(qsa_off);
           auto* vc = fp16_vc(qsa_off);
@@ -11441,6 +11505,9 @@ struct GpuModel {
       if (qsa_kv_q8) {
         launch_k_qsa_prep_p1_v1(hq + 2, 1, 1, 256, 0, qg, qnw, qs, gs, kb, vb, knw, d_mkcq, d_mvcq, nullptr, pt, mp, rd, g_cfg.norm_eps, g_str);
         mtp_qsa_attn_slot(s, qs, at, d_mkcq, d_mvcq, gs);
+      } else if (qsa_kv_nvfp4) {
+        launch_k_qsa_prep_p1_v5(hq + 2, 1, 1, 256, 0, qg, qnw, qs, gs, kb, vb, knw, d_mkcn, d_mvcn, nullptr, pt, mp, rd, g_cfg.norm_eps, g_str);
+        mtp_qsa_attn_slot(s, qs, at, d_mkcn, d_mvcn, gs);
       } else if (qsa_kv_fp16) {
         auto* kc = reinterpret_cast<__half*>(d_mkcb);
         auto* vc = reinterpret_cast<__half*>(d_mvcb);
@@ -11462,6 +11529,9 @@ struct GpuModel {
     if (qsa_kv_q8) {
       launch_k_store_kv_q8(4, 1, 1, 128, 0, kb, vb, d_mkcq, d_mvcq, 1, 0, pt, mp, g_str);
       mtp_qsa_attn_slot(s, qs, at, d_mkcq, d_mvcq);
+    } else if (qsa_kv_nvfp4) {
+      launch_k_store_kv_nvfp4(4, 1, 1, 128, 0, kb, vb, d_mkcn, d_mvcn, 1, 0, pt, mp, g_str);
+      mtp_qsa_attn_slot(s, qs, at, d_mkcn, d_mvcn);
     } else if (qsa_kv_fp16) {
       auto* kc = reinterpret_cast<__half*>(d_mkcb);
       auto* vc = reinterpret_cast<__half*>(d_mvcb);
@@ -12350,6 +12420,9 @@ struct GpuModel {
     if (qsa_kv_q8) {
       launch_k_store_kv_q8(P * 4, 1, 1, 128, 0, d_kbb, d_vbb, d_mkcq, d_mvcq, P, base, kvpt(), nullptr, g_str);
       if (!kv_only) qsa_flash_b(d_mkcq, d_mvcq, P, dense_P, base, nullptr, kvpt());
+    } else if (qsa_kv_nvfp4) {
+      launch_k_store_kv_nvfp4(P * 4, 1, 1, 128, 0, d_kbb, d_vbb, d_mkcn, d_mvcn, P, base, kvpt(), nullptr, g_str);
+      if (!kv_only) qsa_flash_b(d_mkcn, d_mvcn, P, dense_P, base, nullptr, kvpt());
     } else if (qsa_kv_fp16) {
       auto* kc = reinterpret_cast<__half*>(d_mkcb);
       auto* vc = reinterpret_cast<__half*>(d_mvcb);

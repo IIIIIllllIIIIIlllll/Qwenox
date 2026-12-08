@@ -593,10 +593,10 @@ const std::vector<Field>& field_specs() {
          FieldKind::kText, FieldGroup::kAlways, {}},
         {1, "KV_PAGED", "分页 KV", "并发模式必须开启",
          "Paged KV", "Required for parallel mode", FieldKind::kBool, FieldGroup::kAlways, {}},
-        {1, "KV_TYPE", "KV 缓存类型", "bf16 默认；fp16 同为 16 位、尾数更精细；q8 省显存",
-         "KV cache type", "bf16 = default; fp16 = finer mantissa, same row size; q8 = saves memory",
+        {1, "KV_TYPE", "KV 缓存类型", "bf16 默认；fp16 同为 16 位、尾数更精细；q8 / nvfp4 逐级省显存",
+         "KV cache type", "bf16 = default; fp16 = finer mantissa, same row size; q8 / nvfp4 = lower memory",
          FieldKind::kChoice, FieldGroup::kAlways,
-         {{"bf16", "bf16（默认）", "bf16 (default)"}, {"fp16", "fp16（半精度）", "fp16 (half precision)"}, {"q8", "q8（省显存）", "q8 (saves memory)"}}},
+         {{"bf16", "bf16（默认）", "bf16 (default)"}, {"fp16", "fp16（半精度）", "fp16 (half precision)"}, {"q8", "q8（省显存）", "q8 (saves memory)"}, {"nvfp4", "nvfp4（4-bit 省显存）", "nvfp4 (4-bit low memory)"}}},
         {0, "CVEC", "控制向量", "llama.cpp 控制向量 GGUF；留空表示关闭（见 docs/CVEC.md）",
          "Control vector", "llama.cpp control-vector GGUF; empty = off (see docs/CVEC.md)",
          FieldKind::kText, FieldGroup::kAlways, {}},
@@ -1049,8 +1049,8 @@ std::vector<Check> validate(const Model& model) {
     if (model.get("QSA_INDEXER_BUDGET") != "0" && model.get("QSA_INDEXER_BUDGET") != "4096")
         fail(TR("QSA_INDEXER_BUDGET 只允许 0（默认 2048）或 4096",
                 "QSA_INDEXER_BUDGET only accepts 0 (default 2048) or 4096"));
-    if (model.get("KV_TYPE") != "bf16" && model.get("KV_TYPE") != "fp16" && model.get("KV_TYPE") != "q8")
-        fail(TR("KV_TYPE 只允许 bf16、fp16 或 q8", "KV_TYPE only accepts bf16, fp16 or q8"));
+    if (model.get("KV_TYPE") != "bf16" && model.get("KV_TYPE") != "fp16" && model.get("KV_TYPE") != "q8" && model.get("KV_TYPE") != "nvfp4")
+        fail(TR("KV_TYPE 只允许 bf16、fp16、q8 或 nvfp4", "KV_TYPE only accepts bf16, fp16, q8 or nvfp4"));
     // 控制向量（CVEC，见 docs/CVEC.md）：留空 = 关闭；非空时校验文件/模式/scale/层区间。
     if (!model.get("CVEC").empty()) {
         check_file(TR("控制向量", "Control vector"), model.get("CVEC"), false, false, "GGUF");
@@ -1112,14 +1112,14 @@ std::vector<Check> validate(const Model& model) {
                 "KV_POOL_TOKENS < MAX_CONTEXT: Linux sizes the effective pool by MAX_CONTEXT"));
 #endif
     }
-    const long kv_pool_limit = model.get("KV_TYPE") == "q8" ? 1048576 : 524288;
+    const long kv_pool_limit = (model.get("KV_TYPE") == "q8" || model.get("KV_TYPE") == "nvfp4") ? 1048576 : 524288;
     if (effective_pool > kv_pool_limit) {
 #ifdef _WIN32
-        fail(TR("有效 KV 池超过 Windows 上限（q8 为 1M，其他 512K）",
-                "Effective KV pool exceeds the Windows limit (1M for q8, 512K otherwise)"));
+        fail(TR("有效 KV 池超过 Windows 上限（q8/nvfp4 为 1M，其他 512K）",
+                "Effective KV pool exceeds the Windows limit (1M for q8/nvfp4, 512K otherwise)"));
 #else
-        warn(TR("有效 KV 池超过 Windows 上限（q8 为 1M，其他 512K）：Linux 可尝试，但这份配置不能直接用于 Windows",
-                "Effective KV pool exceeds the Windows limit (1M for q8, 512K otherwise): fine to try on Linux, but this config will not work on Windows"));
+        warn(TR("有效 KV 池超过 Windows 上限（q8/nvfp4 为 1M，其他 512K）：Linux 可尝试，但这份配置不能直接用于 Windows",
+                "Effective KV pool exceeds the Windows limit (1M for q8/nvfp4, 512K otherwise): fine to try on Linux, but this config will not work on Windows"));
 #endif
     }
 

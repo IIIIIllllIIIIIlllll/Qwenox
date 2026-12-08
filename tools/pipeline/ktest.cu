@@ -410,11 +410,13 @@ __global__ void __launch_bounds__(256) k_gr_scatter_norm_inj_bf16_old(
 }
 
 #include "../kv/kv_q8_test.inc"
+#include "../kv/kv_nvfp4_test.inc"
 #include "../kv/kv_fp16_test.inc"
 #include "../cvec_test.inc"
 
 int main() {
   test_kv_q8();
+  test_kv_nvfp4();
   test_kv_fp16();
   test_cvec_apply();
   test_cvec_fused();

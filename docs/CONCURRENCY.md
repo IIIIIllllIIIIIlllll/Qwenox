@@ -22,7 +22,7 @@
 | `KV_PAGED` | 1 | `PARALLEL>1` 必须；启动器拒绝 `KV_PAGED=0` + `PARALLEL>1`（引擎侧会降级为 1 槽并告警） |
 | `KV_POOL_TOKENS` | 1048576 | 全部槽位共享的 KV 页池大小（token）。取 `max(KV_POOL_TOKENS, MAX_CONTEXT)`；0 = 正好一条 `MAX_CONTEXT` 序列 |
 | `MAX_CONTEXT` | 262144 | 单条请求的输入+输出上限，同时是池的默认大小 |
-| `KV_TYPE` | q8 | KV 数据类型（bf16 每 token 约 37.5 KiB，q8 约减半，1M 池 q8 约 19 GiB） |
+| `KV_TYPE` | q8 | KV 数据类型（bf16 每 token 约 37.5 KiB，q8 约减半，nvfp4 再减约 41%；1M 池 q8 约 13.8 GiB、nvfp4 约 8.1 GiB，10+1 层 35B 更低） |
 | `RCKPT_MAX` | 8 | RAM 检查点（GDN 状态）个数上限，单个约 118 MB |
 | `KVSNAP_MAX_GB` | 0 | SSD KV 快照容量上限，0 = 关闭 |
 

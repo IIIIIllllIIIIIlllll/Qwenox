@@ -1926,6 +1926,7 @@ static json estimate_memory_json(const svcconf::Conf& conf, const std::string& m
     for (char& c : kv_type) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
     if (kv_type.empty()) kv_type = "bf16";
     const bool kv_q8 = (kv_type == "q8");
+    const bool kv_nvfp4 = (kv_type == "nvfp4" || kv_type == "fp4");
     const bool kv_fp32 = (kv_type == "fp32");
     const bool mtp_on = cfg_int("MTP", 1) != 0;
     const bool dense_q6 = cfg_int("GGUF_DENSE_Q6", 0) != 0;
@@ -2022,10 +2023,11 @@ static json estimate_memory_json(const svcconf::Conf& conf, const std::string& m
     const size_t ib = (mc + 3) / 4;
     const size_t ik_rows = kv_paged ? (kvpool_pg + 1) * (kv_page / 4) : ib;
 
-    auto calc_kv_bytes = [&](size_t pool_rows, size_t pool_ik_rows, bool q8_mode, bool fp32_mode) -> double {
+    auto calc_kv_bytes = [&](size_t pool_rows, size_t pool_ik_rows, bool q8_mode, bool nvfp4_mode, bool fp32_mode) -> double {
         double b = 0.0;
-        if (q8_mode) {
-            b += 2.0 * nkv * pool_rows * 544.0;
+        if (q8_mode || nvfp4_mode) {
+            const double row_b = nvfp4_mode ? 320.0 : 544.0;
+            b += 2.0 * nkv * pool_rows * row_b;
             b += 2.0 * mc * 512.0 * 2.0;  // expand scratch
         } else if (fp32_mode) {
             b += 2.0 * nkv * pool_rows * 512.0 * 4.0;
@@ -2043,7 +2045,7 @@ static json estimate_memory_json(const svcconf::Conf& conf, const std::string& m
         }
         return b;
     };
-    const double kv_gib = calc_kv_bytes(kv_rows, ik_rows, kv_q8, kv_fp32) / kGiB;
+    const double kv_gib = calc_kv_bytes(kv_rows, ik_rows, kv_q8, kv_nvfp4, kv_fp32) / kGiB;
 
     // 3. Prefill 工作区（与 devarena_estimate L308-345 + MTP batch 对齐）
     auto calc_ws_bytes = [&](size_t bp) -> double {
@@ -2093,7 +2095,7 @@ static json estimate_memory_json(const svcconf::Conf& conf, const std::string& m
             const size_t base_pg = (mc + kv_page - 1) / kv_page;
             const size_t base_rows = kv_paged ? (base_pg + 1) * kv_page : mc;
             const size_t base_ik = kv_paged ? (base_pg + 1) * (kv_page / 4) : ib;
-            const double save = kv_gib - calc_kv_bytes(base_rows, base_ik, kv_q8, kv_fp32) / kGiB;
+            const double save = kv_gib - calc_kv_bytes(base_rows, base_ik, kv_q8, kv_nvfp4, kv_fp32) / kGiB;
             if (save > 0.5) {
                 hints.push_back({{"code", "kv_pool"}, {"cur", kv_pool_toks}, {"rec", maxctx}, {"save_gib", save}});
             }
@@ -2105,10 +2107,15 @@ static json estimate_memory_json(const svcconf::Conf& conf, const std::string& m
                 hints.push_back({{"code", "prefill_chunk"}, {"cur", eff_chunk}, {"rec", 8192}, {"save_gib", save}});
             }
         }
-        if (!kv_q8) {
-            const double save = kv_gib - calc_kv_bytes(kv_rows, ik_rows, true, false) / kGiB;
+        if (!kv_q8 && !kv_nvfp4) {
+            const double save = kv_gib - calc_kv_bytes(kv_rows, ik_rows, true, false, false) / kGiB;
             if (save > 0.5) {
                 hints.push_back({{"code", "kv_q8"}, {"cur", kv_type}, {"rec", "q8"}, {"save_gib", save}});
+            }
+        } else if (kv_q8) {
+            const double save = kv_gib - calc_kv_bytes(kv_rows, ik_rows, false, true, false) / kGiB;
+            if (save > 0.5) {
+                hints.push_back({{"code", "kv_q8"}, {"cur", kv_type}, {"rec", "nvfp4"}, {"save_gib", save}});
             }
         }
     }
@@ -2342,8 +2349,8 @@ bool extra_validate(const svcconf::Conf& conf, std::string* err) {
         return false;
     }
     const std::string kvt = svcconf::cfg(conf, "KV_TYPE", "bf16");
-    if (kvt != "bf16" && kvt != "fp16" && kvt != "q8") {
-        *err = "KV_TYPE must be bf16, fp16 or q8";
+    if (kvt != "bf16" && kvt != "fp16" && kvt != "q8" && kvt != "nvfp4") {
+        *err = "KV_TYPE must be bf16, fp16, q8 or nvfp4";
         return false;
     }
     // 控制向量（CVEC，见 docs/CVEC.md）：非空文件时才校验模式/scale/层区间。

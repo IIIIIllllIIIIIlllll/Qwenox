@@ -111,7 +111,7 @@ static bool has_image_tok(const T* t, size_t n) {
 static const int MAXCTX = 4096;
 struct GpuModel {
   // geometry: nqsa = 1 QSA layer + 1 MTP layer, 16-bit KV, indexer keys on
-  bool qsa_kv_q8 = false, qsa_kv_fp16 = false, qsa_kv_fp32 = false, qsa_wmma_btv = false,
+  bool qsa_kv_q8 = false, qsa_kv_nvfp4 = false, qsa_kv_fp16 = false, qsa_kv_fp32 = false, qsa_wmma_btv = false,
        kv_paged = false, ple_on = true;
   bool mrope_active_ = false;
   uint64_t img_hash_ = 0;
@@ -124,6 +124,7 @@ struct GpuModel {
   std::vector<float> ik, S, conv, ring, iraw, R, miraw;
   uint16_t *d_kcb, *d_vcb;
   char *d_kcq = nullptr, *d_vcq = nullptr;
+  char *d_kcn = nullptr, *d_vcn = nullptr;
   float *d_kc = nullptr, *d_vc = nullptr, *d_ik, *d_ikh = nullptr;
   int8_t *d_ik8 = nullptr;
   float *d_iks = nullptr;

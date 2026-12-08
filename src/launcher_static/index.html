@@ -383,7 +383,7 @@ zh:{
   mem_danger:"余量不足，启动或发图极易 OOM / 卡死",
   mem_h_kvpool:"建议将 KV_POOL_TOKENS 从 {cur} 调为 {rec}（可省约 {s} GiB）",
   mem_h_chunk:"建议将 PREFILL_CHUNK 从 {cur} 调为 {rec}（可省约 {s} GiB）",
-  mem_h_kvq8:"建议将 KV_TYPE 从 {cur} 改为 q8（可省约 {s} GiB）",
+  mem_h_kvq8:"建议将 KV_TYPE 从 {cur} 改为 {rec}（可省约 {s} GiB）",
   log:"日志", log_engine:"引擎", log_api:"API", log_script:"启动脚本", log_launcher:"启动器",
   follow:"跟随最新",
   // 对话框
@@ -415,7 +415,7 @@ zh:{
   fb_empty:"（空目录或过滤后无匹配）",
   // 校验
   v_int:"需要整数", v_range:"范围 {a}–{b}", v_req:"必填", v_port:"不能和引擎端口相同",
-  v_par:"并发大于 1 需要开启分页 KV", v_pool:"有效 KV 池超过上限（q8 为 1M，其他 512K）", v_pool_35b:"有效 KV 池超过上限（1M）",
+  v_par:"并发大于 1 需要开启分页 KV", v_pool:"有效 KV 池超过上限（q8/nvfp4 为 1M，其他 512K）", v_pool_35b:"有效 KV 池超过上限（1M）",
   v_cvec_mode:"控制向量模式只允许 project 或 add", v_cvec_scale:"控制向量 scale 必须是大于 0 的小数",
   v_cvec_layers:"层区间必须是 \"起 止\"，1≤起≤止≤47",
   v_ip:"需要 IPv4 地址", v_aff:"需要非零整数掩码（如 0xFFFF）",
@@ -477,7 +477,7 @@ en:{
   mem_danger:"Insufficient headroom; startup or image requests may OOM / hang",
   mem_h_kvpool:"Lower KV_POOL_TOKENS from {cur} to {rec} (saves ~{s} GiB)",
   mem_h_chunk:"Set PREFILL_CHUNK from {cur} to {rec} (saves ~{s} GiB)",
-  mem_h_kvq8:"Switch KV_TYPE from {cur} to q8 (saves ~{s} GiB)",
+  mem_h_kvq8:"Switch KV_TYPE from {cur} to {rec} (saves ~{s} GiB)",
   log:"Logs", log_engine:"Engine", log_api:"API", log_script:"Launch script", log_launcher:"Launcher",
   follow:"Follow tail",
   b_cancel:"Cancel", b_ok:"OK", b_create:"Create", b_overwrite:"Overwrite", b_delete:"Delete",
@@ -505,7 +505,7 @@ en:{
   fb_hint_dir:"Click a directory to enter, then pick it", fb_hint_file:"Click a file to pick; ↑ goes up; type a path + Enter",
   fb_empty:"(empty or filtered out)",
   v_int:"Integer required", v_range:"Range {a}–{b}", v_req:"Required", v_port:"Must differ from engine port",
-  v_par:"Concurrency > 1 needs paged KV", v_pool:"Effective KV pool exceeds the cap (1M for q8, 512K otherwise)", v_pool_35b:"Effective KV pool exceeds the 1M cap",
+  v_par:"Concurrency > 1 needs paged KV", v_pool:"Effective KV pool exceeds the cap (1M for q8/nvfp4, 512K otherwise)", v_pool_35b:"Effective KV pool exceeds the 1M cap",
   v_cvec_mode:"CVEC mode must be project or add", v_cvec_scale:"CVEC scale must be a number > 0",
   v_cvec_layers:"CVEC layer range must be \"lo hi\" with 1 <= lo <= hi <= 47",
   v_ip:"IPv4 address required", v_aff:"Non-zero integer mask required (e.g. 0xFFFF)",
@@ -554,8 +554,8 @@ const FIELDS = [
    helpZh:"同时处理的请求数；大于 1 需要分页 KV", helpEn:"Requests served at once; >1 needs paged KV"},
   {k:"KV_PAGED", tab:"i", grp:"ctx", type:"check", nameZh:"分页 KV", nameEn:"Paged KV", helpZh:"推荐开启", helpEn:"Recommended"},
   {k:"KV_TYPE", tab:"i", grp:"ctx", type:"select", nameZh:"KV 缓存类型", nameEn:"KV cache type",
-   helpZh:"fp16 尾数更精细、范围较小；q8 省显存", helpEn:"fp16: finer mantissa, narrower range; q8: saves memory",
-   opts:[["bf16","BF16（默认）","BF16 (default)"],["fp16","FP16（半精度）","FP16 (half precision)"],["q8","Q8（省显存）","Q8 (saves memory)"]]},
+   helpZh:"fp16 尾数更精细、范围较小；q8 / nvfp4（4-bit E2M1）逐级省显存", helpEn:"fp16: finer mantissa, narrower range; q8 / nvfp4 (4-bit E2M1): lower memory",
+   opts:[["bf16","BF16（默认）","BF16 (default)"],["fp16","FP16（半精度）","FP16 (half precision)"],["q8","Q8（省显存）","Q8 (saves memory)"],["nvfp4","NVFP4（4-bit 极限省显存）","NVFP4 (4-bit ultra-low memory)"]]},
   {k:"KV_POOL_TOKENS", tab:"i", grp:"ctx", type:"int", unit:"tokens", nameZh:"KV 池总量", nameEn:"KV pool size",
    helpZh:"全部并发共享；0 = 一条最大上下文，小于最大上下文时按最大上下文算", helpEn:"Shared by all requests; 0 = one max context; smaller values round up"},
   {k:"PREFILL_CHUNK", tab:"i", grp:"ctx", type:"int", unit:"tokens", nameZh:"prefill 分段", nameEn:"Prefill chunk",
@@ -777,7 +777,7 @@ function validate(d){
   const n = k => parseIntStrict(eff(d, k));
   if (!err.API_PORT && !err.ENGINE_PORT && n("API_PORT") === n("ENGINE_PORT")) err.API_PORT = t("v_port");
   if (!err.PARALLEL && n("PARALLEL") > 1 && eff(d, "KV_PAGED") !== "1") err.PARALLEL = t("v_par");
-  const poolMax = (m === "qwen4-35b" || eff(d, "KV_TYPE") === "q8") ? 1048576 : 524288;
+  const poolMax = (m === "qwen4-35b" || eff(d, "KV_TYPE") === "q8" || eff(d, "KV_TYPE") === "nvfp4") ? 1048576 : 524288;
   if (!err.MAX_CONTEXT && !err.KV_POOL_TOKENS && Math.max(n("MAX_CONTEXT"), n("KV_POOL_TOKENS")) > poolMax)
     err[n("MAX_CONTEXT") > poolMax ? "MAX_CONTEXT" : "KV_POOL_TOKENS"] = t(m === "qwen4-35b" ? "v_pool_35b" : "v_pool");
   // 控制向量（CVEC，见 docs/CVEC.md）：仅 Qwen3.8 支持，启用时才校验模式/scale/层区间。

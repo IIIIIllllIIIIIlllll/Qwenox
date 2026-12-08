@@ -336,6 +336,39 @@ __global__ void k_q8_prefill_expand(const KvQ8Block* __restrict__ kc,
   *(uint2*)(vt + ((size_t)block * 512 + group * 32 + lane) * 4) = packed;
 }
 
+// Expand one NVFP4 layer into logical BF16 K and block-transposed BF16 V.
+// Same wave geometry as k_q8_prefill_expand: 1 wave owns 32 dims (= 2 group-16s) x 4 slots.
+__global__ void k_nvfp4_prefill_expand(const KvNvfp4Block* __restrict__ kc,
+                                       const KvNvfp4Block* __restrict__ vc,
+                                       uint16_t* __restrict__ kb,
+                                       uint16_t* __restrict__ vt, int N,
+                                       const int* __restrict__ ptab = nullptr) {
+  const int wave = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  const int lane = threadIdx.x & 31, sub = lane >> 4, l16 = lane & 15;
+  const int block = wave / 16, g32 = wave % 16, group = g32 * 2 + sub;
+  if (block >= (N + 3) / 4) return;
+  uint16_t v[4];
+#pragma unroll
+  for (int s = 0; s < 4; s++) {
+    const int row = block * 4 + s;
+    uint16_t k = 0;
+    v[s] = 0;
+    if (row < N) {
+      const size_t src = (size_t)kv_row(ptab, row) * 32 + group;
+      const uint8_t kbyte = kc[src].q[l16 >> 1];
+      const uint8_t vbyte = vc[src].q[l16 >> 1];
+      const uint8_t knib = (l16 & 1) ? (kbyte >> 4) : (kbyte & 0xFu);
+      const uint8_t vnib = (l16 & 1) ? (vbyte >> 4) : (vbyte & 0xFu);
+      k = f2bf(e2m1_decode(knib, 0.5f * __half2float(kc[src].scale)));
+      v[s] = f2bf(e2m1_decode(vnib, 0.5f * __half2float(vc[src].scale)));
+    }
+    kb[(size_t)row * 512 + g32 * 32 + lane] = k;
+  }
+  const uint2 packed = {(uint32_t)v[0] | ((uint32_t)v[1] << 16),
+                        (uint32_t)v[2] | ((uint32_t)v[3] << 16)};
+  *(uint2*)(vt + ((size_t)block * 512 + g32 * 32 + lane) * 4) = packed;
+}
+
 // P3-B: device-base + page-table variants for graph capture. Logical rows
 // [*dvb, *dvb+P) are mapped through kv_row (identity when ptab == null), so a
 // single launch replaces the host kv_runs loop; element math is the same
@@ -1668,6 +1701,23 @@ __device__ __forceinline__ qw_shortx16 qw_ld16(KvQ8View p) {
   for (int j = 0; j < 16; j++) v[j] = (short)f2bf((float)b.q[off + j] * s);
   return v;
 }
+__device__ __forceinline__ qw_shortx16 qw_ld16(KvNvfp4View p) {
+  qw_shortx16 v;
+  // All callers pass 16-aligned offsets, so 16 elements == 1 complete KvNvfp4Block.
+  const KvNvfp4Block& b = p.blocks[p.offset >> 4];
+  const float sh = 0.5f * __half2float(b.scale);
+  uint16_t w[4];
+  memcpy(w, b.q, 8);
+#pragma unroll
+  for (int k = 0; k < 4; k++) {
+    const uint16_t pk = w[k];
+    v[4 * k + 0] = (short)f2bf(e2m1_decode((uint8_t)(pk & 0xFu), sh));
+    v[4 * k + 1] = (short)f2bf(e2m1_decode((uint8_t)((pk >> 4) & 0xFu), sh));
+    v[4 * k + 2] = (short)f2bf(e2m1_decode((uint8_t)((pk >> 8) & 0xFu), sh));
+    v[4 * k + 3] = (short)f2bf(e2m1_decode((uint8_t)((pk >> 12) & 0xFu), sh));
+  }
+  return v;
+}
 __device__ __forceinline__ qw_shortx16 qw_zero16() {
   short tmp[16] = {};
   qw_shortx16 v;
@@ -1981,7 +2031,9 @@ __device__ __forceinline__ void qsa_wmma_body(
         unsigned va[8];
         auto frag = qw_ld16(vp);
         // Rejected/future rows must have no arithmetic effect on this row.
-        if constexpr (sizeof(KVT) == sizeof(KvQ8Block) || std::is_same<KVT, __half>::value) {
+        if constexpr (sizeof(KVT) == sizeof(KvQ8Block) ||
+                      sizeof(KVT) == sizeof(KvNvfp4Block) ||
+                      std::is_same<KVT, __half>::value) {
           if (vk >= ntok) frag = qw_zero16();
         }
         memcpy(va, &frag, sizeof va);
@@ -4103,6 +4155,10 @@ QWENOX_TU_API void launch_k_q4cp_row_b_hc_bf16(int gx, int gy, int gz, int nb, i
 QWENOX_TU_API void launch_k_q8_prefill_expand(int gx, int gy, int gz, int nb, int lds, const KvQ8Block* kc, const KvQ8Block* vc, uint16_t* kb, uint16_t* vt, int N, const int* ptab,
                                hipStream_t st_) {
   k_q8_prefill_expand<<<dim3(gx, gy, gz), nb, lds, st_>>>(kc, vc, kb, vt, N, ptab);
+}
+QWENOX_TU_API void launch_k_nvfp4_prefill_expand(int gx, int gy, int gz, int nb, int lds, const KvNvfp4Block* kc, const KvNvfp4Block* vc, uint16_t* kb, uint16_t* vt, int N, const int* ptab,
+                               hipStream_t st_) {
+  k_nvfp4_prefill_expand<<<dim3(gx, gy, gz), nb, lds, st_>>>(kc, vc, kb, vt, N, ptab);
 }
 QWENOX_TU_API void launch_k_qsa_flash_combine_v1(int gx, int gy, int gz, int nb, int lds, const float* pml, const float* pacc, float* out, int qpg, int dh, const int* d_pos, const float* gs, int first, int kbase, const int* dvb,
                                hipStream_t st_) {

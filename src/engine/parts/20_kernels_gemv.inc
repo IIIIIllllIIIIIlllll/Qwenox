@@ -4378,6 +4378,42 @@ __global__ void k_store_kv_q8(const float* __restrict__ k,
   if (lane == 0) { kc[dst].scale = sk; vc[dst].scale = sv; }
 }
 
+// Quantize K and V to NVFP4 (E2M1 + group-16 + FP16 scale): one wave32 owns two
+// independent 16-dim groups (lanes 0..15 and 16..31). Grid = P * 4, block = 128.
+__global__ void k_store_kv_nvfp4(const float* __restrict__ k,
+                                 const float* __restrict__ v,
+                                 KvNvfp4Block* __restrict__ kc,
+                                 KvNvfp4Block* __restrict__ vc, int P, int base,
+                                 const int* __restrict__ ptab = nullptr,
+                                 const int* __restrict__ dbase = nullptr) {
+  const int g32 = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  if (g32 >= P * 16) return;
+  const int lane = threadIdx.x & 31, sub = lane >> 4, l16 = lane & 15;
+  const int row = g32 / 16, group = (g32 % 16) * 2 + sub;
+  const size_t i = (size_t)row * 512 + group * 16 + l16;
+  const float a = k[i], b = v[i];
+  float ak = fabsf(a), av = fabsf(b);
+#pragma unroll
+  for (int d = 8; d; d >>= 1) {
+    ak = fmaxf(ak, __shfl_xor_sync(~0ull, ak, d));
+    av = fmaxf(av, __shfl_xor_sync(~0ull, av, d));
+  }
+  const __half sk = __float2half_rn(ak == 0 ? 0.f : fminf(fmaxf(ak / 6.f, 0x1p-24f), 65504.f));
+  const __half sv = __float2half_rn(av == 0 ? 0.f : fminf(fmaxf(av / 6.f, 0x1p-24f), 65504.f));
+  const float dk = __half2float(sk), dv = __half2float(sv);
+  const uint8_t qk = f32_to_e2m1_rn(a, dk);
+  const uint8_t qv = f32_to_e2m1_rn(b, dv);
+  const uint8_t qk_hi = (uint8_t)__shfl_xor_sync(~0ull, (int)qk, 1);
+  const uint8_t qv_hi = (uint8_t)__shfl_xor_sync(~0ull, (int)qv, 1);
+  const int pos = (dbase ? *dbase : base) + row;
+  const size_t dst = (size_t)kv_row(ptab, pos) * 32 + group;
+  if ((l16 & 1) == 0) {
+    kc[dst].q[l16 >> 1] = (uint8_t)(qk | (qk_hi << 4));
+    vc[dst].q[l16 >> 1] = (uint8_t)(qv | (qv_hi << 4));
+  }
+  if (l16 == 0) { kc[dst].scale = sk; vc[dst].scale = sv; }
+}
+
 // --- end-of-step: pos++, ringpos = (ringpos+1)%9 ----------------------------
 __global__ void k_step_incr(int* __restrict__ d_pos, int* __restrict__ d_ringpos) {
   *d_pos += 1;
@@ -4576,7 +4612,7 @@ __global__ __launch_bounds__(1024) void k_ple_tail(
 // --- Fused P=1 QSA prepare: qsplit + knorm + 2x rope + KV append (26x256) ---
 // Blocks 0..23: Q head h (zcnorm + gate split + rotary 64).
 // Blocks 24..25: KV head kh = blockIdx.x - 24 (zcnorm + rotary 64 + KV store).
-// KvMode: 0 = bf16, 1 = fp16, 2 = fp32, 3 = no store (caller runs k_store_kv_q8).
+// KvMode: 0 = bf16, 1 = fp16, 2 = fp32, 3 = q8 (fused store when kc&&vc), 4 = nvfp4.
 template <int KvMode>
 __global__ __launch_bounds__(256) void k_qsa_prep_p1(
     const float* __restrict__ qg, const float* __restrict__ qnw,
@@ -4682,6 +4718,32 @@ __global__ __launch_bounds__(256) void k_qsa_prep_p1(
       kcq[dst].q[lane] = (int8_t)qk;
       vcq[dst].q[lane] = (int8_t)qv;
       if (lane == 0) { kcq[dst].scale = sk; vcq[dst].scale = sv; }
+    }
+  } else if constexpr (KvMode == 4) {
+    if (kc && vc) {
+      const int l16 = t & 15, group = kh * 16 + (t >> 4);
+      const float b_val = vb[idx];
+      float ak = fabsf(kf), av = fabsf(b_val);
+#pragma unroll
+      for (int d = 8; d; d >>= 1) {
+        ak = fmaxf(ak, __shfl_xor_sync(~0ull, ak, d));
+        av = fmaxf(av, __shfl_xor_sync(~0ull, av, d));
+      }
+      const __half sk = __float2half_rn(ak == 0 ? 0.f : fminf(fmaxf(ak / 6.f, 0x1p-24f), 65504.f));
+      const __half sv = __float2half_rn(av == 0 ? 0.f : fminf(fmaxf(av / 6.f, 0x1p-24f), 65504.f));
+      const float dk = __half2float(sk), dv = __half2float(sv);
+      const uint8_t qk = f32_to_e2m1_rn(kf, dk);
+      const uint8_t qv = f32_to_e2m1_rn(b_val, dv);
+      const uint8_t qk_hi = (uint8_t)__shfl_xor_sync(~0ull, (int)qk, 1);
+      const uint8_t qv_hi = (uint8_t)__shfl_xor_sync(~0ull, (int)qv, 1);
+      const size_t dst = (size_t)kv_row(ptab, pos) * 32 + group;
+      auto* kcn = (KvNvfp4Block*)kc;
+      auto* vcn = (KvNvfp4Block*)vc;
+      if ((l16 & 1) == 0) {
+        kcn[dst].q[l16 >> 1] = (uint8_t)(qk | (qk_hi << 4));
+        vcn[dst].q[l16 >> 1] = (uint8_t)(qv | (qv_hi << 4));
+      }
+      if (l16 == 0) { kcn[dst].scale = sk; vcn[dst].scale = sv; }
     }
   }
 }
@@ -4953,6 +5015,10 @@ QWENOX_TU_API void launch_k_qsa_prep_p1_v1(int gx, int gy, int gz, int nb, int l
                                hipStream_t st_) {
   k_qsa_prep_p1<3><<<dim3(gx, gy, gz), nb, lds, st_>>>(qg, qnw, qs, gs, kb, vb, knw, kc, vc, vct, ptab, d_pos, d_rdelta, eps);
 }
+QWENOX_TU_API void launch_k_qsa_prep_p1_v5(int gx, int gy, int gz, int nb, int lds, const float* qg, const float* qnw, float* qs, float* gs, float* kb, const float* vb, const float* knw, void* kc, void* vc, uint16_t* vct, const int* ptab, const int* d_pos, const int* d_rdelta, float eps,
+                               hipStream_t st_) {
+  k_qsa_prep_p1<4><<<dim3(gx, gy, gz), nb, lds, st_>>>(qg, qnw, qs, gs, kb, vb, knw, kc, vc, vct, ptab, d_pos, d_rdelta, eps);
+}
 QWENOX_TU_API void launch_k_qsa_step_v1(int gx, int gy, int gz, int nb, int lds, const float* q, const KvQ8Block* kc, const KvQ8Block* vc, float* out, const int* d_pos, int dh, int hkv, int hq, const int* selected, bool skip_sparse, const int* ptab,
                                hipStream_t st_) {
   k_qsa_step<KvQ8Block><<<dim3(gx, gy, gz), nb, lds, st_>>>(q, kc, vc, out, d_pos, dh, hkv, hq, selected, skip_sparse, ptab);
@@ -4968,6 +5034,10 @@ QWENOX_TU_API void launch_k_qsa_step_v3(int gx, int gy, int gz, int nb, int lds,
 QWENOX_TU_API void launch_k_qsa_step_v4(int gx, int gy, int gz, int nb, int lds, const float* q, const uint16_t* kc, const uint16_t* vc, float* out, const int* d_pos, int dh, int hkv, int hq, const int* selected, bool skip_sparse, const int* ptab,
                                hipStream_t st_) {
   k_qsa_step<uint16_t><<<dim3(gx, gy, gz), nb, lds, st_>>>(q, kc, vc, out, d_pos, dh, hkv, hq, selected, skip_sparse, ptab);
+}
+QWENOX_TU_API void launch_k_qsa_step_v5(int gx, int gy, int gz, int nb, int lds, const float* q, const KvNvfp4Block* kc, const KvNvfp4Block* vc, float* out, const int* d_pos, int dh, int hkv, int hq, const int* selected, bool skip_sparse, const int* ptab,
+                               hipStream_t st_) {
+  k_qsa_step<KvNvfp4Block><<<dim3(gx, gy, gz), nb, lds, st_>>>(q, kc, vc, out, d_pos, dh, hkv, hq, selected, skip_sparse, ptab);
 }
 QWENOX_TU_API void launch_k_rmsnorm_zc_grouped_v1(int gx, int gy, int gz, int nb, int lds, const float* x, const float* w, float* out, int gsize, float eps, int ngroups, uint16_t* bf16,
                                hipStream_t st_) {
@@ -5055,6 +5125,10 @@ QWENOX_TU_API void launch_k_store_kv_fp16(int gx, int gy, int gz, int nb, int ld
 QWENOX_TU_API void launch_k_store_kv_q8(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, KvQ8Block* kc, KvQ8Block* vc, int P, int base, const int* ptab, const int* dbase,
                                hipStream_t st_) {
   k_store_kv_q8<<<dim3(gx, gy, gz), nb, lds, st_>>>(k, v, kc, vc, P, base, ptab, dbase);
+}
+QWENOX_TU_API void launch_k_store_kv_nvfp4(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, KvNvfp4Block* kc, KvNvfp4Block* vc, int P, int base, const int* ptab, const int* dbase,
+                               hipStream_t st_) {
+  k_store_kv_nvfp4<<<dim3(gx, gy, gz), nb, lds, st_>>>(k, v, kc, vc, P, base, ptab, dbase);
 }
 QWENOX_TU_API void launch_k_topk_wsum(int gx, int gy, int gz, int nb, int lds, const float* pairs, const float* ws, float* out, uint64_t rows_per, int id_stride, uint64_t out_stride, int P,
                                hipStream_t st_) {

@@ -29,7 +29,7 @@ random by nature and not guaranteed.
 | `KV_PAGED` | 1 | Required for `PARALLEL>1`; the launcher rejects `KV_PAGED=0` + `PARALLEL>1` (the engine side degrades to 1 slot with a warning) |
 | `KV_POOL_TOKENS` | 1048576 | Size of the KV page pool shared by all slots (tokens). Effective size is `max(KV_POOL_TOKENS, MAX_CONTEXT)`; 0 = exactly one `MAX_CONTEXT` sequence |
 | `MAX_CONTEXT` | 262144 | Input+output limit of a single request; also the default pool size |
-| `KV_TYPE` | q8 | KV data type (bf16 ≈ 37.5 KiB per token, q8 about half; a 1M-token q8 pool is ~19 GiB) |
+| `KV_TYPE` | q8 | KV data type (bf16 ≈ 37.5 KiB per token, q8 about half, nvfp4 ~41% smaller than q8; a 1M-token 12+1-layer pool is ~13.8 GiB for q8 and ~8.1 GiB for nvfp4, less on 10+1-layer 35B) |
 | `RCKPT_MAX` | 8 | Upper bound on RAM checkpoints (GDN state), ~118 MB each |
 | `KVSNAP_MAX_GB` | 0 | SSD KV snapshot capacity limit; 0 = off |
 
