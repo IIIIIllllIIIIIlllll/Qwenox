@@ -285,7 +285,10 @@ static bool ple_uring_ready() {
     if (const char* e = getenv("QWENOX_PLE_RINGS")) want = atoi(e);
     want = std::max(1, std::min(kPleRingsMax, want));
     for (int i = 0; i < want; i++) {
-      if (!g_ple_rings[i].setup(256)) {  // fixed depth: one structural decision
+      // 1024 entries covers up to 64 rows (64*16=1024) via zero-thread inline
+      // issue/wait_all, eliminating per-round thread storms for concurrent
+      // verify batches (P=17..48). Fall back to 256 if memlock is tight.
+      if (!g_ple_rings[i].setup(1024) && !g_ple_rings[i].setup(256)) {
         if (i == 0)
           fprintf(stderr,
                   "ple_uring: io_uring_setup failed (%s); using madvise path\n",

@@ -3918,6 +3918,24 @@ struct GpuModel {
     DALLOC(&d_se_sgb, 64 * 4);
     fprintf(stderr, "shared expert: parallel stream (P=1 decode)\n");
   }
+  // Eager cross-stream hipStreamWaitEvent on se_st_ (40 layers/round) wakes
+  // ROCm's internal HSA signal thread to 40-64% CPU on Linux (~15-20 W extra
+  // APU package power, pushing C=2/C=4 concurrent verify above 120 W).
+  // Inside HIP Graph capture (vg_capturing_), cross-stream edges lower to
+  // in-graph hardware dependencies with zero host spin, so Linux defaults to
+  // se_pv only while capturing verify graphs (C=1 vgraph) and runs shared
+  // expert inline on g_str for eager/concurrent verify (prefill_chunk_vseg).
+  // Explicit QWENOX_SE_PAR_V=1/0 overrides on both platforms.
+  bool se_par_v_on() const {
+    if (se_st_ == nullptr || !d_se_guvb || dbg) return false;
+    const char* e = getenv("QWENOX_SE_PAR_V");
+    if (e && *e) return strcmp(e, "0") != 0;
+#ifdef _WIN32
+    return true;
+#else
+    return vg_capturing_;
+#endif
+  }
   void se_chain(int l, const float* x, float* guv, float* hid, float* ey, float* sg) {
     char buf[128], ub[128];
     const int sm = g_cfg.shexp_mid;
@@ -7966,8 +7984,7 @@ struct GpuModel {
                                 !getenv("QWENOX_GEMM_RB") && !env_zero("QWENOX_GG_PAIRS_F16");
         // QWENOX_SE_PAR_V (verify): run shared expert concurrently on se_st_
         // with private buffers while routed MoE executes on g_str (matches moe_b_v2).
-        const bool se_pv = se_st_ != nullptr && d_se_guvb && P >= 2 && P <= 48 && !dbg &&
-                           !gg_bf16_io && !env_zero("QWENOX_SE_PAR_V");
+        const bool se_pv = se_par_v_on() && P >= 2 && P <= 48 && !gg_bf16_io;
         float* se_ey = d_eyb;
         float* se_sg = d_sgb;
         bool se_ey16 = false;
@@ -8544,7 +8561,7 @@ struct GpuModel {
         CK(hipMemcpyAsync(d_yb, acc, (size_t)P * d * 4, hipMemcpyDeviceToDevice, g_str));
       return false;
     } else if (use_grp) {
-      const bool se_pv = se_st_ != nullptr && d_se_guvb && !dbg && !env_zero("QWENOX_SE_PAR_V");
+      const bool se_pv = se_par_v_on();
       if (se_pv) {
         CK(hipEventRecord(se_fork_ev_, g_str));
         CK(hipStreamWaitEvent(se_st_, se_fork_ev_, 0));
@@ -8867,8 +8884,7 @@ struct GpuModel {
       const XCodes cg = xcodes(gu), cd = xcodes(dn);
       const bool direct_down = moe_down_topk && (k == 10 || k == 8);
       // QWENOX_SE_PAR (verify): shared expert || routed experts, private buffers.
-      se_pv = se_st_ != nullptr && d_se_guvb && P >= 2 && P <= 48 && !dbg &&
-                         !env_zero("QWENOX_SE_PAR_V");
+      se_pv = se_par_v_on() && P >= 2 && P <= 48;
       if (se_pv) {
         CK(hipEventRecord(se_fork_ev_, g_str));
         CK(hipStreamWaitEvent(se_st_, se_fork_ev_, 0));
@@ -9982,7 +9998,10 @@ struct GpuModel {
           });
       } else {
         static const bool ple_inline = !env_zero("QWENOX_PLE_INLINE");
-        if (ple_inline && P <= 16) {
+        // Cover all concurrent verify batches (up to kVSnapRows=48) inline on
+        // the calling thread instead of spawning/joining up to 16 threads with
+        // yield()-spin barriers every verify round.
+        if (ple_inline && P <= kVSnapRows) {
           fl.addrs.resize((size_t)P * 16);
           fl.keys.resize((size_t)P * 16);
           for (int t = 0; t < P; t++)

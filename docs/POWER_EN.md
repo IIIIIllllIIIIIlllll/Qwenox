@@ -93,16 +93,20 @@ Anti-patterns: do not add engine startup warm-decode loops (ineffective against 
 
 ---
 
-## Linux Host Synchronization and Speculative Verify Power Control
+## Linux Host Synchronization, Concurrent Verify, and PLE Power Control
 
-On Strix Halo APUs, the Zen 5 CPU CCDs and Radeon 8060S (`gfx1151`) share the package power budget (`PPT`). Busy-spinning host threads during GPU waits boost 1–2 Zen 5 cores continuously, burning `15–20 W` of extra package power and driving `k10temp` `Tctl` into the `95 °C+` hotspot range. On Linux, the engine enables two bit-exact host power controls by default:
+On Strix Halo APUs, the Zen 5 CPU CCDs and Radeon 8060S (`gfx1151`) share the package power budget (`PPT`; `110 W` sustained high-performance envelope, `120 W` upper ceiling). Host busy-spinning, ROCm signal-thread polling, or per-round worker-thread churn can burn an extra `15–25 W` of package power and push concurrent inference over `120 W`. On Linux, the engine enables four bit-exact host power controls by default:
 
 1. **Blocking device synchronization (`hipDeviceScheduleBlockingSync`)**: during `gfx1151` device initialization on Linux, the engine sets `hipDeviceScheduleBlockingSync` so `hipStreamSynchronize`, `hipDeviceSynchronize`, and synchronous D2H `hipMemcpy` yield to KFD kernel event waits after a brief initial poll instead of spinning a CPU core at 100%. Set `QWENOX_SPIN_SYNC=1` to restore busy-wait polling; Windows keeps its default WDDM scheduling policy and supports opt-in blocking sync via `QWENOX_BLOCKING_SYNC=1`.
-2. **Single-segment MTP verify graph replay (`QWENOX_VGRAPH`)**: both Linux and Windows capture per-`P` single-segment HIP Graphs for MTP verification by default (`QWENOX_VGRAPH=0` forces eager launches). Graph replay collapses ~800 per-round kernel launches and 80 cross-stream `se_st_` event barriers into in-graph hardware dependencies, eliminating ROCm's host-side cross-stream signal-polling spin.
+2. **Single-segment MTP verify graph replay (`QWENOX_VGRAPH`)**: both Linux and Windows capture per-`P` single-segment HIP Graphs for single-stream MTP verification by default (`QWENOX_VGRAPH=0` forces eager launches). Graph replay collapses ~800 per-round kernel launches and 80 cross-stream `se_st_` event barriers into in-graph hardware dependencies, eliminating ROCm's host-side cross-stream signal-polling spin.
+3. **Single-stream shared expert on eager/concurrent verify (`QWENOX_SE_PAR_V`)**: on Linux, parallel `se_st_` shared-expert execution during verify is enabled by default only inside HIP Graph capture (`vg_capturing_`, i.e., single-stream `vgraph`) and disabled by default on eager/concurrent verify (`prefill_chunk_vseg`, `QWENOX_VGRAPH=0`, etc.), running the shared expert inline on `g_str`. This avoids per-layer eager cross-stream `hipStreamWaitEvent` calls that wake ROCm's HSA signal thread to `40–64%` CPU (~`15–20 W`). Set `QWENOX_SE_PAR_V=1` or `0` to override explicitly on either platform.
+4. **Zero-thread inline PLE gather for concurrent verify (`P <= 48` / `PleUring` depth 1024)**: Linux `io_uring` rings initialize at depth `1024` (falling back to `256` under tight memlock limits, covering up to `64` rows inline), and the inline `madvise` path covers up to `kVSnapRows = 48` rows. Concurrent verify batches (including `C=4` greedy `P=20` and `C=8`) execute inline on the calling thread without per-round `std::thread` creation or `yield()` spin barriers.
 
 ### Linux Measured Baseline (Ryzen AI MAX+ 395 / `gfx1151`, Linux 6.18.20, TheRock 10.1.0, 2026-12-07)
 
-Model: `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` (`QWENOX_GDN_STATE_BF16=0`, sampled `temperature=0.6, top_p=0.95, top_k=20`, 20K context generating 1800–2400 tokens, steady-state window `t >= 4 s`):
+#### Single-Stream Long Context (20K context generating 1800–2400 tokens, steady window `t >= 4 s`)
+
+Model: `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` (`QWENOX_GDN_STATE_BF16=0`, sampled `temperature=0.6, top_p=0.95, top_k=20`):
 
 | Mode & Configuration | Process CPU | Steady `PPT` (Peak) | Steady `CPU Tctl` (Peak) | Steady `GPU edge` | Decode Throughput |
 |---|---|---|---|---|---|
@@ -110,3 +114,50 @@ Model: `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` (`QWENOX_GDN_STATE_BF16=0`, sa
 | MTP spin baseline (`QWENOX_SPIN_SYNC=1 QWENOX_VGRAPH=0`) | `163.5%` | `119.8 W` (`123.0 W`) | `96.8 °C` (`98.0 °C`) | `76.5 °C` | `77.8 tok/s` |
 | Serial default (`QWENOX_NOSPEC=1`, blocking sync) | `13.9%` | `111.3 W` (`112.1 W`) | `75.5 °C` (`76.9 °C`) | `75.2 °C` | `74.4 tok/s` (`76.1 tok/s` at 2K ctx) |
 | Serial spin baseline (`QWENOX_NOSPEC=1 QWENOX_SPIN_SYNC=1`) | `101.7%` | `112.0 W` (`113.0 W`) | `75.7 °C` (`77.2 °C`) | `75.3 °C` | `74.8 tok/s` |
+
+#### Concurrent Default Baseline (`PARALLEL=4`, `PLE_URING=1`, `QWENOX_DRAFTER=mtp`, `conc_bench.py --max-tokens 700`, `power_guard.py` steady `t >= 2 s`)
+
+| Model & Concurrency | Sampling | Steady `PPT` (Peak) | `>120 W` Duration | Process `CPU%` (Signal Thread) | Peak `Tgpu` / `Tcpu` | Aggregate Throughput |
+|---|---|---|---|---|---|---|
+| `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` `C=1` | `temp=0.6` | `104.2 W` (`110.1 W`) | `0.0 s` | `15.5%` (`6.1%`) | `67.0 / 63.8 °C` | `83.2 tok/s` |
+| `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` `C=2` | `temp=0.6` | `105.5 W` (`108.1 W`) | `0.0 s` | `23.6%` (`~7%`) | `68.0 / 67.5 °C` | `104.5 tok/s` |
+| `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` `C=4` | `temp=0.6` | `112.6 W` (`118.0 W`) | `0.0 s` | `24.0%` (`6.8%`) | `80.0 / 75.5 °C` | `142.3 tok/s` |
+| `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` `C=4` | `temp=0` (`P=20`) | `112.8 W` (`119.0 W`) | `0.0 s` | `18.0%` (`3.5%`) | `79.0 / 76.8 °C` | `145.5 tok/s` |
+| `qwen4-35b-a3b-ht4.hgn` (GGUF PLE borrow) `C=1` | `temp=0.6` | `100.5 W` (`105.0 W`) | `0.0 s` | `13.6%` (`5.3%`) | `72.0 / 70.4 °C` | `70.5 tok/s` |
+| `qwen4-35b-a3b-ht4.hgn` (GGUF PLE borrow) `C=2` | `temp=0.6` | `106.7 W` (`111.0 W`) | `0.0 s` | `22.8%` (`6.7%`) | `77.0 / 75.9 °C` | `95.0 tok/s` |
+| `qwen4-35b-a3b-ht4.hgn` (GGUF PLE borrow) `C=4` | `temp=0.6` | `110.1 W` (`114.1 W`) | `0.0 s` | `21.5%` (`5.9%`) | `81.0 / 79.0 °C` | `121.7 tok/s` |
+
+> **Short Prefill Burst Note**: during heavy `16K` or `2×8K` WMMA prefill, even with host `CPU%` at `0–12%`, some Strix Halo boards (such as `AXB35-02`) allow a short (~`3–4 s`) hardware SMU `fPPT` burst up to `145–150 W` before settling back into `100–115 W` steady decode. Sustained `> 120 W` during decode or paired with elevated host `CPU%` indicates a synchronization/threading defect and must be resolved.
+
+---
+
+## Dedicated Power Check Module: `tools/power/power_guard.py`
+
+1. **Purpose**: Monitor `gfx1151` package power (`PPT` / `ASIC_P`), GPU load and `SCLK`, GPU/CPU temperatures, and (on Linux) per-process/per-thread `CPU%` attribution; enforce the `110 W` sustained / `120 W` ceiling hardware envelope with automatic `PASS`/`WARN`/`FAIL` verdicts and optional workload abort protection.
+2. **Scenarios**: Single-stream and concurrent (`C=1 / C=2 / C=4`) decode, greedy large-`P` verify, long prefill, and mixed workloads across Linux and Windows. Required in final verification for any change touching engine kernels, scheduling, concurrency, KV/MTP/PLE, synchronization policy, or performance optimization.
+3. **Prerequisites**: Python 3 standard library only (zero third-party packages). Linux requires `amdgpu` hwmon sysfs (`power1_average`/`power1_input`) and `k10temp`/`zenpower` for CPU temperature; Windows requires the AMD driver's `atiadlxx.dll` (or `atiadlxy.dll`) ADL PMLog interface.
+4. **Usage** (run from repository root):
+
+```bash
+# Instant one-shot sensor snapshot
+python3 tools/power/power_guard.py --once
+
+# Monitor a running qwenox-engine for 30 s with per-thread CPU attribution
+python3 tools/power/power_guard.py --proc-name qwenox-engine --duration 30 --interval 0.25
+
+# Wrap a concurrent benchmark with automatic over-power abort (aborts on sustained >120 W for >=5 s)
+python3 tools/power/power_guard.py \
+  --proc-name qwenox-engine --warmup 2.0 \
+  --steady-limit 110 --peak-limit 120 --over-limit-sec 5.0 \
+  --abort-on-violation --csv build/tmp/power.csv --json build/tmp/power.json \
+  -- python3 tools/bench/conc_bench.py --levels 1,2,4 --rpw 1 --max-tokens 700 --temperature 0.6
+```
+
+Key flags: `--steady-limit` (default `110` W), `--peak-limit` (default `120` W), `--over-limit-sec` (default `3.0` s), `--temp-limit` (default `95` °C), `--strict-steady` (fail with exit code `1` if steady average exceeds `110 W`), `--abort-on-violation` (terminate wrapped command or `--abort-pid` immediately on sustained power/thermal breach), `--pid` / `--proc-name` (Linux per-thread attribution target).
+
+5. **Verdict & Exit Codes**:
+   - `PASS` (`0`): steady average `<= steady_limit` (`110 W`) and no sustained `> peak_limit` (`120 W`) or thermal breach.
+   - `WARN` (`0` by default; `1` with `--strict-steady`): steady average in `(110 W, 120 W]` with zero sustained `> 120 W` breach.
+   - `FAIL` (`2`): sustained `PPT > 120 W` for `>= over_limit_sec` or sustained temperature `>= 95 °C` (critical power/thermal anomaly). Returns `1` if the wrapped workload itself exited non-zero while power passed.
+   - `ERROR` (`3`): power sensor unavailable.
+6. **Artifacts & Cleanup**: Prints live lines and summary to stdout only by default; optional `--csv` / `--json` paths are caller-managed (prefer `build/tmp/`). Wrapped child commands are terminated automatically on `--abort-on-violation`, completion, or `SIGINT`/`SIGTERM`, leaving no orphan processes; externally started engine/API services remain managed by their original launcher.
