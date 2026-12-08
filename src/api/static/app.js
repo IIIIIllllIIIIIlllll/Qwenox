@@ -120,10 +120,18 @@ const I18N = {
     "ovr.e_need": "{k} 需要填写数值", "ovr.e_num": "{k} 不是有效数字",
     "ovr.e_int": "{k} 必须是整数", "ovr.e_range": "{k} 超出范围 {lo} ~ {hi}",
     "ovr.e_positive": "{k} 必须大于 0",
+    "ovr.e_effort_unsupported": "当前模板不支持思考强度“{v}”，可选：{opts}",
+    "ovr.e_effort_conflict": "35B 模板下「思考开关」与「思考强度」不能冲突（关思考仅能配 off 或跟随客户端，开思考不能配 off）",
+    "ovr.effort_off": "off（关闭思考）", "ovr.effort_high_def": "high（默认）",
+    "ovr.effort_unsupported_opt": "{v}（当前模板不支持）",
     "ovr.f_thinking": "思考开关", "ovr.f_effort": "思考强度", "ovr.f_preserve": "保留历史思考",
     "ovr.n_thinking": "关 = 模板关闭思考，不输出 reasoning_content；客户端不传时为开",
+    "ovr.n_thinking_35b": "35B 模板：关 = 关闭思考（等价 effort=off），开 = 开启思考（默认 high）；留空时由思考强度决定，不可与思考强度冲突",
     "ovr.n_effort": "low / medium / xhigh（客户端传 high→xhigh，minimal→low）；仅思考开启时有效",
+    "ovr.n_effort_35b": "35B 模板：off / low / high / xhigh（默认 high，不支持 medium；off = 关闭思考，不可与思考开关冲突）",
+    "ovr.n_effort_gguf": "off / low / medium / high / xhigh（按当前 GGUF 聊天模板透传）",
     "ovr.n_preserve": "多轮时历史 assistant 的思考是否放回提示词；不传时保留",
+    "ovr.n_preserve_35b": "35B 模板：多轮时历史 assistant 的思考是否保留在提示词中；关 = 仅保留最后一轮 user 之后的思考（默认保留）",
     "ovr.n_temperature": "0 = 贪心；默认 1.0（llama.cpp 默认 0.8），作用于 top_k → top_p → min_p 之后。强制 0 时会去掉请求里的 logprobs",
     "ovr.n_top_p": "默认 0.95；1.0 = 禁用，0 = 仅保留最高概率候选（对齐 llama.cpp，作用于 temperature 之前）",
     "ovr.n_top_k": "默认 20（llama.cpp 默认 40）；0 = 不限（全词表）",
@@ -301,11 +309,19 @@ const I18N = {
     "ovr.e_need": "{k} needs a value", "ovr.e_num": "{k} is not a valid number",
     "ovr.e_int": "{k} must be an integer", "ovr.e_range": "{k} out of range {lo} ~ {hi}",
     "ovr.e_positive": "{k} must be greater than 0",
+    "ovr.e_effort_unsupported": "thinking effort \"{v}\" is not supported by the current template (allowed: {opts})",
+    "ovr.e_effort_conflict": "35B template rejects conflicting thinking toggle and effort (off toggle only allows effort=off or follow client; on toggle cannot use effort=off)",
+    "ovr.effort_off": "off (no thinking)", "ovr.effort_high_def": "high (default)",
+    "ovr.effort_unsupported_opt": "{v} (unsupported)",
     "ovr.f_thinking": "thinking toggle", "ovr.f_effort": "thinking effort",
     "ovr.f_preserve": "preserve history",
     "ovr.n_thinking": "off = template disables thinking, no reasoning_content; on when client omits",
+    "ovr.n_thinking_35b": "35B template: off = disable thinking (same as effort=off), on = enable thinking (default high); omitted defers to effort, must not conflict",
     "ovr.n_effort": "low / medium / xhigh (client high→xhigh, minimal→low); only when thinking is on",
+    "ovr.n_effort_35b": "35B template: off / low / high / xhigh (default high, no medium; off disables thinking, must not conflict with thinking toggle)",
+    "ovr.n_effort_gguf": "off / low / medium / high / xhigh (passed through to the active GGUF chat template)",
     "ovr.n_preserve": "whether past assistant reasoning goes back into the prompt; kept when omitted",
+    "ovr.n_preserve_35b": "35B template: whether past assistant reasoning stays in prompt; off = keep only after the last user turn (kept by default)",
     "ovr.n_temperature": "0 = greedy; default 1.0 (llama.cpp default 0.8), applied after top_k → top_p → min_p. Forcing 0 strips logprobs",
     "ovr.n_top_p": "default 0.95; 1.0 = disabled, 0 = keep top-1 candidate (llama.cpp semantics, before temperature)",
     "ovr.n_top_k": "default 20 (llama.cpp default 40); 0 = unlimited (full vocab)",
@@ -1574,6 +1590,65 @@ function ovrShowErr(msg) {
 function ovrHideErr() { ovrEl("ovr-err").classList.add("hidden"); }
 
 let ovrBuilt = false, ovrDirty = false;
+let ovrEffortProfile = "flash_next";
+let ovrEffortOpts = ["low", "medium", "xhigh"];
+let ovrEffortDef = "xhigh";
+
+function ovrEffortOptionLabel(v) {
+  if (v === "off") return t("ovr.effort_off");
+  if (v === "high" && ovrEffortProfile === "qwen4_35b") return t("ovr.effort_high_def");
+  return v;
+}
+
+function ovrFieldNoteKey(f) {
+  if (ovrEffortProfile === "qwen4_35b") {
+    if (f.k === "enable_thinking") return "ovr.n_thinking_35b";
+    if (f.k === "reasoning_effort") return "ovr.n_effort_35b";
+    if (f.k === "preserve_thinking") return "ovr.n_preserve_35b";
+  } else if (ovrEffortProfile === "gguf" && f.k === "reasoning_effort") {
+    return "ovr.n_effort_gguf";
+  }
+  return f.note;
+}
+
+function rebuildEffortSelect(f, extraVal) {
+  const sel = f.valEl;
+  const keep = extraVal !== undefined ? extraVal : sel.value;
+  sel.textContent = "";
+  for (const v of ovrEffortOpts) {
+    const o = document.createElement("option");
+    o.value = v;
+    o.textContent = ovrEffortOptionLabel(v);
+    sel.appendChild(o);
+  }
+  if (keep && !ovrEffortOpts.includes(keep)) {
+    const o = document.createElement("option");
+    o.value = keep;
+    o.textContent = fmtMsg("ovr.effort_unsupported_opt", { v: keep });
+    o.dataset.unsupported = "1";
+    sel.appendChild(o);
+  }
+  sel.value = keep && [...sel.options].some((o) => o.value === keep) ? keep : ovrEffortDef;
+}
+
+function applyEffortProfile(state) {
+  const prof = state && state.reasoning_effort_profile;
+  const opts = state && Array.isArray(state.reasoning_effort_options) && state.reasoning_effort_options.length
+    ? state.reasoning_effort_options : ["low", "medium", "xhigh"];
+  ovrEffortProfile = prof || "flash_next";
+  ovrEffortOpts = opts;
+  ovrEffortDef = (state && state.reasoning_effort_default && opts.includes(state.reasoning_effort_default))
+    ? state.reasoning_effort_default
+    : (opts.includes("xhigh") ? "xhigh" : opts[0]);
+  const ef = OVR_FIELDS.find((x) => x.k === "reasoning_effort");
+  if (ef) {
+    ef.def = ovrEffortDef;
+    if (ef.valEl) rebuildEffortSelect(ef);
+  }
+  for (const f of OVR_FIELDS) {
+    if (f.noteTd) f.noteTd.textContent = t(ovrFieldNoteKey(f));
+  }
+}
 
 function buildSampleTable() {
   const tb = ovrEl("ovr-body");
@@ -1595,13 +1670,13 @@ function buildSampleTable() {
     let val;
     if (f.type === "bool" || f.type === "effort") {
       val = document.createElement("select");
-      const opts = f.type === "bool" ? [["true", "ovr.bool_on"], ["false", "ovr.bool_off"]]
-        : [["low", null], ["medium", null], ["xhigh", null]];
-      for (const [v, key] of opts) {
-        const o = document.createElement("option");
-        o.value = v;
-        o.textContent = key ? t(key) : v;
-        val.appendChild(o);
+      if (f.type === "bool") {
+        for (const [v, key] of [["true", "ovr.bool_on"], ["false", "ovr.bool_off"]]) {
+          const o = document.createElement("option");
+          o.value = v;
+          o.textContent = t(key);
+          val.appendChild(o);
+        }
       }
     } else {
       val = document.createElement("input");
@@ -1617,6 +1692,7 @@ function buildSampleTable() {
     tr.append(param, modeTd, valTd, note);
     tb.appendChild(tr);
     f.row = tr; f.paramTd = param; f.noteTd = note; f.modeEl = mode; f.valEl = val;
+    if (f.type === "effort") rebuildEffortSelect(f, f.def);
     mode.addEventListener("change", () => { syncSampleRow(f); markSampleDirty(); });
     val.addEventListener("input", markSampleDirty);
     val.addEventListener("change", markSampleDirty);
@@ -1634,13 +1710,15 @@ function syncSampleLang() {
       : t("ovr.meta_memory");
   for (const f of OVR_FIELDS) {
     f.paramTd.textContent = f.label ? t(f.label) : f.k;
-    f.noteTd.textContent = t(f.note);
+    f.noteTd.textContent = t(ovrFieldNoteKey(f));
     const mo = [...f.modeEl.options];
     ["ovr.mode_client", "ovr.mode_default", "ovr.mode_force"]
       .forEach((k, i) => { mo[i].textContent = t(k); });
     if (f.type === "bool") {
       f.valEl.options[0].textContent = t("ovr.bool_on");
       f.valEl.options[1].textContent = t("ovr.bool_off");
+    } else if (f.type === "effort") {
+      rebuildEffortSelect(f, f.valEl.value);
     }
   }
   renderPresetBar();
@@ -1664,13 +1742,16 @@ function fillSampleTable(table) {
   for (const f of OVR_FIELDS) {
     const e = table[f.k];
     f.modeEl.value = e ? e.mode : "client";
-    f.valEl.value = String(e ? e.value : f.def);
+    const v = String(e ? e.value : f.def);
+    if (f.type === "effort") rebuildEffortSelect(f, v);
+    else f.valEl.value = v;
     syncSampleRow(f);
   }
 }
 
 function fillSample(state) {
   ovrLastState = state;
+  applyEffortProfile(state);
   fillSampleTable(state.overrides || {});
   ovrEl("ovr-key").classList.toggle("hidden", !state.admin_key_required);
   ovrEl("ovr-meta").textContent = state.persist_path
@@ -1708,6 +1789,8 @@ function getSample() {
       v = f.valEl.value === "true";
     } else if (f.type === "effort") {
       v = f.valEl.value;
+      if (!ovrEffortOpts.includes(v))
+        throw new Error(fmtMsg("ovr.e_effort_unsupported", { v, opts: ovrEffortOpts.join(" / ") }));
     } else {
       const raw = f.valEl.value.trim();
       if (raw === "") throw new Error(fmtMsg("ovr.e_need", { k: f.k }));
@@ -1720,6 +1803,12 @@ function getSample() {
       v = n;
     }
     table[f.k] = { mode: m, value: v };
+  }
+  if (ovrEffortProfile === "qwen4_35b" && table.enable_thinking && table.reasoning_effort) {
+    const th = table.enable_thinking.value;
+    const eff = table.reasoning_effort.value;
+    if ((!th && eff !== "off") || (th && eff === "off"))
+      throw new Error(t("ovr.e_effort_conflict"));
   }
   return table;
 }

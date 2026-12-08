@@ -20,7 +20,7 @@ def ids_log(engine_port):
         return json.loads(conn.makefile("rb").readline())
 
 
-def run_mode(api_binary, fake_engine, root, weights, template=""):
+def run_mode(api_binary, fake_engine, root, weights, template="", mode_tag=""):
     engine_port, api_port = free_port(), free_port()
     while engine_port == api_port:
         api_port = free_port()
@@ -73,7 +73,102 @@ def run_mode(api_binary, fake_engine, root, weights, template=""):
                 check(status == 503, "missing-template-count-503", raw[:500])
             else:
                 check(status == 200, f"{weights}-chat-200", raw[:500])
-                if weights == "gguf":
+                if weights == "hgn":
+                    ov_status, _, ov_raw = get(base, "/admin/overrides")
+                    ov_json = json.loads(ov_raw.decode("utf-8"))
+                    check(ov_status == 200
+                          and ov_json.get("reasoning_effort_profile") == "flash_next"
+                          and ov_json.get("reasoning_effort_options") == ["low", "medium", "xhigh"]
+                          and ov_json.get("reasoning_effort_default") == "medium",
+                          "hgn-overrides-effort-profile", ov_json)
+                    p_st, _, p_raw = request(base, "/admin/overrides",
+                                             {"reasoning_effort": {"mode": "force", "value": "high"}})
+                    p_json = json.loads(p_raw.decode("utf-8"))
+                    check(p_st == 200
+                          and p_json.get("overrides", {}).get("reasoning_effort", {}).get("value") == "xhigh",
+                          "hgn-overrides-high-alias-xhigh", p_json)
+                    request(base, "/admin/overrides", {})
+                elif weights == "gguf" and mode_tag == "gguf-35b":
+                    ov_status, _, ov_raw = get(base, "/admin/overrides")
+                    ov_json = json.loads(ov_raw.decode("utf-8"))
+                    check(ov_status == 200
+                          and ov_json.get("reasoning_effort_profile") == "qwen4_35b"
+                          and ov_json.get("reasoning_effort_options") == ["off", "low", "high", "xhigh"]
+                          and ov_json.get("reasoning_effort_default") == "high",
+                          "35b-overrides-effort-profile", ov_json)
+                    h_st, _, h_raw = get(base, "/health")
+                    h_json = json.loads(h_raw.decode("utf-8"))
+                    check(h_st == 200
+                          and h_json.get("reasoning_effort_values") == ["off", "low", "high", "xhigh"]
+                          and h_json.get("chat_template", {}).get("effort_profile") == "qwen4_35b",
+                          "35b-health-effort-values", h_json)
+                    # Static console JS includes 35B effort handling
+                    js_st, _, js_raw = get(base, "/app.js")
+                    check(js_st == 200 and b"ovr.n_effort_35b" in js_raw and b"qwen4_35b" in js_raw,
+                          "35b-console-app-js-updated", js_st)
+                    # Accept high/off verbatim, reject medium and conflicting pairs
+                    st_hi, _, raw_hi = request(base, "/admin/overrides",
+                                               {"reasoning_effort": {"mode": "force", "value": "high"}})
+                    j_hi = json.loads(raw_hi.decode("utf-8"))
+                    check(st_hi == 200
+                          and j_hi.get("overrides", {}).get("reasoning_effort", {}).get("value") == "high",
+                          "35b-overrides-accept-high", j_hi)
+                    st_off, _, _ = request(base, "/admin/overrides",
+                                           {"reasoning_effort": {"mode": "force", "value": "off"}})
+                    check(st_off == 200, "35b-overrides-accept-off", st_off)
+                    st_med, _, _ = request(base, "/admin/overrides",
+                                           {"reasoning_effort": {"mode": "force", "value": "medium"}})
+                    check(st_med == 400, "35b-overrides-reject-medium", st_med)
+                    st_conf, _, _ = request(base, "/admin/overrides", {
+                        "enable_thinking": {"mode": "force", "value": False},
+                        "reasoning_effort": {"mode": "force", "value": "high"},
+                    })
+                    check(st_conf == 400, "35b-overrides-reject-conflict", st_conf)
+                    # Force enable_thinking=false reconciles client reasoning_effort=high
+                    st_f0, _, _ = request(base, "/admin/overrides",
+                                          {"enable_thinking": {"mode": "force", "value": False}})
+                    check(st_f0 == 200, "35b-set-force-thinking-off", st_f0)
+                    c_st, _, c_raw = request(base, "/v1/chat/completions", {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "reasoning_effort": "high", "max_tokens": 4,
+                    })
+                    check(c_st == 200, "35b-force-thinking-off-reconciles-client-effort", c_raw[:300])
+                    prompts = ids_log(engine_port)
+                    off_marker = [1024 + ord(c) for c in "EFFORT=off\n"]
+                    check(prompts and prompts[-1][:len(off_marker)] == off_marker,
+                          "35b-force-thinking-off-prompt", prompts[-1][:20])
+                    # Force reasoning_effort=high reconciles client enable_thinking=false
+                    request(base, "/admin/overrides",
+                            {"reasoning_effort": {"mode": "force", "value": "high"}})
+                    c2_st, _, c2_raw = request(base, "/v1/chat/completions", {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "enable_thinking": False, "max_tokens": 4,
+                    })
+                    check(c2_st == 200, "35b-force-effort-high-reconciles-client-thinking", c2_raw[:300])
+                    prompts = ids_log(engine_port)
+                    hi_marker = [1024 + ord(c) for c in "EFFORT=high\n"]
+                    check(prompts and prompts[-1][:len(hi_marker)] == hi_marker,
+                          "35b-force-effort-high-prompt", prompts[-1][:20])
+                    # Default enable_thinking=true yields to explicit client reasoning_effort=off
+                    request(base, "/admin/overrides",
+                            {"enable_thinking": {"mode": "default", "value": True}})
+                    c3_st, _, c3_raw = request(base, "/v1/chat/completions", {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "reasoning_effort": "off", "max_tokens": 4,
+                    })
+                    check(c3_st == 200, "35b-default-thinking-yields-to-client-off", c3_raw[:300])
+                    prompts = ids_log(engine_port)
+                    check(prompts and prompts[-1][:len(off_marker)] == off_marker,
+                          "35b-default-thinking-yields-prompt", prompts[-1][:20])
+                    # Cleared overrides: client's own conflict still rejected by template
+                    request(base, "/admin/overrides", {})
+                    c4_st, _, c4_raw = request(base, "/v1/chat/completions", {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "enable_thinking": False, "reasoning_effort": "high", "max_tokens": 4,
+                    })
+                    check(c4_st == 400 and b"Conflicting thinking settings" in c4_raw,
+                          "35b-client-conflict-still-400", c4_raw[:300])
+                elif weights == "gguf":
                     prompts = ids_log(engine_port)
                     marker = [1024 + ord(c) for c in "GGUF-MARKER\n"]
                     check(prompts and prompts[0][:len(marker)] == marker,
@@ -158,13 +253,40 @@ def main():
         "{{ message.content }}"
         "{% endfor %}<|im_start|>assistant\n<think>"
     )
+    template_35b = (
+        "{%- set enable_thinking = enable_thinking | default(none) -%}"
+        "{%- set reasoning_effort = reasoning_effort | default(none) -%}"
+        "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}"
+        "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}"
+        "{%- endif -%}"
+        "{%- if enable_thinking is none -%}"
+        "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}"
+        "{%- elif enable_thinking -%}"
+        "{%- if reasoning_effort == 'off' -%}"
+        "{{- raise_exception('Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.') -}}"
+        "{%- endif -%}"
+        "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}"
+        "{%- else -%}"
+        "{%- if reasoning_effort is not none and reasoning_effort != 'off' -%}"
+        "{{- raise_exception('Conflicting thinking settings: enable_thinking=false with reasoning_effort=' ~ reasoning_effort ~ '.') -}}"
+        "{%- endif -%}"
+        "{%- set effort = 'off' -%}"
+        "{%- endif -%}"
+        "EFFORT={{ effort }}\n"
+        "{% for message in messages %}{{ message.content }}{% endfor %}"
+        "<|im_start|>assistant\n<think>{% if effort == 'off' %}</think>{% endif %}"
+    )
     with tempfile.TemporaryDirectory(prefix="qwenox-api-chat-template-") as temporary:
         root = Path(temporary)
-        for weights, source in (("hgn", ""), ("gguf", template), ("gguf", "")):
-            name = weights + ("-missing" if weights == "gguf" and not source else "")
-            path = root / name
+        for weights, source, tag in (
+            ("hgn", "", "hgn"),
+            ("gguf", template, "gguf"),
+            ("gguf", template_35b, "gguf-35b"),
+            ("gguf", "", "gguf-missing"),
+        ):
+            path = root / tag
             path.mkdir()
-            run_mode(api_binary, fake_engine, path, weights, source)
+            run_mode(api_binary, fake_engine, path, weights, source, tag)
     print("RESULT PASS")
 
 

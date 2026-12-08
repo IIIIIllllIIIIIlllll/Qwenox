@@ -278,6 +278,47 @@ const char* chat_template_source_tag() {
     return using_gguf_chat_template() ? "gguf" : "internal_hgn";
 }
 
+enum class EffortProfile { FlashNext, Qwen4_35B, GenericGguf };
+
+EffortProfile active_effort_profile() {
+    if (!using_gguf_chat_template()) return EffortProfile::FlashNext;
+    std::string src;
+    std::string model;
+    {
+        std::lock_guard<std::mutex> lk(g_chat_template_mtx);
+        src = g_chat_template_source;
+        model = g_detected_model.empty() ? g_cfg.model : g_detected_model;
+    }
+    if (src.find("'high'") != std::string::npos &&
+        src.find("'medium'") == std::string::npos)
+        return EffortProfile::Qwen4_35B;
+    if (model.find("35B") != std::string::npos || model.find("35b") != std::string::npos)
+        return EffortProfile::Qwen4_35B;
+    return EffortProfile::GenericGguf;
+}
+
+const char* effort_profile_tag(EffortProfile p) {
+    switch (p) {
+        case EffortProfile::Qwen4_35B: return "qwen4_35b";
+        case EffortProfile::GenericGguf: return "gguf";
+        case EffortProfile::FlashNext: return "flash_next";
+    }
+    return "flash_next";
+}
+
+json effort_options_json(EffortProfile p) {
+    switch (p) {
+        case EffortProfile::Qwen4_35B: return json::array({"off", "low", "high", "xhigh"});
+        case EffortProfile::GenericGguf: return json::array({"off", "low", "medium", "high", "xhigh"});
+        case EffortProfile::FlashNext: return json::array({"low", "medium", "xhigh"});
+    }
+    return json::array({"low", "medium", "xhigh"});
+}
+
+const char* effort_default_value(EffortProfile p) {
+    return p == EffortProfile::FlashNext ? "medium" : "high";
+}
+
 [[noreturn]] void fail_chat_template(const char* endpoint, const std::string& raw_error) {
     const char* src = chat_template_source_tag();
     eventlog::Entry e;
@@ -1609,9 +1650,13 @@ bool save_presets(std::string* err);  // defined in the presets section below
 const char* kDefaultPreset = "默认";
 
 // Checks a posted table and returns its canonical form (mode "client" and
-// null entries dropped, effort aliases resolved like the request path does).
-json validate_overrides(const json& in) {
+// null entries dropped, effort aliases resolved for the active template).
+// from_disk=true preserves cross-model presets/overrides (both "medium" and
+// "high") across restarts before probe_engine() detects the active template.
+json validate_overrides(const json& in, bool from_disk = false) {
     if (!in.is_object()) http::fail(400, "overrides must be a JSON object");
+    const bool tpl_ready = g_chat_template_ready.load(std::memory_order_acquire);
+    const EffortProfile prof = active_effort_profile();
     json out = json::object();
     for (auto it = in.begin(); it != in.end(); ++it) {
         const std::string& k = it.key();
@@ -1632,12 +1677,31 @@ json validate_overrides(const json& in) {
         if (f->kind == 'b') {
             if (!v.is_boolean()) http::fail(400, k + " must be a boolean");
         } else if (f->kind == 'e') {
-            json storage;
-            const json* n = normalize_reasoning_effort(&v, &storage);
-            const std::string s = n->get<std::string>();
-            if (s != "xhigh" && s != "medium" && s != "low" && s != "none" && s != "off")
-                http::fail(400, k + " must be one of none, off, xhigh, high, medium, low, minimal");
-            v = s;
+            if (!from_disk && tpl_ready && !using_gguf_chat_template()) {
+                json storage;
+                const json* n = normalize_reasoning_effort(&v, &storage);
+                const std::string s = n->get<std::string>();
+                if (s != "xhigh" && s != "medium" && s != "low" && s != "none" && s != "off")
+                    http::fail(400, k + " must be one of none, off, xhigh, high, medium, low, minimal");
+                v = s;
+            } else {
+                if (!v.is_string()) http::fail(400, k + " must be a string");
+                std::string s = v.get<std::string>();
+                std::transform(s.begin(), s.end(), s.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (!from_disk && tpl_ready && prof == EffortProfile::Qwen4_35B) {
+                    if (s != "off" && s != "low" && s != "high" && s != "xhigh")
+                        http::fail(400, k + " must be one of off, low, high, xhigh for the current 35B template");
+                } else {
+                    if (s == "minimal") s = "low";
+                    else if (s == "max" || s == "ultra" || s == "ultracode" || s == "extreme")
+                        s = "xhigh";
+                    if (s != "xhigh" && s != "high" && s != "medium" && s != "low" &&
+                        s != "none" && s != "off")
+                        http::fail(400, k + " must be one of none, off, xhigh, high, medium, low, minimal");
+                }
+                v = s;
+            }
         } else {
             const bool ok = f->kind == 'i' ? (v.is_number_integer() || v.is_number_unsigned())
                                            : v.is_number();
@@ -1653,6 +1717,18 @@ json validate_overrides(const json& in) {
             }
         }
         out[k] = json{{"mode", mode}, {"value", std::move(v)}};
+    }
+    if (!from_disk && tpl_ready && prof == EffortProfile::Qwen4_35B &&
+        out.contains("enable_thinking") && out.contains("reasoning_effort")) {
+        const bool th = out["enable_thinking"]["value"].get<bool>();
+        const std::string eff = out["reasoning_effort"]["value"].get<std::string>();
+        if (!th && eff != "off")
+            http::fail(400, "conflicting thinking overrides for 35B template: enable_thinking=false "
+                            "with reasoning_effort=" + eff +
+                            " (set reasoning_effort to off or follow client)");
+        if (th && eff == "off")
+            http::fail(400, "conflicting thinking overrides for 35B template: enable_thinking=true "
+                            "with reasoning_effort=off (set enable_thinking to false or follow client)");
     }
     return out;
 }
@@ -1683,7 +1759,7 @@ void load_overrides() {
     std::ifstream f(g_cfg.overrides_path, std::ios::binary);
     if (!f) return;  // no file yet: every field follows the client
     try {
-        g_overrides = validate_overrides(json::parse(f));
+        g_overrides = validate_overrides(json::parse(f), /*from_disk=*/true);
         fprintf(stderr, "qwenox-api: overrides from %s: %s\n", g_cfg.overrides_path.c_str(),
                 g_overrides.dump().c_str());
     } catch (const http::Error& e) {
@@ -1762,6 +1838,56 @@ void apply_overrides(json* body, Api api, http::Response* r) {
             put(*body, k.c_str(), e, k);
         }
     }
+    // 35B Jinja template raises 400 on enable_thinking vs reasoning_effort
+    // conflicts (false + non-off, or true + off). Reconcile when a server
+    // override touches one side while the client supplied a conflicting other
+    // side: "force" wins by stripping the conflicting client field; "default"
+    // yields to the client's explicit field by retracting the injected default.
+    if (api != Api::Completions && active_effort_profile() == EffortProfile::Qwen4_35B) {
+        const auto th_it = std::find(changed.begin(), changed.end(), "enable_thinking");
+        const auto eff_it = std::find(changed.begin(), changed.end(), "reasoning_effort");
+        const bool ovr_th = th_it != changed.end();
+        const bool ovr_eff = eff_it != changed.end();
+        json* eff_obj =
+            (api == Api::Chat)
+                ? body
+                : ((body->contains("reasoning") && (*body)["reasoning"].is_object())
+                       ? &(*body)["reasoning"]
+                       : nullptr);
+        const char* eff_key = (api == Api::Chat) ? "reasoning_effort" : "effort";
+        const bool has_th =
+            body->contains("enable_thinking") && (*body)["enable_thinking"].is_boolean();
+        const bool has_eff =
+            eff_obj != nullptr && eff_obj->contains(eff_key) && (*eff_obj)[eff_key].is_string();
+        if (has_th && has_eff) {
+            const bool th = (*body)["enable_thinking"].get<bool>();
+            const std::string eff = (*eff_obj)[eff_key].get<std::string>();
+            const bool conflict = (!th && eff != "off") || (th && eff == "off");
+            if (conflict) {
+                const bool th_force = table.contains("enable_thinking") &&
+                                      table["enable_thinking"]["mode"] == "force";
+                const bool eff_force = table.contains("reasoning_effort") &&
+                                       table["reasoning_effort"]["mode"] == "force";
+                if (ovr_th && !ovr_eff) {
+                    if (th_force) {
+                        eff_obj->erase(eff_key);
+                        changed.push_back("reasoning_effort");
+                    } else {
+                        body->erase("enable_thinking");
+                        changed.erase(th_it);
+                    }
+                } else if (ovr_eff && !ovr_th) {
+                    if (eff_force) {
+                        body->erase("enable_thinking");
+                        changed.push_back("enable_thinking");
+                    } else {
+                        eff_obj->erase(eff_key);
+                        changed.erase(eff_it);
+                    }
+                }
+            }
+        }
+    }
     // A forced greedy decode cannot honour logprobs (apply_sampling rejects
     // the pair); the operator's choice wins, so the request loses logprobs.
     if (std::find(changed.begin(), changed.end(), "temperature") != changed.end() &&
@@ -1788,8 +1914,14 @@ json overrides_state() {
         std::lock_guard<std::mutex> lk(g_ovr_mtx);
         j["overrides"] = g_overrides;
     }
+    const EffortProfile prof = active_effort_profile();
     j["persist_path"] = g_cfg.overrides_path;
     j["admin_key_required"] = !g_cfg.admin_key.empty();
+    j["model"] = effective_model();
+    j["chat_template_source"] = chat_template_source_tag();
+    j["reasoning_effort_profile"] = effort_profile_tag(prof);
+    j["reasoning_effort_options"] = effort_options_json(prof);
+    j["reasoning_effort_default"] = effort_default_value(prof);
     return j;
 }
 
@@ -1892,7 +2024,7 @@ void load_presets() {
                 if (!j.is_object() || !j.contains("presets") || !j["presets"].is_object())
                     http::fail(400, "expected {\"presets\": {...}}");
                 for (auto it = j["presets"].begin(); it != j["presets"].end(); ++it)
-                    presets[it.key()] = validate_overrides(it.value());
+                    presets[it.key()] = validate_overrides(it.value(), /*from_disk=*/true);
                 if (j.contains("active") && j["active"].is_string())
                     active = j["active"].get<std::string>();
                 fprintf(stderr, "qwenox-api: presets from %s: %zu preset(s), active=%s\n",
@@ -4162,11 +4294,15 @@ void handle_health(const http::Request&, http::Response* r, http::Stream*) {
                                      "repeat_last_n", "repeat_penalty", "repetition_penalty",
                                      "logit_bias", "logprobs"})}};
     j["max_tokens_cap"] = nullptr;
+    const EffortProfile prof = active_effort_profile();
     j["reasoning_effort_values"] =
-        json::array({"none", "off", "minimal", "low", "medium", "high", "xhigh",
-                     "max", "ultracode", "extreme"});
+        prof == EffortProfile::FlashNext
+            ? json::array({"none", "off", "minimal", "low", "medium", "high", "xhigh",
+                           "max", "ultracode", "extreme"})
+            : effort_options_json(prof);
     j["chat_template"] = {{"source", chat_template_source_tag()},
-                          {"ready", g_chat_template_ready.load(std::memory_order_acquire)}};
+                          {"ready", g_chat_template_ready.load(std::memory_order_acquire)},
+                          {"effort_profile", effort_profile_tag(prof)}};
     j["events"] = eventlog::summary_to_json(eventlog::summary());
     {
         std::lock_guard<std::mutex> lk(g_ovr_mtx);

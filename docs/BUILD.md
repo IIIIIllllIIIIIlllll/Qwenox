@@ -122,7 +122,7 @@ build/snap_cuts_test ./models/tokenizer 100  # SNAPS 切点；需要真实 token
 
 ### GGUF 聊天模板回归
 
-模板路由测试验证 HGN 内部模板、GGUF 内嵌模板、模板渲染异常归因（HTTP 400 `chat_template_error`、`/health` `events` 摘要、`logs/api-events.jsonl` 持久化、`/logs` 查询与 `/admin/logs/clear` 清空）、缺模板时聊天端点返回 503 以及原始 completions 不受影响。先运行 `bash build.sh api`（Windows 为 `bash build_win.sh api`），再执行：
+模板路由测试验证 HGN 内部模板、GGUF 内嵌模板（含 Qwen4-35B-A3B 的 `off`/`low`/`high`/`xhigh` 思考等级、`/admin/overrides` 校验与强制/默认冲突协调以及控制台静态资源同步）、模板渲染异常归因（HTTP 400 `chat_template_error`、`/health` `events` 摘要、`logs/api-events.jsonl` 持久化、`/logs` 查询与 `/admin/logs/clear` 清空）、缺模板时聊天端点返回 503 以及原始 completions 不受影响。先运行 `bash build.sh api`（Windows 为 `bash build_win.sh api`），再执行：
 
 ```bash
 python3 tools/api/api_chat_template_test.py --api build/qwenox-api

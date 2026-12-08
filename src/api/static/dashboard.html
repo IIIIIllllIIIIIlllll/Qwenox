@@ -348,6 +348,30 @@ const OVR_FIELDS = [
     note: "默认值 = 客户端没给输出上限时用它；强制 = 输出上限，客户端给得更大时压到此值" },
 ];
 
+let ovrEffortProfile = "flash_next";
+let ovrEffortOpts = ["low", "medium", "xhigh"];
+let ovrEffortDef = "xhigh";
+
+function rebuildEffortSelect(f, extraVal) {
+  const s = f.valEl;
+  const keep = extraVal !== undefined ? extraVal : s.value;
+  s.textContent = "";
+  for (const v of ovrEffortOpts) {
+    const o = document.createElement("option");
+    o.value = v;
+    o.textContent = v === "off" ? "off（关闭思考）"
+      : (v === "high" && ovrEffortProfile === "qwen4_35b" ? "high（默认）" : v);
+    s.appendChild(o);
+  }
+  if (keep && !ovrEffortOpts.includes(keep)) {
+    const o = document.createElement("option");
+    o.value = keep;
+    o.textContent = keep + "（当前模板不支持）";
+    s.appendChild(o);
+  }
+  s.value = keep && [...s.options].some((o) => o.value === keep) ? keep : ovrEffortDef;
+}
+
 function ovrValueInput(f) {
   if (f.type === "bool") {
     const s = document.createElement("select");
@@ -385,18 +409,25 @@ function buildOvrTable() {
     note.className = "note"; note.textContent = f.note;
     tr.append(name, modeTd, valTd, note);
     tb.appendChild(tr);
-    f.modeEl = mode; f.valEl = val; f.row = tr;
+    f.modeEl = mode; f.valEl = val; f.row = tr; f.noteTd = note;
     mode.addEventListener("change", () => { syncRow(f); markDirty(); });
     val.addEventListener("input", markDirty);
     val.addEventListener("change", markDirty);
   }
 }
 
-function setVal(f, v) { f.valEl.value = String(v); }
+function setVal(f, v) {
+  if (f.type === "effort") rebuildEffortSelect(f, String(v));
+  else f.valEl.value = String(v);
+}
 function getVal(f) {
   const raw = f.valEl.value;
   if (f.type === "bool") return raw === "true";
-  if (f.type === "effort") return raw;
+  if (f.type === "effort") {
+    if (!ovrEffortOpts.includes(raw))
+      throw new Error("当前模板不支持思考强度“" + raw + "”，可选：" + ovrEffortOpts.join(" / "));
+    return raw;
+  }
   if (raw.trim() === "") throw new Error(f.k + " 需要填写数值");
   const n = Number(raw);
   if (!isFinite(n)) throw new Error(f.k + " 不是有效数字");
@@ -414,7 +445,32 @@ function syncRow(f) {
 let ovrDirty = false;
 function markDirty() { ovrDirty = true; $("ovr-status").textContent = "有未保存的修改"; }
 
+function applyEffortProfile(state) {
+  ovrEffortProfile = (state && state.reasoning_effort_profile) || "flash_next";
+  ovrEffortOpts = (state && Array.isArray(state.reasoning_effort_options) && state.reasoning_effort_options.length)
+    ? state.reasoning_effort_options : ["low", "medium", "xhigh"];
+  ovrEffortDef = (state && state.reasoning_effort_default && ovrEffortOpts.includes(state.reasoning_effort_default))
+    ? state.reasoning_effort_default : (ovrEffortOpts.includes("xhigh") ? "xhigh" : ovrEffortOpts[0]);
+  for (const f of OVR_FIELDS) {
+    if (f.k === "reasoning_effort") f.def = ovrEffortDef;
+    if (!f.noteTd) continue;
+    if (ovrEffortProfile === "qwen4_35b") {
+      if (f.k === "enable_thinking")
+        f.noteTd.textContent = "35B 模板：关 = 关闭思考（等价 effort=off），开 = 开启思考（默认 high）；留空时由思考强度决定，不可与思考强度冲突";
+      else if (f.k === "reasoning_effort")
+        f.noteTd.textContent = "35B 模板：off / low / high / xhigh（默认 high，不支持 medium；off = 关闭思考，不可与思考开关冲突）";
+      else if (f.k === "preserve_thinking")
+        f.noteTd.textContent = "35B 模板：多轮时历史 assistant 的思考是否保留在提示词中；关 = 仅保留最后一轮 user 之后的思考（默认保留）";
+    } else if (ovrEffortProfile === "gguf" && f.k === "reasoning_effort") {
+      f.noteTd.textContent = "off / low / medium / high / xhigh（按当前 GGUF 聊天模板透传）";
+    } else {
+      f.noteTd.textContent = f.note;
+    }
+  }
+}
+
 function fillOvr(state) {
+  applyEffortProfile(state);
   const t = state.overrides || {};
   for (const f of OVR_FIELDS) {
     const e = t[f.k];
@@ -441,6 +497,11 @@ function collectOvr() {
     const m = f.modeEl.value;
     if (m === "client") continue;
     t[f.k] = { mode: m, value: getVal(f) };
+  }
+  if (ovrEffortProfile === "qwen4_35b" && t.enable_thinking && t.reasoning_effort) {
+    const th = t.enable_thinking.value, eff = t.reasoning_effort.value;
+    if ((!th && eff !== "off") || (th && eff === "off"))
+      throw new Error("35B 模板下「思考开关」与「思考强度」不能冲突（关思考仅能配 off 或跟随客户端，开思考不能配 off）");
   }
   return t;
 }
