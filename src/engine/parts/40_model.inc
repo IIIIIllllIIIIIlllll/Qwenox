@@ -2290,6 +2290,7 @@ struct GpuModel {
     if (env_zero("QWENOX_DECODE_PF")) return;
 #endif
     if (const char* e = getenv("QWENOX_DECODE_PF_BLOCKS")) pf_blocks_ = std::max(1, atoi(e));
+    else if (g_cfg.d == 2048) pf_blocks_ = 20;
     pf_sets_.assign(g_cfg.layers, DpfSet{});
     double tot = 0;
     static const bool pf_next_hc = !env_zero("QWENOX_DECODE_PF_NEXT_HC");
@@ -3226,7 +3227,14 @@ struct GpuModel {
   float* d_gdn_ytmp_ = nullptr;
   bool gdnf_ok(const WView& a, const WView& b) const {
     return gdnf_on_ && a.dtype == 5 && b.dtype == 5 && a.rows == 48 && b.rows == 48 &&
-           a.cols == b.cols && a.cols % 32 == 0;
+           a.cols == b.cols && a.cols % 32 == 0 && g_cfg.gdn_nqkv() == 10240;
+  }
+  bool gdnf_q4cp_ok(const WView& a, const WView& b) const {
+    const int nqkv = g_cfg.gdn_nqkv(), hv = g_cfg.gdn_hv;
+    return gdnf_on_ && a.dtype == 5 && b.dtype == 5 &&
+           a.rows == (uint64_t)hv && b.rows == (uint64_t)hv && a.cols == b.cols &&
+           a.cols > 0 && (a.cols % 32) == 0 && nqkv > 4096 && ((nqkv - 4096) % 256) == 0 &&
+           hv > 0 && hv <= 64;
   }
   bool gdnf_bf16_ok(const WView& a, const WView& b) const {
     const int nqkv = g_cfg.gdn_nqkv(), hv = g_cfg.gdn_hv;
@@ -3271,6 +3279,14 @@ struct GpuModel {
     if (gdnf_ok(aw, bw)) {
       // conv + l2norm + a/b + gates in one launch (bit-identical, see k_gdnf_pre)
       launch_k_gdnf_pre(32, 1, 1, 512, 0, d_qkv, cw, convst, 1.f / sqrtf(128.f), aw.data + 64, aw.data + 64 + aw.rows * aw.cols / 2, (const float*)aw.data, aw.scale_stride, bw.data + 64, bw.data + 64 + bw.rows * bw.cols / 2, (const float*)bw.data, bw.scale_stride, x, (int)aw.cols, d_g48, d_beta48, d_Alog + (size_t)gi * hv, d_dtbias + (size_t)gi * hv, gdnf_cnt_, g_str);
+    } else if (gdnf_q4cp_ok(aw, bw)) {
+      launch_k_gdnf_q4cp_pre(nqkv, hv, d_qkv, cw, convst, 1.f / sqrtf(128.f),
+                             aw.data + 64, aw.data + 64 + aw.rows * aw.cols / 2,
+                             (const float*)aw.data, aw.scale_stride,
+                             bw.data + 64, bw.data + 64 + bw.rows * bw.cols / 2,
+                             (const float*)bw.data, bw.scale_stride,
+                             x, (int)aw.cols, d_g48, d_beta48,
+                             d_Alog + (size_t)gi * hv, d_dtbias + (size_t)gi * hv, g_str);
     } else if (gdnf_bf16_ok(aw, bw)) {
       launch_k_gdnf_bf16_pre(nqkv, hv, d_qkv, cw, convst, 1.f / sqrtf(128.f),
                              (const uint16_t*)aw.data, (const uint16_t*)bw.data, x, (int)aw.cols,
@@ -3287,8 +3303,10 @@ struct GpuModel {
     pf_fork(l);  // decode prefetch: overlaps step/norm/out_proj
     static const bool gdn_step_gn = !env_zero("QWENOX_GDN_STEP_GN");
     static const bool gdn_step_fast = !env_zero("QWENOX_GDN_STEP_FAST");
-    static const bool gdn_step_f2 =
-        getenv("QWENOX_GDN_STEP_F2") != nullptr && !env_zero("QWENOX_GDN_STEP_F2");
+    static const bool gdn_step_f2_set = getenv("QWENOX_GDN_STEP_F2") != nullptr;
+    static const bool gdn_step_f2_env =
+        gdn_step_f2_set && !env_zero("QWENOX_GDN_STEP_F2");
+    const bool gdn_step_f2 = gdn_step_f2_set ? gdn_step_f2_env : (hv <= 40);
     static const bool gdn_step_f3 =
         getenv("QWENOX_GDN_STEP_F3") != nullptr && !env_zero("QWENOX_GDN_STEP_F3");
     if (gdn_step_gn) {
@@ -4251,8 +4269,14 @@ struct GpuModel {
   void ple_gpu_proj_tail() {
     const WView kw = wview(ckpt.at("layers.1.ple.key_proj.weight"));
     const WView vw = wview(ckpt.at("layers.1.ple.value_proj.weight"));
-    if (kw.dtype == 0 && vw.dtype == 0 && kw.cols == vw.cols &&
-        !(g_dense_rowfast && vw.rows < 64 && vw.cols % 8 == 0 && vw.cols >= 2048)) {
+    if (kw.dtype == 0 && vw.dtype == 0 && kw.cols == vw.cols && kw.cols >= 2048 &&
+        (kw.cols % 8) == 0 && kw.rows >= 64 && vw.rows >= 64) {
+      bf16_gemv_brow_st(1, false, (const uint16_t*)kw.data, d_e, d_keys, kw.rows, kw.cols,
+                        kw.cols, g_str);
+      bf16_gemv_brow_st(1, false, (const uint16_t*)vw.data, d_e, d_v, vw.rows, vw.cols,
+                        vw.cols, g_str);
+    } else if (kw.dtype == 0 && vw.dtype == 0 && kw.cols == vw.cols &&
+               !(g_dense_rowfast && vw.rows < 64 && vw.cols % 8 == 0 && vw.cols >= 2048)) {
       const unsigned b0 = (unsigned)((kw.rows + 15) / 16);
       const unsigned b1 = (unsigned)((vw.rows + 15) / 16);
       launch_k_bf16_gemv_2m(b0 + b1, 1, 1, 512, 0, (const uint16_t*)kw.data, d_keys, kw.rows, b0, (const uint16_t*)vw.data, d_v, vw.rows, d_e, kw.cols, g_str);

@@ -2567,6 +2567,115 @@ __global__ __launch_bounds__(256) void k_gdnf_bf16_pre(
   }
 }
 
+// Generalized Q4CP (dtype=5) in_proj_a/b GDN front fusion (P=1 decode, any
+// nqkv/hv/cols with cols % 32 == 0): blocks 0..15 = Q/K conv+l2norm,
+// 16..nb_conv-1 = V conv, nb_conv..nb_conv+hv-1 = one 256-thread block per
+// v-head computing aw[h].x and bw[h].x + softplus/sigmoid gates with zero atomics.
+__global__ __launch_bounds__(256) void k_gdnf_q4cp_pre(
+    int nqkv, int hv, float* __restrict__ qkv, const float* __restrict__ cw,
+    float* __restrict__ convst, float qscale,
+    const uint8_t* __restrict__ ac, const uint8_t* __restrict__ as_,
+    const float* __restrict__ acb, uint64_t a_ss,
+    const uint8_t* __restrict__ bc, const uint8_t* __restrict__ bs,
+    const float* __restrict__ bcb, uint64_t b_ss,
+    const float* __restrict__ x, int cols, float* __restrict__ ga, float* __restrict__ gb,
+    const float* __restrict__ A_log, const float* __restrict__ dt_bias) {
+  const int bid = blockIdx.x, t = threadIdx.x;
+  const int nb_conv = 16 + (nqkv - 4096) / 256;
+  if (bid < 16) {
+    __shared__ float sm[128];
+    const int h = bid;
+    float v = 0.f, kv = 0.f;
+    if (t < 128) {
+      v = gdnf_conv(qkv, cw, convst, nqkv, h * 128 + t);
+      kv = gdnf_conv(qkv, cw, convst, nqkv, 2048 + h * 128 + t);
+      sm[t] = v * v;
+    }
+    __syncthreads();
+    for (int off = 64; off > 0; off >>= 1) {
+      if (t < off) sm[t] += sm[t + off];
+      __syncthreads();
+    }
+    const float iq = rsqrtf(sm[0] + 1e-6f);
+    __syncthreads();
+    if (t < 128) sm[t] = kv * kv;
+    __syncthreads();
+    for (int off = 64; off > 0; off >>= 1) {
+      if (t < off) sm[t] += sm[t + off];
+      __syncthreads();
+    }
+    const float ik = rsqrtf(sm[0] + 1e-6f);
+    if (t < 128) {
+      qkv[h * 128 + t] = v * iq * qscale;
+      qkv[2048 + h * 128 + t] = kv * ik;
+    }
+    return;
+  }
+  if (bid < nb_conv) {
+    const int ch = 4096 + (bid - 16) * 256 + t;
+    if (ch < nqkv) qkv[ch] = gdnf_conv(qkv, cw, convst, nqkv, ch);
+    return;
+  }
+  const int h = bid - nb_conv;
+  if (h >= hv) return;
+  __shared__ float cba[16], cbb[16];
+  if (t < 16) {
+    cba[t] = acb[t];
+    cbb[t] = bcb[t];
+  }
+  __syncthreads();
+  const int groups = cols >> 5;
+  const int sub = t & 3;
+  const uint8_t* rca = ac + (size_t)h * (size_t)(cols >> 1);
+  const uint8_t* rsa = as_ + (size_t)h * a_ss;
+  const uint8_t* rcb = bc + (size_t)h * (size_t)(cols >> 1);
+  const uint8_t* rsb = bs + (size_t)h * b_ss;
+  float acc_a = 0.f, acc_b = 0.f;
+  for (int g = t >> 2; g < groups; g += 64) {
+    uint32_t va = *(const uint32_t*)(rca + (size_t)g * 16 + sub * 4);
+    uint32_t vb = *(const uint32_t*)(rcb + (size_t)g * 16 + sub * 4);
+    const float sa = __half2float(*(const __half*)(rsa + (size_t)g * 2));
+    const float sb = __half2float(*(const __half*)(rsb + (size_t)g * 2));
+    const float* xg = x + (size_t)g * 32 + sub * 8;
+    const float4 x0 = *(const float4*)xg;
+    const float4 x1 = *(const float4*)(xg + 4);
+    const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+    float la = 0.f, lb = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      la = fmaf(cba[va & 0xfu], xv[j], la);
+      lb = fmaf(cbb[vb & 0xfu], xv[j], lb);
+      va >>= 4;
+      vb >>= 4;
+    }
+    acc_a = fmaf(la, sa, acc_a);
+    acc_b = fmaf(lb, sb, acc_b);
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    acc_a += __shfl_down_sync(~0ull, acc_a, off);
+    acc_b += __shfl_down_sync(~0ull, acc_b, off);
+  }
+  __shared__ float reda[8], redb[8];
+  const int lane = t & 31, wid = t >> 5;
+  if (lane == 0) {
+    reda[wid] = acc_a;
+    redb[wid] = acc_b;
+  }
+  __syncthreads();
+  if (t == 0) {
+    float av = 0.f, bv = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+      av += reda[i];
+      bv += redb[i];
+    }
+    float sp = av + dt_bias[h];
+    sp = sp > 20.f ? sp : log1pf(expf(sp));
+    ga[h] = -expf(A_log[h]) * sp;
+    gb[h] = 1.f / (1.f + expf(-bv));
+  }
+}
+
 // Generalized BF16 in_proj_a/b batched GDN verify front fusion (P = 1..8):
 // blocks 0..nb_conv-1 run wave32 float4 conv+silu+l2norm+snap+update+rowsave
 // (bit-identical to k_gdn_conv_l2n_b + k_convst_snap + k_convst_update +
@@ -2734,6 +2843,17 @@ QWENOX_TU_API void launch_k_gdnf_bf16_pre(int nqkv, int hv, float* qkv, const fl
   const unsigned gx = (unsigned)(16 + (nqkv - 4096) / 256 + hv);
   k_gdnf_bf16_pre<<<gx, 256, 0, st_>>>(nqkv, hv, qkv, cw, convst, qscale, aw, bw, x, cols, ga, gb,
                                        A_log, dt_bias);
+}
+QWENOX_TU_API void launch_k_gdnf_q4cp_pre(int nqkv, int hv, float* qkv, const float* cw,
+                                          float* convst, float qscale,
+                                          const uint8_t* ac, const uint8_t* as_, const float* acb,
+                                          uint64_t a_ss, const uint8_t* bc, const uint8_t* bs,
+                                          const float* bcb, uint64_t b_ss, const float* x, int cols,
+                                          float* ga, float* gb, const float* A_log,
+                                          const float* dt_bias, hipStream_t st_) {
+  const unsigned gx = (unsigned)(16 + (nqkv - 4096) / 256 + hv);
+  k_gdnf_q4cp_pre<<<gx, 256, 0, st_>>>(nqkv, hv, qkv, cw, convst, qscale, ac, as_, acb, a_ss, bc,
+                                       bs, bcb, b_ss, x, cols, ga, gb, A_log, dt_bias);
 }
 
 QWENOX_TU_API void launch_k_gdnf_bf16_verify_pre_b(

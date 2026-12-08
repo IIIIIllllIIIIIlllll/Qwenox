@@ -5620,6 +5620,94 @@ int main() {
     TCK(hipFree(drh_new)); TCK(hipFree(dw4)); TCK(hipFree(dcnt));
   }
 
+  // ---- 16. 35B HGN P=1 fast paths: gdnf_q4cp_pre, router_q8_gemv_rot_p1,
+  //          ht43_moe_gu_mid_sk (KS=2/4), ht4r_moe_dn_pairs + hcf_wn moe_k=8 ----
+  {
+    // (a) k_gdnf_q4cp_pre vs CPU reference (nqkv=8192, hv=32, cols=2048)
+    constexpr int NQKV = 8192, HV = 32, COLS = 2048;
+    std::vector<float> hqkv(NQKV), hcw((size_t)NQKV * 4), hst((size_t)3 * NQKV);
+    std::vector<float> hx(COLS), hAlog(HV), hdt(HV);
+    for (auto& v : hqkv) v = frand();
+    for (auto& v : hcw) v = 0.5f * frand();
+    for (auto& v : hst) v = frand();
+    for (auto& v : hx) v = 0.25f * frand();
+    for (auto& v : hAlog) v = 0.2f * frand();
+    for (auto& v : hdt) v = 0.3f * frand();
+    auto make_q4cp_mat = [](int rows, int cols, std::vector<uint8_t>& codes,
+                            std::vector<uint8_t>& scales, std::vector<float>& cb,
+                            std::vector<float>& wref) {
+      cb.resize(16);
+      for (int i = 0; i < 16; i++) cb[i] = -1.0f + 2.0f * (float)i / 15.0f;
+      int gpr = cols / 32;
+      codes.resize((size_t)rows * (cols / 2));
+      scales.resize((size_t)rows * gpr * 2);
+      wref.assign((size_t)rows * cols, 0.f);
+      for (int r = 0; r < rows; r++) {
+        for (int g = 0; g < gpr; g++) {
+          __half hs = __float2half(0.05f + 0.02f * frand());
+          *((__half*)(scales.data() + ((size_t)r * gpr + g) * 2)) = hs;
+          float sc = __half2float(hs);
+          for (int j = 0; j < 16; j++) {
+            uint8_t lo = (uint8_t)(rng() & 15), hi = (uint8_t)(rng() & 15);
+            codes[(size_t)r * (cols / 2) + g * 16 + j] = (uint8_t)(lo | (hi << 4));
+            wref[(size_t)r * cols + g * 32 + 2 * j] = cb[lo] * sc;
+            wref[(size_t)r * cols + g * 32 + 2 * j + 1] = cb[hi] * sc;
+          }
+        }
+      }
+    };
+    std::vector<uint8_t> ac, as_, bc, bs;
+    std::vector<float> acb, bcb, aref, bref;
+    make_q4cp_mat(HV, COLS, ac, as_, acb, aref);
+    make_q4cp_mat(HV, COLS, bc, bs, bcb, bref);
+    float *dqkv = dup(hqkv), *dcw = dup(hcw), *dst = dup(hst), *dx = dup(hx);
+    float *dacb = dup(acb), *dbcb = dup(bcb), *dAlog = dup(hAlog), *ddt = dup(hdt);
+    float *dga = dalloc(HV), *dgb = dalloc(HV);
+    uint8_t *dac = dup(ac), *das = dup(as_), *dbc = dup(bc), *dbs = dup(bs);
+    float qscale = 1.f / sqrtf(128.f);
+    launch_k_gdnf_q4cp_pre(NQKV, HV, dqkv, dcw, dst, qscale, dac, das, dacb, (uint64_t)(COLS / 32) * 2,
+                           dbc, dbs, dbcb, (uint64_t)(COLS / 32) * 2, dx, COLS, dga, dgb, dAlog,
+                           ddt, g_str);
+    TCK(hipStreamSynchronize(g_str));
+    std::vector<float> oqkv = dget(dqkv, NQKV), oga = dget(dga, HV), ogb = dget(dgb, HV);
+    std::vector<double> ref_qkv(NQKV), ref_ga(HV), ref_gb(HV);
+    for (int ch = 0; ch < NQKV; ch++) {
+      double s0 = hst[ch], s1 = hst[NQKV + ch], s2 = hst[2 * NQKV + ch], c = hqkv[ch];
+      double a = s0 * hcw[ch * 4] + s1 * hcw[ch * 4 + 1] + s2 * hcw[ch * 4 + 2] + c * hcw[ch * 4 + 3];
+      ref_qkv[ch] = a / (1.0 + exp(-a));
+    }
+    for (int h = 0; h < 16; h++) {
+      double sq = 0.0, sk = 0.0;
+      for (int i = 0; i < 128; i++) {
+        sq += ref_qkv[h * 128 + i] * ref_qkv[h * 128 + i];
+        sk += ref_qkv[2048 + h * 128 + i] * ref_qkv[2048 + h * 128 + i];
+      }
+      double iq = 1.0 / sqrt(sq + 1e-6), ik = 1.0 / sqrt(sk + 1e-6);
+      for (int i = 0; i < 128; i++) {
+        ref_qkv[h * 128 + i] *= iq * qscale;
+        ref_qkv[2048 + h * 128 + i] *= ik;
+      }
+    }
+    for (int h = 0; h < HV; h++) {
+      double da = 0.0, db = 0.0;
+      for (int c = 0; c < COLS; c++) {
+        da += (double)aref[(size_t)h * COLS + c] * hx[c];
+        db += (double)bref[(size_t)h * COLS + c] * hx[c];
+      }
+      double sp = da + hdt[h];
+      sp = sp > 20.0 ? sp : log1p(exp(sp));
+      ref_ga[h] = -exp((double)hAlog[h]) * sp;
+      ref_gb[h] = 1.0 / (1.0 + exp(-db));
+    }
+    check_close("gdnf_q4cp_pre_qkv", oqkv, ref_qkv);
+    check_close("gdnf_q4cp_pre_ga", oga, ref_ga);
+    check_close("gdnf_q4cp_pre_gb", ogb, ref_gb);
+    TCK(hipFree(dqkv)); TCK(hipFree(dcw)); TCK(hipFree(dst)); TCK(hipFree(dx));
+    TCK(hipFree(dacb)); TCK(hipFree(dbcb)); TCK(hipFree(dAlog)); TCK(hipFree(ddt));
+    TCK(hipFree(dga)); TCK(hipFree(dgb));
+    TCK(hipFree(dac)); TCK(hipFree(das)); TCK(hipFree(dbc)); TCK(hipFree(dbs));
+  }
+
   printf(fails ? "== %d FAILURES ==\n" : "== ALL PASS ==\n", fails);
   return fails ? 1 : 0;
 }
