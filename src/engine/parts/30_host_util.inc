@@ -152,7 +152,8 @@ static int gg_a4_env() {
 // dtype 4 = the tiny u64 hash config tensors, also host-side only.
 static inline bool is_ple_offarena(const Tensor& t) {
   return t.dtype == 10 || t.dtype == 11 || t.dtype == 12 || t.dtype == 13 || t.dtype == 4 ||
-         t.name == "layers.1.ple.ngram_embedding.weight";
+         t.name == "layers.1.ple.ngram_embedding.weight" ||
+         t.name.rfind("mtp.spec_cost.", 0) == 0;
 }
 
 // 镜像 GpuModel 构造函数的分配公式（含相同 env 分支），用于 arena 精确 sizing。
@@ -2868,7 +2869,8 @@ static void gemv(const WView& w, const float* x, float* y, uint64_t row_off = 0,
     launch_k_q4cp_gemv((unsigned)blocks_v3, 1, 1, threads, 0, codes, scales, (const float*)w.data, x, y, rows, w.cols, w.scale_stride, g_str);
   } else if (w.dtype == 7) {
     uint64_t stride = w.cols + w.cols / 64 * 4;
-    launch_k_q8g64_gemv((unsigned)blocks, 1, 1, threads, 0, w.data + row_off * stride, x, y, rows, w.cols, g_str);
+    uint64_t q8_blocks = (rows + 7) / 8;
+    launch_k_q8g64_gemv((unsigned)q8_blocks, 1, 1, 256, 0, w.data + row_off * stride, x, y, rows, w.cols, g_str);
   } else if (g_dense_rowfast && w.dtype == 0 && rows < 64 && w.cols % 8 == 0 && w.cols >= 2048) {
     // 8-bit dense only: keeps the 4-bit hgn path bit-exact (g3_verify 3)
     launch_k_bf16_gemv_row((unsigned)rows, 1, 1, 256, 0, (const uint16_t*)w.data + row_off * w.cols, x, y, w.cols, g_str);
@@ -3043,8 +3045,10 @@ static bool gemv_multi_q4cp_le8(const WView& w, const void* x, float* y, int P,
   }
   if (w.dtype == 7 && w.cols % 64 == 0) {
     if (P >= 1 && P <= 8) {
+      const int q8_threads = 256;
+      const uint64_t q8_blocks = (w.rows + 15) / 16;
       q8g64_gemv_mr_st(P, xbf16, w.data, x, y, w.rows, w.cols, xstride,
-                       (int)blocks, threads, g_str);
+                       (int)q8_blocks, q8_threads, g_str);
       return true;
     }
     return false;
@@ -3117,8 +3121,18 @@ static bool gemv_multi_q4cp(const WView& w, const void* x, float* y, int P,
     if (xstride % 8 || (((uintptr_t)x | (uintptr_t)y) & 15)) return false;
   } else if (xstride % 4 || (((uintptr_t)x | (uintptr_t)y) & 15))
     return false;
-  if (is_ht_dtype(w.dtype) && dense_wmma_on())
-    return ht_wmma(w, x, xbf16, xstride, y, w.rows, P, 0, w.rows);
+  if (is_ht_dtype(w.dtype) && dense_wmma_on()) {
+    static const int ht4_wmma_minp = [] {
+      const char* e = getenv("QWENOX_HT_WMMA_MINP");
+      if (e && *e) return std::max(1, atoi(e));
+      return vseg_multi() ? 1 : 3;
+    }();
+    // dtype 16 (ht) keeps WMMA for P >= 1 to preserve full P=1..48 row invariance;
+    // dtype 26/27 (ht4r/ht4n) uses k_ht_gemv for P <= 2 in single-stream and WMMA for P >= 3.
+    const int minp = (w.dtype == 26 || w.dtype == 27) ? ht4_wmma_minp : 1;
+    if (P >= minp)
+      return ht_wmma(w, x, xbf16, xstride, y, w.rows, P, 0, w.rows);
+  }
   if (w.dtype == 24 && dense_wmma_hc_on() &&
       q6g64_wmma(w, x, xbf16, xstride, y, w.rows, P, 0, w.rows))
     return true;

@@ -132,6 +132,7 @@ class Tokenizer {
     // Any added token (special or not). encode() splits on these before BPE,
     // so the text after one encodes independently of the text before it.
     bool is_added_token(int id) const { return added_special_.count(id) != 0; }
+    const std::vector<std::string>& id_to_token() const { return id_to_token_; }
     int vocab_size() const { return static_cast<int>(id_to_token_.size()); }
     int eos_token_id() const { return eos_id_; }   // <|im_end|>
     int pad_token_id() const { return pad_id_; }   // <|endoftext|>

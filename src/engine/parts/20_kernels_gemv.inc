@@ -285,69 +285,149 @@ __global__ void k_f32_gemv_mr(const float* __restrict__ w,
   }
 }
 
-// --- q8g64 multi-row GEMV (overlay o_proj): [codes uint8 x cols][(s,m) fp16 per 64] ---
+// --- q8g64 helpers: coalesced 16B/4B code loads + fp16 (scale, min) load ---
+__device__ __forceinline__ void q8g64_ld16(const uint8_t* cp, bool aligned16, bool aligned4,
+                                           uint32_t& u0, uint32_t& u1, uint32_t& u2, uint32_t& u3) {
+  if (aligned16) {
+    uint4 v = *(const uint4*)cp;
+    u0 = v.x;
+    u1 = v.y;
+    u2 = v.z;
+    u3 = v.w;
+  } else if (aligned4) {
+    const uint32_t* p32 = (const uint32_t*)cp;
+    u0 = p32[0];
+    u1 = p32[1];
+    u2 = p32[2];
+    u3 = p32[3];
+  } else {
+    auto ld4 = [](const uint8_t* p) -> uint32_t {
+      return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+             ((uint32_t)p[3] << 24);
+    };
+    u0 = ld4(cp);
+    u1 = ld4(cp + 4);
+    u2 = ld4(cp + 8);
+    u3 = ld4(cp + 12);
+  }
+}
+
+__device__ __forceinline__ void q8g64_ld_sm(const uint8_t* p, bool aligned4, float& s, float& m) {
+  if (aligned4) {
+    float2 fm = __half22float2(*(const __half2*)p);
+    s = fm.x;
+    m = fm.y;
+  } else {
+    uint16_t h0 = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+    uint16_t h1 = (uint16_t)p[2] | ((uint16_t)p[3] << 8);
+    s = __half2float(*(const __half*)&h0);
+    m = __half2float(*(const __half*)&h1);
+  }
+}
+
+// --- q8g64 multi-row GEMV (overlay / MTP): [codes uint8 x cols][(s,m) fp16 per 64] ---
+// 2 rows/warp, 4 lanes/group (16 contiguous code bytes/lane = 512B coalesced per wave32),
+// weights loaded once into registers and reused across all P input rows.
 template <int P, bool XBF16 = false>
 __global__ void k_q8g64_gemv_mr(const uint8_t* __restrict__ w,
                                 const void* __restrict__ x,
                                 float* __restrict__ y, uint64_t rows,
                                 uint64_t cols, uint64_t xstride) {
-  uint64_t stride = cols + cols / 64 * 4;
-  uint64_t row0 =
+  const uint64_t stride = cols + cols / 64 * 4;
+  const uint64_t row0 =
       (blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize) * 2;
   if (row0 >= rows) return;
-  int lane = threadIdx.x % warpSize;
-  bool has1 = row0 + 1 < rows;
+  const int lane = threadIdx.x % warpSize;
+  const int sub = lane >> 2;
+  const int q = lane & 3;
+  const uint64_t ng = cols / 64;
+  const uint64_t ng_step = (uint64_t)(warpSize >> 2);
+  const bool has1 = row0 + 1 < rows;
   const uint8_t* r0 = w + row0 * stride;
-  const uint8_t* r1 = w + (row0 + 1) * stride;
+  const uint8_t* r1 = has1 ? (r0 + stride) : r0;
+  const bool a16_0 = (((uintptr_t)r0) & 15) == 0;
+  const bool a4_0 = (((uintptr_t)r0) & 3) == 0;
+  const bool a16_1 = has1 && ((((uintptr_t)r1) & 15) == 0);
+  const bool a4_1 = has1 && ((((uintptr_t)r1) & 3) == 0);
   float acc0[P], acc1[P];
 #pragma unroll
   for (int p = 0; p < P; p++) {
     acc0[p] = 0.f;
     acc1[p] = 0.f;
   }
-  for (uint64_t g = lane; g < cols / 64; g += warpSize) {
-    const uint8_t* c0 = r0 + g * 64;
-    const __half* sm0 = (const __half*)(r0 + cols + g * 4);
-    float s0 = __half2float(sm0[0]), m0 = __half2float(sm0[1]);
+  for (uint64_t g = (uint64_t)sub; g < ng; g += ng_step) {
+    uint32_t u0, u1, u2, u3;
+    q8g64_ld16(r0 + g * 64 + q * 16, a16_0, a4_0, u0, u1, u2, u3);
+    float s0, m0;
+    q8g64_ld_sm(r0 + cols + g * 4, a4_0, s0, m0);
+    uint32_t v0 = 0, v1 = 0, v2 = 0, v3 = 0;
     float s1 = 0.f, m1 = 0.f;
-    const uint8_t* c1 = (has1 ? r1 : r0) + g * 64;  // !has1: dead, s1=m1=0
-    const __half* sm1 = (const __half*)(r1 + cols + g * 4);
     if (has1) {
-      s1 = __half2float(sm1[0]);
-      m1 = __half2float(sm1[1]);
+      q8g64_ld16(r1 + g * 64 + q * 16, a16_1, a4_1, v0, v1, v2, v3);
+      q8g64_ld_sm(r1 + cols + g * 4, a4_1, s1, m1);
     }
 #pragma unroll
     for (int p = 0; p < P; p++) {
       float b0 = 0.f, b1 = 0.f, xs = 0.f;
       if (XBF16) {
-        const uint16_t* xg = (const uint16_t*)x + (size_t)p * xstride + g * 64;
-#pragma unroll
-        for (int j = 0; j < 64; j += 8) {
-          uint4 t = *(const uint4*)(xg + j);
+        const uint16_t* xg = (const uint16_t*)x + (size_t)p * xstride + g * 64 + q * 16;
+        auto acc8 = [&](uint32_t ua, uint32_t ub, uint32_t va, uint32_t vb, const uint16_t* xp) {
+          uint4 t = *(const uint4*)xp;
           const uint16_t* th = (const uint16_t*)&t;
-#pragma unroll
-          for (int k = 0; k < 8; k++) {
-            float v = __bfloat162float(*(__hip_bfloat16*)(&th[k]));
-            b0 += (float)c0[j + k] * v;
-            b1 += (float)c1[j + k] * v;
-            xs += v;
+          float x0 = __bfloat162float(*(__hip_bfloat16*)&th[0]);
+          float x1 = __bfloat162float(*(__hip_bfloat16*)&th[1]);
+          float x2 = __bfloat162float(*(__hip_bfloat16*)&th[2]);
+          float x3 = __bfloat162float(*(__hip_bfloat16*)&th[3]);
+          float x4 = __bfloat162float(*(__hip_bfloat16*)&th[4]);
+          float x5 = __bfloat162float(*(__hip_bfloat16*)&th[5]);
+          float x6 = __bfloat162float(*(__hip_bfloat16*)&th[6]);
+          float x7 = __bfloat162float(*(__hip_bfloat16*)&th[7]);
+          b0 = fmaf((float)(ua & 0xffu), x0, b0);
+          b0 = fmaf((float)((ua >> 8) & 0xffu), x1, b0);
+          b0 = fmaf((float)((ua >> 16) & 0xffu), x2, b0);
+          b0 = fmaf((float)(ua >> 24), x3, b0);
+          b0 = fmaf((float)(ub & 0xffu), x4, b0);
+          b0 = fmaf((float)((ub >> 8) & 0xffu), x5, b0);
+          b0 = fmaf((float)((ub >> 16) & 0xffu), x6, b0);
+          b0 = fmaf((float)(ub >> 24), x7, b0);
+          if (has1) {
+            b1 = fmaf((float)(va & 0xffu), x0, b1);
+            b1 = fmaf((float)((va >> 8) & 0xffu), x1, b1);
+            b1 = fmaf((float)((va >> 16) & 0xffu), x2, b1);
+            b1 = fmaf((float)(va >> 24), x3, b1);
+            b1 = fmaf((float)(vb & 0xffu), x4, b1);
+            b1 = fmaf((float)((vb >> 8) & 0xffu), x5, b1);
+            b1 = fmaf((float)((vb >> 16) & 0xffu), x6, b1);
+            b1 = fmaf((float)(vb >> 24), x7, b1);
           }
-        }
+          xs += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+        };
+        acc8(u0, u1, v0, v1, xg);
+        acc8(u2, u3, v2, v3, xg + 8);
       } else {
-        const float* xg = (const float*)x + (size_t)p * xstride + g * 64;
-#pragma unroll
-        for (int j = 0; j < 64; j += 4) {
-          float4 t = *(const float4*)(xg + j);
-          b0 += (float)c0[j] * t.x + (float)c0[j + 1] * t.y +
-                (float)c0[j + 2] * t.z + (float)c0[j + 3] * t.w;
-          b1 += (float)c1[j] * t.x + (float)c1[j + 1] * t.y +
-                (float)c1[j + 2] * t.z + (float)c1[j + 3] * t.w;
-          xs += t.x + t.y + t.z + t.w;
-        }
+        const float* xg = (const float*)x + (size_t)p * xstride + g * 64 + q * 16;
+        auto acc4 = [&](uint32_t u, uint32_t v, const float* xp) {
+          float4 t = *(const float4*)xp;
+          b0 = fmaf((float)(u & 0xffu), t.x, b0);
+          b0 = fmaf((float)((u >> 8) & 0xffu), t.y, b0);
+          b0 = fmaf((float)((u >> 16) & 0xffu), t.z, b0);
+          b0 = fmaf((float)(u >> 24), t.w, b0);
+          if (has1) {
+            b1 = fmaf((float)(v & 0xffu), t.x, b1);
+            b1 = fmaf((float)((v >> 8) & 0xffu), t.y, b1);
+            b1 = fmaf((float)((v >> 16) & 0xffu), t.z, b1);
+            b1 = fmaf((float)(v >> 24), t.w, b1);
+          }
+          xs += (t.x + t.y) + (t.z + t.w);
+        };
+        acc4(u0, v0, xg);
+        acc4(u1, v1, xg + 4);
+        acc4(u2, v2, xg + 8);
+        acc4(u3, v3, xg + 12);
       }
       // q8g64 dequant: w = c*s + m  ->  w.x = s*(c.x) + m*sum(x)
-      acc0[p] += b0 * s0 + m0 * xs;
-      acc1[p] += b1 * s1 + m1 * xs;
+      acc0[p] = fmaf(b0, s0, fmaf(m0, xs, acc0[p]));
+      if (has1) acc1[p] = fmaf(b1, s1, fmaf(m1, xs, acc1[p]));
     }
   }
 #pragma unroll
@@ -363,29 +443,42 @@ __global__ void k_q8g64_gemv_mr(const uint8_t* __restrict__ w,
   }
 }
 
-// --- q8g64 GEMV (overlay o_proj): per row [cols uint8][cols/64 x (fp16 s, fp16 m)]
+// --- q8g64 GEMV (overlay / MTP): per row [cols uint8][cols/64 x (fp16 s, fp16 m)]
+// 1 row/warp, 4 lanes/group (16 contiguous code bytes/lane = 512B coalesced per wave32).
 __global__ void k_q8g64_gemv(const uint8_t* __restrict__ w, const float* __restrict__ x,
                              float* __restrict__ y, uint64_t rows, uint64_t cols) {
-  uint64_t stride = cols + cols / 64 * 4;
-  uint64_t row = blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
+  const uint64_t stride = cols + cols / 64 * 4;
+  const uint64_t row = blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
   if (row >= rows) return;
-  int lane = threadIdx.x % warpSize;
+  const int lane = threadIdx.x % warpSize;
+  const int sub = lane >> 2;
+  const int q = lane & 3;
+  const uint64_t ng = cols / 64;
+  const uint64_t ng_step = (uint64_t)(warpSize >> 2);
   const uint8_t* rp = w + row * stride;
+  const bool aligned16 = (((uintptr_t)rp) & 15) == 0;
+  const bool aligned4 = (((uintptr_t)rp) & 3) == 0;
   float acc = 0.f;
-  for (uint64_t g = lane; g < cols / 64; g += warpSize) {
-    const uint8_t* codes = rp + g * 64;
-    const __half* sm = (const __half*)(rp + cols + g * 4);
-    float s = __half2float(sm[0]), mn = __half2float(sm[1]);
+  for (uint64_t g = (uint64_t)sub; g < ng; g += ng_step) {
+    uint32_t u0, u1, u2, u3;
+    q8g64_ld16(rp + g * 64 + q * 16, aligned16, aligned4, u0, u1, u2, u3);
+    float s, mn;
+    q8g64_ld_sm(rp + cols + g * 4, aligned4, s, mn);
     float a = 0.f, cs = 0.f;
-    const float* xg = x + g * 64;
-#pragma unroll
-    for (int j = 0; j < 64; j += 4) {
-      float4 xv = *(const float4*)(xg + j);
-      a += codes[j] * xv.x + codes[j + 1] * xv.y + codes[j + 2] * xv.z +
-           codes[j + 3] * xv.w;
-      cs += xv.x + xv.y + xv.z + xv.w;
-    }
-    acc += a * s + mn * cs;
+    const float* xq = x + g * 64 + q * 16;
+    auto acc4 = [&](uint32_t u, const float* xp) {
+      float4 xv = *(const float4*)xp;
+      a = fmaf((float)(u & 0xffu), xv.x, a);
+      a = fmaf((float)((u >> 8) & 0xffu), xv.y, a);
+      a = fmaf((float)((u >> 16) & 0xffu), xv.z, a);
+      a = fmaf((float)(u >> 24), xv.w, a);
+      cs += (xv.x + xv.y) + (xv.z + xv.w);
+    };
+    acc4(u0, xq);
+    acc4(u1, xq + 4);
+    acc4(u2, xq + 8);
+    acc4(u3, xq + 12);
+    acc = fmaf(a, s, fmaf(mn, cs, acc));
   }
   for (int off = warpSize / 2; off > 0; off >>= 1)
     acc += __shfl_down_sync(~0ull, acc, off);

@@ -1269,6 +1269,52 @@ struct GpuModel {
   // members, so every kernel path runs unchanged on the bound slot.
   // mrope_gen_ is NOT per slot: it is a global generation for the ropecs
   // cache key (bind also drops that cache).
+  // V2 MTP drafter calibrated economic continuation gate (mtp.spec_cost.*).
+  // All five f32 tensors (cal_g[50], abar_g[8], cal_s[50], abar_s[8], t[2])
+  // must be present; otherwise falls back to the fixed confidence thresholds.
+  struct SpecCostCal {
+    bool on = false;
+    float cal_g[50] = {};
+    float abar_g[8] = {};
+    float cal_s[50] = {};
+    float abar_s[8] = {};
+    float t_g = 0.f;
+    float t_s = 0.f;
+
+    float cal(bool sample, float p) const {
+      int b = (int)(p * 50.f);
+      if (b < 0) b = 0;
+      if (b > 49) b = 49;
+      return sample ? cal_s[b] : cal_g[b];
+    }
+
+    // After observing draft step j (0-based, k = j+1 drafts produced, planned
+    // cap gd <= 8), update prefix survival s_acc and expected committed tokens
+    // e_cur (both init 1.f before j=0) and return true iff continuing to some
+    // m in [k+1, min(gd, 8)] beats the current rate e_cur / (T + k).
+    bool should_continue(bool sample, int j, int gd, float p_obs,
+                         float& s_acc, float& e_cur) const {
+      const int k = j + 1;
+      const float a = cal(sample, p_obs);
+      s_acc *= a;
+      e_cur += s_acc;
+      if (k >= gd) return false;
+      const float T = sample ? t_s : t_g;
+      const float* abar = sample ? abar_s : abar_g;
+      const float cur_rate = e_cur / (T + (float)k);
+      float s = s_acc;
+      float e = e_cur;
+      const int mmax = std::min(gd, 8);
+      for (int m = k + 1; m <= mmax; ++m) {
+        s *= abar[m - 1];
+        e += s;
+        if (e / (T + (float)m) > cur_rate) return true;
+      }
+      return false;
+    }
+  };
+  SpecCostCal spec_cost_;
+
   static constexpr int kVGMaxP = 16;   // graphs for P in [2, 16]
   static constexpr int kVGMaxSeg = 16; // 1 + layers/4 QSA segments
   struct VGraph {
@@ -2083,10 +2129,48 @@ struct GpuModel {
           }
         }
         mtp_avail = true;
+        if (const char* esc = getenv("QWENOX_SPEC_COST"); esc && esc[0] && esc[0] != '0') {
+          const Tensor* cg = ckpt.find("mtp.spec_cost.cal_g");
+          const Tensor* ag = ckpt.find("mtp.spec_cost.abar_g");
+          const Tensor* cs = ckpt.find("mtp.spec_cost.cal_s");
+          const Tensor* as = ckpt.find("mtp.spec_cost.abar_s");
+          const Tensor* ct = ckpt.find("mtp.spec_cost.t");
+          if (cg && ag && cs && as && ct &&
+              cg->dtype == 1 && ag->dtype == 1 && cs->dtype == 1 && as->dtype == 1 && ct->dtype == 1 &&
+              cg->numel() == 50 && ag->numel() == 8 && cs->numel() == 50 && as->numel() == 8 && ct->numel() == 2) {
+            memcpy(spec_cost_.cal_g, cg->data, sizeof(spec_cost_.cal_g));
+            memcpy(spec_cost_.abar_g, ag->data, sizeof(spec_cost_.abar_g));
+            memcpy(spec_cost_.cal_s, cs->data, sizeof(spec_cost_.cal_s));
+            memcpy(spec_cost_.abar_s, as->data, sizeof(spec_cost_.abar_s));
+            float tv[2] = {};
+            memcpy(tv, ct->data, sizeof(tv));
+            // On high-sparsity MoE (e.g. 256 experts top-8), each extra verify row
+            // activates ~6-7 additional unique experts, raising marginal step cost
+            // (draft + verify_row) by ~3.5x relative to pure draft cost.
+            const float moe_scale = (g_cfg.experts >= 128) ? (1.f / 3.5f) : 1.f;
+            spec_cost_.t_g = tv[0] * moe_scale;
+            spec_cost_.t_s = tv[1] * moe_scale;
+            if (const char* et = getenv("QWENOX_SPEC_COST_T"); et && *et) {
+              float t0 = 0.f, t1 = 0.f;
+              int nc = sscanf(et, "%f,%f", &t0, &t1);
+              if (nc >= 1 && t0 > 0.f && std::isfinite(t0)) {
+                spec_cost_.t_g = t0;
+                spec_cost_.t_s = (nc >= 2 && t1 > 0.f && std::isfinite(t1)) ? t1 : t0;
+              }
+            }
+            if (spec_cost_.t_g > 0.f && spec_cost_.t_s > 0.f &&
+                std::isfinite(spec_cost_.t_g) && std::isfinite(spec_cost_.t_s)) {
+              spec_cost_.on = true;
+            }
+          }
+        }
         fprintf(stderr,
-                "mtp: draft head enabled (kv=%s fc_hidden dtype=%d)\n",
+                "mtp: draft head enabled (kv=%s fc_hidden dtype=%d%s",
                 qsa_kv_q8 ? "q8g32" : (qsa_kv_fp16 ? "fp16" : (qsa_kv_fp32 ? "fp32" : "bf16")),
-                (int)ckpt.at("mtp.fc_hidden.weight").dtype);
+                (int)ckpt.at("mtp.fc_hidden.weight").dtype,
+                spec_cost_.on ? "" : ")\n");
+        if (spec_cost_.on)
+          fprintf(stderr, " spec_cost=on T=%.2f/%.2f)\n", spec_cost_.t_g, spec_cost_.t_s);
       }
     }
     // DFlash2 verify rollback snapshots (per-row GDN/conv/indexer state) are
@@ -2563,19 +2647,14 @@ struct GpuModel {
     return (uint16_t)(sign | ((uint32_t)e << 10) | (m >> 13));
   }
 
-  // 从已加载的 GGUF 内嵌词表（tokenizer.ggml.tokens / token_type）自动构建
-  // QDV1 高频子词表：前缀 32768 + 特殊 token + 全部 CJK token，并补齐到 4 的
-  // 倍数（满足采样路径 k_f32_copy_vec4_hdr 的 float4 对齐）。
-  bool build_auto_gguf_draft_vocab() {
-    const gguf::File* gf = g_gguf ? g_gguf : (g_gguf_ple ? g_gguf_ple : g_gguf_mtp);
-    if (!gf || !mtp_avail) return false;
-    const auto* tv = gf->kv("tokenizer.ggml.tokens");
-    if (!tv || !tv->is_array || tv->as.empty()) return false;
-    const auto* tt = gf->kv("tokenizer.ggml.token_type");
-    const size_t nv = std::min<size_t>(tv->as.size(), (size_t)g_cfg.vocab);
+  // Shared QDV1 auto-builder: keeps [0, prefix) + special/added tokens + all
+  // CJK tokens (decoding GPT-2 byte-level BPE pieces), aligned to 128 (or 4).
+  bool build_auto_draft_vocab_from_tokens(
+      const std::vector<std::string>& tokens,
+      const std::function<bool(size_t)>& is_special_fn) {
+    const size_t nv = std::min<size_t>(tokens.size(), (size_t)g_cfg.vocab);
     if (nv <= 32768) return false;
 
-    // GPT-2 byte-level BPE 逆映射表：Unicode 码点 (0..323) -> 原始字节 (0..255)
     int u2b[324];
     for (int i = 0; i < 324; i++) u2b[i] = -1;
     bool in_bs[256] = {};
@@ -2588,7 +2667,6 @@ struct GpuModel {
     }
 
     auto has_cjk = [&](const std::string& raw) -> bool {
-      // 将 GPT-2 BPE UTF-8 字符串还原为原始字节流
       std::string bytes;
       bytes.reserve(raw.size());
       for (size_t i = 0; i < raw.size();) {
@@ -2601,7 +2679,6 @@ struct GpuModel {
           cp = ((uint32_t)(c0 & 0x1F) << 6) | ((unsigned char)raw[i + 1] & 0x3F);
           i += 2;
         } else {
-          // 非 GPT-2 byte-level 编码，直接按原始 UTF-8 扫描
           bytes = raw;
           break;
         }
@@ -2612,7 +2689,6 @@ struct GpuModel {
           break;
         }
       }
-      // 扫描还原后的 UTF-8 字节流是否包含 CJK 汉字
       for (size_t i = 0; i < bytes.size();) {
         const unsigned char b0 = (unsigned char)bytes[i];
         uint32_t cp = 0;
@@ -2652,17 +2728,11 @@ struct GpuModel {
     }
     const size_t prefix = std::min<size_t>(req_prefix, nv);
     for (size_t i = 0; i < prefix; i++) keep[i] = 1;
-    const bool has_tt = tt && tt->is_array && tt->ai.size() >= nv;
     for (size_t i = prefix; i < nv; i++) {
-      if (has_tt && (tt->ai[i] == 3 || tt->ai[i] == 4)) {
-        keep[i] = 1;
-        continue;
-      }
-      if (has_cjk(tv->as[i])) keep[i] = 1;
+      if (is_special_fn(i) || has_cjk(tokens[i])) keep[i] = 1;
     }
     size_t cnt = 0;
     for (size_t i = 0; i < nv; i++) cnt += keep[i];
-    // 补齐到 128（若超出词表则退化为 4）的倍数，兼顾 k_f32_copy_vec4_hdr 与 k_ggd_wmma
     const size_t align_mask = ((cnt + 127) & ~(size_t)127) < nv ? 127 : 3;
     for (size_t i = prefix; (cnt & align_mask) != 0 && i < nv; i++) {
       if (!keep[i]) { keep[i] = 1; cnt++; }
@@ -2675,10 +2745,52 @@ struct GpuModel {
     return true;
   }
 
+  // 从已加载的 GGUF 内嵌词表（tokenizer.ggml.tokens / token_type）自动构建
+  // QDV1 高频子词表：前缀 98304 + 特殊 token + 全部 CJK token。
+  bool build_auto_gguf_draft_vocab() {
+    const gguf::File* gf = g_gguf ? g_gguf : (g_gguf_ple ? g_gguf_ple : g_gguf_mtp);
+    if (!gf || !mtp_avail) return false;
+    const auto* tv = gf->kv("tokenizer.ggml.tokens");
+    if (!tv || !tv->is_array || tv->as.empty()) return false;
+    const auto* tt = gf->kv("tokenizer.ggml.token_type");
+    const size_t nv = std::min<size_t>(tv->as.size(), (size_t)g_cfg.vocab);
+    const bool has_tt = tt && tt->is_array && tt->ai.size() >= nv;
+    return build_auto_draft_vocab_from_tokens(tv->as, [&](size_t i) {
+      return has_tt && (tt->ai[i] == 3 || tt->ai[i] == 4);
+    });
+  }
+
+  // 从 HGN 模型目录旁的 tokenizer/tokenizer.json（或 tokenizer.json /
+  // QWENOX_TOKENIZER_DIR）自动构建 QDV1 高频子词表（前缀 98304 + 特殊 + CJK）。
+  bool build_auto_hgn_draft_vocab() {
+    if (!mtp_avail) return false;
+    std::vector<std::filesystem::path> dirs;
+    if (const char* td = getenv("QWENOX_TOKENIZER_DIR"); td && *td)
+      dirs.emplace_back(td);
+    if (!ckpt.mappings().empty() && !ckpt.mappings()[0].path.empty()) {
+      std::error_code ec;
+      const auto base_dir = std::filesystem::path(ckpt.mappings()[0].path).parent_path();
+      if (!base_dir.empty()) {
+        dirs.push_back(base_dir / "tokenizer");
+        dirs.push_back(base_dir);
+      }
+    }
+    for (const auto& dir : dirs) {
+      std::error_code ec;
+      if (!std::filesystem::is_regular_file(dir / "tokenizer.json", ec)) continue;
+      qwenox::Tokenizer tok;
+      if (!tok.load(dir.string())) continue;
+      return build_auto_draft_vocab_from_tokens(tok.id_to_token(), [&](size_t i) {
+        return tok.is_special_token((int)i) || tok.is_added_token((int)i);
+      });
+    }
+    return false;
+  }
+
   // QWENOX_DRAFT_VOCAB_FILE=<QDV1>：草稿头 lm_head 的子词表重打包。
   // 文件：u32 magic 0x31564451('QDV1') + u32 n + n 个升序 u32 全局 id。
-  // 设 "0"/"off"/"none" 可显式关闭；未设且为 GGUF + MTP 时自动从 GGUF 内嵌词表
-  // 构建高频子词表（前缀 32768 + CJK + 特殊 token）。
+  // 设 "0"/"off"/"none" 可显式关闭；未设且为 GGUF/HGN + MTP 时自动从内嵌或同目录
+  // tokenizer.json 构建高频子词表（前缀 98304 + CJK + 特殊 token）。
   // verify 始终走完整 lm_head，提交输出/采样分布数学严格无偏。
   void setup_draft_vocab_list() {
     const char* path = getenv("QWENOX_DRAFT_VOCAB_FILE");
@@ -2703,7 +2815,7 @@ struct GpuModel {
           throw std::runtime_error("draft vocab: ids must be sorted, unique, in range");
       }
     } else {
-      if (!build_auto_gguf_draft_vocab()) return;
+      if (!build_auto_gguf_draft_vocab() && !build_auto_hgn_draft_vocab()) return;
     }
     const uint32_t n = (uint32_t)h_dv_ids.size();
     const Tensor& lm = ckpt.at("lm_head.weight");
@@ -4502,27 +4614,46 @@ struct GpuModel {
     if (g_cfg.branches != 4) return;
     if (env_zero("QWENOX_VHC")) return;
     if (g_cfg.d == 2048 && g_cfg.gr_rank == 256) {
-      if (env_zero("QWENOX_VHC_Q8_FUSED")) return;
-      auto chk2048 = [&](const char* prefix) -> bool {
+      auto chk2048_dt = [&](const char* prefix, int want_dt) -> bool {
         char b[160];
         const char* sfx[2] = {"input_mix_weight_down", "input_mix_weight_up"};
         const uint64_t rr[2] = {256, 8192}, cc[2] = {8192, 256};
         for (int k = 0; k < 2; k++) {
           snprintf(b, sizeof b, "%s.%s.weight", prefix, sfx[k]);
           const Tensor* t = ckpt.find(b);
-          if (!t || t->dtype != 8) return false;
+          if (!t || (int)t->dtype != want_dt) return false;
           const WView w = wview(*t);
           if (w.rows != rr[k] || w.cols != cc[k]) return false;
         }
         return true;
       };
       char p[128];
+      // q8g64 (dtype 7) deadlock-free 2-kernel verify HC fusion (d=2048, gr=256, P<=8)
+      {
+        bool ok7 = chk2048_dt("hyper_connection_mixer", 7);
+        for (int l = 0; ok7 && l < g_cfg.layers; l++) {
+          snprintf(p, sizeof p, "layers.%d.attn_hyper_connection", l);
+          ok7 = chk2048_dt(p, 7);
+          snprintf(p, sizeof p, "layers.%d.mlp_hyper_connection", l);
+          ok7 = ok7 && chk2048_dt(p, 7);
+        }
+        if (ok7 && !getenv("QWENOX_NO_GEMVMR")) {
+          DALLOC(&vhc_part_, (size_t)4 * 48 * 256 * 4);
+          DALLOC(&vhc_cnt_, 64 * 4);
+          CK(hipMemset(vhc_cnt_, 0, 64 * 4));
+          vhc_on_ = true;
+          vhc_dtype_ = 7;
+          fprintf(stderr, "verify HC fusion: on (q8g64 d=2048 gr=256, P<=8, 2 launches)\n");
+          return;
+        }
+      }
+      if (env_zero("QWENOX_VHC_Q8_FUSED")) return;
       bool ok = true;
       for (int l = 0; ok && l < g_cfg.layers; l++) {
         snprintf(p, sizeof p, "layers.%d.attn_hyper_connection", l);
-        ok = chk2048(p);
+        ok = chk2048_dt(p, 8);
         snprintf(p, sizeof p, "layers.%d.mlp_hyper_connection", l);
-        ok = ok && chk2048(p);
+        ok = ok && chk2048_dt(p, 8);
       }
       if (!ok) return;
       int cu_cnt = 0;
@@ -4624,6 +4755,20 @@ struct GpuModel {
     const Tensor* tu = ckpt.find(b_up);
     if (!td || !tu || td->dtype != vhc_dtype_ || tu->dtype != vhc_dtype_) return false;
     const WView dn = wview(*td), up = wview(*tu);
+    if (vhc_dtype_ == 7 && g_cfg.d == 2048 && dn.rows == 256 && dn.cols == 8192 &&
+        up.rows == 8192 && up.cols == 256) {
+      static const bool vhc_2k_on = !env_zero("QWENOX_VHC_2K");
+      if (vhc_2k_on && P <= 8) {
+        launch_k_vhc_q8g64_d2048_2k(false, P, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                    nullptr, 0.f, dn.data, up.data, d_Rhatbf16, vhc_part_, d_t320b,
+                                    vhc_cnt_, d_xb, d_xbf16, g_str);
+        xf16_src = d_xb;
+        xf16_xs = xf16_K = g_cfg.d;
+        xf16_P = P;
+        return true;
+      }
+      return false;
+    }
     if (dn.rows != 320 || dn.cols != 10240 || up.rows != 10240 || up.cols != 320) return false;
     const int R = 320, C = 10240, dd = 2560;
     const uint16_t* xr = d_Rhatbf16;
@@ -6206,6 +6351,20 @@ struct GpuModel {
                          (td->dtype == 8 && tu->dtype == 8) ||
                          (td->dtype == 7 && tu->dtype == 7))) {
           const WView dn = wview(*td), up = wview(*tu);
+          if (td->dtype == 7 && g_cfg.d == 2048 && dn.rows == 256 && dn.cols == 8192 &&
+              up.rows == 8192 && up.cols == 256) {
+            launch_k_vhc_q8g64_d2048_2k(true, P, pfull, pin, (uint16_t*)d_Rb, y, hw, wn,
+                                        d_injp[nxt], g_cfg.norm_eps, dn.data, up.data, d_Rhatbf16,
+                                        vhc_part_, d_t320b, vhc_cnt_, d_xb, d_xbf16, g_str);
+            injp_cur = nxt;
+            injp_for = read_prefix;
+            xf16_src = d_xb;
+            xf16_xs = xf16_K = g_cfg.d;
+            xf16_P = P;
+            df2_hc_capture(read_prefix, P);
+            df2_hc_capture(write_prefix, P);
+            return;
+          }
           if (dn.rows == 320 && dn.cols == 10240 && up.rows == 10240 && up.cols == 320) {
             if (td->dtype == 7) {
               launch_k_vhc_q8g64_d2560_2k(true, P, pfull, pin, (uint16_t*)d_Rb, y, hw, wn,
@@ -6451,7 +6610,7 @@ struct GpuModel {
     if (!ta || !tb) return false;
     const WView aw = wview(*ta), bw = wview(*tb);
     if (gdnf_ok(aw, bw) && aw.cols == 2560) return true;
-    return !vseg && P <= 8 && gdnf_bf16_ok(aw, bw);
+    return !vseg && P <= 8 && (gdnf_bf16_ok(aw, bw) || gdnf_q4cp_ok(aw, bw));
   }
   bool gdn_state_vseg(int l, int gi, const int* Ps, const int* sl,
                       const int* voffs, int nseg, int R, bool fused_ab = false) {
@@ -6569,8 +6728,16 @@ struct GpuModel {
               d_grow + ((size_t)vrow0 * ngdn + gi) * grow_f, (size_t)ngdn * grow_f, qscale,
               (const uint16_t*)aw.data, (const uint16_t*)bw.data, xb, (int)aw.cols, g48b, beta48b,
               Alog, dtb, g_str);
-        } else {
+        } else if (gdnf_ok(aw, bw) && aw.cols == 2560) {
           launch_k_gdnf_verify_pre_b((unsigned)(40 + P * 3), 1, 1, 256, 0, qkvb, cw, convst, convb, d_csnap + ((size_t)vrow0 * ngdn + gi) * 3 * nqkv, (size_t)ngdn * 3 * nqkv, d_grow + ((size_t)vrow0 * ngdn + gi) * grow_f, (size_t)ngdn * grow_f, qscale, aw.data + 64, aw.data + 64 + aw.rows * aw.cols / 2, (const float*)aw.data, aw.scale_stride, bw.data + 64, bw.data + 64 + bw.rows * bw.cols / 2, (const float*)bw.data, bw.scale_stride, xb, (int)aw.cols, g48b, beta48b, Alog, dtb, P, g_str);
+        } else {
+          launch_k_gdnf_q4cp_verify_pre_b(
+              P, nqkv, hv, qkvb, cw, convst, convb,
+              d_csnap + ((size_t)vrow0 * ngdn + gi) * 3 * nqkv, (size_t)ngdn * 3 * nqkv,
+              d_grow + ((size_t)vrow0 * ngdn + gi) * grow_f, (size_t)ngdn * grow_f, qscale,
+              aw.data + 64, aw.data + 64 + aw.rows * aw.cols / 2, (const float*)aw.data, aw.scale_stride,
+              bw.data + 64, bw.data + 64 + bw.rows * bw.cols / 2, (const float*)bw.data, bw.scale_stride,
+              xb, (int)aw.cols, g48b, beta48b, Alog, dtb, g_str);
         }
         KP_SUB_END();
       } else {
@@ -6928,6 +7095,20 @@ struct GpuModel {
         else if (qsa_wmma6 && vc_transposed) {
           if constexpr (!std::is_same<KVT, __half>::value)
             launch_k_qsa_wmma6(nsparse, hkv, 1, 128, 0, qsb, kc, vc, vc_transposed, attnb, P, 256, hkv, hq, sel, first_abs, base, g_str);
+        }
+        else if (!vseg_multi() && usnap && qsa_wmma && nsparse <= QSA_VFY_MAXN &&
+                 !env_zero("QWENOX_QSA_VFY_SPLIT")) {
+          if (ptab)
+            qsa_wmma_split_st(true, qsa_kvt_id<KVT>(), qsb, kc, vc, nullptr, d_pacc, d_pml, P, 256,
+                              hkv, hq, sel, first_abs, base, ptab, dvb, QSA_WMMA_NSPLIT, hkv,
+                              (unsigned)nsparse, g_str);
+          else
+            qsa_wmma_split_st(false, qsa_kvt_id<KVT>(), qsb, kc, vc, nullptr, d_pacc, d_pml, P, 256,
+                              hkv, hq, sel, first_abs, base, nullptr, dvb, QSA_WMMA_NSPLIT, hkv,
+                              (unsigned)nsparse, g_str);
+          launch_k_qsa_flash_combine_v2(hq / hkv, hkv, (unsigned)nsparse, 64, 0, d_pml, d_pacc,
+                                        attnb, hq / hkv, 256, nullptr, nullptr, first_abs, base,
+                                        dvb, g_str);
         }
         else if ((qsa_wmma_btv || expanded_q8) && vc_transposed) {
           if (ptab)
@@ -8847,7 +9028,7 @@ struct GpuModel {
         CK(hipEventRecord(se_join_ev_, se_st_));
         g_str = m;
       }
-      const bool use_g2 = (gu_m == 1 || gu_m == 2) && d_gx_exp != nullptr && P * k <= 512 &&
+      const bool use_g2 = (gu_m >= 1 && gu_m <= 4) && d_gx_exp != nullptr && P * k <= 512 &&
                           !env_zero("QWENOX_HT4R_G2");
       if (use_g2) {
         KP("moe:route");
@@ -11145,11 +11326,25 @@ struct GpuModel {
     float* hw = ensure_hcnorm(prefix);
     launch_k_rmsnorm_zc_grouped_v1(4, 1, 1, 1024, 0, d_mR, hw, d_mRhat, d, g_cfg.norm_eps, 4, nullptr, g_str);
     snprintf(buf, sizeof buf, "%s.input_mix_weight_down.weight", prefix.c_str());
-    gemv_silu(wview(ckpt.at(buf)), d_mRhat, d_t320);  // D3: silu*0.25 epilogue
+    const WView dn = wview(ckpt.at(buf));
     snprintf(buf, sizeof buf, "%s.input_mix_weight_up.weight", prefix.c_str());
     const WView up = wview(ckpt.at(buf));
     static const bool gr_sig = !env_zero("QWENOX_GR_COMBINE_SIG");
     static const bool hc_upc_q8 = !env_zero("QWENOX_HC_FUSE");
+    if (gr_sig && hc_upc_q8 && dn.dtype == 7 && up.dtype == 7 && g_cfg.branches == 4 &&
+        hcf_part_ && hcf_cnt_ && (((uintptr_t)dn.data | (uintptr_t)up.data) & 15) == 0 &&
+        ((d == 2048 && dn.rows == 256 && dn.cols == 8192 && up.rows == 8192 && up.cols == 256) ||
+         (d == 2560 && dn.rows == 320 && dn.cols == 10240 && up.rows == 10240 && up.cols == 320))) {
+      if (d == 2048) {
+        launch_k_hcf_down_c8k_q8g64(dn.data, d_mRhat, hcf_part_, d_t320, hcf_cnt_, g_str);
+        launch_k_hcf_upc_128_q8g64(up.data, d_t320, d_mRhat, x_out, g_str);
+      } else {
+        launch_k_hcf_down_c10k_q8g64(dn.data, d_mRhat, hcf_part_, d_t320, hcf_cnt_, g_str);
+        launch_k_hcf_upc_160_q8g64(up.data, d_t320, d_mRhat, x_out, g_str);
+      }
+      return;
+    }
+    gemv_silu(dn, d_mRhat, d_t320);  // D3: silu*0.25 epilogue
     if (gr_sig && hc_upc_q8 && up.dtype == 8 && g_cfg.branches == 4 &&
         up.rows == (uint64_t)4 * d && (up.cols % 32) == 0 && up.cols < 1024) {
       q8g32_hc_up_combine_f32_st((const int8_t*)up.data,
@@ -12998,13 +13193,19 @@ struct GpuModel {
     if (!d_arr) CK(hipMalloc(&d_arr, 8 * sizeof(float)));
     return d_arr;
   }
-  // 读回逐步置信度，在第一个低于 θ 的草稿后收链（它仍被验证，返回 j+1）。
-  // 全程 ≥ θ 则返回原 g。gd = 本轮实际草稿步数（≥1）。
+  // 读回逐步置信度，在第一个未通过门控的草稿后收链（它仍被验证，返回 j+1）。
+  // 全程通过则返回原 g。gd = 本轮实际草稿步数（≥1）。
   int conf_truncate(int g, int gd, float th, const float* d_arr) {
     float ph[8];
     CK(hipMemcpy(ph, d_arr, (size_t)gd * sizeof(float), hipMemcpyDeviceToHost));
-    for (int j = 0; j < gd - 1 && j < g - 1; j++)
-      if (ph[j] < th) return j + 1;
+    float sc_s = 1.f, sc_e = 1.f;
+    const int cap = std::min(gd, g);
+    for (int j = 0; j < cap - 1; j++) {
+      const bool cont = spec_cost_.on
+                            ? spec_cost_.should_continue(false, j, cap, ph[j], sc_s, sc_e)
+                            : (ph[j] >= th);
+      if (!cont) return j + 1;
+    }
     return g;
   }
   // 采样置信门（上游 HALOGEN_SAMPLED_GATE 口径，t1 = 0.95、t2 = 0.98 与上游
@@ -13015,20 +13216,26 @@ struct GpuModel {
   // prepared sparse probabilities, else dense = prepared full-vocab probs;
   // qlp = log q of the drawn draft token (from draw_prepared/draw_sparse).
   bool spec_conf_stop(int j, int g, const std::vector<float>* sparse,
-                      const std::vector<float>& dense, float qlp) {
+                      const std::vector<float>& dense, float qlp,
+                      float* sc_s = nullptr, float* sc_e = nullptr) {
+    (void)sparse;
+    (void)dense;
     if (j + 1 >= g) return false;
-    return expf(qlp) < (j == 0 ? sampled_gate(0) : sampled_gate(1));
+    const float p = expf(qlp);
+    if (spec_cost_.on && sc_s && sc_e)
+      return !spec_cost_.should_continue(true, j, g, p, *sc_s, *sc_e);
+    return p < (j == 0 ? sampled_gate(0) : sampled_gate(1));
   }
 
 
   // Per-round γ bookkeeping for the serve logs. cur is the greedy fixed γ
-  // (offline --gamma 0 = auto: fixed 4); sampled rounds ignore it — the
-  // confidence gates plan the chain.
+  // (offline --gamma 0 = auto: 4, or kSpecConfMax when spec_cost is active);
+  // sampled rounds ignore it — the confidence / cost gates plan the chain.
   struct GammaCtl {
     int cur = 4;
     int hist[9] = {0};
-    GammaCtl(int gamma, bool sample) {
-      cur = gamma > 0 ? std::min(8, gamma) : (sample ? kSpecConfMax : 4);
+    GammaCtl(int gamma, bool sample, int greedy_auto = 4) {
+      cur = gamma > 0 ? std::min(8, gamma) : (sample ? kSpecConfMax : greedy_auto);
     }
     void update(int g, int) { hist[std::min(8, g)]++; }
     void report(const char* tag) const {
@@ -13188,7 +13395,7 @@ struct GpuModel {
     live_spec_rounds = live_spec_commits = live_spec_proposed = 0;
     std::vector<int> out;
     out.reserve(gen + 1);
-    GammaCtl gctl(gamma, false);
+    GammaCtl gctl(gamma, false, spec_cost_.on ? kSpecConfMax : 4);
     std::vector<int> drafts(8), v(9);
     // D2-S3c: submit this loop's draft bursts to the rendezvous pool when
     // wired and batch-safe (the serve call site counts membership with the
@@ -13222,10 +13429,10 @@ struct GpuModel {
       if (!dr_done) {
       // draft 1 used the committed (h_q, cur): its indexer ring rows are
       // truth. Later drafts pollute the ring; save/restore around them.
-      // 置信度门控：每步草稿后把草稿分布的 top-1 概率流式写入 conf_arr，
-      // 草稿突发结束后一次读回收链（只截 verify 行数，输出逐位不变）。
+      // 置信度/成本门控：每步草稿后把草稿分布的 top-1 概率流式写入 conf_arr，
+      // 按 spec_cost 或固定阈值决定是否继续起草（只截 verify 行数，输出不变）。
       const float gth = greedy_conf();
-      float* d_conf = gth > 0.f ? conf_arr() : nullptr;
+      float* d_conf = (gth > 0.f || spec_cost_.on) ? conf_arr() : nullptr;
       // 置信度门控的口径跟随草稿实际打分范围：QDV1 子表只写了 n_dv 项。
       const int dvn_conf = n_dv > 0 ? n_dv
                                     : draft_vocab > 0
@@ -13241,7 +13448,11 @@ struct GpuModel {
         if (d_conf && conf_early && gd > 1) {
           float p0 = 1.f;
           CK(hipMemcpy(&p0, d_conf, sizeof(float), hipMemcpyDeviceToHost));
-          if (p0 >= gth) {
+          float sc_s = 1.f, sc_e = 1.f;
+          const bool go0 = spec_cost_.on
+                               ? spec_cost_.should_continue(false, 0, gd, p0, sc_s, sc_e)
+                               : (p0 >= gth);
+          if (go0) {
             for (; produced < gd; ++produced) {
               const int j = produced;
               mtp_step(d_mR, 0, nullptr, true, d_argmax_arr + j - 1,
@@ -13250,7 +13461,10 @@ struct GpuModel {
                 top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
                 float pj = 1.f;
                 CK(hipMemcpy(&pj, d_conf + j, sizeof(float), hipMemcpyDeviceToHost));
-                if (pj < gth) { ++produced; break; }
+                const bool goj = spec_cost_.on
+                                     ? spec_cost_.should_continue(false, j, gd, pj, sc_s, sc_e)
+                                     : (pj >= gth);
+                if (!goj) { ++produced; break; }
               }
             }
           }
@@ -13276,7 +13490,11 @@ struct GpuModel {
         if (d_conf && conf_early && gd > 1) {
           float p0 = 1.f;
           CK(hipMemcpy(&p0, d_conf, sizeof(float), hipMemcpyDeviceToHost));
-          if (p0 >= gth) {
+          float sc_s = 1.f, sc_e = 1.f;
+          const bool go0 = spec_cost_.on
+                               ? spec_cost_.should_continue(false, 0, gd, p0, sc_s, sc_e)
+                               : (p0 >= gth);
+          if (go0) {
             for (; produced < gd && !(eos && eos->count(drafts[produced - 1])); ++produced) {
               const int j = produced;
               drafts[j] = mtp_step(d_mR, drafts[j - 1]);
@@ -13284,7 +13502,10 @@ struct GpuModel {
                 top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
                 float pj = 1.f;
                 CK(hipMemcpy(&pj, d_conf + j, sizeof(float), hipMemcpyDeviceToHost));
-                if (pj < gth) { ++produced; break; }
+                const bool goj = spec_cost_.on
+                                     ? spec_cost_.should_continue(false, j, gd, pj, sc_s, sc_e)
+                                     : (pj >= gth);
+                if (!goj) { ++produced; break; }
               }
             }
           }
@@ -13388,7 +13609,6 @@ struct GpuModel {
           CK(hipMemcpyAsync(d_ring + (size_t)(p % 9) * g_cfg.rb(),
                             ckring + (size_t)(p % 9) * g_cfg.rb(), (size_t)g_cfg.rb() * 4,
                             hipMemcpyDeviceToDevice, g_str));
-        chist.resize(chist_sz + d + 1);
         pos = q + d + 2;
         ple_ringpos = pos % 9;
         CK(hipMemcpyAsync(d_pos, &pos, 4, hipMemcpyHostToDevice, g_str));
@@ -13399,6 +13619,9 @@ struct GpuModel {
         restore_dR_row(d, vsnap_row0_);
         cur = v[d];
       }
+      // Keep committed token history exact regardless of ple_on (used by PLE and jx_ngram).
+      chist.resize(chist_sz);
+      chist.insert(chist.end(), vt.begin(), vt.begin() + d + 1);
       auto t4 = std::chrono::steady_clock::now();
       // Rebuild MTP KV over committed positions q+1..q+d with trunk taps
       // (d_Rb rows of the state-advancing pass) and committed tokens.
@@ -13459,7 +13682,7 @@ struct GpuModel {
     std::vector<int> out;
     out.reserve(std::max(0, gen));
     const int maxg = std::min({64, std::max(1, ngram.n_max), maxbatch - 1});
-    GammaCtl gctl(std::max(0, gamma), false);  // 0 = adaptive MTP rounds
+    GammaCtl gctl(std::max(0, gamma), false, spec_cost_.on ? kSpecConfMax : 4);  // 0 = adaptive MTP rounds
     std::vector<int> drafts(8), v(9);
     int depth_hits[8] = {0}, depth_tot[8] = {0};
     int accepted = 0, ng_rounds = 0, mtp_rounds = 0, ng_roll = 0, mtp_roll = 0;
@@ -13732,7 +13955,7 @@ struct GpuModel {
         // 置信度门控：同 spec_loop，逐步写 top-1 概率，突发结束一次读回。
         // 口径跟随草稿实际打分范围：QDV1 子表只写了 n_dv 项。
         const float gth = greedy_conf();
-        float* d_conf = gth > 0.f ? conf_arr() : nullptr;
+        float* d_conf = (gth > 0.f || spec_cost_.on) ? conf_arr() : nullptr;
         const int dvn_conf = n_dv > 0 ? n_dv
                                       : draft_vocab > 0
                                             ? std::min(draft_vocab, g_cfg.vocab)
@@ -13747,7 +13970,11 @@ struct GpuModel {
             int produced = 1;
             float p0 = 1.f;
             CK(hipMemcpy(&p0, d_conf, sizeof(float), hipMemcpyDeviceToHost));
-            if (p0 >= gth) {
+            float sc_s = 1.f, sc_e = 1.f;
+            const bool go0 = spec_cost_.on
+                                 ? spec_cost_.should_continue(false, 0, gd, p0, sc_s, sc_e)
+                                 : (p0 >= gth);
+            if (go0) {
               for (; produced < gd; ++produced) {
                 const int j = produced;
                 mtp_step(d_mR, 0, nullptr, true, d_argmax_arr + j - 1,
@@ -13756,7 +13983,10 @@ struct GpuModel {
                   top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
                   float pj = 1.f;
                   CK(hipMemcpy(&pj, d_conf + j, sizeof(float), hipMemcpyDeviceToHost));
-                  if (pj < gth) { ++produced; break; }
+                  const bool goj = spec_cost_.on
+                                       ? spec_cost_.should_continue(false, j, gd, pj, sc_s, sc_e)
+                                       : (pj >= gth);
+                  if (!goj) { ++produced; break; }
                 }
               }
             }
@@ -13782,7 +14012,11 @@ struct GpuModel {
             int produced = 1;
             float p0 = 1.f;
             CK(hipMemcpy(&p0, d_conf, sizeof(float), hipMemcpyDeviceToHost));
-            if (p0 >= gth) {
+            float sc_s = 1.f, sc_e = 1.f;
+            const bool go0 = spec_cost_.on
+                                 ? spec_cost_.should_continue(false, 0, gd, p0, sc_s, sc_e)
+                                 : (p0 >= gth);
+            if (go0) {
               for (; produced < gd; ++produced) {
                 const int j = produced;
                 drafts[j] = mtp_step(d_mR, drafts[j - 1]);
@@ -13790,7 +14024,10 @@ struct GpuModel {
                   top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
                   float pj = 1.f;
                   CK(hipMemcpy(&pj, d_conf + j, sizeof(float), hipMemcpyDeviceToHost));
-                  if (pj < gth) { ++produced; break; }
+                  const bool goj = spec_cost_.on
+                                       ? spec_cost_.should_continue(false, j, gd, pj, sc_s, sc_e)
+                                       : (pj >= gth);
+                  if (!goj) { ++produced; break; }
                 }
               }
             }
@@ -13965,7 +14202,8 @@ struct GpuModel {
     // Draw draft j from its logits row. src: d_logits after the serial
     // mtp_step, a batched step's row of d_logits_b (C7), or nullptr when
     // the serial dense mtp_step already filled q_rows[j]. False = stop
-    // drafting after this step (sampled gate), g = j + 1.
+    // drafting after this step (sampled / spec_cost gate), g = j + 1.
+    float sc_s = 1.f, sc_e = 1.f;
     auto draw = [&](int j, const float* src) -> bool {
       bool dense = true;
       if (smg) {
@@ -14003,7 +14241,7 @@ struct GpuModel {
       }
       if ((eos && eos->count(drafts[j])) ||
           spec_conf_stop(j, g, q_sparse[j] ? &q_sd[j].pr : nullptr, q_rows[j],
-                         draft_lps[j])) {
+                         draft_lps[j], &sc_s, &sc_e)) {
         g = j + 1;
         return false;
       }
@@ -14032,7 +14270,7 @@ struct GpuModel {
             q_sparse[j] = 1;
             tok = drafts[j];
             if ((eos && eos->count(drafts[j])) ||
-                spec_conf_stop(j, g, &q_sd[j].pr, q_rows[j], draft_lps[j])) {
+                spec_conf_stop(j, g, &q_sd[j].pr, q_rows[j], draft_lps[j], &sc_s, &sc_e)) {
               g = j + 1;
               return false;
             }
@@ -14057,7 +14295,7 @@ struct GpuModel {
           q_sparse[j] = 1;
           if ((eos && eos->count(drafts[j])) ||
               spec_conf_stop(j, g, &q_sd[j].pr, q_rows[j],
-                             draft_lps[j])) {
+                             draft_lps[j], &sc_s, &sc_e)) {
             g = j + 1;
             more = false;
           }
@@ -14077,7 +14315,7 @@ struct GpuModel {
           draft_sampler.prepare(q_rows[j]);
           drafts[j] = draft_sampler.draw_prepared(q_rows[j], &draft_lps[j], false);
           if ((eos && eos->count(drafts[j])) ||
-              spec_conf_stop(j, g, nullptr, q_rows[j], draft_lps[j])) {
+              spec_conf_stop(j, g, nullptr, q_rows[j], draft_lps[j], &sc_s, &sc_e)) {
             g = j + 1;
             more = false;
           }

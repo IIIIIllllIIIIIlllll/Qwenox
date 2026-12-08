@@ -19,11 +19,12 @@ drafter 也可以用 `QWENOX_DRAFTER` 环境变量直接指定（启动器不覆
 
 ### 草稿头高频子词表（QDV1）
 
-GGUF + MTP 部署默认从 GGUF 内嵌词表自动构建高频子词表（`98,304` 前缀高频区 + 全部 CJK 汉字 + 特殊 token，按 128 行对齐，约 `151K` 词，占完整 248K 词表的 61.0%），供 Greedy 与采样草稿 HIP Graph 使用以降低草稿阶段 `lm_head` 访存耗时；当主模型 `lm_head` 为 `q8g32`（`Q8_0`）时，加载期在 GPU 上将草稿子表重编码为 `IQ4_NL`（4.5 bit/weight），其余编码格式原样收集子表行。验证阶段始终使用完整词表，输出分布保持严格无偏。
+GGUF 与 HGN + MTP 部署默认自动构建高频子词表（GGUF 读取内嵌词表；HGN 自动探测 `QWENOX_TOKENIZER_DIR` 或权重同目录下的 `tokenizer/tokenizer.json` / `tokenizer.json`）：保留 `98,304` 前缀高频区 + 全部 CJK 汉字 + 特殊/附加 token，按 128 行对齐（约 `151K` 词，占完整 248K 词表的 61.0%），供 Greedy 与采样草稿 HIP Graph 使用以降低草稿阶段 `lm_head` 访存耗时；当主模型 `lm_head` 为 `q8g32`（`Q8_0`）、`ht4r`（`dtype 26`）或 `ht4`（`dtype 27`）时，加载期在 GPU 上将草稿子表重编码为 `IQ4_NL`（4.5 bit/weight），其余编码格式原样收集子表行。验证阶段始终使用完整词表，输出分布保持严格无偏。
 
 - `QWENOX_DRAFT_VOCAB_FILE=<path>`：使用自定义 QDV1 文件（可由 `tools/mtp/make_draft_vocab.py` 生成）。
 - `QWENOX_DRAFT_VOCAB_FILE=0`（或 `off` / `none`）：显式关闭子词表，草稿头回退完整词表。
-- `QWENOX_DRAFT_VOCAB_PREFIX=<N>`：指定自动构建 GGUF 子词表时的前缀高频区行数（默认 `98304`）。
+- `QWENOX_DRAFT_VOCAB_PREFIX=<N>`：指定自动构建子词表时的前缀高频区行数（默认 `98304`）。
+- `QWENOX_TOKENIZER_DIR=<dir>`：HGN 自动构建子词表时显式指定包含 `tokenizer.json` 的目录。
 - `QWENOX_DRAFT_LM_Q8=1`：当 `lm_head` 为 `q8g32` 时保留草稿子表的 `q8g32` 编码，不做 `IQ4_NL` 量化。
 
 ### 验证阶段小批量优化
@@ -35,7 +36,9 @@ GGUF + MTP 部署默认从 GGUF 内嵌词表自动构建高频子词表（`98,30
 - **`q8g32_g4` 4 行交错布局与 FP16 WMMA（`QWENOX_Q8_G4`）**：加载 `q8g32` 稠密投影权重（`rows % 4 == 0 && cols % 128 == 0`，排除路由专家、词表嵌入、`lm_head` 与 HC 权重）时，默认在 GPU 权重池内原地重排为 4 行交错 split-scale 布局（`dtype 25`，零额外常驻显存），以 512B 连续访存消除 2 的幂行跨度 bank 冲突；`P = 1` 走无 WMMA 的 FP32 标量路径，`P = 2..8` 走单遍权重流 FP16 WMMA（支持 QKV/Z/A/B、Q/K/V 与共享专家 gate+up 单 launch 融合；`rows <= 2048 && cols >= 2048` 启用单 launch 块内 4-way split-K），长批次 prefill 通过 `k_dequant_q8g32_g4_bf16` 反量化（设 `QWENOX_Q8_G4=0` 可退回平面 `q8g32`）。
 - **`q8g32` 小批量投影（`QWENOX_BROW_F32`）**：平面 `q8g32` 的验证批次 `P = 2..8` 多行 GEMV（`k_q8g32_gemv_mlpr`、`k_q8g32_gemv_fused4`）启用下一组权重软件预取；FP32 输入的长行矩阵（`cols >= 4096` 且 `rows <= 4096`，如 QSA `o_proj`）默认走 `k_q8g32_gemv_brow`（设 `QWENOX_BROW_F32=0` 可关闭）。
 - **4-branch `d=2048, gr=256` 单发射验证 HC 融合（`QWENOX_VHC_Q8_FUSED`）**：对于 `q8g32` 权重的 `d=2048, gr=256` 4-branch HC 模型，`P = 1..8` 在设备可同时驻留 40 个 256 线程 block 时默认启用 40-block 单发射网格同步融合算子 `k_vhc_q8_d2048_fused`（合并 `scatter_norm_inj`、`hc_down + silu` 与 `hc_up + sigmoid combine`；设 `QWENOX_VHC_Q8_FUSED=0` 可退回 3-launch 路径）。
-- **4-branch `d=2560, gr=320` 无死锁双发射验证 HC 融合（`QWENOX_VHC_2K`）**：对于 `q6g64`（如 HGN v2）或 `q8g32`（如 GGUF `UD-Q4_K_XL` / `i4r`）权重的 `d=2560, gr=320` 4-branch HC 模型，`P = 1..8` 在未启用 `QWENOX_VHC_FUSED` 时默认走 2-kernel 融合路径 `launch_k_vhc_q6_d2560_2k` / `launch_k_vhc_q8_d2560_2k`（down kernel 按 `grid(20, 4)` 使 4 路 split-K 与 4 个分支一一对应，在片内完成单分支 `scatter_norm_inj` 并直接喂给 WMMA `hc_down + silu`；up kernel 按 `grid(80)` 执行 2-tile WMMA `hc_up + sigmoid combine` 并就地写回各自不相交通道的残差 `R`；无网格自旋栅栏，设 `QWENOX_VHC_2K=0` 可退回 3-launch 路径）。
+- **4-branch `d=2560, gr=320` 与 `d=2048, gr=256` 无死锁双发射验证 HC 融合（`QWENOX_VHC_2K`）**：对于 `q6g64`（如 HGN v2）或 `q8g32`（如 GGUF `UD-Q4_K_XL` / `i4r`）权重的 `d=2560, gr=320` 4-branch HC 模型，以及 `q8g64` 权重的 `d=2048, gr=256` 4-branch HC 模型（如 35B HGN），`P = 1..8` 在未启用 `QWENOX_VHC_FUSED` 时默认走 2-kernel 融合路径 `launch_k_vhc_q6_d2560_2k` / `launch_k_vhc_q8_d2560_2k` / `launch_k_vhc_q8g64_d2048_2k`（down kernel 使 4 路 split-K 与 4 个分支一一对应，在片内完成单分支 `scatter_norm_inj` 并直接喂给 WMMA `hc_down + silu`；up kernel 执行 2-tile WMMA `hc_up + sigmoid combine` 并就地写回各自不相交通道的残差 `R`；无网格自旋栅栏，设 `QWENOX_VHC_2K=0` 可退回 3-launch 路径）。`q8g64` 权重的 MTP `P = 1` 草稿阶段同步复用 `launch_k_hcf_down_c8k_q8g64` / `launch_k_hcf_upc_128_q8g64`（及 `d=2560` 对应版本），常规 `q8g64` 单行与多行投影（`k_q8g64_gemv` / `k_q8g64_gemv_mr`）按每组 4 lane 合并 16B/4B 访存。
+- **HT4 验证 MoE `g2`、小批量 HT4 门控与 BF16 QSA Split-K**：Halogen 0.22+ 3-bit/4-bit HT4 路由专家在验证阶段启用 `g2` 双专家融合内核（`k_ht43_moe_gu_mid_g2` / `k_ht4r_moe_dn_g2`）；单路 `ht4r`/`ht4`（`dtype 26/27`）稠密投影在 `P < QWENOX_HT_WMMA_MINP`（默认 `3`，多槽并发会合固定 `1`）时走 `k_ht_gemv`、`P >= 3` 走 `ht_wmma`；BF16 KV 的单路稀疏验证（`nsparse <= 2048`）启用 Split-K `qsa_wmma_split_st` + `k_qsa_flash_combine_v2`（设 `QWENOX_QSA_VFY_SPLIT=0` 关闭）。
+- **35B Q4C-P GDN 验证前端融合**：`nqkv=8192, hv=32, cols=2048` 且 `in_proj_a/b` 为 `q4cp` 的 GDN 层在单路验证 `P = 1..8` 下通过 `launch_k_gdnf_q4cp_verify_pre_b` 单次融合完成 `conv1d + silu + l2norm + a/b 投影 + 卷积/行状态快照`。
 
 ## 草稿长度 γ
 
@@ -48,7 +51,7 @@ GGUF + MTP 部署默认从 GGUF 内嵌词表自动构建高频子词表（`98,30
 MTP_GAMMA=2 bash start_hgn.sh    # GGUF 权重用 start_gguf.sh
 ```
 
-**修改 γ 只需重启引擎，不需要重新编译。** 启动器在 `MTP_GAMMA > 0` 时把它导出为 `QWENOX_SPEC_GAMMA`；手动启动引擎时也可以直接设 `QWENOX_SPEC_GAMMA=2`。置信门阈值（θ = 0.9 / 0.95 / 0.98）是内置常量，没有环境变量开关。
+**修改 γ 只需重启引擎，不需要重新编译。** 启动器在 `MTP_GAMMA > 0` 时把它导出为 `QWENOX_SPEC_GAMMA`；手动启动引擎时也可以直接设 `QWENOX_SPEC_GAMMA=2`。默认置信门阈值（θ = 0.9 / 0.95 / 0.98）为内置常量。当外置 V2 草稿头携带全部 5 张 `mtp.spec_cost.*`（`cal_g` / `abar_g` / `cal_s` / `abar_s` / `t`）f32 校准张量时，这些小张量留宿主机不占 GPU 权重池；设 `QWENOX_SPEC_COST=1` 可启用校准成本门控（并将 greedy auto 上限提至 7；高稀疏 MoE 默认按验证行边际开销折算 `T / 3.5`，可用 `QWENOX_SPEC_COST_T=Tg[,Ts]` 显式覆盖）。
 
 γ 是全局设置，不支持逐请求修改：请求 JSON 里加 `gamma` 字段无效。
 

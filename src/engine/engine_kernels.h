@@ -786,8 +786,16 @@ void launch_k_vhc_q8_d2048_fused(bool do_scat, int P,
                                  const uint8_t* w_dn, const uint8_t* w_up,
                                  uint16_t* rhat, float* tout, uint64_t* bar,
                                  float* xo, uint16_t* xo16, hipStream_t st_);
-// Deadlock-free 2-kernel WMMA q8g64 verify HC fusion (d=2560, C=10240, LR=320, P<=8).
+// Deadlock-free 2-kernel WMMA q8g64 verify HC fusion (d=2560/2048, P<=8).
 void launch_k_vhc_q8g64_d2560_2k(bool do_scat, int P,
+                                 const float* pfull, const float* pin,
+                                 uint16_t* R_res, const float* y_in,
+                                 const float* hw, const uint16_t* winj,
+                                 float* pout, float eps,
+                                 const uint8_t* w_dn, const uint8_t* w_up,
+                                 uint16_t* rhat, float* part, float* tout, int* cnt,
+                                 float* xo, uint16_t* xo16, hipStream_t st_);
+void launch_k_vhc_q8g64_d2048_2k(bool do_scat, int P,
                                  const float* pfull, const float* pin,
                                  uint16_t* R_res, const float* y_in,
                                  const float* hw, const uint16_t* winj,
@@ -1159,6 +1167,7 @@ void launch_k_gdnf_verify_pre_b(int gx, int gy, int gz, int nb, int lds, const f
 void launch_k_gdnf_bf16_pre(int nqkv, int hv, float* qkv, const float* cw, float* convst, float qscale, const uint16_t* aw, const uint16_t* bw, const float* x, int cols, float* ga, float* gb, const float* A_log, const float* dt_bias, hipStream_t st_);
 void launch_k_gdnf_q4cp_pre(int nqkv, int hv, float* qkv, const float* cw, float* convst, float qscale, const uint8_t* ac, const uint8_t* as_, const float* acb, uint64_t a_ss, const uint8_t* bc, const uint8_t* bs, const float* bcb, uint64_t b_ss, const float* x, int cols, float* ga, float* gb, const float* A_log, const float* dt_bias, hipStream_t st_);
 void launch_k_gdnf_bf16_verify_pre_b(int P, int nqkv, int hv, const float* qkvb, const float* cw, float* convst, float* convb, float* csnap, size_t csnap_rs, float* grow, size_t grow_rs, float qscale, const uint16_t* aw, const uint16_t* bw, const float* xb, int cols, float* g48b, float* beta48b, const float* A_log, const float* dt_bias, hipStream_t st_);
+void launch_k_gdnf_q4cp_verify_pre_b(int P, int nqkv, int hv, const float* qkvb, const float* cw, float* convst, float* convb, float* csnap, size_t csnap_rs, float* grow, size_t grow_rs, float qscale, const uint8_t* ac, const uint8_t* as_, const float* acb, uint64_t a_ss, const uint8_t* bc, const uint8_t* bs, const float* bcb, uint64_t b_ss, const float* xb, int cols, float* g48b, float* beta48b, const float* A_log, const float* dt_bias, hipStream_t st_);
 void launch_k_gdnf_vseg_pre(int gx, int gy, int gz, int nb, int lds, const float* qkvb, const float* cw, float* convb, GdnVSegs sg, size_t csnap_rs, float* grow, size_t grow_rs, float qscale, const uint8_t* ac, const uint8_t* as_, const float* acb, uint64_t a_ss, const uint8_t* bc, const uint8_t* bs, const float* bcb, uint64_t b_ss, const float* xb, int cols, float* g48b, float* beta48b, const float* A_log, const float* dt_bias, int R, hipStream_t st_);
 void launch_k_l2norm_qk_b(int gx, int gy, int gz, int nb, int lds, float* qkv, int dk, float qscale, int qkvstride, int hk, hipStream_t st_);
 void launch_k_set_i32(int gx, int gy, int gz, int nb, int lds, I32Set s, hipStream_t st_);

@@ -5904,6 +5904,355 @@ int main() {
     TCK(hipFree(dac)); TCK(hipFree(das)); TCK(hipFree(dbc)); TCK(hipFree(dbs));
   }
 
+  // ---- 17. 35B HGN MTP verify & drafter kernels: vhc_q8g64_d2048_2k,
+  //          gdnf_q4cp_verify_pre_b, vectorized q8g64_gemv / q8g64_gemv_mr ----
+  {
+    // (a) k_vhc_q8g64_d2048_2k (do_scat=false and do_scat=true, P=2, 5, 8)
+    constexpr int D = 2048, GR = 256, RB = 4 * D;
+    constexpr float EPS = 1e-6f;
+    std::vector<float> wdn_ref, wup_ref;
+    std::vector<uint8_t> hdn = make_q8g64(GR, RB, wdn_ref);
+    std::vector<uint8_t> hup = make_q8g64(RB, GR, wup_ref);
+    uint8_t* ddn = dup(hdn);
+    uint8_t* dup_w = dup(hup);
+    int* dcnt = nullptr;
+    TCK(hipMalloc(&dcnt, 16 * sizeof(int)));
+    TCK(hipMemset(dcnt, 0, 16 * sizeof(int)));
+    for (int P : {2, 5, 8}) {
+      // do_scat = false: rhat -> tout, xo, xo16
+      std::vector<uint16_t> hrhat((size_t)P * RB);
+      for (auto& v : hrhat) v = bf16_bits(0.5f * frand());
+      uint16_t* drhat = dup(hrhat);
+      float* dpart = dalloc((size_t)4 * P * GR);
+      float* dt = dalloc((size_t)P * GR);
+      float* dxo = dalloc((size_t)P * D);
+      uint16_t* dxo16 = nullptr;
+      TCK(hipMalloc(&dxo16, (size_t)P * D * sizeof(uint16_t)));
+
+      launch_k_vhc_q8g64_d2048_2k(false, P, nullptr, nullptr, nullptr, nullptr,
+                                  nullptr, nullptr, nullptr, EPS, ddn, dup_w,
+                                  drhat, dpart, dt, dcnt, dxo, dxo16, g_str);
+      TCK(hipStreamSynchronize(g_str));
+      std::vector<float> ht = dget(dt, (size_t)P * GR);
+      std::vector<float> hxo = dget(dxo, (size_t)P * D);
+      std::vector<uint16_t> hxo16((size_t)P * D);
+      TCK(hipMemcpy(hxo16.data(), dxo16, hxo16.size() * 2, hipMemcpyDeviceToHost));
+
+      // Replay bit-exact check
+      launch_k_vhc_q8g64_d2048_2k(false, P, nullptr, nullptr, nullptr, nullptr,
+                                  nullptr, nullptr, nullptr, EPS, ddn, dup_w,
+                                  drhat, dpart, dt, dcnt, dxo, dxo16, g_str);
+      TCK(hipStreamSynchronize(g_str));
+      std::vector<float> hxo2 = dget(dxo, (size_t)P * D);
+      double rep_err = 0.0;
+      for (size_t i = 0; i < hxo.size(); i++)
+        if (hxo[i] != hxo2[i]) rep_err = 1.0;
+
+      std::vector<double> tref((size_t)P * GR, 0.0), xoref((size_t)P * D, 0.0);
+      for (int p = 0; p < P; p++) {
+        for (int r = 0; r < GR; r++) {
+          double s = 0.0;
+          for (int c = 0; c < RB; c++)
+            s += (double)wdn_ref[(size_t)r * RB + c] * (double)bf16_value(hrhat[(size_t)p * RB + c]);
+          double xx = s * 0.25;
+          tref[(size_t)p * GR + r] = xx / (1.0 + exp(-xx));
+        }
+        for (int j = 0; j < D; j++) {
+          double acc = 0.0;
+          for (int b = 0; b < 4; b++) {
+            double g = 0.0;
+            for (int r = 0; r < GR; r++)
+              g += (double)wup_ref[(size_t)(b * D + j) * GR + r] * tref[(size_t)p * GR + r];
+            double sig = 1.0 / (1.0 + exp(-g));
+            acc += (double)bf16_value(hrhat[(size_t)p * RB + b * D + j]) * sig;
+          }
+          xoref[(size_t)p * D + j] = acc * 0.25;
+        }
+      }
+      auto maxrel_d = [](const std::vector<float>& a, const std::vector<double>& e) {
+        double num = 0.0, den = 1e-6;
+        for (size_t i = 0; i < e.size(); i++) den = std::max(den, fabs(e[i]));
+        for (size_t i = 0; i < e.size(); i++) num = std::max(num, fabs((double)a[i] - e[i]));
+        return num / den;
+      };
+      char nm[64];
+      snprintf(nm, sizeof nm, "vhc_q8g64_d2048_noscat_t_p%d", P);
+      check(nm, maxrel_d(ht, tref), 5e-3);
+      snprintf(nm, sizeof nm, "vhc_q8g64_d2048_noscat_x_p%d", P);
+      check(nm, maxrel_d(hxo, xoref), 5e-3);
+      snprintf(nm, sizeof nm, "vhc_q8g64_d2048_noscat_rep_p%d", P);
+      check(nm, rep_err, 0.0);
+
+      // do_scat = true: scatter + rmsnorm + pout + down + up-combine
+      std::vector<uint16_t> hR((size_t)P * RB), hwinj((size_t)4 * RB);
+      std::vector<float> hpfull((size_t)P * 4), hy((size_t)P * D), hnw(RB);
+      for (auto& v : hR) v = bf16_bits(0.5f * frand());
+      for (auto& v : hwinj) v = bf16_bits(0.1f * frand());
+      for (auto& v : hpfull) v = frand();
+      for (auto& v : hy) v = 0.25f * frand();
+      for (auto& v : hnw) v = 0.25f * frand();
+      uint16_t* dR = dup(hR);
+      uint16_t* dwinj = dup(hwinj);
+      float* dpfull = dup(hpfull);
+      float* dy = dup(hy);
+      float* dnw = dup(hnw);
+      float* dpout = dalloc((size_t)P * 16);
+
+      launch_k_vhc_q8g64_d2048_2k(true, P, dpfull, nullptr, dR, dy, dnw, dwinj,
+                                  dpout, EPS, ddn, dup_w, drhat, dpart, dt, dcnt,
+                                  dxo, dxo16, g_str);
+      TCK(hipStreamSynchronize(g_str));
+      std::vector<uint16_t> oR((size_t)P * RB), orhat((size_t)P * RB);
+      TCK(hipMemcpy(oR.data(), dR, oR.size() * 2, hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(orhat.data(), drhat, orhat.size() * 2, hipMemcpyDeviceToHost));
+      std::vector<float> opout = dget(dpout, (size_t)P * 16);
+      std::vector<float> oxo = dget(dxo, (size_t)P * D);
+
+      std::vector<double> rref((size_t)P * RB), rhref((size_t)P * RB);
+      std::vector<double> pout_ref((size_t)P * 16, 0.0);
+      std::vector<float> oR_f((size_t)P * RB), orh_f((size_t)P * RB);
+      for (int p = 0; p < P; p++) {
+        for (int b = 0; b < 4; b++) {
+          double inj = 2.0 / (1.0 + exp(-(double)hpfull[p * 4 + b] * 0.25));
+          double ss = 0.0;
+          std::vector<double> vals(D);
+          for (int c = 0; c < D; c++) {
+            size_t idx = (size_t)p * RB + b * D + c;
+            uint16_t r16 = bf16_bits((float)((double)bf16_value(hR[idx]) + inj * (double)hy[(size_t)p * D + c]));
+            double rf = bf16_value(r16);
+            vals[c] = rf;
+            rref[idx] = rf;
+            oR_f[idx] = bf16_value(oR[idx]);
+            ss += rf * rf;
+          }
+          double inv = 1.0 / sqrt(ss / D + EPS);
+          for (int c = 0; c < D; c++) {
+            size_t idx = (size_t)p * RB + b * D + c;
+            uint16_t rh16 = bf16_bits((float)(vals[c] * inv * (1.0 + hnw[b * D + c])));
+            double rhf = bf16_value(rh16);
+            rhref[idx] = rhf;
+            orh_f[idx] = bf16_value(orhat[idx]);
+            for (int k = 0; k < 4; k++)
+              pout_ref[((size_t)p * 4 + b) * 4 + k] +=
+                  rhf * (double)bf16_value(hwinj[(size_t)k * RB + b * D + c]);
+          }
+        }
+        for (int r = 0; r < GR; r++) {
+          double s = 0.0;
+          for (int c = 0; c < RB; c++) s += (double)wdn_ref[(size_t)r * RB + c] * rhref[(size_t)p * RB + c];
+          double xx = s * 0.25;
+          tref[(size_t)p * GR + r] = xx / (1.0 + exp(-xx));
+        }
+        for (int j = 0; j < D; j++) {
+          double acc = 0.0;
+          for (int b = 0; b < 4; b++) {
+            double g = 0.0;
+            for (int r = 0; r < GR; r++)
+              g += (double)wup_ref[(size_t)(b * D + j) * GR + r] * tref[(size_t)p * GR + r];
+            double sig = 1.0 / (1.0 + exp(-g));
+            acc += rhref[(size_t)p * RB + b * D + j] * sig;
+          }
+          xoref[(size_t)p * D + j] = acc * 0.25;
+        }
+      }
+      snprintf(nm, sizeof nm, "vhc_q8g64_d2048_scat_R_p%d", P);
+      check(nm, maxrel_d(oR_f, rref), 1e-2);
+      snprintf(nm, sizeof nm, "vhc_q8g64_d2048_scat_rh_p%d", P);
+      check(nm, maxrel_d(orh_f, rhref), 1e-2);
+      snprintf(nm, sizeof nm, "vhc_q8g64_d2048_scat_pout_p%d", P);
+      check(nm, maxrel_d(opout, pout_ref), 5e-3);
+      snprintf(nm, sizeof nm, "vhc_q8g64_d2048_scat_x_p%d", P);
+      check(nm, maxrel_d(oxo, xoref), 5e-3);
+
+      TCK(hipFree(dR)); TCK(hipFree(dwinj)); TCK(hipFree(dpfull));
+      TCK(hipFree(dy)); TCK(hipFree(dnw)); TCK(hipFree(dpout));
+      TCK(hipFree(drhat)); TCK(hipFree(dpart)); TCK(hipFree(dt));
+      TCK(hipFree(dxo)); TCK(hipFree(dxo16));
+    }
+    TCK(hipFree(ddn)); TCK(hipFree(dup_w)); TCK(hipFree(dcnt));
+
+    // (b) k_gdnf_q4cp_verify_pre_b (nqkv=8192, hv=32, cols=2048, P=2, 5, 8)
+    {
+      constexpr int NQKV = 8192, HV = 32, COLS = 2048;
+      auto make_q4cp_mat = [](int rows, int cols, std::vector<uint8_t>& codes,
+                              std::vector<uint8_t>& scales, std::vector<float>& cb,
+                              std::vector<float>& wref) {
+        cb.resize(16);
+        for (int i = 0; i < 16; i++) cb[i] = -1.0f + 2.0f * (float)i / 15.0f;
+        int gpr = cols / 32;
+        codes.resize((size_t)rows * (cols / 2));
+        scales.resize((size_t)rows * gpr * 2);
+        wref.assign((size_t)rows * cols, 0.f);
+        for (int r = 0; r < rows; r++) {
+          for (int g = 0; g < gpr; g++) {
+            __half hs = __float2half(0.05f + 0.02f * frand());
+            *((__half*)(scales.data() + ((size_t)r * gpr + g) * 2)) = hs;
+            float sc = __half2float(hs);
+            for (int j = 0; j < 16; j++) {
+              uint8_t lo = (uint8_t)(rng() & 15), hi = (uint8_t)(rng() & 15);
+              codes[(size_t)r * (cols / 2) + g * 16 + j] = (uint8_t)(lo | (hi << 4));
+              wref[(size_t)r * cols + g * 32 + 2 * j] = cb[lo] * sc;
+              wref[(size_t)r * cols + g * 32 + 2 * j + 1] = cb[hi] * sc;
+            }
+          }
+        }
+      };
+      std::vector<uint8_t> ac, as_, bc, bs;
+      std::vector<float> acb, bcb, aref, bref;
+      make_q4cp_mat(HV, COLS, ac, as_, acb, aref);
+      make_q4cp_mat(HV, COLS, bc, bs, bcb, bref);
+      uint8_t *dac = dup(ac), *das = dup(as_), *dbc = dup(bc), *dbs = dup(bs);
+      float *dacb = dup(acb), *dbcb = dup(bcb);
+      std::vector<float> hcw((size_t)NQKV * 4), hAlog(HV), hdt(HV);
+      for (auto& v : hcw) v = 0.3f * frand();
+      for (auto& v : hAlog) v = -1.f + 0.5f * frand();
+      for (auto& v : hdt) v = 0.2f * frand();
+      float *dcw = dup(hcw), *dAlog = dup(hAlog), *ddt = dup(hdt);
+      const float qscale = 1.f / sqrtf(128.f);
+      const size_t row_f = (size_t)NQKV - 2048 + 2 * HV;
+      for (int P : {2, 5, 8}) {
+        std::vector<float> hqkvb((size_t)P * NQKV), hxb((size_t)P * COLS), hst((size_t)3 * NQKV);
+        for (auto& v : hqkvb) v = 0.25f * frand();
+        for (auto& v : hxb) v = 0.2f * frand();
+        for (auto& v : hst) v = 0.25f * frand();
+        float *dqkvb = dup(hqkvb), *dxb = dup(hxb), *dst = dup(hst);
+        float *dconvb = dalloc((size_t)P * NQKV), *dcsnap = dalloc((size_t)P * 3 * NQKV);
+        float *dgrow = dalloc((size_t)P * row_f);
+        float *dga = dalloc((size_t)P * HV), *dgb = dalloc((size_t)P * HV);
+        launch_k_gdnf_q4cp_verify_pre_b(
+            P, NQKV, HV, dqkvb, dcw, dst, dconvb, dcsnap, (size_t)3 * NQKV,
+            dgrow, row_f, qscale, dac, das, dacb, (uint64_t)(COLS / 32) * 2,
+            dbc, dbs, dbcb, (uint64_t)(COLS / 32) * 2, dxb, COLS, dga, dgb,
+            dAlog, ddt, g_str);
+        TCK(hipStreamSynchronize(g_str));
+        std::vector<float> oconvb = dget(dconvb, (size_t)P * NQKV);
+        std::vector<float> oga = dget(dga, (size_t)P * HV);
+        std::vector<float> ogb = dget(dgb, (size_t)P * HV);
+        std::vector<float> ocsnap = dget(dcsnap, (size_t)P * 3 * NQKV);
+
+        // CPU reference
+        std::vector<double> ref_cb((size_t)P * NQKV), ref_ga((size_t)P * HV), ref_gb((size_t)P * HV);
+        std::vector<double> ref_cs((size_t)P * 3 * NQKV);
+        std::vector<double> cur_st(hst.begin(), hst.end());
+        for (int p = 0; p < P; p++) {
+          for (int ch = 0; ch < NQKV; ch++) {
+            double s0 = cur_st[ch], s1 = cur_st[NQKV + ch], s2 = cur_st[2 * NQKV + ch];
+            double c = hqkvb[(size_t)p * NQKV + ch];
+            double a = s0 * hcw[ch * 4] + s1 * hcw[ch * 4 + 1] + s2 * hcw[ch * 4 + 2] + c * hcw[ch * 4 + 3];
+            ref_cb[(size_t)p * NQKV + ch] = a / (1.0 + exp(-a));
+            cur_st[ch] = s1;
+            cur_st[NQKV + ch] = s2;
+            cur_st[2 * NQKV + ch] = c;
+            ref_cs[(size_t)p * 3 * NQKV + ch] = s1;
+            ref_cs[(size_t)p * 3 * NQKV + NQKV + ch] = s2;
+            ref_cs[(size_t)p * 3 * NQKV + 2 * NQKV + ch] = c;
+          }
+          for (int h = 0; h < 16; h++) {
+            double sq = 0.0, sk = 0.0;
+            for (int i = 0; i < 128; i++) {
+              sq += ref_cb[(size_t)p * NQKV + h * 128 + i] * ref_cb[(size_t)p * NQKV + h * 128 + i];
+              sk += ref_cb[(size_t)p * NQKV + 2048 + h * 128 + i] * ref_cb[(size_t)p * NQKV + 2048 + h * 128 + i];
+            }
+            double iq = 1.0 / sqrt(sq + 1e-6), ik = 1.0 / sqrt(sk + 1e-6);
+            for (int i = 0; i < 128; i++) {
+              ref_cb[(size_t)p * NQKV + h * 128 + i] *= iq * qscale;
+              ref_cb[(size_t)p * NQKV + 2048 + h * 128 + i] *= ik;
+            }
+          }
+          for (int h = 0; h < HV; h++) {
+            double da = 0.0, db = 0.0;
+            for (int c = 0; c < COLS; c++) {
+              da += (double)aref[(size_t)h * COLS + c] * hxb[(size_t)p * COLS + c];
+              db += (double)bref[(size_t)h * COLS + c] * hxb[(size_t)p * COLS + c];
+            }
+            double sp = da + hdt[h];
+            sp = sp > 20.0 ? sp : log1p(exp(sp));
+            ref_ga[(size_t)p * HV + h] = -exp((double)hAlog[h]) * sp;
+            ref_gb[(size_t)p * HV + h] = 1.0 / (1.0 + exp(-db));
+          }
+        }
+        char nm[64];
+        snprintf(nm, sizeof nm, "gdnf_q4cp_vpre_qkv_p%d", P);
+        check_close(nm, oconvb, ref_cb);
+        snprintf(nm, sizeof nm, "gdnf_q4cp_vpre_ga_p%d", P);
+        check_close(nm, oga, ref_ga);
+        snprintf(nm, sizeof nm, "gdnf_q4cp_vpre_gb_p%d", P);
+        check_close(nm, ogb, ref_gb);
+        snprintf(nm, sizeof nm, "gdnf_q4cp_vpre_csnap_p%d", P);
+        check_close(nm, ocsnap, ref_cs);
+
+        // Verify gdn_verify vs gdn_commit replay using grow produced by verify_pre_b
+        std::vector<float> hS((size_t)HV * 128 * 128);
+        for (auto& v : hS) v = 0.1f * frand();
+        float *dS_ref = dup(hS), *dS_com = dup(hS), *dout = dalloc((size_t)P * HV * 128);
+        launch_k_gdn_verify(HV, 1, 1, 512, 0, dconvb, dga, dgb, dS_ref, dout, P, NQKV, g_str);
+        launch_k_gdn_commit(HV, 1, 1, 512, 0, dgrow, row_f, dS_com, P, g_str);
+        TCK(hipStreamSynchronize(g_str));
+        std::vector<float> sref = dget(dS_ref, hS.size()), scom = dget(dS_com, hS.size());
+        double sdiff = 0.0;
+        for (size_t i = 0; i < sref.size(); i++) sdiff = std::max(sdiff, fabs((double)sref[i] - (double)scom[i]));
+        snprintf(nm, sizeof nm, "gdnf_q4cp_vpre_commit_p%d", P);
+        check(nm, sdiff, 0.0);
+
+        TCK(hipFree(dS_ref)); TCK(hipFree(dS_com)); TCK(hipFree(dout));
+        TCK(hipFree(dqkvb)); TCK(hipFree(dxb)); TCK(hipFree(dst));
+        TCK(hipFree(dconvb)); TCK(hipFree(dcsnap)); TCK(hipFree(dgrow));
+        TCK(hipFree(dga)); TCK(hipFree(dgb));
+      }
+      TCK(hipFree(dac)); TCK(hipFree(das)); TCK(hipFree(dbc)); TCK(hipFree(dbs));
+      TCK(hipFree(dacb)); TCK(hipFree(dbcb)); TCK(hipFree(dcw));
+      TCK(hipFree(dAlog)); TCK(hipFree(ddt));
+    }
+
+    // (c) Vectorized k_q8g64_gemv & k_q8g64_gemv_mr (16B-aligned 2048 & 4B-aligned 320, odd rows)
+    for (int sc = 0; sc < 2; sc++) {
+      const int R = sc == 0 ? 129 : 65;
+      const int C = sc == 0 ? 2048 : 320;  // C=320 -> stride=340 (4B aligned, not 16B!)
+      std::vector<float> wref;
+      std::vector<uint8_t> hw = make_q8g64(R, C, wref);
+      std::vector<float> hx((size_t)5 * C);
+      for (auto& v : hx) v = 0.5f * frand();
+      std::vector<uint16_t> hxb(hx.size());
+      for (size_t i = 0; i < hx.size(); i++) hxb[i] = bf16_bits(hx[i]);
+      uint8_t* dw = dup(hw);
+      float *dx = dup(hx), *dy = dalloc((size_t)5 * R);
+      uint16_t* dxb = dup(hxb);
+
+      // P=1 k_q8g64_gemv
+      launch_k_q8g64_gemv((unsigned)((R + 7) / 8), 1, 1, 256, 0, dw, dx, dy, R, C, g_str);
+      TCK(hipStreamSynchronize(g_str));
+      std::vector<float> oy1 = dget(dy, R);
+      std::vector<double> ref1(R, 0.0);
+      for (int r = 0; r < R; r++)
+        for (int c = 0; c < C; c++) ref1[r] += (double)wref[(size_t)r * C + c] * hx[c];
+      char nm[64];
+      snprintf(nm, sizeof nm, "q8g64_gemv_%dx%d", R, C);
+      check_close(nm, oy1, ref1);
+
+      // P=5 k_q8g64_gemv_mr (f32 and bf16)
+      q8g64_gemv_mr_st(5, false, dw, dx, dy, R, C, C, (R + 15) / 16, 256, g_str);
+      TCK(hipStreamSynchronize(g_str));
+      std::vector<float> oy5f = dget(dy, (size_t)5 * R);
+      q8g64_gemv_mr_st(5, true, dw, dxb, dy, R, C, C, (R + 15) / 16, 256, g_str);
+      TCK(hipStreamSynchronize(g_str));
+      std::vector<float> oy5b = dget(dy, (size_t)5 * R);
+      std::vector<double> ref5f((size_t)5 * R, 0.0), ref5b((size_t)5 * R, 0.0);
+      for (int p = 0; p < 5; p++)
+        for (int r = 0; r < R; r++)
+          for (int c = 0; c < C; c++) {
+            double wv = (double)wref[(size_t)r * C + c];
+            ref5f[(size_t)p * R + r] += wv * hx[(size_t)p * C + c];
+            ref5b[(size_t)p * R + r] += wv * (double)bf16_value(hxb[(size_t)p * C + c]);
+          }
+      snprintf(nm, sizeof nm, "q8g64_gemv_mr_f32_%dx%d", R, C);
+      check_close(nm, oy5f, ref5f);
+      snprintf(nm, sizeof nm, "q8g64_gemv_mr_bf16_%dx%d", R, C);
+      check_close(nm, oy5b, ref5b);
+
+      TCK(hipFree(dw)); TCK(hipFree(dx)); TCK(hipFree(dxb)); TCK(hipFree(dy));
+    }
+  }
+
   printf(fails ? "== %d FAILURES ==\n" : "== ALL PASS ==\n", fails);
   return fails ? 1 : 0;
 }

@@ -4550,8 +4550,9 @@ static std::string build_weights_json(const GpuModel& m, const kvsnap::Cfg& kvs)
     const std::string& n = kv.first;
     const Tensor& t = kv.second;
     if (is_gguf_experts(n)) continue;  // already accounted via g_ggx / g_ggx_mtp
-    // Skip tiny u64 hash configs and f16 rotation sign sidecars (.su/.suh/.svh).
+    // Skip tiny u64 hash configs, spec_cost calibration sidecars, and f16 rotation signs.
     if (t.dtype == 4) continue;
+    if (n.rfind("mtp.spec_cost.", 0) == 0) continue;
     if (t.dtype == 2 && (ends_with(n, ".su") || ends_with(n, ".suh") || ends_with(n, ".svh")))
       continue;
     const std::string dt = hgn_dt_name(t.dtype);

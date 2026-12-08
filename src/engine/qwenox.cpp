@@ -155,6 +155,7 @@
 #include "../perfsnap.h"
 #include "../version.h"
 #include "../crashdiag.h"  // 崩溃报告 / 飞行记录（CK 记录调用点，见 00_platform.inc）
+#include "../api/tokenizer.h"
 #include "engine_kernels.h"
 
 #include "parts/00_platform.inc"
