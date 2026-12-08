@@ -69,7 +69,7 @@ static_assert(sizeof(Header) == 104 && sizeof(Record) == 160);
 
 struct Tensor {
   std::string name;
-  uint32_t dtype = 0, ndims = 0;
+  uint32_t dtype = 0, ndims = 0, variant = 0;
   uint64_t dims[4] = {0, 0, 0, 0};
   const uint8_t* data = nullptr;
   uint64_t data_size = 0;
@@ -295,7 +295,9 @@ private:
     return ec ? a == b : eq;
   }
 
-  static bool is_v2_dtype(uint32_t dtype) { return dtype == 16 || dtype == 23 || dtype == 24 || dtype == 26; }
+  static bool is_v2_dtype(uint32_t dtype) {
+    return dtype == 16 || dtype == 23 || dtype == 24 || dtype == 26 || dtype == 27;
+  }
 
   // Returns false (and unmaps) for an overlay that would replace a v2 tensor.
   bool map_file(const char* path, bool is_overlay = false) {
@@ -350,6 +352,21 @@ private:
       t.name.assign(r.name, strnlen(r.name, sizeof(r.name)));
       t.dtype = r.dtype;
       t.ndims = r.ndims;
+      t.variant = (uint32_t)(r.extra >> 32);
+      if (r.dtype == 16 && t.variant != 0) {
+        // Halogen HT variant word: (tile_order << 12) | (codebook << 8) | (2 * bits).
+        // codebook=2 -> v2 0x83dcd12d (dtype 16); codebook=3 -> 0.22+ {0x8d27, 0xb27b} (dtype 27).
+        const uint32_t tile_ord = (t.variant >> 12) & 0xfu;
+        const uint32_t cb_id = (t.variant >> 8) & 0xfu;
+        const uint32_t bits2 = t.variant & 0xffu;
+        if (tile_ord != 1u || (cb_id != 2u && cb_id != 3u) || (bits2 != 8u && bits2 != 6u)) {
+          char vbuf[32];
+          snprintf(vbuf, sizeof vbuf, "0x%x", t.variant);
+          throw std::runtime_error("hgn: unsupported HT tensor variant " + std::string(vbuf) +
+                                   " on " + t.name);
+        }
+        if (cb_id == 3u) t.dtype = 27;
+      }
       for (int k = 0; k < 4; k++) t.dims[k] = r.dims[k];
       t.data = p + r.data_offset;
       t.data_size = r.data_size;

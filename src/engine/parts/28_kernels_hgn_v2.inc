@@ -65,6 +65,53 @@ __device__ __forceinline__ float ht4r_val(uint32_t a0) {
   return v0;
 }
 
+// Halogen 0.22+ native Trellis-4 (ht4, dtype 27) decode helpers (L=16, M0=0x8d27, M1=0xb27b).
+__device__ __forceinline__ uint32_t ht4n_h2(uint32_t a0, uint32_t a1) {
+  const uint32_t w0 = a0 & 0xffffu;
+  const uint32_t w1 = a1 & 0xffffu;
+  const uint32_t p0 = __builtin_amdgcn_perm(w0 * 0xb27bu, w0 * 0x8d27u, 0x05040100u);
+  const uint32_t p1 = __builtin_amdgcn_perm(w1 * 0xb27bu, w1 * 0x8d27u, 0x05040100u);
+  const uint32_t s0 = __builtin_amdgcn_sad_u8(p0, 0u, 0x6400u);
+  const uint32_t s1 = __builtin_amdgcn_sad_u8(p1, 0u, 0x6400u);
+  const uint32_t hp = s0 | (s1 << 16);
+  const __half2 r = __hfma2(*(const __half2*)&hp,
+                            __half2half2(__ushort_as_half(0x1eeeu)),
+                            __half2half2(__ushort_as_half(0xc931u)));
+  uint32_t out;
+  memcpy(&out, &r, 4);
+  return out;
+}
+__device__ __forceinline__ void ht4n_val2(uint32_t a0, uint32_t a1, float& v0, float& v1) {
+  const uint32_t bits = ht4n_h2(a0, a1);
+  const __half2 r = *(const __half2*)&bits;
+  v0 = __low2float(r);
+  v1 = __high2float(r);
+}
+__device__ __forceinline__ float ht4n_val(uint32_t a0) {
+  float v0, v1;
+  ht4n_val2(a0, 0u, v0, v1);
+  return v0;
+}
+
+template <int HMode>
+__device__ __forceinline__ void ht_mode_val2(uint32_t a0, uint32_t a1, float& v0, float& v1) {
+  if constexpr (HMode == 1)
+    ht4r_val2(a0, a1, v0, v1);
+  else if constexpr (HMode == 2)
+    ht4n_val2(a0, a1, v0, v1);
+  else
+    ht_val2(a0 & 0xffffu, a1 & 0xffffu, v0, v1);
+}
+template <int HMode>
+__device__ __forceinline__ float ht_mode_val(uint32_t a0) {
+  if constexpr (HMode == 1)
+    return ht4r_val(a0);
+  else if constexpr (HMode == 2)
+    return ht4n_val(a0);
+  else
+    return ht_val(a0 & 0xffffu);
+}
+
 __device__ __forceinline__ float ldx(const float* x, size_t i) { return x[i]; }
 __device__ __forceinline__ float ldx(const uint16_t* x, size_t i) {
   return __uint_as_float((uint32_t)x[i] << 16);
@@ -366,7 +413,7 @@ __global__ __launch_bounds__(256) void k_v2_reduce_rot_hc(
 // KS > 1: partial z atomically summed in zs[p*O + row] (all zero on entry and
 // left zero), the last block of tile row ty (counter cnt[ty]) does rot_out.
 // LDS: max(P * tpc, 8 * P) * 128 f32. y[p*ys + row] for row < nrows.
-template <int P, typename TX, bool HT4R = false>
+template <int P, typename TX, int HMode = 0>
 __global__ __launch_bounds__(256) void k_ht_gemv(const uint8_t* __restrict__ codes,
                                                  const float* __restrict__ suh,
                                                  const float* __restrict__ svh,
@@ -444,12 +491,9 @@ __global__ __launch_bounds__(256) void k_ht_gemv(const uint8_t* __restrict__ cod
       float wv[8];
 #pragma unroll
       for (int e = 0; e < 8; e += 2) {
-        if constexpr (HT4R)
-          hv2::ht4r_val2(__builtin_amdgcn_alignbit(prev, cur, 28 - 4 * e),
-                         __builtin_amdgcn_alignbit(prev, cur, 24 - 4 * e), wv[e], wv[e + 1]);
-        else
-          hv2::ht_val2(__builtin_amdgcn_alignbit(prev, cur, 28 - 4 * e) & 0xffffu,
-                       __builtin_amdgcn_alignbit(prev, cur, 24 - 4 * e) & 0xffffu, wv[e], wv[e + 1]);
+        hv2::ht_mode_val2<HMode>(__builtin_amdgcn_alignbit(prev, cur, 28 - 4 * e),
+                                 __builtin_amdgcn_alignbit(prev, cur, 24 - 4 * e),
+                                 wv[e], wv[e + 1]);
       }
 #pragma unroll
       for (int p = 0; p < P; p++) {
@@ -533,7 +577,7 @@ struct HtGemvBatch {
 // Multi-matrix P=1 k_ht_gemv<1, float>: runs 2..4 independent projections sharing
 // input x in a single launch while preserving each matrix's exact (nty, ks, tpb, tpc)
 // tile mapping and deterministic kz reduction order (bit-identical to separate gemvs).
-template <bool HT4R = false>
+template <int HMode = 0>
 __global__ __launch_bounds__(256) void k_ht_gemv_multi(const float* __restrict__ x,
                                                        HtGemvBatch B) {
   extern __shared__ float hv2_lds[];
@@ -605,12 +649,9 @@ __global__ __launch_bounds__(256) void k_ht_gemv_multi(const float* __restrict__
       float wv[8];
 #pragma unroll
       for (int e = 0; e < 8; e += 2) {
-        if constexpr (HT4R)
-          hv2::ht4r_val2(__builtin_amdgcn_alignbit(prev, cur, 28 - 4 * e),
-                         __builtin_amdgcn_alignbit(prev, cur, 24 - 4 * e), wv[e], wv[e + 1]);
-        else
-          hv2::ht_val2(__builtin_amdgcn_alignbit(prev, cur, 28 - 4 * e) & 0xffffu,
-                       __builtin_amdgcn_alignbit(prev, cur, 24 - 4 * e) & 0xffffu, wv[e], wv[e + 1]);
+        hv2::ht_mode_val2<HMode>(__builtin_amdgcn_alignbit(prev, cur, 28 - 4 * e),
+                                 __builtin_amdgcn_alignbit(prev, cur, 24 - 4 * e),
+                                 wv[e], wv[e + 1]);
       }
       float s = acc[q];
 #pragma unroll
@@ -696,9 +737,18 @@ __device__ __forceinline__ uint32_t ht_h2(uint32_t a0, uint32_t a1) {
                             __half2half2(__float2half(-10.3828125f)));
   return *(const uint32_t*)&r;
 }
+template <int HMode>
+__device__ __forceinline__ uint32_t ht_mode_h2(uint32_t a0, uint32_t a1) {
+  if constexpr (HMode == 1)
+    return ht4r_h2(a0, a1);
+  else if constexpr (HMode == 2)
+    return ht4n_h2(a0, a1);
+  else
+    return ht_h2(a0 & 0xffffu, a1 & 0xffffu);
+}
 }  // namespace hv2
 
-template <int NPT, typename TX, bool HT4R = false>
+template <int NPT, typename TX, int HMode = 0>
 __global__ __launch_bounds__(256) void k_ht_wmma(const uint8_t* __restrict__ codes,
                                                  const float* __restrict__ suh,
                                                  const float* __restrict__ svh,
@@ -792,12 +842,8 @@ __global__ __launch_bounds__(256) void k_ht_wmma(const uint8_t* __restrict__ cod
       uint32_t own[4], oth[4];
 #pragma unroll
       for (int j = 0; j < 4; j++) {
-        if constexpr (HT4R)
-          own[j] = hv2::ht4r_h2(__builtin_amdgcn_alignbit(prev, cur, 28 - 8 * j),
-                                __builtin_amdgcn_alignbit(prev, cur, 24 - 8 * j));
-        else
-          own[j] = hv2::ht_h2(__builtin_amdgcn_alignbit(prev, cur, 28 - 8 * j) & 0xffffu,
-                              __builtin_amdgcn_alignbit(prev, cur, 24 - 8 * j) & 0xffffu);
+        own[j] = hv2::ht_mode_h2<HMode>(__builtin_amdgcn_alignbit(prev, cur, 28 - 8 * j),
+                                        __builtin_amdgcn_alignbit(prev, cur, 24 - 8 * j));
       }
 #pragma unroll
       for (int j = 0; j < 4; j++)
@@ -875,7 +921,7 @@ __global__ __launch_bounds__(256) void k_ht_wmma(const uint8_t* __restrict__ cod
 
 // ht tile -> original-domain bf16 W[O][K] (prefill dequant into d_wbf16).
 // One block per tile; 64 KiB LDS tile, swizzled [r][c ^ (r & 31)].
-template <bool HT4R = false>
+template <int HMode = 0>
 __global__ __launch_bounds__(256) void k_ht_deq_bf16(const uint8_t* __restrict__ codes,
                                                      const float* __restrict__ suh,
                                                      const float* __restrict__ svh,
@@ -895,8 +941,7 @@ __global__ __launch_bounds__(256) void k_ht_deq_bf16(const uint8_t* __restrict__
 #pragma unroll
     for (int e = 0; e < 8; e++) {
       const uint32_t a = __builtin_amdgcn_alignbit(prev, cur, 28 - 4 * e);
-      t[r * 128 + ((c0 + e) ^ (r & 31))] =
-          HT4R ? hv2::ht4r_val(a) : hv2::ht_val(a & 0xffffu);
+      t[r * 128 + ((c0 + e) ^ (r & 31))] = hv2::ht_mode_val<HMode>(a);
     }
   }
   __syncthreads();
@@ -939,7 +984,7 @@ __global__ __launch_bounds__(256) void k_ht_deq_bf16(const uint8_t* __restrict__
 // 2x resident blocks): decoded codes are exactly f16, so they are staged as
 // f16; the column FWHT results stay in registers (16 columns x 128 rows per
 // wave) and reach the row pass through a 64-row fp32 half tile, twice.
-template <bool HT4R = false>
+template <int HMode = 0>
 __global__ __launch_bounds__(256) void k_ht_deq_bf16_h(const uint8_t* __restrict__ codes,
                                                        const float* __restrict__ suh,
                                                        const float* __restrict__ svh,
@@ -963,8 +1008,11 @@ __global__ __launch_bounds__(256) void k_ht_deq_bf16_h(const uint8_t* __restrict
 #pragma unroll
     for (int e = 0; e < 8; e += 2) {
       uint32_t pk;
-      if constexpr (HT4R) {
+      if constexpr (HMode == 1) {
         pk = hv2::ht4r_h2(__builtin_amdgcn_alignbit(prev, cur, 28 - 4 * e),
+                          __builtin_amdgcn_alignbit(prev, cur, 28 - 4 * (e + 1)));
+      } else if constexpr (HMode == 2) {
+        pk = hv2::ht4n_h2(__builtin_amdgcn_alignbit(prev, cur, 28 - 4 * e),
                           __builtin_amdgcn_alignbit(prev, cur, 28 - 4 * (e + 1)));
       } else {
         const __half h0 = __float2half(
@@ -6387,19 +6435,27 @@ QWENOX_TU_API void launch_k_hcf_wn_moe_v1(int gx, int gy, int gz, int nb, int ld
 }
 QWENOX_TU_API void launch_k_ht_deq_bf16(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K,
                                hipStream_t st_) {
-  k_ht_deq_bf16<false><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, suh, svh, out, K);
+  k_ht_deq_bf16<0><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, suh, svh, out, K);
 }
 QWENOX_TU_API void launch_k_ht_deq_bf16_h(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K,
                                hipStream_t st_) {
-  k_ht_deq_bf16_h<false><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, suh, svh, out, K);
+  k_ht_deq_bf16_h<0><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, suh, svh, out, K);
 }
 QWENOX_TU_API void launch_k_ht4r_deq_bf16(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K,
                                hipStream_t st_) {
-  k_ht_deq_bf16<true><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, suh, svh, out, K);
+  k_ht_deq_bf16<1><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, suh, svh, out, K);
 }
 QWENOX_TU_API void launch_k_ht4r_deq_bf16_h(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K,
                                hipStream_t st_) {
-  k_ht_deq_bf16_h<true><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, suh, svh, out, K);
+  k_ht_deq_bf16_h<1><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, suh, svh, out, K);
+}
+QWENOX_TU_API void launch_k_ht4n_deq_bf16(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K,
+                               hipStream_t st_) {
+  k_ht_deq_bf16<2><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, suh, svh, out, K);
+}
+QWENOX_TU_API void launch_k_ht4n_deq_bf16_h(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K,
+                               hipStream_t st_) {
+  k_ht_deq_bf16_h<2><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, suh, svh, out, K);
 }
 QWENOX_TU_API void launch_k_i4r_mid(int gx, int gy, int gz, int nb, int lds, const float* guv, uint64_t gs, void* out, uint64_t os, const float* svh_gu, const float* suh_dn, int mid, int n_routed, const float* se_guv, float* se_hid, int se_mid,
                                hipStream_t st_) {

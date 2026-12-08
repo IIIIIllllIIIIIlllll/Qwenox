@@ -675,6 +675,36 @@ inline void build_layer(hgn::Checkpoint& ck, const gguf::File& g, int bl, const 
   add_f32v(ck, L + "norm.weight", norm_vec(G("ssm_norm.weight"), o.fold_ssm), {D.gdn_dv});
 }
 
+// Standalone MTP sidecar GGUF -> synthetic mtp.* tensors in `ck`.
+inline size_t build_mtp(hgn::Checkpoint& ck, const gguf::File& m,
+                        const Opts& o = Opts()) {
+  const Dims& D = o.dims;
+  const size_t n0 = ck.synthetic_count();
+  int bl = (int)D.layers;
+  if (!m.find("blk." + std::to_string(bl) + ".nextn.eh_proj.weight"))
+    bl = (int)m.kv_i(m.arch() + ".block_count", D.layers + 1) - 1;
+  const std::string N = "blk." + std::to_string(bl) + ".nextn.";
+  const gguf::Tensor& eh = m.at(N + "eh_proj.weight");
+  need(eh.ne[0] == 2 * D.d && eh.ne[1] == D.d, "eh_proj shape");
+  const uint32_t nb = (uint32_t)(D.d / 32);
+  Map le, lh;
+  for (uint32_t b = 0; b < nb; b++) le.push_back(b), lh.push_back(nb + b);
+  add_q8(ck, "mtp.fc_embedding.weight", eh, {D.d, D.d}, {}, le);
+  add_q8(ck, "mtp.fc_hidden.weight", eh, {D.d, D.d}, {}, lh);
+  add_f32v(ck, "mtp.pre_fc_norm_embedding.weight", norm_vec(m.at(N + "enorm.weight"), o.fold_mtp),
+           {D.d});
+  add_f32v(ck, "mtp.pre_fc_norm_hidden.weight", norm_vec(m.at(N + "hnorm.weight"), o.fold_mtp),
+           {D.rb()});
+  add_q8(ck, "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+         m.at(N + "hc_head_down.weight"), {D.gr_rank, D.rb()});
+  add_q8(ck, "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
+         m.at(N + "hc_head_up.weight"), {D.rb(), D.gr_rank});
+  add_f32v(ck, "mtp.hyper_connection_mixer.hc_norm.weight",
+           norm_vec(m.at(N + "hc_head_norm.weight"), o.fold_hc), {D.rb()});
+  build_layer(ck, m, bl, "mtp.layers.0", true, o);
+  return ck.synthetic_count() - n0;
+}
+
 // Main GGUF (+ optional MTP sidecar) -> synthetic tensors in `ck`.
 // Returns the number of tensors written (new or overriding hgn records).
 inline size_t build(hgn::Checkpoint& ck, const gguf::File& g, const gguf::File* mtp,
@@ -716,31 +746,7 @@ inline size_t build(hgn::Checkpoint& ck, const gguf::File& g, const gguf::File* 
     add_u64(ck, E + "ple_embedding.ngram_heads_offsets", g, arch + ".ple.head_offsets", 16);
     add_u64(ck, E + "ple_embedding.ngram_heads_vocab_sizes", g, arch + ".ple.head_vocab_sizes", 16);
   }
-  if (mtp && o.mtp) {
-    const gguf::File& m = *mtp;
-    int bl = (int)D.layers;
-    if (!m.find("blk." + std::to_string(bl) + ".nextn.eh_proj.weight"))
-      bl = (int)m.kv_i(m.arch() + ".block_count", D.layers + 1) - 1;
-    const std::string N = "blk." + std::to_string(bl) + ".nextn.";
-    const gguf::Tensor& eh = m.at(N + "eh_proj.weight");
-    need(eh.ne[0] == 2 * D.d && eh.ne[1] == D.d, "eh_proj shape");
-    const uint32_t nb = (uint32_t)(D.d / 32);
-    Map le, lh;
-    for (uint32_t b = 0; b < nb; b++) le.push_back(b), lh.push_back(nb + b);
-    add_q8(ck, "mtp.fc_embedding.weight", eh, {D.d, D.d}, {}, le);
-    add_q8(ck, "mtp.fc_hidden.weight", eh, {D.d, D.d}, {}, lh);
-    add_f32v(ck, "mtp.pre_fc_norm_embedding.weight", norm_vec(m.at(N + "enorm.weight"), o.fold_mtp),
-             {D.d});
-    add_f32v(ck, "mtp.pre_fc_norm_hidden.weight", norm_vec(m.at(N + "hnorm.weight"), o.fold_mtp),
-             {D.rb()});
-    add_q8(ck, "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
-           m.at(N + "hc_head_down.weight"), {D.gr_rank, D.rb()});
-    add_q8(ck, "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
-           m.at(N + "hc_head_up.weight"), {D.rb(), D.gr_rank});
-    add_f32v(ck, "mtp.hyper_connection_mixer.hc_norm.weight",
-             norm_vec(m.at(N + "hc_head_norm.weight"), o.fold_hc), {D.rb()});
-    build_layer(ck, m, bl, "mtp.layers.0", true, o);
-  }
+  if (mtp && o.mtp) build_mtp(ck, *mtp, o);
   return ck.synthetic_count() - n0;
 }
 

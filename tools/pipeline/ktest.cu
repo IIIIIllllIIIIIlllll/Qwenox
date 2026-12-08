@@ -5,6 +5,7 @@
 #undef main
 
 #include <cmath>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -5027,6 +5028,95 @@ int main() {
     run_gdn_grow_case(32);
     run_gdn_grow_case(48);
     run_gdn_grow_case(64);
+  }
+
+  // ---- Halogen 0.22+ HT4 (dtype 27, {0x8d27, 0xb27b}) decode & GEMV/WMMA ----
+  {
+    const int O = 256, K = 512, P = 9;
+    const int nty = O / 128, ntx = K / 128;
+    std::vector<uint8_t> codes((size_t)nty * ntx * 8192);
+    for (auto& b : codes) b = (uint8_t)rng();
+    std::vector<float> suh(K), svh(O), xf((size_t)P * K);
+    for (auto& v : suh) v = ((rng() & 1) ? 1.f : -1.f) * (0.5f + 0.2f * frand());
+    for (auto& v : svh) v = ((rng() & 1) ? 1.f : -1.f) * (0.05f + 0.02f * frand());
+    for (auto& v : xf) v = frand();
+
+    uint8_t* dw = nullptr;
+    float *dsuh = nullptr, *dsvh = nullptr, *dx = nullptr, *dy1 = nullptr, *dy9 = nullptr,
+          *dyg = nullptr;
+    uint16_t *dbf0 = nullptr, *dbf1 = nullptr;
+    TCK(hipMalloc(&dw, codes.size()));
+    TCK(hipMalloc(&dsuh, suh.size() * 4));
+    TCK(hipMalloc(&dsvh, svh.size() * 4));
+    TCK(hipMalloc(&dx, xf.size() * 4));
+    TCK(hipMalloc(&dy1, (size_t)O * 4));
+    TCK(hipMalloc(&dy9, (size_t)P * O * 4));
+    TCK(hipMalloc(&dyg, (size_t)P * O * 4));
+    TCK(hipMalloc(&dbf0, (size_t)O * K * 2));
+    TCK(hipMalloc(&dbf1, (size_t)O * K * 2));
+    TCK(hipMemcpy(dw, codes.data(), codes.size(), hipMemcpyHostToDevice));
+    TCK(hipMemcpy(dsuh, suh.data(), suh.size() * 4, hipMemcpyHostToDevice));
+    TCK(hipMemcpy(dsvh, svh.data(), svh.size() * 4, hipMemcpyHostToDevice));
+    TCK(hipMemcpy(dx, xf.data(), xf.size() * 4, hipMemcpyHostToDevice));
+
+    launch_k_ht4n_deq_bf16(nty * ntx, 1, 1, 256, 0, dw, dsuh, dsvh, dbf0, K, g_str);
+    launch_k_ht4n_deq_bf16_h(nty * ntx, 1, 1, 256, 0, dw, dsuh, dsvh, dbf1, K, g_str);
+    TCK(hipStreamSynchronize(g_str));
+    std::vector<uint16_t> hbf0((size_t)O * K), hbf1((size_t)O * K);
+    TCK(hipMemcpy(hbf0.data(), dbf0, hbf0.size() * 2, hipMemcpyDeviceToHost));
+    TCK(hipMemcpy(hbf1.data(), dbf1, hbf1.size() * 2, hipMemcpyDeviceToHost));
+    double deq_diff = 0.0;
+    for (size_t i = 0; i < hbf0.size(); i++)
+      if (hbf0[i] != hbf1[i]) deq_diff = 1.0;
+    check("ht4n_deq_bf16_vs_h", deq_diff, 0.0);
+
+    WView w{};
+    w.dtype = 27;
+    w.data = dw;
+    w.rows = O;
+    w.cols = K;
+    w.suh = dsuh;
+    w.svh = dsvh;
+    const bool ok_w9 = ht_wmma(w, dx, false, K, dy9, O, P, 0, O);
+    const bool ok_w1 = ht_wmma(w, dx + (size_t)4 * K, false, K, dy1, O, 1, 0, O);
+    const bool ok_g1 = ht_gemv(w, dx, false, K, dyg, O, 1, 0, O);
+    TCK(hipStreamSynchronize(g_str));
+    std::vector<float> hy9((size_t)P * O), hy1(O), hyg(O);
+    TCK(hipMemcpy(hy9.data(), dy9, hy9.size() * 4, hipMemcpyDeviceToHost));
+    TCK(hipMemcpy(hy1.data(), dy1, hy1.size() * 4, hipMemcpyDeviceToHost));
+    TCK(hipMemcpy(hyg.data(), dyg, hyg.size() * 4, hipMemcpyDeviceToHost));
+    double ri_diff = (!ok_w9 || !ok_w1) ? 1.0 : 0.0;
+    for (int r = 0; r < O; r++)
+      if (hy9[(size_t)4 * O + r] != hy1[r]) ri_diff = 1.0;
+    check("ht4n_wmma_row_invariance", ri_diff, 0.0);
+
+    auto bf2f = [](uint16_t u) {
+      uint32_t b = (uint32_t)u << 16;
+      float f;
+      memcpy(&f, &b, 4);
+      return f;
+    };
+    double maxrel = ok_g1 ? 0.0 : 1.0, ref_peak = 1e-6;
+    std::vector<double> ref0(O, 0.0);
+    for (int r = 0; r < O; r++) {
+      double s = 0.0;
+      for (int c = 0; c < K; c++) s += (double)bf2f(hbf0[(size_t)r * K + c]) * (double)xf[c];
+      ref0[r] = s;
+      ref_peak = std::max(ref_peak, fabs(s));
+    }
+    for (int r = 0; r < O; r++)
+      maxrel = std::max(maxrel, fabs((double)hyg[r] - ref0[r]) / ref_peak);
+    check("ht4n_gemv_vs_deq_bf16", maxrel, 5e-3);
+
+    TCK(hipFree(dw));
+    TCK(hipFree(dsuh));
+    TCK(hipFree(dsvh));
+    TCK(hipFree(dx));
+    TCK(hipFree(dy1));
+    TCK(hipFree(dy9));
+    TCK(hipFree(dyg));
+    TCK(hipFree(dbf0));
+    TCK(hipFree(dbf1));
   }
 
   printf(fails ? "== %d FAILURES ==\n" : "== ALL PASS ==\n", fails);

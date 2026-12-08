@@ -97,10 +97,10 @@ int main(int argc, char** argv) {
            h.magic, h.version, h.tensor_count, (unsigned long)h.records_offset,
            (unsigned long)h.data_offset, (unsigned long)h.file_size, h.model_name);
     const char* filter = (argc >= 4) ? argv[3] : nullptr;
-    uint64_t dtype_count[16] = {0};
+    uint64_t dtype_count[32] = {0};
     uint64_t shown = 0;
     for (const auto& r : recs) {
-      if (r.dtype < 16) dtype_count[r.dtype]++;
+      if (r.dtype < 32) dtype_count[r.dtype]++;
       std::string name = rec_name(r);
       if (argc >= 3 && strcmp(argv[2], "--list") == 0) {
         if (!filter || name.find(filter) != std::string::npos) {
@@ -117,7 +117,7 @@ int main(int argc, char** argv) {
       }
     }
     printf("dtype histogram:");
-    for (int i = 0; i < 16; i++)
+    for (int i = 0; i < 32; i++)
       if (dtype_count[i]) printf("  [%d]=%lu", i, (unsigned long)dtype_count[i]);
     printf("\n");
     if (argc >= 3) printf("listed %lu tensors\n", (unsigned long)shown);

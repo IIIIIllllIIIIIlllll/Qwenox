@@ -9,8 +9,12 @@ LAUNCHER=start_hgn.sh
 source "$ROOT/tools/pipeline/serve_common.sh"
 serve_init "$@"
 
-for f in "$MODEL_FILE" "$NGRAM_FILE" "$OVERLAY_FILE" "$MTP_FILE" "$VISION_FILE"; do
-  [[ -z "$f" || "$f" == *.hgn ]] || fail "$LAUNCHER 只接受 .hgn 权重：$f（GGUF 请用 bash start_gguf.sh）"
+for f in "$MODEL_FILE" "$OVERLAY_FILE"; do
+  [[ -z "$f" || "$f" == *.hgn ]] || fail "$LAUNCHER 主模型与 overlay 只接受 .hgn 权重：$f（GGUF 请用 bash start_gguf.sh）"
+done
+for f in "$NGRAM_FILE" "$MTP_FILE" "$VISION_FILE"; do
+  [[ -z "$f" || "$f" == *.hgn || "$f" == *.gguf ]] || \
+    fail "$LAUNCHER 的 NGRAM_FILE / MTP_FILE / VISION_FILE 只接受 .hgn 或 .gguf：$f"
 done
 need 主模型 "$MODEL_FILE"
 NGRAM_FILE=${NGRAM_FILE:-$MODEL_FILE}

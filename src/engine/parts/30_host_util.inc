@@ -1,5 +1,7 @@
 // ============================ host side =====================================
 
+static inline bool is_ht_dtype(uint32_t dt) { return dt == 16 || dt == 26 || dt == 27; }
+
 // --- Windows 单 arena 分配器 ------------------------------------------------
 // Windows/ROCm 路由规则（tools/winprobe 实测）：进程累计中小额分配 >32 GiB 后
 // 新分配会被路由到共享内存（主机 RAM，越界即灾难）；而单次大额 hipMalloc
@@ -221,7 +223,9 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
   const size_t kv_rows = kv_paged ? (kvpool + 1) * KV_PAGE : mc;
   const size_t ik_rows = kv_paged ? (kvpool + 1) * KV_PAGE_BLOCKS : ib;
   // MTP draft head（构造函数同款开启条件）
-  const bool moe_default = moe_det && !getenv("QWENOX_MOE_ORDERED") &&
+  const char* nospec_e = getenv("QWENOX_NOSPEC");
+  const bool nospec = nospec_e != nullptr && strcmp(nospec_e, "0") != 0;
+  const bool moe_default = !nospec && moe_det && !getenv("QWENOX_MOE_ORDERED") &&
                            !getenv("QWENOX_MOE_HOST_ROUTE") &&
                            !getenv("QWENOX_MOE_UNTILED") &&
                            !getenv("QWENOX_MOE_FP32_IO");
@@ -316,7 +320,9 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
   add(BP * 32 * sizeof(float2));  // ropecs
   add(BP * 4 * 4 + BP * 16 * 4 * 2 + BP * 4);  // w4b topidsb topwb sgb
   add(BP * 16 * 4 * 2);       // injp[2] (HC inject fusion partials)
-  add(BP * g_cfg.topk * (moe_det ? gd : (size_t)g_cfg.moe_mid * 2) * (guvb_f16_env() ? 2 : 4));  // guvb
+  add(std::max<size_t>(
+      BP * g_cfg.topk * (moe_det ? gd : (size_t)g_cfg.moe_mid * 2) * (guvb_f16_env() ? 2 : 4),
+      std::min<size_t>(BP, 48) * g_cfg.topk * gd * 4));  // guvb
   add(BP * g_cfg.topk * g_cfg.moe_mid * 4);          // hidb
   add(BP * std::max(rb, nqkv) * 2 + BP * std::max(gv, qq) * 2);  // xbf16 xbf16b
   // d_skx（B3 split-K，与 GpuModel::gemm_splitk_on 同步）
@@ -349,8 +355,8 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
       std::vector<size_t> per(g_cfg.layers, 0);
       for (auto& kv : ck.tensors()) {
         const Tensor& t = kv.second;
-        if (!(t.dtype == 5 || t.dtype == 7 || t.dtype == 8 || t.dtype == 16 || t.dtype == 24 ||
-              t.dtype == 26 ||
+        if (!(t.dtype == 5 || t.dtype == 7 || t.dtype == 8 || is_ht_dtype(t.dtype) ||
+              t.dtype == 24 ||
               (t.dtype >= 100 && ggd::type_ok((int)t.dtype - ggd::kDtypeBase))))
           continue;
         if (kv.first.rfind("layers.", 0) != 0) continue;
@@ -629,6 +635,238 @@ static void gguf_cfg_apply(const gguf::File& f) {
           "shexp=%d ple=%dx16 vocab=%d ctx=%d\n",
           arch.c_str(), d, nl, hv, hk, hq, hkv, gr, e, tk, mid, smid, ple_row, vocab, ctx);
 }
+
+static bool gguf_mtp_sidecar_ok(const gguf::File& m);
+static void gguf_mtp_sidecar_drop();
+static bool gguf_nospec();
+static bool gguf_has_embedded_mtp(const gguf::File& f, int trunk_layers);
+static const gguf::File* gguf_mtp_source();
+
+// Populate g_cfg dynamically from an HGN checkpoint's tensor shapes (when not
+// already configured from GGUF metadata) and optionally attach external .gguf
+// overlays: a zero-copy PLE n-gram table view (per_layer_token_embd.weight or
+// QWENOX_GGUF_PLE=<path>) and/or a GGUF MTP sidecar (blk.<L>.nextn.* or
+// QWENOX_GGUF_MTP=<path>).
+static void hgn_cfg_and_ple_apply(Checkpoint& ck, const std::vector<std::string>& gguf_overlays = {},
+                                  bool want_ple = true) {
+  const char* gp = getenv("QWENOX_GGUF");
+  if (g_gguf_cfg_applied || (gp && *gp)) return;
+
+  const Tensor* emb = ck.find("embed_tokens.weight");
+  if (emb && emb->ndims == 2) {
+    const int vocab = (int)emb->dims[0];
+    const int d = (int)emb->dims[1];
+    int max_l = -1;
+    for (const auto& kv : ck.tensors()) {
+      const std::string& nm = kv.first;
+      if (nm.compare(0, 7, "layers.") != 0) continue;
+      const char* p = nm.c_str() + 7;
+      char* endp = nullptr;
+      long lv = strtol(p, &endp, 10);
+      if (endp != p && *endp == '.' && lv >= 0 && lv < 1024)
+        max_l = std::max(max_l, (int)lv);
+    }
+    if (max_l >= 0) {
+      const int nl = max_l + 1;
+      int fai = g_cfg.full_attn_interval;
+      for (int l = 0; l < nl; l++) {
+        if (ck.find("layers." + std::to_string(l) + ".self_attn.q_proj.weight")) {
+          fai = l + 1;
+          break;
+        }
+      }
+      int gr = g_cfg.gr_rank, br = g_cfg.branches;
+      if (const Tensor* t =
+              ck.find("layers.0.attn_hyper_connection.input_mix_weight_down.weight");
+          t && t->ndims == 2 && d > 0 && (t->dims[1] % (uint64_t)d) == 0) {
+        gr = (int)t->dims[0];
+        br = (int)(t->dims[1] / (uint64_t)d);
+      }
+      int hv = g_cfg.gdn_hv, dk = g_cfg.gdn_dk, hk = g_cfg.gdn_hk, cv = g_cfg.gdn_conv;
+      if (const Tensor* t = ck.find("layers.0.linear_attn.in_proj_a.weight");
+          t && t->ndims == 2)
+        hv = (int)t->dims[0];
+      if (const Tensor* t = ck.find("layers.0.linear_attn.norm.weight"); t && t->ndims == 1)
+        dk = (int)t->dims[0];
+      if (const Tensor* t = ck.find("layers.0.linear_attn.in_proj_qkv.weight");
+          t && t->ndims == 2 && dk > 0 && t->dims[0] > (uint64_t)hv * dk &&
+          ((t->dims[0] - (uint64_t)hv * dk) % (uint64_t)(2 * dk)) == 0)
+        hk = (int)((t->dims[0] - (uint64_t)hv * dk) / (uint64_t)(2 * dk));
+      if (const Tensor* t = ck.find("layers.0.linear_attn.conv1d.weight"); t && t->ndims >= 1)
+        cv = (int)t->dims[t->ndims - 1];
+
+      const std::string qpfx = "layers." + std::to_string(fai - 1) + ".self_attn.";
+      int dh = g_cfg.qsa_dh, hkv = g_cfg.qsa_hkv, hq = g_cfg.qsa_hq;
+      if (const Tensor* t = ck.find(qpfx + "q_norm.weight"); t && t->ndims == 1)
+        dh = (int)t->dims[0];
+      if (const Tensor* t = ck.find(qpfx + "k_proj.weight");
+          t && t->ndims == 2 && dh > 0 && (t->dims[0] % (uint64_t)dh) == 0)
+        hkv = (int)(t->dims[0] / (uint64_t)dh);
+      if (const Tensor* t = ck.find(qpfx + "q_proj.weight");
+          t && t->ndims == 2 && dh > 0 && (t->dims[0] % (uint64_t)(2 * dh)) == 0)
+        hq = (int)(t->dims[0] / (uint64_t)(2 * dh));
+
+      int e = g_cfg.experts, mid = g_cfg.moe_mid, smid = g_cfg.shexp_mid;
+      if (const Tensor* t = ck.find("layers.0.mlp.gate.weight"); t && t->ndims == 2)
+        e = (int)t->dims[0];
+      if (const Tensor* t = ck.find("layers.0.mlp.experts.down_proj.weight");
+          t && t->ndims == 3)
+        mid = (int)t->dims[2];
+      if (const Tensor* t = ck.find("layers.0.mlp.shared_expert.gate_proj.weight");
+          t && t->ndims == 2)
+        smid = (int)t->dims[0];
+
+      int tk = (e >= 512) ? 10 : 8;
+      if (const char* te = getenv("QWENOX_TOPK"); te && *te) tk = atoi(te);
+
+      int ple_row = d / 16;
+      if (const Tensor* t = ck.find("layers.1.ple.value_proj.weight");
+          t && t->ndims == 2 && (t->dims[0] % 16) == 0)
+        ple_row = (int)(t->dims[0] / 16);
+      const int ple_layer = 1;
+      const int rdim = g_cfg.rotary_dim;
+      int ctx = (d == 2048 && nl == 40) ? 1048576 : g_cfg.context_length;
+      double rtheta = g_cfg.rope_theta;
+      float neps = g_cfg.norm_eps;
+
+      auto chk = [](bool ok, const std::string& msg) {
+        if (!ok) throw std::runtime_error("HGN cfg: " + msg);
+      };
+      chk(d > 0 && d % 128 == 0 && d <= 2560,
+          "unsupported embedding_length " + std::to_string(d) +
+              " (supported: multiples of 128 <= 2560)");
+      chk(fai == 4, "unsupported full_attention_interval " + std::to_string(fai));
+      chk(nl > 0 && nl % fai == 0,
+          "unsupported trunk block_count " + std::to_string(nl));
+      chk(br == 4, "unsupported hyper_connection.count " + std::to_string(br));
+      chk(gr > 0 && gr % 64 == 0,
+          "unsupported hyper_connection.low_rank " + std::to_string(gr));
+      chk(hk == 16 && dk == 128 && cv == 4,
+          "unsupported GDN params hk=" + std::to_string(hk) + " dk=" + std::to_string(dk) +
+              " conv=" + std::to_string(cv));
+      chk(hv > 0 && hv % hk == 0 && hv <= 48,
+          "unsupported GDN hv " + std::to_string(hv));
+      chk(hkv == 2 && dh == 256 && rdim == 64,
+          "unsupported QSA params hkv=" + std::to_string(hkv) + " dh=" + std::to_string(dh));
+      chk(hq > 0 && hq % hkv == 0 && hq <= 24,
+          "unsupported QSA hq " + std::to_string(hq));
+      chk(e >= 32 && e <= 512, "unsupported expert_count " + std::to_string(e));
+      chk(tk > 0 && tk <= 16, "unsupported topk " + std::to_string(tk));
+      chk(mid > 0 && mid % 64 == 0, "unsupported moe_mid " + std::to_string(mid));
+      chk(smid > 0 && smid % 64 == 0, "unsupported shexp_mid " + std::to_string(smid));
+      chk(ple_row * 16 == d && ple_row % 32 == 0,
+          "unsupported PLE row=" + std::to_string(ple_row));
+
+      const bool non_default = (d != g_cfg.d || nl != g_cfg.layers || e != g_cfg.experts ||
+                                tk != g_cfg.topk || mid != g_cfg.moe_mid);
+      g_cfg.d = d;
+      g_cfg.layers = nl;
+      g_cfg.branches = br;
+      g_cfg.gr_rank = gr;
+      g_cfg.gdn_hk = hk;
+      g_cfg.gdn_hv = hv;
+      g_cfg.gdn_dk = dk;
+      g_cfg.gdn_dv = dk;
+      g_cfg.gdn_conv = cv;
+      g_cfg.qsa_hq = hq;
+      g_cfg.qsa_hkv = hkv;
+      g_cfg.qsa_dh = dh;
+      g_cfg.experts = e;
+      g_cfg.topk = tk;
+      g_cfg.moe_mid = mid;
+      g_cfg.shexp_mid = smid;
+      g_cfg.full_attn_interval = fai;
+      g_cfg.ple_row = ple_row;
+      g_cfg.ple_layer = ple_layer;
+      g_cfg.context_length = ctx;
+      if (g_cfg.rope.original_max_position_embeddings == 262144 && ctx != 262144)
+        g_cfg.rope.original_max_position_embeddings = ctx;
+      g_cfg.rope_theta = rtheta;
+      g_cfg.norm_eps = neps;
+      g_cfg.vocab = vocab;
+      if (non_default) {
+        fprintf(stderr,
+                "hgn cfg: d=%d layers=%d gdn=%d/%d qsa=%d/%d gr=%d moe=%d/top%d/mid%d "
+                "shexp=%d ple=%dx16 vocab=%d ctx=%d\n",
+                d, nl, hv, hk, hq, hkv, gr, e, tk, mid, smid, ple_row, vocab, ctx);
+      }
+    }
+  }
+
+  // Classify positional .gguf overlays (PLE table vs MTP sidecar) and env paths.
+  bool ple_from_ovl = false;
+  for (const auto& p : gguf_overlays) {
+    if (p.empty()) continue;
+    auto* gf = new gguf::File(p.c_str());
+    const bool has_ple = gf->find("per_layer_token_embd.weight") != nullptr;
+    const bool has_mtp = gguf_has_embedded_mtp(*gf, g_cfg.layers);
+    if (has_ple) {
+      delete g_gguf_ple;
+      g_gguf_ple = gf;
+      ple_from_ovl = true;
+    } else if (has_mtp) {
+      delete g_gguf_mtp;
+      g_gguf_mtp = gf;
+    } else if (!g_gguf_ple) {
+      g_gguf_ple = gf;
+    } else {
+      delete gf;
+    }
+  }
+  if (!g_gguf_ple) {
+    const char* pe = getenv("QWENOX_GGUF_PLE");
+    if (pe && *pe && strcmp(pe, "0") != 0 && strcmp(pe, "1") != 0) {
+      g_gguf_ple = new gguf::File(pe);
+      ple_from_ovl = true;
+    }
+  }
+
+  // Refine optional metadata (topk, ctx, rope_theta, norm_eps) from matching GGUF.
+  if (const gguf::File* meta_gg = g_gguf_ple ? g_gguf_ple : g_gguf_mtp) {
+    const std::string a = meta_gg->arch();
+    if (!a.empty() && (int)meta_gg->kv_i(a + ".embedding_length", g_cfg.d) == g_cfg.d &&
+        (int)meta_gg->kv_i(a + ".expert_count", g_cfg.experts) == g_cfg.experts) {
+      if (!getenv("QWENOX_TOPK"))
+        g_cfg.topk = (int)meta_gg->kv_i(a + ".expert_used_count", g_cfg.topk);
+      const int ctx = (int)meta_gg->kv_i(a + ".context_length", g_cfg.context_length);
+      g_cfg.context_length = ctx;
+      if (g_cfg.rope.original_max_position_embeddings == 262144 && ctx != 262144)
+        g_cfg.rope.original_max_position_embeddings = ctx;
+      g_cfg.rope_theta = meta_gg->kv_f(a + ".rope.freq_base", g_cfg.rope_theta);
+      g_cfg.norm_eps =
+          (float)meta_gg->kv_f(a + ".attention.layer_norm_rms_epsilon", g_cfg.norm_eps);
+    }
+  }
+
+  if (want_ple && g_gguf_ple && g_gguf_ple->find("per_layer_token_embd.weight") &&
+      (ple_from_ovl || !ck.find("layers.1.ple.ngram_embedding.weight"))) {
+    gguf_map::add_ple_table_file(ck, *g_gguf_ple, g_cfg.ple_row);
+  }
+
+  // Optional GGUF MTP sidecar on an HGN base (positional mtp-*.gguf or QWENOX_GGUF_MTP):
+  // synthesize mtp.* non-expert tensors (overriding base .hgn mtp.*), while
+  // gguf_experts_open() attaches blk.<layers>.ffn_*_exps into g_ggx_mtp.
+  if (const gguf::File* mtp_src = gguf_mtp_source()) {
+    gguf_map::Opts map_opts;
+    map_opts.dims.d = g_cfg.d;
+    map_opts.dims.layers = g_cfg.layers;
+    map_opts.dims.branches = g_cfg.branches;
+    map_opts.dims.gdn_hk = g_cfg.gdn_hk;
+    map_opts.dims.gdn_dk = g_cfg.gdn_dk;
+    map_opts.dims.gdn_hv = g_cfg.gdn_hv;
+    map_opts.dims.gdn_dv = g_cfg.gdn_dv;
+    map_opts.dims.gdn_conv = g_cfg.gdn_conv;
+    map_opts.dims.qsa_hq = g_cfg.qsa_hq;
+    map_opts.dims.qsa_hkv = g_cfg.qsa_hkv;
+    map_opts.dims.qsa_dh = g_cfg.qsa_dh;
+    map_opts.dims.gr_rank = g_cfg.gr_rank;
+    map_opts.dims.shexp_mid = g_cfg.shexp_mid;
+    map_opts.dims.ple_row = g_cfg.ple_row;
+    map_opts.dims.ple_layer = g_cfg.ple_layer;
+    const size_t nm = gguf_map::build_mtp(ck, *mtp_src, map_opts);
+    fprintf(stderr, "hgn mtp: %zu tensors from GGUF MTP sidecar\n", nm);
+  }
+}
 static bool gguf_mtp_sidecar_ok(const gguf::File& m) {
   const std::string a = m.arch();
   return m.kv_i(a + ".expert_count", 512) == g_cfg.experts &&
@@ -677,6 +915,14 @@ static const gguf::File* gguf_mtp_source() {
     gguf_mtp_sidecar_drop();
     return nullptr;
   }
+  if (g_gguf_mtp) {
+    if (gguf_mtp_sidecar_ok(*g_gguf_mtp)) {
+      g_gguf_mtp_embedded = false;
+      return g_gguf_mtp;
+    }
+    gguf_mtp_sidecar_drop();
+    return nullptr;
+  }
   if (g_gguf && gguf_has_embedded_mtp(*g_gguf, g_cfg.layers)) {
     g_gguf_mtp_embedded = true;
     return g_gguf;
@@ -695,14 +941,16 @@ static bool is_gguf_experts(const std::string& n) {
 static bool g_ggx_opened = false;
 static void gguf_experts_open() {
   const char* path = getenv("QWENOX_GGUF");
-  if (!path || !*path || g_ggx_opened) return;
-  if (!g_gguf) g_gguf = new gguf::File(path);  // may be open already (gguf_dense_apply)
-  const bool i4r_embedded = gguf_map::has_i4r(*g_gguf);
-  const bool ht4r_embedded = gguf_map::has_ht4r_experts(*g_gguf);
-  const bool trunk_off = i4r_embedded || ht4r_embedded ||
+  const bool has_main = path && *path;
+  if (g_ggx_opened) return;
+  if (!has_main && !gguf_mtp_source()) return;
+  if (has_main && !g_gguf) g_gguf = new gguf::File(path);  // may be open already (gguf_dense_apply)
+  const bool i4r_embedded = has_main && gguf_map::has_i4r(*g_gguf);
+  const bool ht4r_embedded = has_main && gguf_map::has_ht4r_experts(*g_gguf);
+  const bool trunk_off = !has_main || i4r_embedded || ht4r_embedded ||
       (getenv("QWENOX_GGUF_EXPERTS") && !strcmp(getenv("QWENOX_GGUF_EXPERTS"), "0"));
   auto t0 = std::chrono::steady_clock::now();
-  gguf_cfg_apply(*g_gguf);
+  if (has_main) gguf_cfg_apply(*g_gguf);
   struct Range { uintptr_t a, b; };
   std::vector<Range> rs;
   size_t bytes = 0;
@@ -756,7 +1004,7 @@ static void gguf_experts_open() {
     }
   }
   GgExperts mtpx;
-  const bool mtp_ht4r = gguf_map::has_ht4r_mtp(*g_gguf);
+  const bool mtp_ht4r = has_main && gguf_map::has_ht4r_mtp(*g_gguf);
   const char* mx = getenv("QWENOX_GGUF_MTP_EXPERTS");
   if (const gguf::File* mtp_src = gguf_mtp_source(); mtp_src && !mtp_ht4r && !(mx && !strcmp(mx, "0")))
     mtpx = take(*mtp_src, g_cfg.layers, true);  // the MTP block follows the trunk
@@ -791,8 +1039,10 @@ static void gguf_experts_open() {
   const char* how = "registered";
 #endif
   if (trunk_off) {
-    const char* tag = i4r_embedded ? "embedded i4r (Qwenox extension)"
-                                   : "off (QWENOX_GGUF_EXPERTS=0), hgn experts";
+    const char* tag = !has_main      ? "hgn trunk experts"
+                      : i4r_embedded ? "embedded i4r (Qwenox extension)"
+                      : ht4r_embedded ? "embedded ht4r (Qwenox extension)"
+                                     : "off (QWENOX_GGUF_EXPERTS=0), hgn experts";
     if (gg_mtp_on()) {
       fprintf(stderr, "gguf experts: %s + %s (%.2f GiB, %zu ranges %s, %.1f s; gate+up/down: %s/%s)\n",
               tag, g_gguf_mtp_embedded ? "embedded MTP" : "MTP sidecar",
@@ -890,7 +1140,8 @@ static void gguf_dense_apply(Checkpoint& ck) {
   {
     auto prev_keep = gguf_map::g_keep;
     gguf_map::g_keep = [&ck, prev_keep](const std::string& nm) {
-      if (const Tensor* cur = ck.find(nm); cur && cur->dtype == 26) return false;
+      if (const Tensor* cur = ck.find(nm); cur && (cur->dtype == 26 || cur->dtype == 27))
+        return false;
       return prev_keep ? prev_keep(nm) : true;
     };
   }
@@ -983,7 +1234,7 @@ static void gguf_dense_apply(Checkpoint& ck) {
 // (the device arena has them). Small ones stay: ensure_hcnorm/ensure_norm256
 // upload norms lazily from the host record.
 static void gguf_dense_release(Checkpoint& ck) {
-  if (!g_gguf_dense) return;
+  if (!g_gguf_dense && !g_gguf_mtp) return;
   size_t f = ck.release_owned([](const Tensor& t) { return t.data_size < ((size_t)1 << 20); });
   fprintf(stderr, "gguf dense: released %.2f GiB of host copies\n", f / 1073741824.0);
 #ifdef _WIN32
@@ -1076,6 +1327,10 @@ static void load_arena(const Checkpoint& ck) {
   };
   gguf_experts_open();
   size_t total = 0, xbytes = 0;
+#ifndef _WIN32
+  struct HgnExpRange { uintptr_t a, b; };
+  std::vector<HgnExpRange> exp_rs;
+#endif
   for (auto& kv : ck.tensors()) {
     const Tensor& t = kv.second;
     if (is_ple_offarena(t)) continue;  // PLE table / u64 config
@@ -1083,11 +1338,9 @@ static void load_arena(const Checkpoint& ck) {
     if (is_gguf_experts(t.name)) continue;  // served from GGUF
 #ifndef _WIN32
     if (is_experts(t.name)) {
-      hipError_t re =
-          hipHostRegister((void*)t.data, t.data_size, hipHostRegisterMapped);
-      if (re != hipSuccess)
-        throw std::runtime_error(std::string("hipHostRegister ") + t.name +
-                                 ": " + hipGetErrorString(re));
+      const uintptr_t a = (uintptr_t)t.data & ~(uintptr_t)4095;
+      const uintptr_t b = ((uintptr_t)t.data + t.data_size + 4095) & ~(uintptr_t)4095;
+      exp_rs.push_back({a, b});
       g_devtensor[t.name] = t.data;  // 注册后 host 指针即设备指针,kernel 直读
       xbytes += t.data_size;
       continue;
@@ -1095,6 +1348,25 @@ static void load_arena(const Checkpoint& ck) {
 #endif
     total += (t.data_size + 255) & ~255ull;
   }
+#ifndef _WIN32
+  if (!exp_rs.empty()) {
+    std::sort(exp_rs.begin(), exp_rs.end(),
+              [](const HgnExpRange& x, const HgnExpRange& y) { return x.a < y.a; });
+    std::vector<HgnExpRange> merged;
+    for (const HgnExpRange& r : exp_rs) {
+      if (!merged.empty() && r.a < merged.back().b)
+        merged.back().b = std::max(merged.back().b, r.b);
+      else
+        merged.push_back(r);
+    }
+    for (const HgnExpRange& r : merged) {
+      hipError_t re = hipHostRegister((void*)r.a, r.b - r.a, hipHostRegisterMapped);
+      if (re != hipSuccess)
+        throw std::runtime_error(std::string("hipHostRegister hgn experts: ") +
+                                 hipGetErrorString(re));
+    }
+  }
+#endif
   // Windows: GGUF routed experts (trunk + MTP sidecar) are copied into the
   // same arena (no hipHostRegister direct-read path, see above); their
   // GgExperts pointers are re-pointed below.
@@ -1439,13 +1711,13 @@ static void v2_init(const Checkpoint& ck) {
     CK(hipMemcpy(d, h.data(), want * 4, hipMemcpyHostToDevice));
     return up[n] = d;
   };
-  int n16 = 0, n16_exp = 0, n23 = 0, n24 = 0, n26 = 0;
+  int n16 = 0, n16_exp = 0, n23 = 0, n24 = 0, n26 = 0, n27 = 0, n27_exp = 0;
   for (auto& kv : ck.tensors()) {
     const Tensor& t = kv.second;
     if (t.dtype == 24) n24++;
-    if (t.dtype != 16 && t.dtype != 23 && t.dtype != 26) continue;
+    if (!is_ht_dtype(t.dtype) && t.dtype != 23) continue;
     const uint64_t K = t.dims[t.ndims - 1], O = t.dims[t.ndims - 2];
-    const uint64_t E = ((t.dtype == 26 || t.dtype == 16) && t.ndims == 3) ? t.dims[0] : 1;
+    const uint64_t E = (is_ht_dtype(t.dtype) && t.ndims == 3) ? t.dims[0] : 1;
     if (K % 128 || O % 128)
       throw std::runtime_error("hgn v2: " + t.name + " off the 128 grid");
     std::string base = t.name;
@@ -1464,10 +1736,13 @@ static void v2_init(const Checkpoint& ck) {
     if (t.dtype == 16) {
       if (t.ndims == 3) n16_exp++;
       else n16++;
+    } else if (t.dtype == 27) {
+      if (t.ndims == 3) n27_exp++;
+      else n27++;
     } else if (t.dtype == 23) n23++;
     else n26++;
   }
-  if (!n16 && !n16_exp && !n23 && !n24 && !n26) return;
+  if (!n16 && !n16_exp && !n23 && !n24 && !n26 && !n27 && !n27_exp) return;
   g_hgn_v2 = true;
   const float cb[16] = {-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7};
   CK(hipMalloc(&g_i4r_cb, sizeof cb));
@@ -1476,8 +1751,10 @@ static void v2_init(const Checkpoint& ck) {
   CK(hipMemset(g_ht_zs, 0, kHtZs * 4));
   CK(hipMalloc(&g_ht_cnt, 4096 * 4));
   CK(hipMemset(g_ht_cnt, 0, 4096 * 4));
-  fprintf(stderr, "hgn v2: %d ht dense, %d ht experts, %d i4r experts, %d ht4r, %d q6g64 HC, %zu sidecars (f32)\n",
-          n16, n16_exp, n23, n26, n24, up.size());
+  fprintf(stderr,
+          "hgn v2: %d ht dense, %d ht experts, %d ht4 dense, %d ht4 experts, %d i4r experts, "
+          "%d ht4r, %d q6g64 HC, %zu sidecars (f32)\n",
+          n16, n16_exp, n27, n27_exp, n23, n26, n24, up.size());
 }
 
 static WView wview(const Tensor& t) {
@@ -1496,13 +1773,13 @@ static WView wview(const Tensor& t) {
     w.scale_stride = w.cols / 128 * 2;  // unpadded f16 per 128 cols
   } else if (t.dtype == 24) {
     w.scale_stride = q6g64_stride(w.cols);  // full interleaved row stride
-  } else if (t.dtype == 16 && t.ndims == 3) {
-    // Halogen v2 3D trellis experts: 3-bit L3 (6144 B/tile) vs 4-bit L4 (8192 B/tile).
+  } else if ((t.dtype == 16 || t.dtype == 27) && t.ndims == 3) {
+    // Halogen v2 / 0.22+ 3D trellis experts: 3-bit L3 (6144 B/tile) vs 4-bit L4 (8192 B/tile).
     w.scale_stride = (t.data_size == t.numel() * 3 / 8) ? 3 : 4;
   } else {
     w.scale_stride = 0;
   }
-  if (t.dtype == 16 || t.dtype == 23 || t.dtype == 26) {
+  if (is_ht_dtype(t.dtype) || t.dtype == 23) {
     auto it = g_v2rot.find(t.name);
     if (it == g_v2rot.end()) throw std::runtime_error("hgn v2: planes not loaded for " + t.name);
     w.suh = it->second.suh;
@@ -1542,25 +1819,21 @@ static void ht_gemv_p(const WView& w, const void* x, bool xbf16, uint64_t xs, fl
     throw std::runtime_error("ht gemv: split-K scratch too small");
   const size_t lds = (size_t)std::max(P * tpc, 8 * P) * 128 * 4;
   const dim3 grid((unsigned)nty, (unsigned)ks);
-  if (w.dtype == 26) {
-    if (xbf16)
-      k_ht_gemv<P, uint16_t, true><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const uint16_t*)x, xs,
-                                                              y, ys, nty * 128, K, (int)nrows, tpb,
-                                                              tpc, g_ht_zs, g_ht_cnt);
-    else
-      k_ht_gemv<P, float, true><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const float*)x, xs, y,
-                                                           ys, nty * 128, K, (int)nrows, tpb, tpc,
-                                                           g_ht_zs, g_ht_cnt);
-  } else {
-    if (xbf16)
-      k_ht_gemv<P, uint16_t, false><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const uint16_t*)x, xs,
-                                                               y, ys, nty * 128, K, (int)nrows, tpb,
-                                                               tpc, g_ht_zs, g_ht_cnt);
-    else
-      k_ht_gemv<P, float, false><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const float*)x, xs, y,
-                                                            ys, nty * 128, K, (int)nrows, tpb, tpc,
-                                                            g_ht_zs, g_ht_cnt);
-  }
+#define QWENOX_RUN_HTG_ST(HM)                                                                        \
+  do {                                                                                               \
+    if (xbf16)                                                                                       \
+      k_ht_gemv<P, uint16_t, HM><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const uint16_t*)x,   \
+                                                            xs, y, ys, nty * 128, K, (int)nrows,     \
+                                                            tpb, tpc, g_ht_zs, g_ht_cnt);            \
+    else                                                                                             \
+      k_ht_gemv<P, float, HM><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const float*)x, xs, y,  \
+                                                         ys, nty * 128, K, (int)nrows, tpb, tpc,     \
+                                                         g_ht_zs, g_ht_cnt);                         \
+  } while (0)
+  if (w.dtype == 26) QWENOX_RUN_HTG_ST(1);
+  else if (w.dtype == 27) QWENOX_RUN_HTG_ST(2);
+  else QWENOX_RUN_HTG_ST(0);
+#undef QWENOX_RUN_HTG_ST
 }
 #endif  // !QWENOX_SPLIT_TU
 static bool ht_gemv(const WView& w, const void* x, bool xbf16, uint64_t xs, float* y,
@@ -1585,7 +1858,7 @@ static bool ht_gemv_multi(const WView* ws, float* const* ys, int nm, const float
 #else
   if (nm < 2 || nm > 4 || (((uintptr_t)x) & 15)) return false;
   const int dt = ws[0].dtype;
-  if (dt != 16 && dt != 26) return false;
+  if (!is_ht_dtype(dt)) return false;
   const uint64_t K64 = ws[0].cols;
   if (K64 == 0 || (K64 & 127)) return false;
   const int K = (int)K64, ntx = K / 128;
@@ -1638,9 +1911,11 @@ static bool ht_gemv_multi(const WView* ws, float* const* ys, int nm, const float
   }
   const size_t lds = (size_t)std::max(max_tpc, 8) * 128 * 4;
   if (dt == 26)
-    k_ht_gemv_multi<true><<<(unsigned)total_blocks, 256, lds, g_str>>>(x, B);
+    k_ht_gemv_multi<1><<<(unsigned)total_blocks, 256, lds, g_str>>>(x, B);
+  else if (dt == 27)
+    k_ht_gemv_multi<2><<<(unsigned)total_blocks, 256, lds, g_str>>>(x, B);
   else
-    k_ht_gemv_multi<false><<<(unsigned)total_blocks, 256, lds, g_str>>>(x, B);
+    k_ht_gemv_multi<0><<<(unsigned)total_blocks, 256, lds, g_str>>>(x, B);
   return true;
 #endif
 }
@@ -1689,25 +1964,21 @@ static void ht_wmma_p(const WView& w, const void* x, bool xbf16, uint64_t xs, fl
   const int tpc = std::max(1, std::min(tpb, ldskb * 1024 / (P * 128 * 2)));
   const size_t lds = std::max((size_t)P * (tpc * 128 + 8) * 2, (size_t)P * 128 * 4);
   const dim3 grid((unsigned)nty, (unsigned)ks);
-  if (w.dtype == 26) {
-    if (xbf16)
-      k_ht_wmma<NPT, uint16_t, true><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const uint16_t*)x,
-                                                                xs, y, ys, nty * 128, K, (int)nrows,
-                                                                tpb, tpc, P, g_ht_zs, g_ht_cnt);
-    else
-      k_ht_wmma<NPT, float, true><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const float*)x, xs, y,
-                                                             ys, nty * 128, K, (int)nrows, tpb, tpc, P,
-                                                             g_ht_zs, g_ht_cnt);
-  } else {
-    if (xbf16)
-      k_ht_wmma<NPT, uint16_t, false><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const uint16_t*)x,
-                                                                 xs, y, ys, nty * 128, K, (int)nrows,
-                                                                 tpb, tpc, P, g_ht_zs, g_ht_cnt);
-    else
-      k_ht_wmma<NPT, float, false><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const float*)x, xs, y,
-                                                              ys, nty * 128, K, (int)nrows, tpb, tpc, P,
-                                                              g_ht_zs, g_ht_cnt);
-  }
+#define QWENOX_RUN_HTW_ST(HM)                                                                        \
+  do {                                                                                               \
+    if (xbf16)                                                                                       \
+      k_ht_wmma<NPT, uint16_t, HM><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const uint16_t*)x, \
+                                                              xs, y, ys, nty * 128, K, (int)nrows,   \
+                                                              tpb, tpc, P, g_ht_zs, g_ht_cnt);       \
+    else                                                                                             \
+      k_ht_wmma<NPT, float, HM><<<grid, 256, lds, g_str>>>(codes, w.suh, svh, (const float*)x, xs,   \
+                                                           y, ys, nty * 128, K, (int)nrows, tpb,     \
+                                                           tpc, P, g_ht_zs, g_ht_cnt);               \
+  } while (0)
+  if (w.dtype == 26) QWENOX_RUN_HTW_ST(1);
+  else if (w.dtype == 27) QWENOX_RUN_HTW_ST(2);
+  else QWENOX_RUN_HTW_ST(0);
+#undef QWENOX_RUN_HTW_ST
 }
 #endif  // !QWENOX_SPLIT_TU
 // QWENOX_DENSE_WMMA (default on; =0 restores the fp32 k_ht_gemv path): every
@@ -1756,7 +2027,7 @@ static bool ht_wmma_pair(const WView& a, const WView& b, const void* x, bool xbf
 #ifdef QWENOX_SPLIT_TU
   return ht_wmma_pair_st(a, b, x, xbf16, xs, ya, yb, ys, P, g_str);
 #else
-  const bool ok_dt = (a.dtype == 16 && b.dtype == 16) || (a.dtype == 26 && b.dtype == 26);
+  const bool ok_dt = a.dtype == b.dtype && is_ht_dtype(a.dtype);
   if (P < 1 || P > kHtWmmaMaxP || !ok_dt || a.cols != b.cols)
     return false;
   if (a.rows % 128 || b.rows % 128) return false;
@@ -1773,32 +2044,28 @@ static bool ht_wmma_pair(const WView& a, const WView& b, const void* x, bool xbf
   const int tpc = std::max(1, std::min(tpb, ldskb * 1024 / (P * 128 * 2)));
   const size_t lds = std::max((size_t)P * (tpc * 128 + 8) * 2, (size_t)P * 128 * 4);
   const dim3 grid((unsigned)nty, (unsigned)ks);
-#define QWENOX_HTP(NPT)                                                                       \
+#define QWENOX_HTP_M(NPT, HM)                                                                 \
   do {                                                                                        \
-    if (a.dtype == 26) {                                                                      \
-      if (xbf16)                                                                              \
-        k_ht_wmma<NPT, uint16_t, true><<<grid, 256, lds, g_str>>>(                            \
-            a.data, a.suh, a.svh, (const uint16_t*)x, xs, ya, ys, nty * 128, K, (int)a.rows,  \
-            tpb, tpc, P, g_ht_zs, g_ht_cnt, na, b.data, b.suh, b.svh, yb, (int)b.rows);       \
-      else                                                                                    \
-        k_ht_wmma<NPT, float, true><<<grid, 256, lds, g_str>>>(                               \
-            a.data, a.suh, a.svh, (const float*)x, xs, ya, ys, nty * 128, K, (int)a.rows,     \
-            tpb, tpc, P, g_ht_zs, g_ht_cnt, na, b.data, b.suh, b.svh, yb, (int)b.rows);       \
-    } else {                                                                                  \
-      if (xbf16)                                                                              \
-        k_ht_wmma<NPT, uint16_t, false><<<grid, 256, lds, g_str>>>(                           \
-            a.data, a.suh, a.svh, (const uint16_t*)x, xs, ya, ys, nty * 128, K, (int)a.rows,  \
-            tpb, tpc, P, g_ht_zs, g_ht_cnt, na, b.data, b.suh, b.svh, yb, (int)b.rows);       \
-      else                                                                                    \
-        k_ht_wmma<NPT, float, false><<<grid, 256, lds, g_str>>>(                              \
-            a.data, a.suh, a.svh, (const float*)x, xs, ya, ys, nty * 128, K, (int)a.rows,     \
-            tpb, tpc, P, g_ht_zs, g_ht_cnt, na, b.data, b.suh, b.svh, yb, (int)b.rows);       \
-    }                                                                                         \
+    if (xbf16)                                                                                \
+      k_ht_wmma<NPT, uint16_t, HM><<<grid, 256, lds, g_str>>>(                                \
+          a.data, a.suh, a.svh, (const uint16_t*)x, xs, ya, ys, nty * 128, K, (int)a.rows,    \
+          tpb, tpc, P, g_ht_zs, g_ht_cnt, na, b.data, b.suh, b.svh, yb, (int)b.rows);         \
+    else                                                                                      \
+      k_ht_wmma<NPT, float, HM><<<grid, 256, lds, g_str>>>(                                   \
+          a.data, a.suh, a.svh, (const float*)x, xs, ya, ys, nty * 128, K, (int)a.rows,       \
+          tpb, tpc, P, g_ht_zs, g_ht_cnt, na, b.data, b.suh, b.svh, yb, (int)b.rows);         \
+  } while (0)
+#define QWENOX_HTP(NPT)                           \
+  do {                                            \
+    if (a.dtype == 26) QWENOX_HTP_M(NPT, 1);      \
+    else if (a.dtype == 27) QWENOX_HTP_M(NPT, 2); \
+    else QWENOX_HTP_M(NPT, 0);                    \
   } while (0)
   if (P <= 16) QWENOX_HTP(1);
   else if (P <= 32) QWENOX_HTP(2);
   else QWENOX_HTP(3);
 #undef QWENOX_HTP
+#undef QWENOX_HTP_M
   return true;
 #endif
 }
@@ -2439,7 +2706,7 @@ static bool gemv2(const WView& a, const WView& b, const float* x, float* ya, flo
     q8g32_gemv_fused4_st(1, false, a.cols < 1024 ? 8 : 32, m, x, a.cols, a.cols, g_str);
     return true;
   }
-  if ((a.dtype == 16 && b.dtype == 16) || (a.dtype == 26 && b.dtype == 26)) {
+  if (a.dtype == b.dtype && is_ht_dtype(a.dtype)) {
     const WView ws[2] = {a, b};
     float* const ys[2] = {ya, yb};
     if (ht_gemv_multi(ws, ys, 2, x)) return true;
@@ -2465,8 +2732,7 @@ static bool gemv3(const WView& a, const WView& b, const WView& c, const float* x
     m.n = 3;
     return q8g32_g4_wmma_fused4_st(1, false, m, x, a.cols, a.cols, g_str);
   }
-  if ((a.dtype == 16 && b.dtype == 16 && c.dtype == 16) ||
-      (a.dtype == 26 && b.dtype == 26 && c.dtype == 26)) {
+  if (a.dtype == b.dtype && a.dtype == c.dtype && is_ht_dtype(a.dtype)) {
     const WView ws[3] = {a, b, c};
     float* const ys[3] = {ya, yb, yc};
     if (ht_gemv_multi(ws, ys, 3, x)) return true;
@@ -2496,8 +2762,7 @@ static bool gemv3(const WView& a, const WView& b, const WView& c, const float* x
 static bool gemv4(const WView& a, const WView& b, const WView& c, const WView& d, const float* x,
                   float* ya, float* yb, float* yc, float* yd) {
   if (!gemv_merge_on()) return false;
-  if ((a.dtype == 16 && b.dtype == 16 && c.dtype == 16 && d.dtype == 16) ||
-      (a.dtype == 26 && b.dtype == 26 && c.dtype == 26 && d.dtype == 26)) {
+  if (a.dtype == b.dtype && a.dtype == c.dtype && a.dtype == d.dtype && is_ht_dtype(a.dtype)) {
     const WView ws[4] = {a, b, c, d};
     float* const ys[4] = {ya, yb, yc, yd};
     if (ht_gemv_multi(ws, ys, 4, x)) return true;
@@ -2538,6 +2803,12 @@ static void v2_deq_bf16(const WView& w, uint16_t* out, hipStream_t st, int fast 
       launch_k_ht4r_deq_bf16_h(tiles, 1, 1, 256, 0, w.data, w.suh, w.svh, out, (int)w.cols, st);
     else
       launch_k_ht4r_deq_bf16(tiles, 1, 1, 256, 0, w.data, w.suh, w.svh, out, (int)w.cols, st);
+  } else if (w.dtype == 27) {
+    const unsigned tiles = (unsigned)((w.rows / 128) * (w.cols / 128));
+    if (f)
+      launch_k_ht4n_deq_bf16_h(tiles, 1, 1, 256, 0, w.data, w.suh, w.svh, out, (int)w.cols, st);
+    else
+      launch_k_ht4n_deq_bf16(tiles, 1, 1, 256, 0, w.data, w.suh, w.svh, out, (int)w.cols, st);
   } else if (f) {
     const uint64_t n8 = w.rows * (w.cols / 8);
     launch_k_q6g64_deq_bf16_c8((unsigned)((n8 + 255) / 256), 1, 1, 256, 0, w.data, out, (int)w.rows, (int)w.cols, (int)w.scale_stride, st);
@@ -2588,7 +2859,7 @@ static void gemv(const WView& w, const float* x, float* y, uint64_t row_off = 0,
     q8g32_gemv_small_st(w.cols < 1024 ? 8 : 32, false, q, s, x, y, rows,
 
                              w.cols, g_str);
-  } else if (w.dtype == 16 || w.dtype == 26) {
+  } else if (is_ht_dtype(w.dtype)) {
     // This entry is the P = 1 path (AR decode forward / MTP draft step). A
     // single row is bandwidth-bound, so the WMMA tile idles 15/16 of its lanes
     // while still paying for x^ staging in LDS and the lower occupancy:
@@ -2691,7 +2962,7 @@ static int gemvmr_maxp() {
 static bool gemv_multi_q4cp_le8(const WView& w, const void* x, float* y, int P,
                                 uint64_t xstride, bool xbf16) {
   if (P < 1 || P > 8) return false;
-  if (w.dtype == 16 || w.dtype == 26) return ht_gemv(w, x, xbf16, xstride, y, w.rows, P, 0, w.rows);
+  if (is_ht_dtype(w.dtype)) return ht_gemv(w, x, xbf16, xstride, y, w.rows, P, 0, w.rows);
   if (w.dtype == 24) return q6g64_gemv(w, x, xbf16, xstride, y, w.rows, P, 0, w.rows);
   int threads = 512;
   uint64_t wpb = threads / 32;
@@ -2787,7 +3058,7 @@ static bool gemv_multi_q4cp(const WView& w, const void* x, float* y, int P,
     if (xstride % 8 || (((uintptr_t)x | (uintptr_t)y) & 15)) return false;
   } else if (xstride % 4 || (((uintptr_t)x | (uintptr_t)y) & 15))
     return false;
-  if ((w.dtype == 16 || w.dtype == 26) && dense_wmma_on())
+  if (is_ht_dtype(w.dtype) && dense_wmma_on())
     return ht_wmma(w, x, xbf16, xstride, y, w.rows, P, 0, w.rows);
   if (w.dtype == 24 && dense_wmma_hc_on() &&
       q6g64_wmma(w, x, xbf16, xstride, y, w.rows, P, 0, w.rows))

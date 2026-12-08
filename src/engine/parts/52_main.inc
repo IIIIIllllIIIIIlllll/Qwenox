@@ -506,14 +506,21 @@ int main(int argc, char** argv) {
     // and none of the rope machinery touches weights. Use with
     // QWENOX_MROPE_DUMP=<file> and compare via tools/cmp_mrope.py.
     Checkpoint ckpt(base.c_str());
-    for (const auto& o : overlays)
+    std::vector<std::string> gguf_ovls;
+    for (const auto& o : overlays) {
+      if (!is_gguf_path(base) && is_gguf_path(o)) {
+        gguf_ovls.push_back(o);
+        continue;
+      }
       if (const char* why = ckpt.add_overlay(o.c_str()))
         fprintf(stderr, "overlay %s: %s, skipped\n", o.c_str(), why);
+    }
+    hgn_cfg_and_ple_apply(ckpt, gguf_ovls, ple_on);
     if (tokens.empty()) {
       fprintf(stderr, "need --tokens\n");
       return 2;
     }
-    GpuModel m(ckpt, maxctx);
+    GpuModel m(ckpt, maxctx, ple_on);
     if (!mrope_grids.empty() && !m.set_mrope(tokens, mrope_grids)) {
       fprintf(stderr, "mrope: grids do not match the image token runs\n");
       return 1;
@@ -554,12 +561,19 @@ int main(int argc, char** argv) {
     auto ckbase = open_base(base);
     Checkpoint& ckpt = *ckbase;
     lmhead_base_capture(ckpt);
-    for (const auto& o : overlays)
+    std::vector<std::string> gguf_ovls;
+    for (const auto& o : overlays) {
+      if (!is_gguf_path(base) && is_gguf_path(o)) {
+        gguf_ovls.push_back(o);
+        continue;
+      }
       if (const char* why = ckpt.add_overlay(o.c_str()))
         fprintf(stderr, "overlay %s: %s, skipped\n", o.c_str(), why);
+    }
     fprintf(stderr, "loaded %zu tensors (base+%zu overlay)\n", ckpt.tensor_count(),
             overlays.size());
     gguf_dense_apply(ckpt);
+    hgn_cfg_and_ple_apply(ckpt, gguf_ovls, ple_on);
     if (!check_rope_range(maxctx)) return 2;
     df2_load_sidecar(ckpt);  // QWENOX_DFLASH2: draft tensors into the arena
     g_cfg.vocab = (int)ckpt.at("lm_head.weight").dims[0];
@@ -582,7 +596,7 @@ int main(int argc, char** argv) {
     devarena_init(ckpt, maxctx);
     load_arena(ckpt);
     v2_init(ckpt);
-    GpuModel m(ckpt, maxctx);
+    GpuModel m(ckpt, maxctx, ple_on);
     m.setup_draft_lmhead(g_lmhead_base_ok ? &g_lmhead_base : nullptr);
     m.setup_draft_vocab_list();
     gguf_dense_release(ckpt);
@@ -614,6 +628,8 @@ int main(int argc, char** argv) {
     kvsnap::g_model_files.insert(kvsnap::g_model_files.begin(), base);
     if (g_gguf)  // QWENOX_GGUF experts: every shard is part of the identity
       for (const auto& mp : g_gguf->mappings()) kvsnap::g_model_files.push_back(mp.path);
+    if (g_gguf_ple && gguf_ovls.empty())
+      for (const auto& mp : g_gguf_ple->mappings()) kvsnap::g_model_files.push_back(mp.path);
     if (g_gguf_dense) {  // same files as the G2 hybrid, different weights
       kvsnap::g_model_files.push_back("@gguf-dense");
       if (g_gguf_mtp)
@@ -643,12 +659,19 @@ int main(int argc, char** argv) {
   auto ckbase = open_base(base);
   Checkpoint& ckpt = *ckbase;
   lmhead_base_capture(ckpt);
-  for (const auto& o : overlays)
+  std::vector<std::string> gguf_ovls;
+  for (const auto& o : overlays) {
+    if (!is_gguf_path(base) && is_gguf_path(o)) {
+      gguf_ovls.push_back(o);
+      continue;
+    }
     if (const char* why = ckpt.add_overlay(o.c_str()))
       fprintf(stderr, "overlay %s: %s, skipped\n", o.c_str(), why);
+  }
   fprintf(stderr, "loaded %zu tensors (base+%zu overlay)\n", ckpt.tensor_count(),
           overlays.size());
   gguf_dense_apply(ckpt);
+  hgn_cfg_and_ple_apply(ckpt, gguf_ovls, ple_on);
   if (!check_rope_range(maxctx)) return 2;
   df2_load_sidecar(ckpt);  // QWENOX_DFLASH2: draft tensors into the arena
   g_cfg.vocab = (int)ckpt.at("lm_head.weight").dims[0];
@@ -666,7 +689,7 @@ int main(int argc, char** argv) {
   load_arena(ckpt);
   v2_init(ckpt);
 
-  GpuModel m(ckpt, maxctx);
+  GpuModel m(ckpt, maxctx, ple_on);
   m.setup_draft_lmhead(g_lmhead_base_ok ? &g_lmhead_base : nullptr);
   m.setup_draft_vocab_list();
   gguf_dense_release(ckpt);

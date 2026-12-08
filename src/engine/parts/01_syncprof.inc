@@ -119,10 +119,12 @@ __global__ void k_wsc_copy(uint32_t* dst, const uint32_t* src, unsigned n4) {
     dst[i] = src[i];
   __threadfence_system();
 }
+#ifndef QWENOX_ENGINE_KERNELS_H
 struct WscVals {
   int v[16];
   int n;
 };
+#endif
 __global__ void k_wsc_set(int* dst, WscVals s) {
   if ((int)threadIdx.x < s.n) dst[threadIdx.x] = s.v[threadIdx.x];
 }

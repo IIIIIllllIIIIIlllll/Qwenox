@@ -981,7 +981,9 @@ struct GpuModel {
   // mtp_avail's condition, known before the KV pool is sized (B0: the MTP
   // layer is pool layer nqsa).
   bool mtp_moe_default() const {
-    return moe_deterministic && !moe_ordered && !moe_host_route && !moe_untiled &&
+    const char* ns = getenv("QWENOX_NOSPEC");
+    const bool nospec = ns != nullptr && strcmp(ns, "0") != 0;
+    return !nospec && moe_deterministic && !moe_ordered && !moe_host_route && !moe_untiled &&
            !moe_fp32_io;
   }
   bool mtp_kv_wanted() const {
@@ -1367,7 +1369,8 @@ struct GpuModel {
     return e ? atoi(e) : 0;
   }();
 
-  explicit GpuModel(const Checkpoint& c, int mc) : ckpt(c), maxctx(mc) {
+  explicit GpuModel(const Checkpoint& c, int mc, bool want_ple = true)
+      : ckpt(c), ple_on(want_ple), maxctx(mc) {
     rope_tab_ensure_all(g_cfg.rope_theta, g_cfg.rotary_dim);
     CK(hipStreamSynchronize(nullptr));
     // Prefill workspace is sized by maxbatch, NOT maxctx: long prompts are
@@ -1455,7 +1458,7 @@ struct GpuModel {
       const size_t guvb_bytes = std::max<size_t>(
           (size_t)BP * g_cfg.topk * (moe_deterministic ? (size_t)gd : (size_t)g_cfg.moe_mid * 2) *
               (guvb_f16_env() ? 2 : 4),
-          std::min<size_t>(BP, 16) * g_cfg.topk * (size_t)gd * 4);
+          std::min<size_t>(BP, 48) * g_cfg.topk * (size_t)gd * 4);
       DALLOC(&d_guvb, guvb_bytes);
       DALLOC(&d_hidb, BP * g_cfg.topk * g_cfg.moe_mid * 4);
       DALLOC(&d_moeaccb, BP * gd * 4);
@@ -1836,7 +1839,7 @@ struct GpuModel {
     std::vector<float> tmp;
     auto upload = [&](const char* name, float* dst, size_t n) {
       const Tensor& t = ckpt.at(name);
-      if (t.dtype == 16 || t.dtype == 24 || t.dtype == 26) {  // hgn v2 / ht4r (fp32 indexer projection): decode on GPU
+      if (is_ht_dtype(t.dtype) || t.dtype == 24) {  // hgn v2 / ht4r / ht4 (fp32 indexer projection): decode on GPU
         uint16_t* bf;
         CK(hipMalloc(&bf, n * 2));
         v2_deq_bf16(wview(t), bf, g_str);
@@ -1875,13 +1878,13 @@ struct GpuModel {
       gi++;
     }
     upload("hyper_connection_mixer.hc_norm.weight", d_hnorm_mixer, rb);
-    upload("layers.1.ple.conv1d.weight", d_ple_convw, (size_t)rb * 4);
-    upload("layers.1.ple.norm_key.weight", d_ple_nk, rb);
-    upload("layers.1.ple.norm_query.weight", d_ple_nk + rb, rb);
-    upload("layers.1.ple.norm_conv.weight", d_ple_nk + 2 * rb, rb);
+    if (ple_on) {
+      upload("layers.1.ple.conv1d.weight", d_ple_convw, (size_t)rb * 4);
+      upload("layers.1.ple.norm_key.weight", d_ple_nk, rb);
+      upload("layers.1.ple.norm_query.weight", d_ple_nk + rb, rb);
+      upload("layers.1.ple.norm_conv.weight", d_ple_nk + 2 * rb, rb);
 
-    // PLE config tensors
-    {
+      // PLE config tensors
       const Tensor& mt = ckpt.at("layers.1.ple.ple_embedding.layer_multipliers");
       memcpy(ple_mult, mt.data, 24);
       const Tensor& vs = ckpt.at("layers.1.ple.ple_embedding.ngram_heads_vocab_sizes");
@@ -1891,8 +1894,9 @@ struct GpuModel {
       ple_table = ckpt.find("layers.1.ple.ngram_embedding.weight");
       if (!ple_table)
         throw std::runtime_error(
-            "PLE n-gram table (layers.1.ple.ngram_embedding.weight) not found: hgn v2 keeps it "
-            "in a separate file — set NGRAM_FILE (qwenox: pass that .hgn as an overlay)");
+            "PLE n-gram table (layers.1.ple.ngram_embedding.weight) not found: hgn v2/v3 keeps it "
+            "in a separate file — pass that .hgn or .gguf as an overlay, set QWENOX_GGUF_PLE=<path>, "
+            "or pass --no-ple");
       ple_iq4 = ple_table->dtype == 11;
       ple_q50 = ple_table->dtype == 12;
       ple_q80 = ple_table->dtype == 13;
@@ -2525,10 +2529,11 @@ struct GpuModel {
   // QDV1 高频子词表：前缀 32768 + 特殊 token + 全部 CJK token，并补齐到 4 的
   // 倍数（满足采样路径 k_f32_copy_vec4_hdr 的 float4 对齐）。
   bool build_auto_gguf_draft_vocab() {
-    if (!g_gguf || !mtp_avail) return false;
-    const auto* tv = g_gguf->kv("tokenizer.ggml.tokens");
+    const gguf::File* gf = g_gguf ? g_gguf : (g_gguf_ple ? g_gguf_ple : g_gguf_mtp);
+    if (!gf || !mtp_avail) return false;
+    const auto* tv = gf->kv("tokenizer.ggml.tokens");
     if (!tv || !tv->is_array || tv->as.empty()) return false;
-    const auto* tt = g_gguf->kv("tokenizer.ggml.token_type");
+    const auto* tt = gf->kv("tokenizer.ggml.token_type");
     const size_t nv = std::min<size_t>(tv->as.size(), (size_t)g_cfg.vocab);
     if (nv <= 32768) return false;
 
@@ -2800,7 +2805,7 @@ struct GpuModel {
                              g_str);
         tname = "q8g32";
       }
-    } else if (lm.dtype == 26 && (K % 128) == 0 && (wlm.rows % 128) == 0) {
+    } else if ((lm.dtype == 26 || lm.dtype == 27) && (K % 128) == 0 && (wlm.rows % 128) == 0) {
       const uint64_t rb = K / 32 * 18;
       tbl = (size_t)n * rb;
       DALLOC(&p, tbl);
@@ -2811,15 +2816,20 @@ struct GpuModel {
       for (uint64_t r0 = 0; r0 < wlm.rows; r0 += chunk) {
         const uint64_t cr = std::min(chunk, wlm.rows - r0);
         const int nty = (int)(cr / 128);
-        launch_k_ht4r_deq_bf16_h(nty * (int)ntx, 1, 1, 256, 0,
-                                 wlm.data + (r0 / 128) * ntx * 8192, wlm.suh, wlm.svh + r0,
-                                 d_tmp, (int)K, g_str);
+        if (lm.dtype == 27)
+          launch_k_ht4n_deq_bf16_h(nty * (int)ntx, 1, 1, 256, 0,
+                                   wlm.data + (r0 / 128) * ntx * 8192, wlm.suh, wlm.svh + r0,
+                                   d_tmp, (int)K, g_str);
+        else
+          launch_k_ht4r_deq_bf16_h(nty * (int)ntx, 1, 1, 256, 0,
+                                   wlm.data + (r0 / 128) * ntx * 8192, wlm.suh, wlm.svh + r0,
+                                   d_tmp, (int)K, g_str);
         launch_bf16_chunk_gather_iq4nl(d_tmp, r0, cr, K, d_dv_ids, p, (uint64_t)n, g_str);
       }
       CK(hipStreamSynchronize(g_str));
       CK(hipFree(d_tmp));
       out_dtype = ggd::kDtypeBase + ggd::kIQ4NL;
-      tname = "iq4_nl(from ht4r)";
+      tname = lm.dtype == 27 ? "iq4_nl(from ht4)" : "iq4_nl(from ht4r)";
     } else {
       fprintf(stderr, "draft vocab: lm_head dtype %d has no gather path; off\n",
               (int)lm.dtype);
@@ -3526,10 +3536,12 @@ struct GpuModel {
     moe_down1(k, dn, topids);
     if (!pp) v2_rot(d_moeacc, 0, d_moeacc, 0, nullptr, dn.svh, d, 1);  // pp: in k_moe_post
   }
-  // Trellis 3D routed-expert mode: 0 = Qwenox ht4r (dtype=26), 1 = Halogen ht4 (dtype=16 L4),
-  // 2 = Halogen ht3 (dtype=16 L3).
+  // Trellis 3D routed-expert mode: 0 = Qwenox ht4r (dtype=26), 1 = Halogen v2 ht4 (dtype=16 L4),
+  // 2 = Halogen v2 ht3 (dtype=16 L3), 3 = Halogen 0.22+ ht4 (dtype=27 L4),
+  // 4 = Halogen 0.22+ ht3 (dtype=27 L3).
   static int ht_moe_mode(const WView& w) {
     if (w.dtype == 26) return 0;
+    if (w.dtype == 27) return (w.scale_stride == 3) ? 4 : 3;
     return (w.scale_stride == 3) ? 2 : 1;
   }
   // Trellis (ht4r dtype=26 / Halogen ht4,ht3 dtype=16) 3D routed-expert decode (P=1):
@@ -4058,7 +4070,7 @@ struct GpuModel {
         if (!gg_on() && g_cfg.d == 2048) {
           snprintf(buf, sizeof buf, "layers.%d.mlp.experts.gate_up_proj.weight", l);
           const Tensor* gut = ckpt.find(buf);
-          if (gut && (gut->dtype == 26 || gut->dtype == 16)) {
+          if (gut && is_ht_dtype(gut->dtype)) {
             gu_suh = wview(*gut).suh;
             xr = d_ey;
             ht4r_x_rot = true;
@@ -4100,7 +4112,7 @@ struct GpuModel {
       WView dn = wview(ckpt.at(buf));
       if (gu.dtype == 23) {
         moe_v2_1(k, gu, dn, x, d_topids, pp);
-      } else if (gu.dtype == 26 || gu.dtype == 16) {
+      } else if (is_ht_dtype(gu.dtype)) {
         moe_ht4r_1(k, gu, dn, x, d_topids, ht4r_x_rot, ht4r_x_rot);
       } else {
       if (!moe_down_direct(k, dn)) CK(hipMemsetAsync(d_moeacc, 0, g_cfg.d * 4, g_str));
@@ -4996,7 +5008,7 @@ struct GpuModel {
     size_t total = 0;
     for (const auto& kv : ckpt.tensors()) {
       const Tensor& t = kv.second;
-      if (t.dtype != 16 && t.dtype != 24) continue;
+      if ((!is_ht_dtype(t.dtype) && t.dtype != 24) || t.ndims != 2) continue;
       if (kv.first.rfind("layers.", 0) != 0) continue;
       const WView w = wview(t);
       const size_t b = (size_t)w.rows * w.cols * 2;
@@ -5074,7 +5086,7 @@ struct GpuModel {
       launch_k_dequant_q8g32_g4_bf16((unsigned)((tot + 255) / 256), 1, 1, 256, 0, w.data, d_wbf16, N, K, g_str);
       KP_SUB_END();
       wp = d_wbf16;
-    } else if (w.dtype == 16 || w.dtype == 24 || w.dtype == 26) {  // hgn v2 ht / q6g64 / ht4r
+    } else if (is_ht_dtype(w.dtype) || w.dtype == 24) {  // hgn v2 ht / q6g64 / ht4r / ht4
       if (N * K * 2 > ((size_t)64 << 20))
         throw std::runtime_error("gemm: weight too big for d_wbf16");
       KP_SUB("ht_deq");
@@ -8024,7 +8036,7 @@ struct GpuModel {
       return moe_b_v2(l, gu, dn, acc, P, direct_output, try_hcw ? d_w4b : nullptr,
                       try_hcw ? (uint16_t*)d_Rb : nullptr, vseg);
     }
-    if (gu.dtype == 26 || gu.dtype == 16) {  // Trellis (ht4r dtype=26 / Halogen ht4,ht3 dtype=16) 3D routed experts
+    if (is_ht_dtype(gu.dtype)) {  // Trellis (ht4r dtype=26 / Halogen ht4,ht3 dtype=16,27) 3D routed experts
       return moe_b_ht4r(l, gu, dn, acc, P, direct_output, try_hcw ? d_w4b : nullptr,
                         try_hcw ? (uint16_t*)d_Rb : nullptr, vseg);
     }
@@ -8473,7 +8485,7 @@ struct GpuModel {
                   const float* w4hc = nullptr, uint16_t* Rhc = nullptr, bool vseg = false) {
     const int k = g_cfg.topk, E = g_cfg.experts, d = g_cfg.d, mid = g_cfg.moe_mid;
     if (gu.cols != (uint64_t)d || gu.rows != (uint64_t)E * 2 * mid ||
-        (dn.dtype != 26 && dn.dtype != 16) ||
+        !is_ht_dtype(dn.dtype) ||
         dn.cols != (uint64_t)mid || dn.rows != (uint64_t)E * d || mid % 128 || d % 128)
       throw std::runtime_error("moe_b_ht4r: unexpected trellis expert shapes");
     const int gu_m = ht_moe_mode(gu), dn_m = ht_moe_mode(dn);
@@ -8488,7 +8500,7 @@ struct GpuModel {
       if (!logged) {
         logged = true;
         fprintf(stderr, "moe prefill: trellis (%s) bucketed FP16 WMMA\n",
-                gu.dtype == 26 ? "ht4r" : "ht4/ht3");
+                gu.dtype == 26 ? "ht4r" : (gu.dtype == 27 ? "ht4" : "ht4/ht3"));
       }
       KP("moe:shared");
       moe_b_shared_ey(l, P, !dbg);
@@ -9650,7 +9662,7 @@ struct GpuModel {
     const Tensor* gu_t = ckpt.find("layers.0.mlp.experts.gate_up_proj.weight");
     const bool hc2_skip_xb = hc_noxb2 && !dbg && P >= 1024 && P <= maxbatch_cap &&
                              !(spec_row_invariant && (spec_snap || ngram_verify_active)) &&
-                             ((gu_t && (gu_t->dtype == 23 || gu_t->dtype == 26 || gu_t->dtype == 16) && !gg_on() && moe_q4w && !moe_naive &&
+                             ((gu_t && (gu_t->dtype == 23 || is_ht_dtype(gu_t->dtype)) && !gg_on() && moe_q4w && !moe_naive &&
                                P > moe_naive_max && (g_cfg.topk == 10 || g_cfg.topk == 8) && moe_deterministic &&
                                !moe_host_route && !moe_ordered && !moe_untiled &&
                                g_cfg.moe_mid % 64 == 0) ||
@@ -11033,7 +11045,7 @@ struct GpuModel {
   bool mtp_moe_batch_ri(int B) {
     if (B >= 2 && B <= 8 && !gg_mtp_on() && d_moetiles && d_moentiles) {
       const Tensor* gt = ckpt.find("mtp.layers.0.mlp.experts.gate_up_proj.weight");
-      if (gt && (gt->dtype == 26 || gt->dtype == 16)) {
+      if (gt && is_ht_dtype(gt->dtype)) {
         mtp_moe_b(B);
         return true;
       }
@@ -11089,7 +11101,7 @@ struct GpuModel {
       WView gu = wview(ckpt.at(buf));
       snprintf(buf, sizeof buf, "%s.experts.down_proj.weight", pfx);
       WView dn = wview(ckpt.at(buf));
-      if (gu.dtype == 26 || gu.dtype == 16) {
+      if (is_ht_dtype(gu.dtype)) {
         moe_ht4r_1(k, gu, dn, x, d_topids);
       } else {
       if (!moe_down_direct(k, dn)) CK(hipMemsetAsync(d_moeacc, 0, g_cfg.d * 4, g_str));
@@ -11492,7 +11504,7 @@ struct GpuModel {
     };
     auto dr_dtype_ok = [](uint32_t dt) {
       return dt == 0 || dt == 5 || dt == 7 || dt == 8 || dt == 16 || dt == 24 || dt == 25 ||
-             dt == 26;
+             dt == 26 || dt == 27;
     };
     for (const char* w : wts)
       if (ok && !dr_dtype_ok(wview(ckpt.at(w)).dtype)) ok = false;
@@ -11868,7 +11880,7 @@ struct GpuModel {
     snprintf(buf, sizeof buf, "%s.experts.down_proj.weight", pfx);
     const Tensor& dn_t = ckpt.at(buf);
     WView dn = wview(dn_t);
-    if (gu.dtype == 26 || gu.dtype == 16) {
+    if (is_ht_dtype(gu.dtype)) {
       const int d = g_cfg.d, mid = g_cfg.moe_mid;
       const int gu_m = ht_moe_mode(gu), dn_m = ht_moe_mode(dn);
       moe_routing.run(d_topidsb, d_topwb, d_tokidx, d_pweight, d_eoff, d_pairids, P, k, E);
@@ -11904,7 +11916,10 @@ struct GpuModel {
         (const float*)dn.data, nullptr, d_tokidx, d_pweight, d_eoff, d_guvb,
         g_cfg.d, dn.cols, dn.scale_stride, d_moetiles, d_moentiles,
         (const uint16_t*)d_hidb);
-    launch_k_moe_reduce_fast_10(dim3((g_cfg.d + 255) / 256, P), 256, 0, g_str, d_guvb, d_pairids, d_moeaccb, P, g_cfg.d);
+    if (k == 10 && !moe_reduce_old)
+      launch_k_moe_reduce_fast_10(dim3((g_cfg.d + 255) / 256, P), 256, 0, g_str, d_guvb, d_pairids, d_moeaccb, P, g_cfg.d);
+    else
+      launch_k_moe_reduce((P * g_cfg.d + 255) / 256, 256, 0, g_str, d_guvb, d_pairids, d_moeaccb, P, k, g_cfg.d);
     mtp_moe_b_shared(P);
   }
   // shared expert + gate into d_moeaccb, then d_yb = d_moeaccb
@@ -12046,7 +12061,7 @@ struct GpuModel {
     // QWENOX_DENSE_WMMA: k_ht_wmma takes all P <= 48 rows in one weight
     // stream (rows are independent, so == the 8-row groups bit for bit).
     // GGUF native lm_head does the same through k_ggd_wmma (QWENOX_GG_WMMA).
-    if ((((lw.dtype == 16 || lw.dtype == 26) && dense_wmma_on()) || (lw.dtype == 24 && dense_wmma_hc_on()) ||
+    if (((is_ht_dtype(lw.dtype) && dense_wmma_on()) || (lw.dtype == 24 && dense_wmma_hc_on()) ||
          (lw.dtype == 8 && dense_wmma_q8_on()) ||
          (ggd_dtype(lw.dtype) && dense_wmma_gg_on())) &&
         gemv_multi_q4cp(lw, d_xb, d_logits_b, P, d))

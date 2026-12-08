@@ -145,8 +145,8 @@ serve_init() {
 }
 
 serve_run() {
-  # GGUF 权重的词表内嵌在 GGUF 元数据里（API 自动从 GGUF_FILE 读），不需要 tokenizer 目录
-  if [[ "$FORMAT" != GGUF ]]; then
+  # GGUF 权重（或以 .gguf 作为 NGRAM_FILE / MTP_FILE 叠加）的词表内嵌在 GGUF 元数据里
+  if [[ "$FORMAT" != GGUF && "${NGRAM_FILE:-}" != *.gguf && "${MTP_FILE:-}" != *.gguf ]]; then
     need tokenizer "$TOKENIZER_DIR/tokenizer.json" 'hgn 权重用；GGUF 用内嵌词表'
   fi
   [[ -z "$CVEC" ]] || need cvec "$CVEC" 'refusal projection 控制向量；不需要时留空'
@@ -290,7 +290,13 @@ serve_run() {
   done
   kill -0 "$engine_pid" 2>/dev/null || fail '引擎已退出'
   local api_tokenizer="$TOKENIZER_DIR"
-  [[ "$FORMAT" != GGUF ]] || api_tokenizer="$MAIN_MODEL"
+  if [[ "$FORMAT" == GGUF ]]; then
+    api_tokenizer="$MAIN_MODEL"
+  elif [[ "${NGRAM_FILE:-}" == *.gguf ]]; then
+    api_tokenizer="$NGRAM_FILE"
+  elif [[ "${MTP_FILE:-}" == *.gguf ]]; then
+    api_tokenizer="$MTP_FILE"
+  fi
   "$ROOT/build/qwenox-api" --tokenizer "$api_tokenizer" \
     --engine "$engine_connect_host:$ENGINE_PORT" --host "$API_HOST" \
     --port "$API_PORT" --context "$MAX_CONTEXT" >"$API_LOG" 2>&1 9>&- 8>&- &

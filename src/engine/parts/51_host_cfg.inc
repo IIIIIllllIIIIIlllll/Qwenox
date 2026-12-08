@@ -4435,6 +4435,9 @@ static std::string build_weights_json(const GpuModel& m, const kvsnap::Cfg& kvs)
       case 16: return "HT4";
       case 23: return "I4R";
       case 24: return "Q6G64";
+      case 25: return "Q8G32_G4";
+      case 26: return "HT4R";
+      case 27: return "HT4";
       default:
         if (dt >= 100) return gguf::type_name(dt - 100);
         return "DTYPE_" + std::to_string(dt);
@@ -4528,7 +4531,8 @@ static std::string build_weights_json(const GpuModel& m, const kvsnap::Cfg& kvs)
   }
 
   // 2. Checkpoint tensors (HGN weights + synthetic GGUF dense/HC/i4r/MTP/DFlash2 + PLE).
-  int ckpt_expert_layers_i4r = 0, ckpt_expert_layers_q4cp = 0, ckpt_expert_layers_other = 0;
+  int ckpt_expert_layers_i4r = 0, ckpt_expert_layers_q4cp = 0, ckpt_expert_layers_ht4r = 0,
+      ckpt_expert_layers_ht4 = 0, ckpt_expert_layers_ht3 = 0, ckpt_expert_layers_other = 0;
   for (const auto& kv : m.ckpt.tensors()) {
     const std::string& n = kv.first;
     const Tensor& t = kv.second;
@@ -4567,7 +4571,11 @@ static std::string build_weights_json(const GpuModel& m, const kvsnap::Cfg& kvs)
       if (ends_with(n, ".down_proj.weight")) {
         if (t.dtype == 23) ckpt_expert_layers_i4r++;
         else if (t.dtype == 5) ckpt_expert_layers_q4cp++;
-        else ckpt_expert_layers_other++;
+        else if (t.dtype == 26) ckpt_expert_layers_ht4r++;
+        else if (t.dtype == 16 || t.dtype == 27) {
+          if (t.data_size == t.numel() * 3 / 8) ckpt_expert_layers_ht3++;
+          else ckpt_expert_layers_ht4++;
+        } else ckpt_expert_layers_other++;
       }
       continue;
     }
@@ -4586,6 +4594,12 @@ static std::string build_weights_json(const GpuModel& m, const kvsnap::Cfg& kvs)
     add_tensor("router_norm", dt, bytes, params);
   }
   if (!gg_on()) {
+    if (ckpt_expert_layers_ht4 > 0)
+      experts_mix.push_back({"HT4 (4.00 bpw)", ckpt_expert_layers_ht4});
+    if (ckpt_expert_layers_ht3 > 0)
+      experts_mix.push_back({"HT3 (3.00 bpw)", ckpt_expert_layers_ht3});
+    if (ckpt_expert_layers_ht4r > 0)
+      experts_mix.push_back({"HT4R (4.00 bpw)", ckpt_expert_layers_ht4r});
     if (ckpt_expert_layers_i4r > 0)
       experts_mix.push_back({"I4R (4.13 bpw)", ckpt_expert_layers_i4r});
     if (ckpt_expert_layers_q4cp > 0)
@@ -4655,11 +4669,13 @@ static std::string build_weights_json(const GpuModel& m, const kvsnap::Cfg& kvs)
     const bool on = m.hcf_active() || m.vhc_on_;
     std::string det;
     if (on) {
-      if (m.hcf_active()) det += m.hcf_q8_on_ ? "decode(q8g32)" : "decode(q6g64)";
+      if (m.hcf_active())
+        det += m.hcf_q8_on_ ? "decode(q8g32)"
+                            : (m.hcf_q8g64_on_ ? "decode(q8g64)" : "decode(q6g64)");
       if (m.vhc_on_) {
         if (!det.empty()) det += " + ";
         det += m.vhc_fused_on_ ? "verify(grid-fused)" : "verify(2-launch)";
-        det += m.vhc_dtype_ == 8 ? "/q8" : "/q6";
+        det += (m.vhc_dtype_ == 8 || m.vhc_dtype_ == 7) ? "/q8" : "/q6";
       }
     } else if (m.cvec_.on()) {
       det = "disabled by CVEC";
@@ -4702,7 +4718,7 @@ static std::string build_weights_json(const GpuModel& m, const kvsnap::Cfg& kvs)
   {
     std::string det = "off";
     if (m.mtp_avail) {
-      if (g_gguf) det = g_gguf_mtp_embedded ? "embedded MTP" : "MTP sidecar";
+      if (g_gguf || g_gguf_mtp) det = g_gguf_mtp_embedded ? "embedded MTP" : "MTP sidecar";
       else det = g_hgn_v2 ? "v2 8-bit MTP" : "MTP";
       if (!mtp_experts_mix.empty()) det += " (" + mtp_experts_mix + ")";
     }
@@ -4878,13 +4894,16 @@ static void conn_main(GpuModel& m, sockfd_t cfd, const kvsnap::Cfg& kvs) {
           return out;
         };
         const bool gg = g_gguf != nullptr;
+        const gguf::File* meta_gg = gg ? g_gguf : (g_gguf_ple ? g_gguf_ple : g_gguf_mtp);
         std::string meta = "I META {\"weights\":";
         meta += quote(gg ? "gguf" : "hgn");
-        if (gg) {
+        if (meta_gg && (gg || !meta_gg->kv_s("tokenizer.chat_template").empty())) {
           meta += ",\"model\":";
-          meta += quote(g_gguf->kv_s("general.name"));
+          meta += quote(meta_gg->kv_s("general.name"));
           meta += ",\"chat_template\":";
-          meta += quote(g_gguf->kv_s("tokenizer.chat_template"));
+          meta += quote(meta_gg->kv_s("tokenizer.chat_template"));
+        } else if (!gg && g_cfg.d == 2048 && g_cfg.layers == 40) {
+          meta += ",\"model\":\"Qwen4-35B-A3B\"";
         }
         meta += "}\n";
         alive = c.send(meta);

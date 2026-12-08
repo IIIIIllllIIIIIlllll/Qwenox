@@ -14,6 +14,7 @@ bool render_single_user_prompt(const std::string* jinja_source, const std::strin
                                bool enable_thinking, std::string* text_out,
                                std::vector<qwenox::LiteralRange>* literal_out,
                                std::string* error_out);
+const std::string& qwen4_35b_jinja_template();
 }  // namespace chat_template
 
 #include <cctype>
@@ -494,12 +495,19 @@ static LoadedModel load_model(const ModelPaths& paths, int maxctx) {
   loaded.checkpoint = open_base(paths.base.string());
   Checkpoint& checkpoint = *loaded.checkpoint;
   lmhead_base_capture(checkpoint);
-  for (const auto& overlay : paths.overlays)
+  std::vector<std::string> gguf_ovls;
+  for (const auto& overlay : paths.overlays) {
+    if (paths.format == "hgn" && is_gguf_path(overlay.string())) {
+      gguf_ovls.push_back(overlay.string());
+      continue;
+    }
     if (const char* why = checkpoint.add_overlay(overlay.string().c_str()))
       fprintf(stderr, "overlay %s: %s, skipped\n", overlay.string().c_str(), why);
+  }
   fprintf(stdout, "Loading %s weights...\n", paths.format == "hgn" ? "HGN" : "GGUF");
   fflush(stdout);
   gguf_dense_apply(checkpoint);
+  hgn_cfg_and_ple_apply(checkpoint, gguf_ovls, true);
   g_cfg.vocab = (int)checkpoint.at("lm_head.weight").dims[0];
   memstats_capture_hip_baseline();
   devarena_init(checkpoint, maxctx);
@@ -751,6 +759,11 @@ static bool load_bench_tokenizer(const BenchConfig& config, const ModelPaths& pa
     return false;
   }
 
+  if (const gguf::File* gf = g_gguf_ple ? g_gguf_ple : g_gguf_mtp;
+      gf && !gf->mappings().empty()) {
+    std::string gf_err;
+    if (tokenizer.load_gguf(gf->mappings()[0].path, &gf_err)) return true;
+  }
   primary_src = tokenizer_dir.string();
   if (!tokenizer_dir.empty() && load_tokenizer_path(tokenizer_dir, tokenizer, &primary_err))
     return true;
@@ -790,6 +803,12 @@ static int run_decode(GpuModel& model, const BenchConfig& config, const ModelPat
       return 1;
     }
     jinja_source = &gguf_chat_template;
+  } else if (const gguf::File* gf = g_gguf_ple ? g_gguf_ple : g_gguf_mtp) {
+    gguf_chat_template = gf->kv_s("tokenizer.chat_template");
+    if (!gguf_chat_template.empty()) jinja_source = &gguf_chat_template;
+  }
+  if (!jinja_source && paths.format == "hgn" && g_cfg.d == 2048 && g_cfg.layers == 40) {
+    jinja_source = &chat_template::qwen4_35b_jinja_template();
   }
   const bool enable_thinking = config_int(config, "BENCH_THINKING", 1) != 0;
   const DecodeCase cases[] = {
