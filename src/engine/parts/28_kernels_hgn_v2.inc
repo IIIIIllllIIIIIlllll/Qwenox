@@ -2350,6 +2350,238 @@ __global__ __launch_bounds__(160, 6) void k_hcf_upc_160_q8g64(const uint8_t* __r
   }
 }
 
+// Native lossless q8g64 (dtype=7) P=1 HC fusion kernels (d=2048, C=8192/256).
+// Row layout: [C uint8 codes][(C/64) x (fp16 scale, fp16 bias)]; both row
+// strides (8704 B and 272 B) are 16-byte aligned.
+template <bool kNorm>
+__global__ __launch_bounds__(1024) void k_hcf_wn_q8g64_d2048(
+    const uint8_t* __restrict__ wq, const float* __restrict__ rh_old, float* __restrict__ R,
+    const float* __restrict__ y, const float* __restrict__ nw, float* __restrict__ rh_new,
+    float* __restrict__ w4, float eps, const float* __restrict__ se_ey = nullptr,
+    const float* __restrict__ se_sg = nullptr) {
+  constexpr int d = 2048, st = 8704;
+  const int b = blockIdx.x, tid = threadIdx.x, wv = tid >> 5, li = tid & 31;
+  __shared__ float sp[4];
+  __shared__ float sm[1024];
+  __shared__ float s_it[4][8][32];
+  if (wv < 16) {
+    const int s = wv >> 2, u = wv & 3;
+    const int sub = li & 7, gq = li >> 3;
+    const uint8_t* row = wq + (size_t)b * st;
+#pragma unroll
+    for (int p = 0; p < 2; p++) {
+      const int it = u * 2 + p;
+      const int g = s * 32 + it * 4 + gq;
+      const uint2 cw = *(const uint2*)(row + g * 64 + sub * 8);
+      const uint32_t sb = *(const uint32_t*)(row + 8192 + g * 4);
+      const float sc = __half2float(__ushort_as_half((unsigned short)(sb & 0xffffu)));
+      const float bi = __half2float(__ushort_as_half((unsigned short)(sb >> 16)));
+      float xv[8];
+      hv2::ldx8(rh_old + g * 64 + sub * 8, xv);
+      float dx = 0.f, sx = 0.f;
+      dx = fmaf((float)(cw.x & 255u), xv[0], dx);
+      dx = fmaf((float)((cw.x >> 8) & 255u), xv[1], dx);
+      dx = fmaf((float)((cw.x >> 16) & 255u), xv[2], dx);
+      dx = fmaf((float)(cw.x >> 24), xv[3], dx);
+      dx = fmaf((float)(cw.y & 255u), xv[4], dx);
+      dx = fmaf((float)((cw.y >> 8) & 255u), xv[5], dx);
+      dx = fmaf((float)((cw.y >> 16) & 255u), xv[6], dx);
+      dx = fmaf((float)(cw.y >> 24), xv[7], dx);
+#pragma unroll
+      for (int e = 0; e < 8; e++) sx += xv[e];
+      s_it[s][it][li] = fmaf(sc, dx, bi * sx);
+    }
+  }
+  __syncthreads();
+  if (wv < 4) {
+    float a = 0.f;
+#pragma unroll
+    for (int it = 0; it < 8; it++) a += s_it[wv][it][li];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) a += __shfl_xor(a, off, 32);
+    if (li == 0) sp[wv] = a;
+  }
+  __syncthreads();
+  float w = sp[0] + sp[1] + sp[2] + sp[3];
+  if (tid == 0) w4[b] = w;
+  const float s2 = 2.f / (1.f + expf(-w * 0.25f));
+  const float sg = se_ey ? (1.f / (1.f + expf(-se_sg[0]))) : 0.f;
+  float* Rb = R + (size_t)b * d;
+  float rv[2];
+  float ss = 0.f;
+#pragma unroll
+  for (int k = 0; k < 2; k++) {
+    const int i = tid + k * 1024;
+    float yi = y[i];
+    if (se_ey) {
+      yi = fmaf(sg, se_ey[i], yi);
+      asm volatile("" : "+v"(yi));
+    }
+    float v = Rb[i] + s2 * yi;
+    Rb[i] = v;
+    rv[k] = v;
+    ss += v * v;
+  }
+  if (!kNorm) return;
+  sm[tid] = ss;
+  __syncthreads();
+#pragma unroll
+  for (int off = 512; off >= 32; off >>= 1) {
+    if (tid < off) sm[tid] += sm[tid + off];
+    __syncthreads();
+  }
+  if (tid < 32) {
+    float v = sm[tid];
+    v += __shfl_down(v, 16, 32);
+    v += __shfl_down(v, 8, 32);
+    v += __shfl_down(v, 4, 32);
+    v += __shfl_down(v, 2, 32);
+    v += __shfl_down(v, 1, 32);
+    if (tid == 0) sm[0] = v;
+  }
+  __syncthreads();
+  const float inv = rsqrtf(sm[0] / d + eps);
+  const float* wg = nw + (size_t)b * d;
+  float* og = rh_new + (size_t)b * d;
+#pragma unroll
+  for (int k = 0; k < 2; k++) {
+    const int i = tid + k * 1024;
+    og[i] = rv[k] * inv * (1.f + wg[i]);
+  }
+}
+
+__global__ __launch_bounds__(256) void k_hcf_down_c8k_q8g64(const uint8_t* __restrict__ wq,
+                                                            const float* __restrict__ x,
+                                                            float* __restrict__ part,
+                                                            float* __restrict__ t,
+                                                            int* __restrict__ cnt) {
+  constexpr int st = 8704;
+  __shared__ float sxv[2048];
+  __shared__ float ssx[256];
+  __shared__ int s_last;
+  const int tid = threadIdx.x, li = tid & 31;
+  const int s = blockIdx.y;
+  {
+    float xv[8];
+    hv2::ldx8(x + s * 2048 + tid * 8, xv);
+    *(float4*)(sxv + tid * 8) = make_float4(xv[0], xv[1], xv[2], xv[3]);
+    *(float4*)(sxv + tid * 8 + 4) = make_float4(xv[4], xv[5], xv[6], xv[7]);
+    float sx = 0.f;
+#pragma unroll
+    for (int e = 0; e < 8; e++) sx += xv[e];
+    ssx[tid] = sx;
+  }
+  __syncthreads();
+  const int r = blockIdx.x * 8 + (tid >> 5);
+  {
+    const int sub = li & 7, gq = li >> 3;
+    const uint8_t* row = wq + (size_t)r * st;
+    const int g0 = s * 32;
+    float acc = 0.f;
+#pragma unroll
+    for (int it = 0; it < 8; it++) {
+      const int gl = it * 4 + gq;
+      const int g = g0 + gl;
+      const uint2 cw = *(const uint2*)(row + g * 64 + sub * 8);
+      const uint32_t sb = *(const uint32_t*)(row + 8192 + g * 4);
+      const float sc = __half2float(__ushort_as_half((unsigned short)(sb & 0xffffu)));
+      const float bi = __half2float(__ushort_as_half((unsigned short)(sb >> 16)));
+      const float4 a = *(const float4*)(sxv + gl * 64 + sub * 8);
+      const float4 b = *(const float4*)(sxv + gl * 64 + sub * 8 + 4);
+      float dx = 0.f;
+      dx = fmaf((float)(cw.x & 255u), a.x, dx);
+      dx = fmaf((float)((cw.x >> 8) & 255u), a.y, dx);
+      dx = fmaf((float)((cw.x >> 16) & 255u), a.z, dx);
+      dx = fmaf((float)(cw.x >> 24), a.w, dx);
+      dx = fmaf((float)(cw.y & 255u), b.x, dx);
+      dx = fmaf((float)((cw.y >> 8) & 255u), b.y, dx);
+      dx = fmaf((float)((cw.y >> 16) & 255u), b.z, dx);
+      dx = fmaf((float)(cw.y >> 24), b.w, dx);
+      acc += fmaf(sc, dx, bi * ssx[gl * 8 + sub]);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+    if (li == 0) part[(size_t)s * 256 + r] = acc;
+  }
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) s_last = atomicAdd(cnt + blockIdx.x, 1) == 3;
+  __syncthreads();
+  if (!s_last) return;
+  __threadfence();
+  if (tid < 8) {
+    const int rr = blockIdx.x * 8 + tid;
+    float v = __builtin_nontemporal_load(part + rr);
+#pragma unroll
+    for (int k = 1; k < 4; k++) v += __builtin_nontemporal_load(part + (size_t)k * 256 + rr);
+    const float xx = v * 0.25f;
+    t[rr] = xx / (1.f + expf(-xx));
+  }
+  if (tid == 0) atomicExch(cnt + blockIdx.x, 0);
+}
+
+__global__ __launch_bounds__(128, 8) void k_hcf_upc_128_q8g64(const uint8_t* __restrict__ wq,
+                                                              const float* __restrict__ t,
+                                                              const float* __restrict__ rh,
+                                                              float* __restrict__ xo) {
+  constexpr int st = 272;  // 256 + 4*4 (16-byte aligned for every row)
+  const int tid = threadIdx.x;
+  __shared__ float st_sh[256];
+  __shared__ float ssx[4];
+  __shared__ float sterm[32][4];
+  st_sh[tid] = t[tid];
+  st_sh[tid + 128] = t[tid + 128];
+  __syncthreads();
+  if (tid < 4) {
+    float sx = 0.f;
+#pragma unroll
+    for (int k = 0; k < 64; k++) sx += st_sh[tid * 64 + k];
+    ssx[tid] = sx;
+  }
+  __syncthreads();
+  {
+    const int rr = tid >> 2, g = tid & 3;
+    const int b = rr >> 3, j = rr & 7;
+    const int r = b * 2048 + blockIdx.x * 8 + j;
+    const uint8_t* row = wq + (size_t)r * st;
+    const uint32_t sb = *(const uint32_t*)(row + 256 + g * 4);
+    const float sc = __half2float(__ushort_as_half((unsigned short)(sb & 0xffffu)));
+    const float bi = __half2float(__ushort_as_half((unsigned short)(sb >> 16)));
+    float dx = 0.f;
+#pragma unroll
+    for (int i16 = 0; i16 < 4; i16++) {
+      const uint4 cv = *(const uint4*)(row + g * 64 + i16 * 16);
+      const uint32_t cw[4] = {cv.x, cv.y, cv.z, cv.w};
+      const float* tp = st_sh + g * 64 + i16 * 16;
+#pragma unroll
+      for (int k = 0; k < 4; k++) {
+        const float4 a = *(const float4*)(tp + k * 4);
+        const uint32_t c = cw[k];
+        dx = fmaf((float)(c & 255u), a.x, dx);
+        dx = fmaf((float)((c >> 8) & 255u), a.y, dx);
+        dx = fmaf((float)((c >> 16) & 255u), a.z, dx);
+        dx = fmaf((float)(c >> 24), a.w, dx);
+      }
+    }
+    sterm[rr][g] = fmaf(sc, dx, bi * ssx[g]);
+  }
+  __syncthreads();
+  if (tid < 32) {
+    const float G = (sterm[tid][0] + sterm[tid][2]) + (sterm[tid][1] + sterm[tid][3]);
+    const float gv = 1.f / (1.f + expf(-G));
+    const int b = tid >> 3, j = tid & 7;
+    sterm[tid][0] = gv;
+    sterm[tid][1] = rh[(size_t)b * 2048 + blockIdx.x * 8 + j];
+  }
+  __syncthreads();
+  if (tid < 8) {
+    float a = 0.f;
+#pragma unroll
+    for (int bb = 0; bb < 4; bb++) a += sterm[bb * 8 + tid][0] * sterm[bb * 8 + tid][1];
+    xo[blockIdx.x * 8 + tid] = a * 0.25f;
+  }
+}
+
 // No-split-K variant for R=320, C=10240, gps=32 (ns=5): 80 blocks x 128 threads
 // (4 waves/block, 1 wave = 1 row; 4 blocks/WGP, zero tail wave). Each wave walks
 // the 5 K slices in order and accumulates v = slice0 + ... + slice4 with the same
@@ -6409,13 +6641,33 @@ QWENOX_TU_API void launch_k_hcf_wn_q8g64(bool norm, const uint8_t* wq, const flo
   else
     k_hcf_wn_q8g64<false><<<4, 1024, 0, st_>>>(wq, rh_old, R, y, nw, rh_new, w4, eps);
 }
+QWENOX_TU_API void launch_k_hcf_wn_q8g64_d2048(bool norm, const uint8_t* wq, const float* rh_old,
+                                               float* R, const float* y, const float* nw,
+                                               float* rh_new, float* w4, float eps, hipStream_t st_,
+                                               const float* se_ey QWENOX_DEF_ARG(nullptr),
+                                               const float* se_sg QWENOX_DEF_ARG(nullptr)) {
+  if (norm)
+    k_hcf_wn_q8g64_d2048<true><<<4, 1024, 0, st_>>>(wq, rh_old, R, y, nw, rh_new, w4, eps, se_ey,
+                                                    se_sg);
+  else
+    k_hcf_wn_q8g64_d2048<false><<<4, 1024, 0, st_>>>(wq, rh_old, R, y, nw, rh_new, w4, eps, se_ey,
+                                                     se_sg);
+}
 QWENOX_TU_API void launch_k_hcf_down_c10k_q8g64(const uint8_t* wq, const float* x, float* part,
                                                 float* t, int* cnt, hipStream_t st_) {
   k_hcf_down_c10k_q8g64<<<dim3(40, 5, 1), 256, 0, st_>>>(wq, x, part, t, cnt);
 }
+QWENOX_TU_API void launch_k_hcf_down_c8k_q8g64(const uint8_t* wq, const float* x, float* part,
+                                               float* t, int* cnt, hipStream_t st_) {
+  k_hcf_down_c8k_q8g64<<<dim3(32, 4, 1), 256, 0, st_>>>(wq, x, part, t, cnt);
+}
 QWENOX_TU_API void launch_k_hcf_upc_160_q8g64(const uint8_t* wq, const float* t, const float* rh,
                                               float* xo, hipStream_t st_) {
   k_hcf_upc_160_q8g64<<<320, 160, 0, st_>>>(wq, t, rh, xo);
+}
+QWENOX_TU_API void launch_k_hcf_upc_128_q8g64(const uint8_t* wq, const float* t, const float* rh,
+                                              float* xo, hipStream_t st_) {
+  k_hcf_upc_128_q8g64<<<256, 128, 0, st_>>>(wq, t, rh, xo);
 }
 QWENOX_TU_API void launch_k_hcf_wn_v2(int gx, int gy, int gz, int nb, int lds, const uint8_t* wq, int C, int st, int gps, int ns, const float* rh_old, float* R, const float* y, const float* nw, float* rh_new, float* w4, int d, float eps,
                                hipStream_t st_) {

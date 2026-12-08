@@ -4143,7 +4143,7 @@ struct GpuModel {
       snprintf(buf, sizeof buf, "layers.%d.mlp.experts.down_proj.weight", l);
       launch_k_moe_post((g_cfg.d / 128 + 7) / 8, 1, 1, 256, 0, d_moeacc, wview(ckpt.at(buf)).svh, sey, ssg, y, g_cfg.d, g_str);
     } else if (axpy_out) {
-      if (defer_post_svh && hcf_q8_on_ && se_par) {
+      if (defer_post_svh && (hcf_q8_on_ || (hcf_q8g64_on_ && g_cfg.d == 2048)) && se_par) {
         *defer_post_svh = reinterpret_cast<const float*>(1);
         return;
       }
@@ -4652,13 +4652,15 @@ struct GpuModel {
   bool hcf_check_dt(const char* prefix, uint32_t want_dt) {
     char b[160];
     const char* sfx[3] = {"block_inject_weight", "input_mix_weight_down", "input_mix_weight_up"};
-    const uint64_t rr[3] = {4, 320, 10240}, cc[3] = {10240, 10240, 320};
+    const uint64_t rb = (uint64_t)g_cfg.rb(), gr = (uint64_t)g_cfg.gr_rank;
+    const uint64_t rr[3] = {4, gr, rb}, cc[3] = {rb, rb, gr};
     for (int k = 0; k < 3; k++) {
       snprintf(b, sizeof b, "%s.%s.weight", prefix, sfx[k]);
       const Tensor* t = ckpt.find(b);
       if (!t || t->dtype != want_dt) return false;
       const WView w = wview(*t);
       if (w.rows != rr[k] || w.cols != cc[k]) return false;
+      if (want_dt == 7 && (((uintptr_t)w.data) & 15) != 0) return false;
     }
     return true;
   }
@@ -4710,10 +4712,12 @@ struct GpuModel {
         return;
       }
     }
-    if (g_cfg.d != 2560) return;
+    if (g_cfg.d != 2560 && g_cfg.d != 2048) return;
     if (dense_wmma_hc_on() && dense_wmma_p1_on()) return;  // P=1 HC on WMMA: not this math
     {
-      bool q8g64_ok = true;
+      const uint64_t rb = (uint64_t)g_cfg.rb(), gr = (uint64_t)g_cfg.gr_rank;
+      bool q8g64_ok = ((g_cfg.d == 2560 && gr == 320 && rb == 10240) ||
+                       (g_cfg.d == 2048 && gr == 256 && rb == 8192));
       for (int l = 0; q8g64_ok && l < g_cfg.layers; l++) {
         snprintf(p, sizeof p, "layers.%d.attn_hyper_connection", l);
         q8g64_ok = hcf_check_dt(p, 7);
@@ -4723,20 +4727,23 @@ struct GpuModel {
       if (q8g64_ok) {
         const Tensor* td = ckpt.find("hyper_connection_mixer.input_mix_weight_down.weight");
         const Tensor* tu = ckpt.find("hyper_connection_mixer.input_mix_weight_up.weight");
-        if (td && tu && td->dtype == 7 && tu->dtype == 7 &&
-            wview(*td).rows == 320 && wview(*td).cols == 10240 &&
-            wview(*tu).rows == 10240 && wview(*tu).cols == 320) {
-          DALLOC(&d_RhatB, 10240 * 4);
-          DALLOC(&hcf_part_, 16 * 320 * 4);
-          DALLOC(&hcf_cnt_, 64 * 4);
-          CK(hipMemset(hcf_cnt_, 0, 64 * 4));
-          hcf_rh_ = d_Rhat;
-          hcf_q8g64_on_ = true;
-          fprintf(stderr, "HC fusion: on (P=1 decode q8g64, 3 launches per HC)\n");
-          return;
+        if (td && tu && td->dtype == 7 && tu->dtype == 7) {
+          const WView wd = wview(*td), wu = wview(*tu);
+          if (wd.rows == gr && wd.cols == rb && wu.rows == rb && wu.cols == gr &&
+              (((uintptr_t)wd.data | (uintptr_t)wu.data) & 15) == 0) {
+            DALLOC(&d_RhatB, (size_t)rb * 4);
+            DALLOC(&hcf_part_, 16 * 320 * 4);
+            DALLOC(&hcf_cnt_, 64 * 4);
+            CK(hipMemset(hcf_cnt_, 0, 64 * 4));
+            hcf_rh_ = d_Rhat;
+            hcf_q8g64_on_ = true;
+            fprintf(stderr, "HC fusion: on (P=1 decode q8g64 d=%d, 3 launches per HC)\n", g_cfg.d);
+            return;
+          }
         }
       }
     }
+    if (g_cfg.d != 2560) return;
     if (const char* e = getenv("QWENOX_Q6G_SPLITK")) if (e[0] == '0' && e[1] == 0) return;
     for (int l = 0; l < g_cfg.layers; l++) {
       snprintf(p, sizeof p, "layers.%d.attn_hyper_connection", l);
@@ -4775,8 +4782,13 @@ struct GpuModel {
     snprintf(b_up, sizeof b_up, "%s.input_mix_weight_up.weight", prefix);
     const WView up = wview(ckpt.at(b_up));
     if (hcf_q8g64_on_) {
-      launch_k_hcf_down_c10k_q8g64(dn.data, hcf_rh_, hcf_part_, d_t320, hcf_cnt_, g_str);
-      launch_k_hcf_upc_160_q8g64(up.data, d_t320, hcf_rh_, x_out, g_str);
+      if (g_cfg.d == 2048) {
+        launch_k_hcf_down_c8k_q8g64(dn.data, hcf_rh_, hcf_part_, d_t320, hcf_cnt_, g_str);
+        launch_k_hcf_upc_128_q8g64(up.data, d_t320, hcf_rh_, x_out, g_str);
+      } else {
+        launch_k_hcf_down_c10k_q8g64(dn.data, hcf_rh_, hcf_part_, d_t320, hcf_cnt_, g_str);
+        launch_k_hcf_upc_160_q8g64(up.data, d_t320, hcf_rh_, x_out, g_str);
+      }
       hcf_ready_ = false;
       return;
     }
@@ -4848,8 +4860,13 @@ struct GpuModel {
     float* out = hcf_rh_ == d_Rhat ? d_RhatB : d_Rhat;
     if (hcf_q8g64_on_) {
       float* hw = next_prefix ? ensure_hcnorm(next_prefix) : nullptr;
-      launch_k_hcf_wn_q8g64(next_prefix != nullptr, inj.data, hcf_rh_, d_R, y, hw,
-                            next_prefix ? out : nullptr, d_w4, g_cfg.norm_eps, g_str);
+      if (g_cfg.d == 2048) {
+        launch_k_hcf_wn_q8g64_d2048(next_prefix != nullptr, inj.data, hcf_rh_, d_R, y, hw,
+                                    next_prefix ? out : nullptr, d_w4, g_cfg.norm_eps, g_str);
+      } else {
+        launch_k_hcf_wn_q8g64(next_prefix != nullptr, inj.data, hcf_rh_, d_R, y, hw,
+                              next_prefix ? out : nullptr, d_w4, g_cfg.norm_eps, g_str);
+      }
       if (next_prefix) {
         hcf_rh_ = out;
         hcf_ready_ = true;
@@ -4888,6 +4905,19 @@ struct GpuModel {
     snprintf(b, sizeof b, "%s.block_inject_weight.weight", prefix);
     const WView inj = wview(ckpt.at(b));
     float* out = hcf_rh_ == d_Rhat ? d_RhatB : d_Rhat;
+    if (hcf_q8g64_on_ && g_cfg.d == 2048) {
+      float* hw = next_prefix ? ensure_hcnorm(next_prefix) : nullptr;
+      launch_k_hcf_wn_q8g64_d2048(next_prefix != nullptr, inj.data, hcf_rh_, d_R, moe_acc, hw,
+                                  next_prefix ? out : nullptr, d_w4, g_cfg.norm_eps, g_str, se_ey,
+                                  se_sg);
+      if (next_prefix) {
+        hcf_rh_ = out;
+        hcf_ready_ = true;
+      } else {
+        hcf_ready_ = false;
+      }
+      return;
+    }
     if (hcf_q8_on_) {
       float* hw = next_prefix ? ensure_hcnorm(next_prefix) : nullptr;
       launch_k_hcf_wn_bf16(next_prefix != nullptr, (const uint16_t*)inj.data, (int)inj.cols,

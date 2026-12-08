@@ -798,9 +798,17 @@ void launch_k_vhc_q8g64_d2560_2k(bool do_scat, int P,
 void launch_k_hcf_wn_q8g64(bool norm, const uint8_t* wq, const float* rh_old,
                            float* R, const float* y, const float* nw, float* rh_new,
                            float* w4, float eps, hipStream_t st_);
+void launch_k_hcf_wn_q8g64_d2048(bool norm, const uint8_t* wq, const float* rh_old,
+                                 float* R, const float* y, const float* nw, float* rh_new,
+                                 float* w4, float eps, hipStream_t st_,
+                                 const float* se_ey = nullptr, const float* se_sg = nullptr);
 void launch_k_hcf_down_c10k_q8g64(const uint8_t* wq, const float* x, float* part,
                                   float* t, int* cnt, hipStream_t st_);
+void launch_k_hcf_down_c8k_q8g64(const uint8_t* wq, const float* x, float* part,
+                                 float* t, int* cnt, hipStream_t st_);
 void launch_k_hcf_upc_160_q8g64(const uint8_t* wq, const float* t, const float* rh,
+                                float* xo, hipStream_t st_);
+void launch_k_hcf_upc_128_q8g64(const uint8_t* wq, const float* t, const float* rh,
                                 float* xo, hipStream_t st_);
 // Deadlock-free 2-kernel WMMA q6g64 verify HC fusion (d=2560, C=10240, LR=320, P<=8).
 void launch_k_vhc_q6_d2560_2k(bool do_scat, int P,
