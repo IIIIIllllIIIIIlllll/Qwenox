@@ -254,21 +254,43 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
   if (!qsa_dense) {
     const size_t bc = std::min(mc, BP);     // maxbatch_cap（A1b：按 chunk 定尺寸）
     add(bc * 640 * 4);                      // d_iproj
-    add(bc * 512 * 4);                      // d_iq
-    add(nkv * ik_rows * 128 * 4);           // d_ik（含 MTP 层）
-    if (kv_paged) add(ib * 128 * 4);        // d_ikg
-    // C1 f16 twins（与 40_model.inc 的分配门控同步）
-    if (!(getenv("QWENOX_INDEX_F16") && getenv("QWENOX_INDEX_F16")[0] == '0' &&
+    const bool idx_q8 =
+        !(getenv("QWENOX_INDEX_Q8") && getenv("QWENOX_INDEX_Q8")[0] == '0' &&
+          getenv("QWENOX_INDEX_Q8")[1] == 0) &&
+        !(getenv("QWENOX_INDEX_F16") && getenv("QWENOX_INDEX_F16")[0] == '0' &&
           getenv("QWENOX_INDEX_F16")[1] == 0) &&
+        !(getenv("QWENOX_INDEX_DEC_FAST") && getenv("QWENOX_INDEX_DEC_FAST")[0] == '0' &&
+          getenv("QWENOX_INDEX_DEC_FAST")[1] == 0) &&
         !(getenv("QWENOX_INDEX_SCORE64") &&
           getenv("QWENOX_INDEX_SCORE64")[0] == '0' &&
           getenv("QWENOX_INDEX_SCORE64")[1] == 0) &&
         !(getenv("QWENOX_INDEX_SEL2P") && getenv("QWENOX_INDEX_SEL2P")[0] == '0' &&
           getenv("QWENOX_INDEX_SEL2P")[1] == 0) &&
-        getenv("QWENOX_INDEX_OLDSEL") == nullptr) {
-      add(bc * 512 * 2);                // d_iqh
-      add(nkv * ik_rows * 128 * 2);     // d_ikh
-      if (kv_paged) add(ib * 128 * 2);  // d_ikgh
+        !(getenv("QWENOX_INDEX_FAST") && getenv("QWENOX_INDEX_FAST")[0] == '0' &&
+          getenv("QWENOX_INDEX_FAST")[1] == 0) &&
+        getenv("QWENOX_INDEX_OLDSEL") == nullptr &&
+        getenv("QWENOX_MTP_INDEX_SGEMM") == nullptr;
+    if (idx_q8) {
+      add(bc * 512 * 1 + bc * 4 * 4);       // d_iq8 + d_iqs
+      add(nkv * ik_rows * (128 + 4));       // d_ik8 + d_iks（含 MTP 层）
+      if (kv_paged) add(ib * (128 + 4));    // d_ikg8 + d_ikgs
+    } else {
+      add(bc * 512 * 4);                      // d_iq
+      add(nkv * ik_rows * 128 * 4);           // d_ik（含 MTP 层）
+      if (kv_paged) add(ib * 128 * 4);        // d_ikg
+      // C1 f16 twins（与 40_model.inc 的分配门控同步）
+      if (!(getenv("QWENOX_INDEX_F16") && getenv("QWENOX_INDEX_F16")[0] == '0' &&
+            getenv("QWENOX_INDEX_F16")[1] == 0) &&
+          !(getenv("QWENOX_INDEX_SCORE64") &&
+            getenv("QWENOX_INDEX_SCORE64")[0] == '0' &&
+            getenv("QWENOX_INDEX_SCORE64")[1] == 0) &&
+          !(getenv("QWENOX_INDEX_SEL2P") && getenv("QWENOX_INDEX_SEL2P")[0] == '0' &&
+            getenv("QWENOX_INDEX_SEL2P")[1] == 0) &&
+          getenv("QWENOX_INDEX_OLDSEL") == nullptr) {
+        add(bc * 512 * 2);                // d_iqh
+        add(nkv * ik_rows * 128 * 2);     // d_ikh
+        if (kv_paged) add(ib * 128 * 2);  // d_ikgh
+      }
     }
     add(nqsa * 4 * 128 * 4);                // d_iraw
     add(nqsa * 256 * 4);                    // d_inorm

@@ -8,24 +8,28 @@ QWENOX_TU_API void launch_k_q4cp_row_b(dim3 g_, dim3 b_, size_t lds_, hipStream_
                                       out_stride);
 }
 
-QWENOX_TU_API void launch_k_index_qa_p1(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* proj, const float* inorm, float* queries, float* ring, float* keys, const int* pos, float eps, double theta, const int* d_rdelta QWENOX_DEF_ARG(nullptr), const int* ptab QWENOX_DEF_ARG(nullptr), uint16_t* keys16 QWENOX_DEF_ARG(nullptr)) {
-  k_index_qa_p1<<<g_, b_, lds_, st_>>>(proj, inorm, queries, ring, keys, pos, eps, theta, d_rdelta, ptab, keys16);
+QWENOX_TU_API void launch_k_index_qa_p1(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* proj, const float* inorm, float* queries, float* ring, float* keys, const int* pos, float eps, double theta, const int* d_rdelta QWENOX_DEF_ARG(nullptr), const int* ptab QWENOX_DEF_ARG(nullptr), uint16_t* keys16 QWENOX_DEF_ARG(nullptr), int8_t* queries8 QWENOX_DEF_ARG(nullptr), float* queries_s QWENOX_DEF_ARG(nullptr), int8_t* keys8 QWENOX_DEF_ARG(nullptr), float* keys_s QWENOX_DEF_ARG(nullptr)) {
+  k_index_qa_p1<<<g_, b_, lds_, st_>>>(proj, inorm, queries, ring, keys, pos, eps, theta, d_rdelta, ptab, keys16, queries8, queries_s, keys8, keys_s);
 }
 
 QWENOX_TU_API void launch_k_index_scores_p1(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* queries, const float* keys, float* scores, const int* pos, const int* ptab QWENOX_DEF_ARG(nullptr)) {
   k_index_scores_p1<<<g_, b_, lds_, st_>>>(queries, keys, scores, pos, ptab);
 }
 
-QWENOX_TU_API void launch_k_index_select_p1(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* row, int* selected, const int* pos) {
-  k_index_select_p1<<<g_, b_, lds_, st_>>>(row, selected, pos);
+QWENOX_TU_API void launch_k_index_scores_p1_q8(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const int8_t* q8, const float* qs, const int8_t* k8, const float* ks, float* scores, const int* pos, const int* ptab QWENOX_DEF_ARG(nullptr), float* tmax16 QWENOX_DEF_ARG(nullptr)) {
+  k_index_scores_p1_q8<<<g_, b_, lds_, st_>>>(q8, qs, k8, ks, scores, pos, ptab, tmax16);
 }
 
-QWENOX_TU_API void launch_k_index_q(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* proj, const float* norm, float* queries, int P, float eps, double theta, const int* pos QWENOX_DEF_ARG(nullptr), int base QWENOX_DEF_ARG(0), const float2* cs_tab QWENOX_DEF_ARG(nullptr), const int* d_rdelta QWENOX_DEF_ARG(nullptr), const int* d_vb QWENOX_DEF_ARG(nullptr), uint16_t* queries16 QWENOX_DEF_ARG(nullptr)) {
-  k_index_q<<<g_, b_, lds_, st_>>>(proj, norm, queries, P, eps, theta, pos, base, cs_tab, d_rdelta, d_vb, queries16);
+QWENOX_TU_API void launch_k_index_select_p1(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* row, int* selected, const int* pos, const float* tmax16 QWENOX_DEF_ARG(nullptr)) {
+  k_index_select_p1<<<g_, b_, lds_, st_>>>(row, selected, pos, tmax16);
 }
 
-QWENOX_TU_API void launch_k_index_append(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* proj, const float* norm, float* ring, float* keys, const int* pos, float eps, double theta, const int* d_rdelta QWENOX_DEF_ARG(nullptr), const int* ptab QWENOX_DEF_ARG(nullptr), uint16_t* keys16 QWENOX_DEF_ARG(nullptr)) {
-  k_index_append<<<g_, b_, lds_, st_>>>(proj, norm, ring, keys, pos, eps, theta, d_rdelta, ptab, keys16);
+QWENOX_TU_API void launch_k_index_q(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* proj, const float* norm, float* queries, int P, float eps, double theta, const int* pos QWENOX_DEF_ARG(nullptr), int base QWENOX_DEF_ARG(0), const float2* cs_tab QWENOX_DEF_ARG(nullptr), const int* d_rdelta QWENOX_DEF_ARG(nullptr), const int* d_vb QWENOX_DEF_ARG(nullptr), uint16_t* queries16 QWENOX_DEF_ARG(nullptr), int8_t* queries8 QWENOX_DEF_ARG(nullptr), float* queries_s QWENOX_DEF_ARG(nullptr)) {
+  k_index_q<<<g_, b_, lds_, st_>>>(proj, norm, queries, P, eps, theta, pos, base, cs_tab, d_rdelta, d_vb, queries16, queries8, queries_s);
+}
+
+QWENOX_TU_API void launch_k_index_append(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* proj, const float* norm, float* ring, float* keys, const int* pos, float eps, double theta, const int* d_rdelta QWENOX_DEF_ARG(nullptr), const int* ptab QWENOX_DEF_ARG(nullptr), uint16_t* keys16 QWENOX_DEF_ARG(nullptr), int8_t* keys8 QWENOX_DEF_ARG(nullptr), float* keys_s QWENOX_DEF_ARG(nullptr)) {
+  k_index_append<<<g_, b_, lds_, st_>>>(proj, norm, ring, keys, pos, eps, theta, d_rdelta, ptab, keys16, keys8, keys_s);
 }
 
 QWENOX_TU_API void launch_k_index_scores(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* queries, const float* keys, float* scores, int stride, const int* pos, const int* ptab QWENOX_DEF_ARG(nullptr)) {
@@ -63,8 +67,8 @@ QWENOX_TU_API void launch_k_repeat4(dim3 g_, dim3 b_, size_t lds_, hipStream_t s
   k_repeat4<<<g_, b_, lds_, st_>>>(x, R, d);
 }
 
-QWENOX_TU_API void launch_k_index_pool(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* proj, const float* norm, float* keys, float eps, double theta, int base QWENOX_DEF_ARG(0), const float* ring QWENOX_DEF_ARG(nullptr), const float2* cs_tab QWENOX_DEF_ARG(nullptr), const int* ptab QWENOX_DEF_ARG(nullptr), const int* d_vb QWENOX_DEF_ARG(nullptr), uint16_t* keys16 QWENOX_DEF_ARG(nullptr), int P_lim QWENOX_DEF_ARG(0)) {
-  k_index_pool<<<g_, b_, lds_, st_>>>(proj, norm, keys, eps, theta, base, ring, cs_tab, ptab, d_vb, keys16, P_lim);
+QWENOX_TU_API void launch_k_index_pool(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* proj, const float* norm, float* keys, float eps, double theta, int base QWENOX_DEF_ARG(0), const float* ring QWENOX_DEF_ARG(nullptr), const float2* cs_tab QWENOX_DEF_ARG(nullptr), const int* ptab QWENOX_DEF_ARG(nullptr), const int* d_vb QWENOX_DEF_ARG(nullptr), uint16_t* keys16 QWENOX_DEF_ARG(nullptr), int P_lim QWENOX_DEF_ARG(0), int8_t* keys8 QWENOX_DEF_ARG(nullptr), float* keys_s QWENOX_DEF_ARG(nullptr)) {
+  k_index_pool<<<g_, b_, lds_, st_>>>(proj, norm, keys, eps, theta, base, ring, cs_tab, ptab, d_vb, keys16, P_lim, keys8, keys_s);
 }
 
 QWENOX_TU_API void launch_k_index_ring(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* proj, float* ring, int P, int base QWENOX_DEF_ARG(0), const int* d_vb QWENOX_DEF_ARG(nullptr)) {
@@ -79,6 +83,14 @@ QWENOX_TU_API void launch_k_index_scores_vg_16(dim3 g_, dim3 b_, size_t lds_, hi
   k_index_scores_vg<16><<<g_, b_, lds_, st_>>>(queries, keys, scores, score_stride, P, base, d_vb, ptab);
 }
 
+QWENOX_TU_API void launch_k_index_scores_vg_q8_8(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const int8_t* q8, const float* qs, const int8_t* k8, const float* ks, float* scores, int score_stride, int P, int base, const int* d_vb QWENOX_DEF_ARG(nullptr), const int* ptab QWENOX_DEF_ARG(nullptr)) {
+  k_index_scores_vg_q8<8><<<g_, b_, lds_, st_>>>(q8, qs, k8, ks, scores, score_stride, P, base, d_vb, ptab);
+}
+
+QWENOX_TU_API void launch_k_index_scores_vg_q8_16(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const int8_t* q8, const float* qs, const int8_t* k8, const float* ks, float* scores, int score_stride, int P, int base, const int* d_vb QWENOX_DEF_ARG(nullptr), const int* ptab QWENOX_DEF_ARG(nullptr)) {
+  k_index_scores_vg_q8<16><<<g_, b_, lds_, st_>>>(q8, qs, k8, ks, scores, score_stride, P, base, d_vb, ptab);
+}
+
 QWENOX_TU_API void launch_k_index_select_2p(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* scores, int stride, int* selected, int first, int cap QWENOX_DEF_ARG(ISEL_CAP), const int* pos QWENOX_DEF_ARG(nullptr)) {
   k_index_select_2p<<<g_, b_, lds_, st_>>>(scores, stride, selected, first, cap, pos);
 }
@@ -91,12 +103,20 @@ QWENOX_TU_API void launch_k_ik_gather16(dim3 g_, dim3 b_, size_t lds_, hipStream
   k_ik_gather16<<<g_, b_, lds_, st_>>>(src, ptab, dst, nb);
 }
 
+QWENOX_TU_API void launch_k_ik_gather8(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const int8_t* src8, const float* srcs, const int* ptab, int8_t* dst8, float* dsts, int nb) {
+  k_ik_gather8<<<g_, b_, lds_, st_>>>(src8, srcs, ptab, dst8, dsts, nb);
+}
+
 QWENOX_TU_API void launch_k_index_scores_wmma16_false(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const uint16_t* q, const uint16_t* keys, uint16_t* out, int nb, int count, int first) {
   k_index_scores_wmma16<false><<<g_, b_, lds_, st_>>>(q, keys, out, nb, count, first);
 }
 
 QWENOX_TU_API void launch_k_index_scores_wmma32_false(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const uint16_t* q, const uint16_t* keys, uint16_t* out_tiled, uint16_t* tmax_row, int nb, int count, int first, int count_pad, int tmax_stride) {
   k_index_scores_wmma32<false><<<g_, b_, lds_, st_>>>(q, keys, out_tiled, tmax_row, nb, count, first, count_pad, tmax_stride);
+}
+
+QWENOX_TU_API void launch_k_index_scores_wmma32_q8(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const int8_t* q8, const float* qs, const int8_t* keys8, const float* ks, uint16_t* out_tiled, uint16_t* tmax_row, int nb, int count, int first, int count_pad, int tmax_stride) {
+  k_index_scores_wmma32_q8<<<g_, b_, lds_, st_>>>(q8, qs, keys8, ks, out_tiled, tmax_row, nb, count, first, count_pad, tmax_stride);
 }
 
 QWENOX_TU_API void launch_k_index_select_tmax(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const uint16_t* out_tiled, const uint16_t* tmax_row, int nb, int count_pad, int tmax_stride, int* selected, int first) {

@@ -22,10 +22,17 @@ precisions, selected at engine start:
   encodings (BF16 tag 2, FP16 tag 16, Q8 tag 8): equal row sizes never
   authorize reuse, and snapshots of different encodings cannot be restored
   into one another.
-- The sparse indexer and GDN states keep their existing storage precision
-  regardless of the KV choice. By default the indexer uses FP16 WMMA tiled
-  scoring with 16-key group-maxima pruned Top-512 selection
-  (`QWENOX_INDEX_F16=0` or `QWENOX_INDEX_FAST=0` disables each stage).
+- The sparse indexer and GDN states keep their own storage precisions
+  regardless of the KV choice. By default the indexer uses `q8_128` 8-bit
+  quantization (symmetric INT8 per 128-dim block plus one FP32 scale,
+  `132 B/block`): decode uses 8-lane `uint4` + `sudot4` scoring with 16-block
+  group-maxima (`tmax16`) exact-pruned Top-512 selection; prefill uses `iu8`
+  WMMA tiled scoring with `k_index_select_tmax`; verify and small batches use
+  row-wise-equivalent `k_index_scores_vg_q8`. SSD snapshots isolate `q8_128`
+  (`has_ik=2`) from FP32/FP16 indexer snapshots (`has_ik=1`) so they cannot be
+  restored into one another. Setting `QWENOX_INDEX_Q8=0` falls back to the
+  FP32/FP16 indexer (`QWENOX_INDEX_F16=0` or `QWENOX_INDEX_FAST=0` disables the
+  respective FP16/fast stages).
 - BF16 and FP16 allocate the full-context transposed V cache (BTV) with WMMA
   sparse prefill enabled by default: within a single 32 MiB MALL zone (`<= 32K`
   tokens by default) sparse prefill uses query-group block union (`4-query`
@@ -118,3 +125,9 @@ identical tokens. KLD/perplexity, contexts beyond 32K, wider concurrency
 and performance tuning remain separate evaluations before changing the
 BF16 default; Q8 in particular is a functional implementation pending
 quality evaluation. Model weights are unaffected.
+
+`q8_128` sparse indexer on target gfx1151 (TheRock 10.1 / HIP 7.16, Qwen4-35B-A3B HGN ht4 + ngram + MTP Q8_0), 2026-12-08:
+
+- Kernel regressions: `index_q8_quant_gather` and all four `index_q8_wmma32_tmax` cases (including `nb=16384` and ties) passed (`qbad=0`, `kbad=0`, `p1bad=0`, `selbad=0`, `exact=1`).
+- Quality and determinism: 8K sparse KLD (`kld-ctx 8192`, 4 chunks, 16,380 sparse positions vs FP32 indexer reference) measured `mean_kld=0.048827`, `p999_kld=5.3903`, `ppl_q=7.1421` (FP16 indexer control: `mean_kld=0.047638`, `p999_kld=6.2868`, `ppl_q=7.1895`); 40K (`QWENOX_KV_PAGED=1`, `QWENOX_QSA_ZONE=1`) AR vs MTP-4 greedy outputs matched token-for-token across 3 offsets; 5120-token SSD `kvsnap` save/cold-restart/restore (with MTP) matched RAM continuation 24/24 tokens bit-for-bit, and `QWENOX_INDEX_Q8=0` rejected the `has_ik=2` snapshot cleanly.
+- Long-context throughput and power (`tools/power/power_guard.py --abort-on-violation`): 131K MTP-4 (paged BF16 KV) decode reached `71.1 tok/s` (vs `66.3 tok/s` FP16 indexer, +7.2%) with PPT `avg=107.5 W / max=112.1 W` (`0.0 s > 120 W`, PASS) and `0.046 GiB` indexer VRAM; 262K AR (paged Q8 KV) decode reached `68.6 tok/s` (vs `62.3 tok/s` FP16 indexer, +10.1%) with PPT `max=115.1 W` (`0.0 s > 120 W`) and `0.090 GiB` indexer VRAM.

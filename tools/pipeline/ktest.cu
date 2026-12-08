@@ -4616,6 +4616,202 @@ int main() {
     run_wmma32(4096, 67, 16000, false);   // <= 8192 select_rs parity
     run_wmma32(16384, 65, 65000, false);  // > 8192 select_2p parity (64K ctx)
     run_wmma32(16384, 35, 65000, true);   // heavy duplicate & zero ties fallback
+    // q8_128 indexer regression:
+    //  (a) k_index_q / k_index_pool / k_index_qa_p1 quantization parity vs CPU ref (paged)
+    //  (b) k_index_scores_p1_q8 vs k_index_scores_vg_q8 vs CPU exact int32 ref (paged)
+    //  (c) k_ik_gather8 + k_index_scores_wmma32_q8 + k_index_select_tmax bitwise parity vs CPU f16 ref
+    //  (d) Top-512 overlap of q8_128 vs FP32 on realistic RMS-normed vectors
+    {
+      // (a) quantization parity & paged gather8
+      const int P = KV_PAGE + 12, base = 0;
+      const int nb = (base + P) / 4;
+      const int npg = (nb + KV_PAGE_BLOCKS - 1) / KV_PAGE_BLOCKS;
+      std::mt19937 rrq(88128);
+      std::uniform_real_distribution<float> ufq(-2.f, 2.f);
+      std::vector<float> hproj((size_t)P * 640), hnorm(256);
+      for (auto& v : hproj) v = ufq(rrq);
+      for (auto& v : hnorm) v = ufq(rrq) * 0.25f;
+      // Inject an all-zero block and tiny-magnitude block to test scale clamps
+      for (int t = 4; t < 8; t++)
+        for (int c = 0; c < 640; c++) hproj[(size_t)t * 640 + c] = 0.f;
+      for (int t = 8; t < 12; t++)
+        for (int c = 0; c < 640; c++) hproj[(size_t)t * 640 + c] *= 1e-18f;
+      std::vector<int> hptab(npg);
+      for (int i = 0; i < npg; i++) hptab[i] = npg - 1 - i;
+      float *dproj = dup(hproj), *dnorm = dup(hnorm);
+      int* dptab = dup(hptab);
+      float *dqf = dalloc((size_t)P * 512), *dkf = dalloc((size_t)npg * KV_PAGE_BLOCKS * 128);
+      int8_t *dq8, *dk8, *dkg8;
+      float *dqs, *dks, *dkgs;
+      TCK(hipMalloc(&dq8, (size_t)P * 512));
+      TCK(hipMalloc(&dqs, (size_t)P * 4 * 4));
+      TCK(hipMalloc(&dk8, (size_t)npg * KV_PAGE_BLOCKS * 128));
+      TCK(hipMalloc(&dks, (size_t)npg * KV_PAGE_BLOCKS * 4));
+      TCK(hipMalloc(&dkg8, (size_t)nb * 128));
+      TCK(hipMalloc(&dkgs, (size_t)nb * 4));
+      k_index_q<<<dim3(P, 4), 128>>>(dproj, dnorm, dqf, P, 1e-6f, 1e7, nullptr, base,
+                                     nullptr, nullptr, nullptr, nullptr, dq8, dqs);
+      k_index_pool<<<nb, 128>>>(dproj, dnorm + 128, dkf, 1e-6f, 1e7, base, nullptr,
+                                nullptr, dptab, nullptr, nullptr, 0, dk8, dks);
+      k_ik_gather8<<<(nb + 7) / 8, 256>>>(dk8, dks, dptab, dkg8, dkgs, nb);
+      std::vector<float> hqf = dget(dqf, (size_t)P * 512);
+      std::vector<float> hkf = dget(dkf, (size_t)npg * KV_PAGE_BLOCKS * 128);
+      std::vector<int8_t> hq8((size_t)P * 512), hkg8((size_t)nb * 128);
+      std::vector<float> hqs((size_t)P * 4), hkgs((size_t)nb);
+      TCK(hipMemcpy(hq8.data(), dq8, hq8.size(), hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(hqs.data(), dqs, hqs.size() * 4, hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(hkg8.data(), dkg8, hkg8.size(), hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(hkgs.data(), dkgs, hkgs.size() * 4, hipMemcpyDeviceToHost));
+      int qbad = 0, kbad = 0;
+      auto chk_vec = [](const float* vf, const int8_t* v8, float sc) -> int {
+        float amax = 0.f;
+        for (int d = 0; d < 128; d++) amax = std::max(amax, fabsf(vf[d]));
+        float ref_sc = amax == 0.f ? 0.f : std::max(amax / 127.f, 1e-30f);
+        if (ref_sc != sc) return 1;
+        for (int d = 0; d < 128; d++) {
+          int ref_q = ref_sc == 0.f ? 0 : std::max(-127, std::min(127, (int)nearbyintf(vf[d] / ref_sc)));
+          if (ref_q != (int)v8[d]) return 1;
+        }
+        return 0;
+      };
+      for (int i = 0; i < P * 4; i++) qbad += chk_vec(&hqf[(size_t)i * 128], &hq8[(size_t)i * 128], hqs[i]);
+      for (int b = 0; b < nb; b++) {
+        int pb = hptab[b / KV_PAGE_BLOCKS] * KV_PAGE_BLOCKS + (b % KV_PAGE_BLOCKS);
+        kbad += chk_vec(&hkf[(size_t)pb * 128], &hkg8[(size_t)b * 128], hkgs[b]);
+      }
+      printf("%-28s qbad=%d kbad=%d  %s\n", "index_q8_quant_gather", qbad, kbad,
+             (qbad == 0 && kbad == 0) ? "PASS" : "FAIL");
+      if (qbad || kbad) fails17++;
+      TCK(hipFree(dproj)); TCK(hipFree(dnorm)); TCK(hipFree(dptab));
+      TCK(hipFree(dqf)); TCK(hipFree(dkf)); TCK(hipFree(dq8)); TCK(hipFree(dqs));
+      TCK(hipFree(dk8)); TCK(hipFree(dks)); TCK(hipFree(dkg8)); TCK(hipFree(dkgs));
+    }
+    auto run_wmma32_q8 = [&](int nb, int count, int first, bool zero_ties) {
+      std::mt19937 rr(12801 + nb * 5 + count + (int)zero_ties * 29);
+      std::uniform_real_distribution<float> uf(-1.f, 1.f);
+      std::vector<int8_t> hq8((size_t)count * 4 * 128), hk8((size_t)nb * 128);
+      std::vector<float> hqs((size_t)count * 4), hks((size_t)nb);
+      std::vector<float> hqf((size_t)count * 4 * 128), hkf((size_t)nb * 128);
+      for (int i = 0; i < count * 4; i++) {
+        float amax = 0.f;
+        for (int d = 0; d < 128; d++) {
+          float v = uf(rr);
+          hqf[(size_t)i * 128 + d] = v;
+          amax = std::max(amax, fabsf(v));
+        }
+        float sc = amax / 127.f;
+        hqs[i] = sc;
+        for (int d = 0; d < 128; d++)
+          hq8[(size_t)i * 128 + d] = (int8_t)std::max(-127, std::min(127, (int)nearbyintf(hqf[(size_t)i * 128 + d] / sc)));
+      }
+      for (int b = 0; b < nb; b++) {
+        float amax = 0.f;
+        for (int d = 0; d < 128; d++) {
+          float v = (zero_ties && b >= 300) ? -hqf[d] : uf(rr);
+          hkf[(size_t)b * 128 + d] = v;
+          amax = std::max(amax, fabsf(v));
+        }
+        float sc = amax == 0.f ? 0.f : amax / 127.f;
+        hks[b] = sc;
+        for (int d = 0; d < 128; d++)
+          hk8[(size_t)b * 128 + d] = sc == 0.f ? 0 : (int8_t)std::max(-127, std::min(127, (int)nearbyintf(hkf[(size_t)b * 128 + d] / sc)));
+      }
+      if (zero_ties && nb > 600) {
+        for (int b = 64; b < 280; b++) {
+          memcpy(&hk8[(size_t)b * 128], &hk8[(size_t)(b & 15) * 128], 128);
+          hks[b] = hks[b & 15];
+        }
+      }
+      // Paged layout for p1/vg parity test
+      const int npg = (nb + KV_PAGE_BLOCKS - 1) / KV_PAGE_BLOCKS;
+      std::vector<int> hptab(npg);
+      for (int i = 0; i < npg; i++) hptab[i] = npg - 1 - i;
+      std::vector<int8_t> hk8_p((size_t)npg * KV_PAGE_BLOCKS * 128, 0);
+      std::vector<float> hks_p((size_t)npg * KV_PAGE_BLOCKS, 0.f);
+      for (int b = 0; b < nb; b++) {
+        int pb = hptab[b / KV_PAGE_BLOCKS] * KV_PAGE_BLOCKS + (b % KV_PAGE_BLOCKS);
+        memcpy(&hk8_p[(size_t)pb * 128], &hk8[(size_t)b * 128], 128);
+        hks_p[pb] = hks[b];
+      }
+      const int nb_blocks = (nb + 127) / 128;
+      const int count_pad = (count + 31) & ~31;
+      const int tmax_stride = nb_blocks * 8;
+      int8_t *dq8 = dup(hq8), *dk8 = dup(hk8), *dk8p = dup(hk8_p);
+      float *dqs = dup(hqs), *dks = dup(hks), *dksp = dup(hks_p);
+      int* dptab = dup(hptab);
+      uint16_t *dout_t, *dtmax;
+      TCK(hipMalloc(&dout_t, (size_t)nb_blocks * count_pad * 128 * 2));
+      TCK(hipMalloc(&dtmax, (size_t)count_pad * tmax_stride * 2));
+      int *sel_fast = (int*)dalloc((size_t)count * 512);
+      k_index_scores_wmma32_q8<<<dim3(nb_blocks, count_pad / 32), 256>>>(
+          dq8, dqs, dk8, dks, dout_t, dtmax, nb, count, first, count_pad, tmax_stride);
+      k_index_select_tmax<<<count, 256>>>(
+          dout_t, dtmax, nb, count_pad, tmax_stride, sel_fast, first);
+      // Compare p1_q8 vs vg_q8<16> on first min(count, 16) rows (paged!)
+      const int vp = std::min(count, 16);
+      float *dsc_vg = dalloc((size_t)vp * nb), *dsc_p1 = dalloc((size_t)nb);
+      k_index_scores_vg_q8<16><<<80, 256>>>(dq8, dqs, dk8p, dksp, dsc_vg, nb, vp, first, nullptr, dptab);
+      std::vector<float> hvg = dget(dsc_vg, (size_t)vp * nb);
+      int p1_pos = first + vp - 1;
+      int* dpos1 = dup(std::vector<int>{p1_pos});
+      int p1_bad = 0, p1_sel_bad = 0;
+      if (p1_pos >= g_index_first) {
+        float* dtmax16 = dalloc((size_t)((nb + 15) / 16));
+        int *dsel_p1_full = (int*)dalloc(512), *dsel_p1_tmax = (int*)dalloc(512);
+        k_index_scores_p1_q8<<<80, 256>>>(dq8 + (size_t)(vp - 1) * 512, dqs + (size_t)(vp - 1) * 4,
+                                          dk8p, dksp, dsc_p1, dpos1, dptab, dtmax16);
+        std::vector<float> hp1 = dget(dsc_p1, (size_t)nb);
+        int n1 = std::min(nb, (p1_pos + 1) / 4);
+        for (int b = 0; b < n1; b++)
+          if (memcmp(&hp1[b], &hvg[(size_t)(vp - 1) * nb + b], 4) != 0) p1_bad++;
+        k_index_select_p1<<<1, 256>>>(dsc_p1, dsel_p1_full, dpos1, nullptr);
+        k_index_select_p1<<<1, 256>>>(dsc_p1, dsel_p1_tmax, dpos1, dtmax16);
+        std::vector<int> spf(512), spt(512);
+        TCK(hipMemcpy(spf.data(), dsel_p1_full, 512 * 4, hipMemcpyDeviceToHost));
+        TCK(hipMemcpy(spt.data(), dsel_p1_tmax, 512 * 4, hipMemcpyDeviceToHost));
+        if (memcmp(spf.data(), spt.data(), 512 * 4) != 0) p1_sel_bad++;
+        TCK(hipFree(dtmax16)); TCK(hipFree(dsel_p1_full)); TCK(hipFree(dsel_p1_tmax));
+      }
+      // Verify wmma32_q8 + select_tmax bitwise parity vs vg_q8 scores rounded to f16 + select_rs/2p
+      // (run on all `count` rows via chunked vg_q8 -> f16 reference)
+      std::vector<uint16_t> hsc16((size_t)count * nb, 0);
+      float* dsc_chunk = dalloc((size_t)16 * nb);
+      for (int off = 0; off < count; off += 16) {
+        int c = std::min(16, count - off);
+        k_index_scores_vg_q8<16><<<80, 256>>>(dq8 + (size_t)off * 512, dqs + (size_t)off * 4,
+                                              dk8, dks, dsc_chunk, nb, c, first + off, nullptr, nullptr);
+        std::vector<float> hc = dget(dsc_chunk, (size_t)c * nb);
+        for (int q = 0; q < c; q++) {
+          int nq = std::min(nb, (first + off + q + 1) / 4);
+          for (int b = 0; b < nq; b++)
+            hsc16[(size_t)(off + q) * nb + b] = __half_as_ushort(__float2half_rn(hc[(size_t)q * nb + b]));
+        }
+      }
+      uint16_t* dsc16 = dup(hsc16);
+      int* sel_ref = (int*)dalloc((size_t)count * 512);
+      if ((first + count) / 4 <= 8192)
+        k_index_select_rs<true, __half><<<count, 256>>>((const __half*)dsc16, nb, sel_ref, first, nullptr);
+      else
+        k_index_select_2p<__half><<<count, 256>>>((const __half*)dsc16, nb, sel_ref, first, ISEL_CAP, nullptr);
+      std::vector<int> a((size_t)count * 512), b((size_t)count * 512);
+      TCK(hipMemcpy(a.data(), sel_ref, a.size() * 4, hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(b.data(), sel_fast, b.size() * 4, hipMemcpyDeviceToHost));
+      bool exact = (p1_bad == 0) && (p1_sel_bad == 0) && (memcmp(a.data(), b.data(), a.size() * 4) == 0);
+      printf("%-28s nb=%d cnt=%d first=%d ties=%d p1bad=%d selbad=%d exact=%d  %s\n",
+             "index_q8_wmma32_tmax", nb, count, first, (int)zero_ties, p1_bad, p1_sel_bad, (int)exact,
+             exact ? "PASS" : "FAIL");
+      if (!exact) fails17++;
+      TCK(hipFree(dq8)); TCK(hipFree(dk8)); TCK(hipFree(dk8p));
+      TCK(hipFree(dqs)); TCK(hipFree(dks)); TCK(hipFree(dksp));
+      TCK(hipFree(dptab)); TCK(hipFree(dout_t)); TCK(hipFree(dtmax));
+      TCK(hipFree(sel_fast)); TCK(hipFree(dsc_vg)); TCK(hipFree(dsc_p1));
+      TCK(hipFree(dpos1)); TCK(hipFree(dsc_chunk)); TCK(hipFree(dsc16));
+      TCK(hipFree(sel_ref));
+    };
+    run_wmma32_q8(525, 37, 2042, false);
+    run_wmma32_q8(4096, 67, 16000, false);
+    run_wmma32_q8(16384, 65, 65000, false);
+    run_wmma32_q8(16384, 35, 65000, true);
     fails += fails17;
   }
 

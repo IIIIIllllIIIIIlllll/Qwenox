@@ -980,7 +980,8 @@ __device__ __forceinline__ float4 kv_ld4(KvQ8View p) {
 __device__ void index_norm_rope(float value, const float* weight, float* out,
                                 int position, float eps, double theta,
                                 const float2* cs_tab = nullptr, int tab_base = 0,
-                                uint16_t* out16 = nullptr) {
+                                uint16_t* out16 = nullptr,
+                                int8_t* out8 = nullptr, float* out_scale = nullptr) {
   __shared__ float values[128], sums[128];
   int d = threadIdx.x;
   sums[d] = value * value;
@@ -1006,8 +1007,22 @@ __device__ void index_norm_rope(float value, const float* weight, float* out,
     v = d < 32 ? values[d] * cs - values[d + 32] * sn
                 : values[d] * cs + values[d - 32] * sn;
   }
-  out[d] = v;
+  if (out) out[d] = v;
   if (out16) out16[d] = __half_as_ushort(__float2half_rn(v));  // C1 f16 twin (RNE)
+  if (out8) {
+    // Symmetric per-128-dim INT8 (q8_128): warp max -> 4-warp max in dead sums[0..3].
+    float a = fabsf(v);
+#pragma unroll
+    for (int s = 16; s > 0; s >>= 1)
+      a = fmaxf(a, __shfl_xor_sync(~0ull, a, s));
+    if ((d & 31) == 0) sums[d >> 5] = a;
+    __syncthreads();
+    const float amax = fmaxf(fmaxf(sums[0], sums[1]), fmaxf(sums[2], sums[3]));
+    const float sc = amax == 0.f ? 0.f : fmaxf(amax / 127.f, 1e-30f);
+    const int q = sc == 0.f ? 0 : max(-127, min(127, __float2int_rn(v / sc)));
+    out8[d] = (int8_t)q;
+    if (d == 0 && out_scale) *out_scale = sc;
+  }
   (void)theta;
 }
 
@@ -1016,7 +1031,8 @@ __global__ void k_index_q(const float* proj, const float* norm, float* queries,
                            int base = 0, const float2* cs_tab = nullptr,
                            const int* __restrict__ d_rdelta = nullptr,
                            const int* __restrict__ d_vb = nullptr,
-                           uint16_t* queries16 = nullptr) {
+                           uint16_t* queries16 = nullptr,
+                           int8_t* queries8 = nullptr, float* queries_s = nullptr) {
   int t = blockIdx.x, h = blockIdx.y;
   if (d_vb) base = *d_vb;  // P3-A: device-mirrored base (graph-replayable)
   // d_rdelta (M-RoPE decode): rope angle position += request rope_delta.
@@ -1024,10 +1040,13 @@ __global__ void k_index_q(const float* proj, const float* norm, float* queries,
   // cs_tab path must keep position-base == batch-local row.
   int position = pos ? *pos : base + t;
   if (d_rdelta) position += *d_rdelta;
+  const size_t qoff = (size_t)t * 512 + h * 128;
   index_norm_rope(proj[(size_t)t * 640 + h * 128 + threadIdx.x], norm,
-                  queries + (size_t)t * 512 + h * 128, position, eps,
+                  queries ? queries + qoff : nullptr, position, eps,
                   theta, cs_tab, base,
-                  queries16 ? queries16 + (size_t)t * 512 + h * 128 : nullptr);
+                  queries16 ? queries16 + qoff : nullptr,
+                  queries8 ? queries8 + qoff : nullptr,
+                  queries_s ? queries_s + (size_t)t * 4 + h : nullptr);
 }
 
 // Pooled indexer keys: absolute 4-token blocks. base = absolute position of
@@ -1040,7 +1059,8 @@ __global__ void k_index_pool(const float* proj, const float* norm, float* keys,
                               const float2* cs_tab = nullptr,
                               const int* __restrict__ ptab = nullptr,
                               const int* __restrict__ d_vb = nullptr,
-                              uint16_t* keys16 = nullptr, int P_lim = 0) {
+                              uint16_t* keys16 = nullptr, int P_lim = 0,
+                              int8_t* keys8 = nullptr, float* keys_s = nullptr) {
   if (d_vb) base = *d_vb;  // P3-A: device-mirrored base (graph-replayable)
   int b = blockIdx.x + (base / 4), d = threadIdx.x;  // absolute block id
   if (P_lim > 0 && b >= (base + P_lim) / 4) return;
@@ -1050,9 +1070,11 @@ __global__ void k_index_pool(const float* proj, const float* norm, float* keys,
     v += lt >= 0 ? proj[(size_t)lt * 640 + 512 + d]
                  : ring[(size_t)((b * 4 + j) % 4) * 128 + d];
   }
-  const size_t blk = (size_t)ik_blk(ptab, b) * 128;
-  index_norm_rope(v * 0.25f, norm, keys + blk, b * 4,
-                  eps, theta, cs_tab, base, keys16 ? keys16 + blk : nullptr);
+  const size_t pb = (size_t)ik_blk(ptab, b);
+  const size_t blk = pb * 128;
+  index_norm_rope(v * 0.25f, norm, keys ? keys + blk : nullptr, b * 4,
+                  eps, theta, cs_tab, base, keys16 ? keys16 + blk : nullptr,
+                  keys8 ? keys8 + blk : nullptr, keys_s ? keys_s + pb : nullptr);
 }
 
 __global__ void k_index_ring(const float* proj, float* ring, int P, int base = 0,
@@ -1067,7 +1089,8 @@ __global__ void k_index_append(const float* proj, const float* norm, float* ring
                                 float* keys, const int* pos, float eps, double theta,
                                 const int* __restrict__ d_rdelta = nullptr,
                                 const int* __restrict__ ptab = nullptr,
-                                uint16_t* keys16 = nullptr) {
+                                uint16_t* keys16 = nullptr,
+                                int8_t* keys8 = nullptr, float* keys_s = nullptr) {
   int t = *pos, d = threadIdx.x;
   ring[(t % 4) * 128 + d] = proj[512 + d];
   __syncthreads();
@@ -1077,9 +1100,13 @@ __global__ void k_index_append(const float* proj, const float* norm, float* ring
   // d_rdelta (M-RoPE decode): pooled key's rope position is its first token's
   // cache position + request rope_delta (zero for text-only).
   int position = t - 3 + (d_rdelta ? *d_rdelta : 0);
-  index_norm_rope(v * 0.25f, norm, keys + (size_t)ik_blk(ptab, t / 4) * 128,
+  const size_t pb = (size_t)ik_blk(ptab, t / 4);
+  const size_t blk = pb * 128;
+  index_norm_rope(v * 0.25f, norm, keys ? keys + blk : nullptr,
                   position, eps, theta, nullptr, 0,
-                  keys16 ? keys16 + (size_t)ik_blk(ptab, t / 4) * 128 : nullptr);
+                  keys16 ? keys16 + blk : nullptr,
+                  keys8 ? keys8 + blk : nullptr,
+                  keys_s ? keys_s + pb : nullptr);
 }
 
 // Fused P=1 decode indexer Q (blocks 0..3) + pooled key append (block 4).
@@ -1093,13 +1120,20 @@ __global__ void k_index_qa_p1(const float* __restrict__ proj,
                               float eps, double theta,
                               const int* __restrict__ d_rdelta = nullptr,
                               const int* __restrict__ ptab = nullptr,
-                              uint16_t* __restrict__ keys16 = nullptr) {
+                              uint16_t* __restrict__ keys16 = nullptr,
+                              int8_t* __restrict__ queries8 = nullptr,
+                              float* __restrict__ queries_s = nullptr,
+                              int8_t* __restrict__ keys8 = nullptr,
+                              float* __restrict__ keys_s = nullptr) {
   const int t = *pos;
   if (blockIdx.x < 4) {
     const int h = blockIdx.x;
     int position = t + (d_rdelta ? *d_rdelta : 0);
-    index_norm_rope(proj[h * 128 + threadIdx.x], inorm, queries + h * 128,
-                    position, eps, theta, nullptr, 0, nullptr);
+    index_norm_rope(proj[h * 128 + threadIdx.x], inorm,
+                    queries ? queries + h * 128 : nullptr,
+                    position, eps, theta, nullptr, 0, nullptr,
+                    queries8 ? queries8 + h * 128 : nullptr,
+                    queries_s ? queries_s + h : nullptr);
     return;
   }
   const int d = threadIdx.x;
@@ -1109,9 +1143,13 @@ __global__ void k_index_qa_p1(const float* __restrict__ proj,
   float v = 0.f;
   for (int j = 0; j < 4; j++) v += ring[j * 128 + d];
   int position = t - 3 + (d_rdelta ? *d_rdelta : 0);
-  index_norm_rope(v * 0.25f, inorm + 128, keys + (size_t)ik_blk(ptab, t / 4) * 128,
+  const size_t pb = (size_t)ik_blk(ptab, t / 4);
+  const size_t blk = pb * 128;
+  index_norm_rope(v * 0.25f, inorm + 128, keys ? keys + blk : nullptr,
                   position, eps, theta, nullptr, 0,
-                  keys16 ? keys16 + (size_t)ik_blk(ptab, t / 4) * 128 : nullptr);
+                  keys16 ? keys16 + blk : nullptr,
+                  keys8 ? keys8 + blk : nullptr,
+                  keys_s ? keys_s + pb : nullptr);
 }
 
 // Persistent grid-stride P=1 indexer score kernel: stages queries[512] in LDS,
@@ -1214,6 +1252,190 @@ __global__ void k_index_scores(const float* queries, const float* keys, float* s
     for (int s = warpSize / 2; s; s >>= 1) sum += __shfl_down_sync(~0ull, sum, s);
     if (!lane) scores[h * stride + b] = sum;
   }
+}
+
+// Persistent grid-stride P=1 q8_128 indexer score kernel (gfx1151 8-lane uint4 sudot4):
+// 1 wave32 processes one 16-block tmax group (always inside one physical KV_PAGE_BLOCKS=64
+// page) as 4 iterations of 4 blocks; each lane loads 16B (uint4) = 16 int8s -> 4 sudot4
+// per head and only 3 shfl_xor steps, plus optional tmax16[g] emission at zero read cost.
+__global__ __launch_bounds__(256) void k_index_scores_p1_q8(
+    const int8_t* __restrict__ q8, const float* __restrict__ qs,
+    const int8_t* __restrict__ k8, const float* __restrict__ ks,
+    float* __restrict__ scores, const int* __restrict__ pos,
+    const int* __restrict__ ptab = nullptr, float* __restrict__ tmax16 = nullptr) {
+  const int t = *pos;
+  if (t < qsa_index_first()) return;
+  __shared__ uint4 sq[32];  // 4 heads * 8 uint4 (= 512 B)
+  __shared__ float sqs[4];
+  if (threadIdx.x < 32)
+    sq[threadIdx.x] = reinterpret_cast<const uint4*>(q8)[threadIdx.x];
+  if (threadIdx.x < 4) sqs[threadIdx.x] = qs[threadIdx.x];
+  __syncthreads();
+  const int n = (t + 1) / 4;
+  const int ng = (n + 15) >> 4;
+  const int lane = threadIdx.x & 31;
+  const int sub = lane >> 3;  // 0..3: block within 4-block sub-group
+  const int sl = lane & 7;    // 0..7: 16B chunk within 128B block
+  const int w = threadIdx.x >> 5;
+  const int gw0 = blockIdx.x * 8 + w;
+  const int gstride = gridDim.x * 8;
+  const uint4 q0 = sq[sl];
+  const uint4 q1 = sq[8 + sl];
+  const uint4 q2 = sq[16 + sl];
+  const uint4 q3 = sq[24 + sl];
+  const float s0 = sqs[0], s1 = sqs[1], s2 = sqs[2], s3 = sqs[3];
+  for (int g = gw0; g < ng; g += gstride) {
+    const int b0 = g << 4;
+    const size_t pb0 = (size_t)ik_blk(ptab, b0);
+    float gmax = 0.f;
+#pragma unroll
+    for (int m = 0; m < 4; m++) {
+      const int off = (m << 2) + sub;
+      const int b = b0 + off;
+      const bool valid = (b < n);
+      uint4 kw = make_uint4(0, 0, 0, 0);
+      float ksc = 0.f;
+      if (valid) {
+        const size_t pb = pb0 + (size_t)off;
+        kw = reinterpret_cast<const uint4*>(k8 + pb * 128)[sl];
+        ksc = ks[pb];
+      }
+      int a0 = __builtin_amdgcn_sudot4(true, (int)q0.x, true, (int)kw.x, 0, false);
+      a0 = __builtin_amdgcn_sudot4(true, (int)q0.y, true, (int)kw.y, a0, false);
+      a0 = __builtin_amdgcn_sudot4(true, (int)q0.z, true, (int)kw.z, a0, false);
+      a0 = __builtin_amdgcn_sudot4(true, (int)q0.w, true, (int)kw.w, a0, false);
+      int a1 = __builtin_amdgcn_sudot4(true, (int)q1.x, true, (int)kw.x, 0, false);
+      a1 = __builtin_amdgcn_sudot4(true, (int)q1.y, true, (int)kw.y, a1, false);
+      a1 = __builtin_amdgcn_sudot4(true, (int)q1.z, true, (int)kw.z, a1, false);
+      a1 = __builtin_amdgcn_sudot4(true, (int)q1.w, true, (int)kw.w, a1, false);
+      int a2 = __builtin_amdgcn_sudot4(true, (int)q2.x, true, (int)kw.x, 0, false);
+      a2 = __builtin_amdgcn_sudot4(true, (int)q2.y, true, (int)kw.y, a2, false);
+      a2 = __builtin_amdgcn_sudot4(true, (int)q2.z, true, (int)kw.z, a2, false);
+      a2 = __builtin_amdgcn_sudot4(true, (int)q2.w, true, (int)kw.w, a2, false);
+      int a3 = __builtin_amdgcn_sudot4(true, (int)q3.x, true, (int)kw.x, 0, false);
+      a3 = __builtin_amdgcn_sudot4(true, (int)q3.y, true, (int)kw.y, a3, false);
+      a3 = __builtin_amdgcn_sudot4(true, (int)q3.z, true, (int)kw.z, a3, false);
+      a3 = __builtin_amdgcn_sudot4(true, (int)q3.w, true, (int)kw.w, a3, false);
+#pragma unroll
+      for (int s = 4; s > 0; s >>= 1) {
+        a0 += __shfl_xor_sync(~0ull, a0, s);
+        a1 += __shfl_xor_sync(~0ull, a1, s);
+        a2 += __shfl_xor_sync(~0ull, a2, s);
+        a3 += __shfl_xor_sync(~0ull, a3, s);
+      }
+      float sc = 0.f;
+      if (valid && sl == 0) {
+        const float cs = fmaxf(0.f, (float)a0 * (s0 * ksc)) +
+                         fmaxf(0.f, (float)a1 * (s1 * ksc)) +
+                         fmaxf(0.f, (float)a2 * (s2 * ksc)) +
+                         fmaxf(0.f, (float)a3 * (s3 * ksc));
+        sc = cs * 0.08838834764831845f;
+        scores[b] = sc;
+      }
+      if (sl == 0) gmax = fmaxf(gmax, sc);
+    }
+    if (tmax16) {
+      gmax = fmaxf(gmax, __shfl_xor_sync(~0ull, gmax, 8));
+      gmax = fmaxf(gmax, __shfl_xor_sync(~0ull, gmax, 16));
+      if (lane == 0) tmax16[g] = gmax;
+    }
+  }
+}
+
+// Persistent grid-stride small-P q8_128 verify/short-batch indexer score kernel:
+// 8-lane sub-warp uint4 sudot4 matching k_index_scores_p1_q8 bitwise.
+template <int MaxP = 8>
+__global__ __launch_bounds__(256) void k_index_scores_vg_q8(
+    const int8_t* __restrict__ q8, const float* __restrict__ qs,
+    const int8_t* __restrict__ k8, const float* __restrict__ ks,
+    float* __restrict__ scores, int score_stride, int P, int base,
+    const int* __restrict__ d_vb = nullptr,
+    const int* __restrict__ ptab = nullptr) {
+  if (d_vb) base = *d_vb;
+  const int n = (base + P) / 4;
+  if (n <= 0) return;
+  __shared__ uint4 sq[MaxP * 32];  // P * 4 heads * 8 uint4 (8 KiB at MaxP=16)
+  __shared__ float sqs[MaxP * 4];
+  const int qvecs = P * 32;
+  const uint4* qv = reinterpret_cast<const uint4*>(q8);
+  for (int i = threadIdx.x; i < qvecs; i += 256) sq[i] = qv[i];
+  for (int i = threadIdx.x; i < P * 4; i += 256) sqs[i] = qs[i];
+  __syncthreads();
+  const int ng = (n + 15) >> 4;
+  const int lane = threadIdx.x & 31;
+  const int sub = lane >> 3;
+  const int sl = lane & 7;
+  const int w = threadIdx.x >> 5;
+  const int gw0 = blockIdx.x * 8 + w;
+  const int gstride = gridDim.x * 8;
+  for (int g = gw0; g < ng; g += gstride) {
+    const int b0 = g << 4;
+    const size_t pb0 = (size_t)ik_blk(ptab, b0);
+#pragma unroll
+    for (int m = 0; m < 4; m++) {
+      const int off = (m << 2) + sub;
+      const int b = b0 + off;
+      const bool valid = (b < n);
+      uint4 kw = make_uint4(0, 0, 0, 0);
+      float ksc = 0.f;
+      if (valid) {
+        const size_t pb = pb0 + (size_t)off;
+        kw = reinterpret_cast<const uint4*>(k8 + pb * 128)[sl];
+        ksc = ks[pb];
+      }
+      for (int q = 0; q < P; q++) {
+        const uint4* qp = sq + q * 32;
+        const uint4 q0 = qp[sl];
+        const uint4 q1 = qp[8 + sl];
+        const uint4 q2 = qp[16 + sl];
+        const uint4 q3 = qp[24 + sl];
+        int a0 = __builtin_amdgcn_sudot4(true, (int)q0.x, true, (int)kw.x, 0, false);
+        a0 = __builtin_amdgcn_sudot4(true, (int)q0.y, true, (int)kw.y, a0, false);
+        a0 = __builtin_amdgcn_sudot4(true, (int)q0.z, true, (int)kw.z, a0, false);
+        a0 = __builtin_amdgcn_sudot4(true, (int)q0.w, true, (int)kw.w, a0, false);
+        int a1 = __builtin_amdgcn_sudot4(true, (int)q1.x, true, (int)kw.x, 0, false);
+        a1 = __builtin_amdgcn_sudot4(true, (int)q1.y, true, (int)kw.y, a1, false);
+        a1 = __builtin_amdgcn_sudot4(true, (int)q1.z, true, (int)kw.z, a1, false);
+        a1 = __builtin_amdgcn_sudot4(true, (int)q1.w, true, (int)kw.w, a1, false);
+        int a2 = __builtin_amdgcn_sudot4(true, (int)q2.x, true, (int)kw.x, 0, false);
+        a2 = __builtin_amdgcn_sudot4(true, (int)q2.y, true, (int)kw.y, a2, false);
+        a2 = __builtin_amdgcn_sudot4(true, (int)q2.z, true, (int)kw.z, a2, false);
+        a2 = __builtin_amdgcn_sudot4(true, (int)q2.w, true, (int)kw.w, a2, false);
+        int a3 = __builtin_amdgcn_sudot4(true, (int)q3.x, true, (int)kw.x, 0, false);
+        a3 = __builtin_amdgcn_sudot4(true, (int)q3.y, true, (int)kw.y, a3, false);
+        a3 = __builtin_amdgcn_sudot4(true, (int)q3.z, true, (int)kw.z, a3, false);
+        a3 = __builtin_amdgcn_sudot4(true, (int)q3.w, true, (int)kw.w, a3, false);
+#pragma unroll
+        for (int s = 4; s > 0; s >>= 1) {
+          a0 += __shfl_xor_sync(~0ull, a0, s);
+          a1 += __shfl_xor_sync(~0ull, a1, s);
+          a2 += __shfl_xor_sync(~0ull, a2, s);
+          a3 += __shfl_xor_sync(~0ull, a3, s);
+        }
+        if (valid && sl == 0) {
+          const float cs = fmaxf(0.f, (float)a0 * (sqs[q * 4 + 0] * ksc)) +
+                           fmaxf(0.f, (float)a1 * (sqs[q * 4 + 1] * ksc)) +
+                           fmaxf(0.f, (float)a2 * (sqs[q * 4 + 2] * ksc)) +
+                           fmaxf(0.f, (float)a3 * (sqs[q * 4 + 3] * ksc));
+          scores[(size_t)q * score_stride + b] = cs * 0.08838834764831845f;
+        }
+      }
+    }
+  }
+}
+
+// Paged prefill q8_128 key gather: 1 wave32 per block (32 x 4B = 128B + 1 scale).
+__global__ __launch_bounds__(256) void k_ik_gather8(
+    const int8_t* __restrict__ src8, const float* __restrict__ srcs,
+    const int* __restrict__ ptab, int8_t* __restrict__ dst8,
+    float* __restrict__ dsts, int nb) {
+  const int b = blockIdx.x * 8 + (threadIdx.x >> 5);
+  if (b >= nb) return;
+  const int lane = threadIdx.x & 31;
+  const size_t pb = (size_t)ik_blk(ptab, b);
+  reinterpret_cast<uint32_t*>(dst8 + (size_t)b * 128)[lane] =
+      reinterpret_cast<const uint32_t*>(src8 + pb * 128)[lane];
+  if (lane == 0) dsts[b] = srcs[pb];
 }
 
 // Paged prefill: gather logical blocks [0, nb) of one layer's indexer keys

@@ -271,7 +271,8 @@ lowering the KV pool, context, or image size.
   per-switch `hipDeviceSynchronize()` for diagnostics).
 - **Speculative-verify row invariance** (`QWENOX_SPEC_ROW_INVARIANT`,
   default on): speculative verify and the prefix replay after rejection
-  always use row-wise-equivalent FP32 indexer scoring, and the early BF16
+  always use row-wise-equivalent `q8_128` (or FP32 when `QWENOX_INDEX_Q8=0`)
+  indexer scoring, and the early BF16
   gate, MoE LUT, and QSA union are disabled on this path, so dynamic γ or
   concurrent scheduling cannot change greedy / fixed-seed output. `=0`
   restores the fast path and higher throughput, but output divergence may

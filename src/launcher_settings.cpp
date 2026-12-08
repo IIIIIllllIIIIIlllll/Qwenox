@@ -2033,8 +2033,8 @@ static json estimate_memory_json(const svcconf::Conf& conf, const std::string& m
             b += 2.0 * nkv * pool_rows * 512.0 * 2.0;        // K + V
             b += 1.0 * nqsa * pool_rows * 512.0 * 2.0;       // BTV transposed V
         }
-        // Indexer: d_ik (f32) + d_ikh (f16) + d_iscores + d_iselected + union
-        b += static_cast<double>(nkv) * pool_ik_rows * 128.0 * 6.0;
+        // Indexer: q8_128 (132 B/block) + d_iscores + d_iselected + union
+        b += static_cast<double>(nkv) * pool_ik_rows * 132.0;
         b += static_cast<double>(std::min(mc, static_cast<size_t>(256))) * 4.0 * ib * 4.0;
         b += static_cast<double>(BP) * 512.0 * 4.0;
         if (!fp32_mode) {

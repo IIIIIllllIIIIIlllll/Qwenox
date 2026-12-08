@@ -178,6 +178,14 @@ struct GpuModel {
   bool index_f16() const {
     return d_iqh != nullptr;
   }
+  // 8-bit (q8_128) indexer: SoA int8[128] + fp32 scale per 4-token block.
+  // Replaces both FP32 d_ik and FP16 d_ikh when active (QWENOX_INDEX_Q8=0 opts out).
+  // Decode/verify use sudot4 (4x less bandwidth than FP32); prefill uses iu8 WMMA.
+  int8_t *d_iq8 = nullptr, *d_ik8 = nullptr, *d_ikg8 = nullptr;
+  float *d_iqs = nullptr, *d_iks = nullptr, *d_ikgs = nullptr;
+  bool index_q8() const {
+    return d_iq8 != nullptr;
+  }
   // Block ranking is sensitive to projection rounding; retain FP32 here.
   // aggr 10-05: bf16 indexer projection by default (the fp32 SGEMM ran at
   // ~2.4 TFLOPS: 264 ms per 16K chunk; bf16 gemm path 16K +2.6%, ids equal).
@@ -1014,6 +1022,8 @@ struct GpuModel {
   uint16_t* d_mkcb = nullptr;  // BF16 / FP16 storage view
   uint16_t* d_mvcb = nullptr;
   float* d_mik = nullptr;      // pooled keys (ik_layer_blocks, 128)
+  int8_t* d_mik8 = nullptr;    // q8_128 pooled keys (ik_layer_blocks, 128)
+  float* d_miks = nullptr;     // q8_128 pooled key scales (ik_layer_blocks)
   float* d_miraw = nullptr;    // MTP indexer raw ring (4, 128)
   float* d_minorm = nullptr;   // MTP indexer norms q[128] + k[128]
   float* d_miw = nullptr;      // MTP indexer fp32 proj (640, 2560)
@@ -1629,15 +1639,34 @@ struct GpuModel {
       // At 256K ctx / 16K chunk this is ~1.6 GB less. d_ik (per-block keys
       // of the whole history) stays maxctx-sized.
       DALLOC(&d_iproj, (size_t)maxbatch_cap * 640 * 4);
-      DALLOC(&d_iq, (size_t)maxbatch_cap * 512 * 4);
-      DALLOC(&d_ik, (size_t)kv_nl * ik_layer_blocks * 128 * 4);
-      if (kv_paged) DALLOC(&d_ikg, (size_t)index_blocks * 128 * 4);
-      // C1 f16 twins（门控与 30_host_util.inc 的 arena 估算同步）
-      if (!env_zero("QWENOX_INDEX_F16") && index_score64 && index_sel2p &&
-          getenv("QWENOX_INDEX_OLDSEL") == nullptr) {
-        DALLOC(&d_iqh, (size_t)maxbatch_cap * 512 * 2);
-        DALLOC(&d_ikh, (size_t)kv_nl * ik_layer_blocks * 128 * 2);
-        if (kv_paged) DALLOC(&d_ikgh, (size_t)index_blocks * 128 * 2);
+      const bool want_index_q8 = !env_zero("QWENOX_INDEX_Q8") &&
+                                 !env_zero("QWENOX_INDEX_F16") &&
+                                 !env_zero("QWENOX_INDEX_DEC_FAST") &&
+                                 index_score64 && index_sel2p && index_fast &&
+                                 getenv("QWENOX_INDEX_OLDSEL") == nullptr &&
+                                 getenv("QWENOX_MTP_INDEX_SGEMM") == nullptr;
+      if (want_index_q8) {
+        DALLOC(&d_iq8, (size_t)maxbatch_cap * 512);
+        DALLOC(&d_iqs, (size_t)maxbatch_cap * 4 * 4);
+        DALLOC(&d_ik8, (size_t)kv_nl * ik_layer_blocks * 128);
+        DALLOC(&d_iks, (size_t)kv_nl * ik_layer_blocks * 4);
+        if (kv_paged) {
+          DALLOC(&d_ikg8, (size_t)index_blocks * 128);
+          DALLOC(&d_ikgs, (size_t)index_blocks * 4);
+        }
+        fprintf(stderr, "indexer: q8_128 (132 B/block, %.3f GiB; sudot4 decode + iu8 WMMA prefill)\n",
+                (double)kv_nl * ik_layer_blocks * 132.0 / (1ull << 30));
+      } else {
+        DALLOC(&d_iq, (size_t)maxbatch_cap * 512 * 4);
+        DALLOC(&d_ik, (size_t)kv_nl * ik_layer_blocks * 128 * 4);
+        if (kv_paged) DALLOC(&d_ikg, (size_t)index_blocks * 128 * 4);
+        // C1 f16 twins（门控与 30_host_util.inc 的 arena 估算同步）
+        if (!env_zero("QWENOX_INDEX_F16") && index_score64 && index_sel2p &&
+            getenv("QWENOX_INDEX_OLDSEL") == nullptr) {
+          DALLOC(&d_iqh, (size_t)maxbatch_cap * 512 * 2);
+          DALLOC(&d_ikh, (size_t)kv_nl * ik_layer_blocks * 128 * 2);
+          if (kv_paged) DALLOC(&d_ikgh, (size_t)index_blocks * 128 * 2);
+        }
       }
       DALLOC(&d_iraw, (size_t)nqsa * 4 * 128 * 4);
       CK(hipMemset(d_iraw, 0, (size_t)nqsa * 4 * 128 * 4));
@@ -2035,7 +2064,12 @@ struct GpuModel {
           DALLOC(&d_iproj_snap, (size_t)(g_cfg.layers / 4) * kVSnapRows * 128 * 4);
         }
         if (!qsa_dense) {
-          d_mik = d_ik + (size_t)nqsa * ik_layer_blocks * 128;
+          if (index_q8()) {
+            d_mik8 = d_ik8 + (size_t)nqsa * ik_layer_blocks * 128;
+            d_miks = d_iks + (size_t)nqsa * ik_layer_blocks;
+          } else {
+            d_mik = d_ik + (size_t)nqsa * ik_layer_blocks * 128;
+          }
           DALLOC(&d_miraw, 4 * 128 * 4);
           CK(hipMemset(d_miraw, 0, 4 * 128 * 4));
           DALLOC(&d_minorm, 256 * 4);
@@ -3367,29 +3401,43 @@ struct GpuModel {
       } else {
         gemv(idxw, x, d_iproj);
       }
-      float* keys = d_ik + (size_t)qi * ik_layer_blocks * 128;
-      uint16_t* keys16 =
-          d_ikh ? d_ikh + (size_t)qi * ik_layer_blocks * 128 : nullptr;
-      static const bool idx_fast = !env_zero("QWENOX_INDEX_DEC_FAST");
-      if (idx_fast) {
-        launch_k_index_qa_p1(5, 128, 0, g_str, d_iproj, d_inorm + qi * 256, d_iq,
-                                            d_iraw + qi * 512, keys, d_pos,
+      if (index_q8()) {
+        int8_t* keys8 = d_ik8 + (size_t)qi * ik_layer_blocks * 128;
+        float* keys_s = d_iks + (size_t)qi * ik_layer_blocks;
+        launch_k_index_qa_p1(5, 128, 0, g_str, d_iproj, d_inorm + qi * 256, nullptr,
+                                            d_iraw + qi * 512, nullptr, d_pos,
                                             g_cfg.norm_eps, g_cfg.rope_theta,
-                                            d_rdelta, kvpt(), keys16);
-        launch_k_index_scores_p1(80, 256, 0, g_str, d_iq, keys, d_iscores, d_pos, kvpt());
-        launch_k_index_select_p1(1, 256, 0, g_str, d_iscores, d_iselected, d_pos);
+                                            d_rdelta, kvpt(), nullptr,
+                                            d_iq8, d_iqs, keys8, keys_s);
+        launch_k_index_scores_p1_q8(80, 256, 0, g_str, d_iq8, d_iqs, keys8, keys_s,
+                                    d_iscores, d_pos, kvpt(), d_iscores + index_blocks);
+        launch_k_index_select_p1(1, 256, 0, g_str, d_iscores, d_iselected, d_pos,
+                                 d_iscores + index_blocks);
       } else {
-        launch_k_index_q(dim3(1, 4), 128, 0, g_str, d_iproj, d_inorm + qi * 256, d_iq,
-                                                1, g_cfg.norm_eps, g_cfg.rope_theta, d_pos,
-                                                0, nullptr, d_rdelta);
-        launch_k_index_append(1, 128, 0, g_str, d_iproj, d_inorm + qi * 256 + 128,
-                                             d_iraw + qi * 512, keys, d_pos,
-                                             g_cfg.norm_eps, g_cfg.rope_theta,
-                                             d_rdelta, kvpt(), keys16);
-        launch_k_index_scores((index_blocks + 3) / 4, 128, 0, g_str, d_iq, keys, d_iscores,
-                                                                 index_blocks, d_pos,
-                                                                 kvpt());
-        index_select(d_iscores, index_blocks, d_iselected, 0, 1, d_pos);
+        float* keys = d_ik + (size_t)qi * ik_layer_blocks * 128;
+        uint16_t* keys16 =
+            d_ikh ? d_ikh + (size_t)qi * ik_layer_blocks * 128 : nullptr;
+        static const bool idx_fast = !env_zero("QWENOX_INDEX_DEC_FAST");
+        if (idx_fast) {
+          launch_k_index_qa_p1(5, 128, 0, g_str, d_iproj, d_inorm + qi * 256, d_iq,
+                                              d_iraw + qi * 512, keys, d_pos,
+                                              g_cfg.norm_eps, g_cfg.rope_theta,
+                                              d_rdelta, kvpt(), keys16);
+          launch_k_index_scores_p1(80, 256, 0, g_str, d_iq, keys, d_iscores, d_pos, kvpt());
+          launch_k_index_select_p1(1, 256, 0, g_str, d_iscores, d_iselected, d_pos);
+        } else {
+          launch_k_index_q(dim3(1, 4), 128, 0, g_str, d_iproj, d_inorm + qi * 256, d_iq,
+                                                  1, g_cfg.norm_eps, g_cfg.rope_theta, d_pos,
+                                                  0, nullptr, d_rdelta);
+          launch_k_index_append(1, 128, 0, g_str, d_iproj, d_inorm + qi * 256 + 128,
+                                               d_iraw + qi * 512, keys, d_pos,
+                                               g_cfg.norm_eps, g_cfg.rope_theta,
+                                               d_rdelta, kvpt(), keys16);
+          launch_k_index_scores((index_blocks + 3) / 4, 128, 0, g_str, d_iq, keys, d_iscores,
+                                                                   index_blocks, d_pos,
+                                                                   kvpt());
+          index_select(d_iscores, index_blocks, d_iselected, 0, 1, d_pos);
+        }
       }
     }
     if (!qkv_done && !gemv3(qw, kw, vw, x, d_qg, d_kb, d_vb)) {
@@ -7120,6 +7168,12 @@ struct GpuModel {
       if (d_ikh)  // C1 f16 twin: COW/zero/guard treat it like the fp32 page
         fn(d_ikh + ((size_t)qi * ik_layer_blocks + g * KV_PAGE_BLOCKS) * 128,
            (size_t)KV_PAGE_BLOCKS * 128 * 2, 'i');
+      if (d_ik8)
+        fn(d_ik8 + ((size_t)qi * ik_layer_blocks + g * KV_PAGE_BLOCKS) * 128,
+           (size_t)KV_PAGE_BLOCKS * 128, 'i');
+      if (d_iks)
+        fn(d_iks + ((size_t)qi * ik_layer_blocks + g * KV_PAGE_BLOCKS),
+           (size_t)KV_PAGE_BLOCKS * 4, 'i');
     }
   }
   bool kv_guard_dirty() {
@@ -7245,6 +7299,65 @@ struct GpuModel {
   }
 #pragma clang diagnostic pop
 
+  bool run_index_wmma32_q8_fast(const int8_t* q8, const float* qs,
+                                const int8_t* k8, const float* ks,
+                                int* sel_out, int nb, int a0, int total_count) {
+    if (!index_fused2 || !index_q8() || !index_fast || ws_lent_ ||
+        g_index_budget != 512 || getenv("QWENOX_INDEX_OLDSEL") != nullptr ||
+        total_count < 32 || nb <= 0)
+      return false;
+    const int nb_blocks = (nb + 127) / 128;
+    const int tmax_stride = nb_blocks * 8;
+    int ib = (12 * 1024 * 1024) / (std::max(1, nb_blocks) * 256) / 32 * 32;
+    ib = std::max(64, std::min(512, ib));
+    const size_t iscores_cap =
+        (size_t)std::min(maxctx, INDEX_BATCH) * 4 * index_blocks * 4;
+    const int max_cpad = std::min(ib, (total_count + 31) & ~31);
+    if ((size_t)nb_blocks * max_cpad * 136 * 2 > iscores_cap) return false;
+    uint16_t* const sc_buf = reinterpret_cast<uint16_t*>(d_iscores);
+    for (int off = 0; off < total_count; off += ib) {
+      const int cnt = std::min(ib, total_count - off);
+      const int cpad = (cnt + 31) & ~31;
+      uint16_t* const out_t = sc_buf;
+      uint16_t* const tmax_r = sc_buf + (size_t)nb_blocks * cpad * 128;
+      launch_k_index_scores_wmma32_q8(
+          dim3((unsigned)nb_blocks, (unsigned)(cpad / 32)), 256, 0, g_str,
+          q8 + (size_t)off * 512, qs + (size_t)off * 4, k8, ks, out_t, tmax_r,
+          nb, cnt, a0 + off, cpad, tmax_stride);
+      launch_k_index_select_tmax(
+          dim3((unsigned)cnt), 256, 0, g_str, out_t, tmax_r, nb, cpad,
+          tmax_stride, sel_out + (size_t)off * 512, a0 + off);
+    }
+    return true;
+  }
+
+  // Row-invariant q8_128 scoring for verify, small batches (<32), and lent-ws
+  // rounds. Reads paged keys directly via ptab (no gather), computes exact
+  // int32 sudot4 dot products bitwise-identical to k_index_scores_p1_q8.
+  void run_index_vg_q8_chunked(const int8_t* q8, const float* qs,
+                               const int8_t* k8, const float* ks,
+                               int* sel_out, int nb, int a0, int total_count,
+                               const int* ptab) {
+    if (total_count <= 0 || nb <= 0) return;
+    for (int off = 0; off < total_count; off += 16) {
+      const int cnt = std::min(16, total_count - off);
+      const int first = a0 + off;
+      const int8_t* const q8p = q8 + (size_t)off * 512;
+      const float* const qsp = qs + (size_t)off * 4;
+      int* const selrow = sel_out + (size_t)off * g_index_budget;
+      if (cnt <= 8)
+        launch_k_index_scores_vg_q8_8(80, 256, 0, g_str, q8p, qsp, k8, ks,
+                                      d_iscores, nb, cnt, first, nullptr, ptab);
+      else
+        launch_k_index_scores_vg_q8_16(80, 256, 0, g_str, q8p, qsp, k8, ks,
+                                       d_iscores, nb, cnt, first, nullptr, ptab);
+      if ((first + cnt) / 4 <= 8192)
+        launch_k_index_select_rs_true(cnt, 256, 0, g_str, d_iscores, nb, selrow, first);
+      else
+        launch_k_index_select_2p(cnt, 256, 0, g_str, d_iscores, nb, selrow, first);
+    }
+  }
+
   bool run_index_wmma32_fast(const uint16_t* q16, const uint16_t* k16,
                              int* sel_out, int nb, int a0, int total_count) {
     if (!index_fused2 || !index_f16() || !index_fast || ws_lent_ ||
@@ -7293,8 +7406,10 @@ struct GpuModel {
     const bool vseg = slot >= 0;
     float* const xb = d_xb + (size_t)r0 * g_cfg.d;
     float* const iproj = d_iproj + (size_t)r0 * 640;
-    float* const iq = d_iq + (size_t)r0 * 512;
+    float* const iq = d_iq ? d_iq + (size_t)r0 * 512 : nullptr;
     uint16_t* const iqh = d_iqh ? d_iqh + (size_t)r0 * 512 : nullptr;
+    int8_t* const iq8 = d_iq8 ? d_iq8 + (size_t)r0 * 512 : nullptr;
+    float* const iqs = d_iqs ? d_iqs + (size_t)r0 * 4 : nullptr;
     int* const iselb = d_iselected + (size_t)r0 * g_index_budget;
     float2* const ropecs = d_ropecs + (size_t)r0 * 32;
     float* const iraw = slot_d_iraw(bs);
@@ -7325,6 +7440,75 @@ struct GpuModel {
         iproj_sgemm(d_iw + (size_t)qi * 640 * g_cfg.d, xb, iproj, P);
       } else {
         gemm(wview(ckpt.at(buf)), xb, iproj, P);
+      }
+      if (index_q8()) {
+        int8_t* keys8 = d_ik8 + (size_t)qi * ik_layer_blocks * 128;
+        float* keys_s = d_iks + (size_t)qi * ik_layer_blocks;
+        launch_k_index_q(dim3(P, 4), 128, 0, g_str, iproj, d_inorm + qi * 256, nullptr,
+                         P, g_cfg.norm_eps, g_cfg.rope_theta, nullptr, base, ropecs,
+                         nullptr, vb, nullptr, iq8, iqs);
+        int nb = (base + P) / 4, b0 = base / 4;
+        if (vg_capturing_ && !vseg && vb != nullptr && P <= kVGMaxP) {
+          launch_k_index_pool((P + 3) / 4, 128, 0, g_str, iproj, d_inorm + qi * 256 + 128,
+                              nullptr, g_cfg.norm_eps, g_cfg.rope_theta, base,
+                              iraw + qi * 512, ropecs, ptabc, vb, nullptr, P, keys8, keys_s);
+          launch_k_index_ring(min(P, 4), 128, 0, g_str, iproj, iraw + qi * 512, P, base, vb);
+          if (usnap)
+            launch_k_iproj_snap(P, 1, 1, 128, 0, iproj,
+                                d_iproj_snap + ((size_t)qi * kVSnapRows + vrow0) * 128, P, g_str);
+          if (base >= g_index_first) {
+            if (P <= 8)
+              launch_k_index_scores_vg_q8_8(80, 256, 0, g_str, iq8, iqs, keys8, keys_s,
+                                            d_iscores, index_blocks, P, base, vb,
+                                            kv_paged ? ptabc : nullptr);
+            else
+              launch_k_index_scores_vg_q8_16(80, 256, 0, g_str, iq8, iqs, keys8, keys_s,
+                                             d_iscores, index_blocks, P, base, vb,
+                                             kv_paged ? ptabc : nullptr);
+            launch_k_index_select_2p(P, 256, 0, g_str, d_iscores, index_blocks, iselb, 0,
+                                     ISEL_CAP, vb);
+          }
+          KP_SUB_END();
+          return;
+        }
+        if (nb > b0)
+          launch_k_index_pool(nb - b0, 128, 0, g_str, iproj, d_inorm + qi * 256 + 128,
+                              nullptr, g_cfg.norm_eps, g_cfg.rope_theta, base,
+                              iraw + qi * 512, ropecs, ptabc, vb, nullptr, 0, keys8, keys_s);
+        launch_k_index_ring(min(P, 4), 128, 0, g_str, iproj, iraw + qi * 512, P, base, vb);
+        if (cutr && bs == bound_) {
+          for (const auto& cs : chunk_cuts_)
+            if (cs.d_ciraw)
+              launch_k_index_ring(min(cs.r, 4), 128, 0, g_str, iproj, cs.d_ciraw + qi * 512,
+                                  cs.r, base, vb);
+        }
+        if (usnap)
+          launch_k_iproj_snap(P, 1, 1, 128, 0, iproj,
+                              d_iproj_snap + ((size_t)qi * kVSnapRows + vrow0) * 128, P, g_str);
+        const int a0 = std::max(g_index_first, base);
+        const int total_count = base + P - a0;
+        if (total_count > 0 && nb > 0) {
+          const int8_t* const qa8 = iq8 + (size_t)(a0 - base) * 512;
+          const float* const qas = iqs + (size_t)(a0 - base) * 4;
+          int* const sela = iselb + (size_t)(a0 - base) * g_index_budget;
+          bool done = false;
+          if (!verify && total_count >= 32 && !ws_lent_ && g_index_budget == 512) {
+            const int8_t* sk8 = keys8;
+            const float* sks = keys_s;
+            if (kv_paged && ptabc) {
+              launch_k_ik_gather8((nb + 7) / 8, 256, 0, g_str, keys8, keys_s, ptabc,
+                                  d_ikg8, d_ikgs, nb);
+              sk8 = d_ikg8;
+              sks = d_ikgs;
+            }
+            done = run_index_wmma32_q8_fast(qa8, qas, sk8, sks, sela, nb, a0, total_count);
+          }
+          if (!done)
+            run_index_vg_q8_chunked(qa8, qas, keys8, keys_s, sela, nb, a0, total_count,
+                                    kv_paged ? ptabc : nullptr);
+        }
+        KP_SUB_END();
+        return;
       }
       float* keys = d_ik + (size_t)qi * ik_layer_blocks * 128;
       uint16_t* keys16 =
@@ -11007,28 +11191,38 @@ struct GpuModel {
     if (!qsa_dense) {
       snprintf(buf, sizeof buf, "%s.indexer.index_qk_proj.weight", pfx);
       gemv(wview(ckpt.at(buf)), x, d_iproj);
-      uint16_t* keys16 =
-          d_ikh ? d_ikh + (size_t)(g_cfg.layers / 4) * ik_layer_blocks * 128
-                : nullptr;
-      static const bool idx_fast = !env_zero("QWENOX_INDEX_DEC_FAST");
-      if (idx_fast) {
-        launch_k_index_qa_p1(5, 128, 0, g_str, d_iproj, d_minorm, d_iq, ir,
-                                            d_mik, mp, g_cfg.norm_eps,
-                                            g_cfg.rope_theta, rd, pt,
-                                            keys16);
-        launch_k_index_scores_p1(80, 256, 0, g_str, d_iq, d_mik, d_iscores, mp,
-                                                 pt);
-        launch_k_index_select_p1(1, 256, 0, g_str, d_iscores, d_iselected, mp);
+      if (index_q8()) {
+        launch_k_index_qa_p1(5, 128, 0, g_str, d_iproj, d_minorm, nullptr, ir,
+                             nullptr, mp, g_cfg.norm_eps, g_cfg.rope_theta, rd, pt,
+                             nullptr, d_iq8, d_iqs, d_mik8, d_miks);
+        launch_k_index_scores_p1_q8(80, 256, 0, g_str, d_iq8, d_iqs, d_mik8, d_miks,
+                                    d_iscores, mp, pt, d_iscores + index_blocks);
+        launch_k_index_select_p1(1, 256, 0, g_str, d_iscores, d_iselected, mp,
+                                 d_iscores + index_blocks);
       } else {
-        launch_k_index_q(dim3(1, 4), 128, 0, g_str, d_iproj, d_minorm, d_iq, 1,
-                                                 g_cfg.norm_eps, g_cfg.rope_theta,
-                                                 mp, 0, nullptr, rd);
-        launch_k_index_append(1, 128, 0, g_str, d_iproj, d_minorm + 128, ir,
-                                             d_mik, mp, g_cfg.norm_eps,
-                                             g_cfg.rope_theta, rd, pt,
-                                             keys16);
-        launch_k_index_scores((index_blocks + 3) / 4, 128, 0, g_str, d_iq, d_mik, d_iscores, index_blocks, mp, pt);
-        index_select(d_iscores, index_blocks, d_iselected, 0, 1, mp);
+        uint16_t* keys16 =
+            d_ikh ? d_ikh + (size_t)(g_cfg.layers / 4) * ik_layer_blocks * 128
+                  : nullptr;
+        static const bool idx_fast = !env_zero("QWENOX_INDEX_DEC_FAST");
+        if (idx_fast) {
+          launch_k_index_qa_p1(5, 128, 0, g_str, d_iproj, d_minorm, d_iq, ir,
+                                              d_mik, mp, g_cfg.norm_eps,
+                                              g_cfg.rope_theta, rd, pt,
+                                              keys16);
+          launch_k_index_scores_p1(80, 256, 0, g_str, d_iq, d_mik, d_iscores, mp,
+                                                   pt);
+          launch_k_index_select_p1(1, 256, 0, g_str, d_iscores, d_iselected, mp);
+        } else {
+          launch_k_index_q(dim3(1, 4), 128, 0, g_str, d_iproj, d_minorm, d_iq, 1,
+                                                   g_cfg.norm_eps, g_cfg.rope_theta,
+                                                   mp, 0, nullptr, rd);
+          launch_k_index_append(1, 128, 0, g_str, d_iproj, d_minorm + 128, ir,
+                                               d_mik, mp, g_cfg.norm_eps,
+                                               g_cfg.rope_theta, rd, pt,
+                                               keys16);
+          launch_k_index_scores((index_blocks + 3) / 4, 128, 0, g_str, d_iq, d_mik, d_iscores, index_blocks, mp, pt);
+          index_select(d_iscores, index_blocks, d_iselected, 0, 1, mp);
+        }
       }
     }
   }
@@ -11792,6 +11986,52 @@ struct GpuModel {
       } else {
         snprintf(buf, sizeof buf, "%s.indexer.index_qk_proj.weight", pfx);
         gemm(wview(ckpt.at(buf)), d_xb, d_iproj, P);
+      }
+      if (index_q8()) {
+        if (!kv_only)
+          launch_k_index_q(dim3(P, 4), 128, 0, g_str, d_iproj, d_minorm, nullptr, P,
+                           g_cfg.norm_eps, g_cfg.rope_theta, nullptr, base, d_ropecs,
+                           nullptr, nullptr, nullptr, d_iq8, d_iqs);
+        int nb = (base + P) / 4, b0 = base / 4;
+        if (nb > b0)
+          launch_k_index_pool(nb - b0, 128, 0, g_str, d_iproj, d_minorm + 128, nullptr,
+                              g_cfg.norm_eps, g_cfg.rope_theta, base, d_miraw,
+                              d_ropecs, kvpt(), nullptr, nullptr, 0, d_mik8, d_miks);
+        for (auto& cs : chunk_cuts_) {
+          if (cs.abs > 0 && cs.d_cmiraw && cs.abs - 1 >= base && cs.abs - 1 <= base + P) {
+            launch_k_cut_copy_f32x4(2, 256, 0, g_str, (float4*)cs.d_cmiraw,
+                                    (const float4*)d_miraw, 128);
+            const int rr = cs.abs - 1 - base;
+            if (rr > 0)
+              launch_k_index_ring(min(rr, 4), 128, 0, g_str, d_iproj, cs.d_cmiraw, rr, base);
+            cs.mtp_hit = true;
+          }
+        }
+        launch_k_index_ring(min(P, 4), 128, 0, g_str, d_iproj, d_miraw, P, base);
+        const int a0 = std::max(g_index_first, base);
+        const int total_count = base + P - a0;
+        if (!kv_only && total_count > 0 && nb > 0) {
+          const int8_t* const qa8 = d_iq8 + (size_t)(a0 - base) * 512;
+          const float* const qas = d_iqs + (size_t)(a0 - base) * 4;
+          int* const sela = d_iselected + (size_t)(a0 - base) * g_index_budget;
+          bool done = false;
+          if (total_count >= 32 && !ws_lent_ && g_index_budget == 512) {
+            const int8_t* sk8 = d_mik8;
+            const float* sks = d_miks;
+            if (kv_paged) {
+              launch_k_ik_gather8((nb + 7) / 8, 256, 0, g_str, d_mik8, d_miks, d_ptab,
+                                  d_ikg8, d_ikgs, nb);
+              sk8 = d_ikg8;
+              sks = d_ikgs;
+            }
+            done = run_index_wmma32_q8_fast(qa8, qas, sk8, sks, sela, nb, a0, total_count);
+          }
+          if (!done)
+            run_index_vg_q8_chunked(qa8, qas, d_mik8, d_miks, sela, nb, a0, total_count,
+                                    kv_paged ? d_ptab : nullptr);
+        }
+        KP_SUB_END();
+        return;
       }
       if (!kv_only)
       launch_k_index_q(dim3(P, 4), 128, 0, g_str, d_iproj, d_minorm, d_iq, P,

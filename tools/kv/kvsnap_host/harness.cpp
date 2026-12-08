@@ -125,6 +125,8 @@ struct GpuModel {
   uint16_t *d_kcb, *d_vcb;
   char *d_kcq = nullptr, *d_vcq = nullptr;
   float *d_kc = nullptr, *d_vc = nullptr, *d_ik, *d_ikh = nullptr;
+  int8_t *d_ik8 = nullptr;
+  float *d_iks = nullptr;
   float *d_S, *d_convst, *d_ring, *d_iraw, *d_R, *d_miraw;
   int pos_dev = 0, mpos_dev = 0, ringpos_dev = 0;
   int *d_pos = &pos_dev, *d_mpos = &mpos_dev, *d_ringpos = &ringpos_dev, *d_ptab = nullptr;

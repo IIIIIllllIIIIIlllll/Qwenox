@@ -1000,7 +1000,7 @@ k_index_select_2p(const ST* __restrict__ scores, int stride,
 // ABBA diff=0）。与 2p 的区别：单 launch、一次全局读，省一遍往返。
 __global__ __launch_bounds__(256) void k_index_select_p1(
     const float* __restrict__ row, int* __restrict__ selected,
-    const int* __restrict__ pos) {
+    const int* __restrict__ pos, const float* __restrict__ tmax16 = nullptr) {
   __shared__ unsigned big[ISEL_BINS];
   __shared__ int sel[INDEX_BUDGET];
   __shared__ unsigned h256[256];
@@ -1015,6 +1015,123 @@ __global__ __launch_bounds__(256) void k_index_select_p1(
     for (int i = tid; i < g_index_budget_d; i += 256)
       selected[i] = i < n ? i : -1;
     return;
+  }
+  if (tmax16 && n > 8192 && ((n + 15) >> 4) > g_index_budget_d) {
+    // Exact pigeonhole pruning via 16-block group maxima (BF16 upper-16b bound):
+    // scans ng = ceil(n/16) floats (16x smaller) to find m_cut <= s*, then only
+    // visits surviving 16-block groups in `row`. Bitwise-identical to full scan;
+    // falls through to full scan if pathological ties overflow LDS caps.
+    constexpr int TCAP = 2048;
+    constexpr int CCAP = 3072;  // 2048 + 3072 + 3072 == 8192 == ISEL_BINS
+    const int ng = (n + 15) >> 4;
+    int* tg_list = reinterpret_cast<int*>(big);
+    unsigned* cbits = big + TCAP;
+    int* cid = reinterpret_cast<int*>(big + TCAP + CCAP);
+
+    h256[tid] = 0;
+    if (tid == 0) s_nsel = s_ncand = s_eq = 0;
+    __syncthreads();
+    for (int g = tid; g < ng; g += 256)
+      atomicAdd(&h256[isel_bits(tmax16[g]) >> 24], 1u);
+    __syncthreads();
+    isel_find_desc<1>(h256, g_index_budget_d, sh, wsum);
+    const int gt_hi = sh[0];
+    const unsigned m_hi = (unsigned)sh[1];
+    h256[tid] = 0;
+    __syncthreads();
+    for (int g = tid; g < ng; g += 256) {
+      const unsigned bits = isel_bits(tmax16[g]);
+      if ((bits >> 24) == m_hi) atomicAdd(&h256[(bits >> 16) & 0xFFu], 1u);
+    }
+    __syncthreads();
+    isel_find_desc<1>(h256, g_index_budget_d - gt_hi, sh, wsum);
+    const unsigned m_cut16 = (m_hi << 8) | (unsigned)sh[1];
+    const unsigned m_cut = m_cut16 << 16;
+    __syncthreads();
+
+    for (int g = tid; g < ng; g += 256) {
+      if ((isel_bits(tmax16[g]) >> 16) >= m_cut16) {
+        const int idx = atomicAdd(&s_nsel, 1);
+        if (idx < TCAP) tg_list[idx] = g;
+      }
+    }
+    __syncthreads();
+    const int ntg = s_nsel;
+    if (ntg <= TCAP) {
+      const int lane = tid & 31, w = tid >> 5, sub = lane >> 4, cl = lane & 15;
+      for (int base_g = 0; base_g < ntg; base_g += 16) {
+        const int idx = base_g + w * 2 + sub;
+        bool keep = false;
+        int b = 0;
+        unsigned bits = 0u;
+        if (idx < ntg) {
+          const int g = tg_list[idx];
+          b = (g << 4) + cl;
+          if (b < n) {
+            bits = isel_bits(row[b]);
+            keep = (bits >= m_cut);
+          }
+        }
+        const unsigned mask = (unsigned)__ballot_sync(~0ull, keep);
+        if (mask) {
+          int base_c = 0;
+          if (lane == 0) base_c = atomicAdd(&s_ncand, __popc(mask));
+          base_c = __shfl_sync(~0ull, base_c, 0);
+          if (keep) {
+            const int pos_c = base_c + __popc(mask & ((1u << lane) - 1u));
+            if (pos_c < CCAP) {
+              cbits[pos_c] = bits;
+              cid[pos_c] = b;
+            }
+          }
+        }
+      }
+      __syncthreads();
+      const int nc = s_ncand;
+      if (nc <= CCAP && nc >= g_index_budget_d) {
+        if (tid == 0) s_nsel = 0;
+        __syncthreads();
+        int gt2;
+        const unsigned sstar = isel_kth(
+            nc, g_index_budget_d,
+            [&](int i, unsigned& k) { k = cbits[i]; return true; },
+            h256, sh, wsum, gt2);
+        const int need = g_index_budget_d - gt2;
+        for (int i = tid; i < nc; i += 256)
+          if (cbits[i] == sstar) atomicAdd(&s_eq, 1);
+        __syncthreads();
+        const int E = s_eq;
+        unsigned idk = 0u;
+        if (E > need) {
+          int g;
+          idk = isel_kth(
+              nc, need,
+              [&](int i, unsigned& k) { k = ~(unsigned)cid[i]; return cbits[i] == sstar; },
+              h256, sh, wsum, g);
+        }
+        for (int i = tid; i < nc; i += 256) {
+          const unsigned bits = cbits[i];
+          if (bits > sstar || (bits == sstar && (E <= need || ~(unsigned)cid[i] >= idk)))
+            sel[atomicAdd(&s_nsel, 1)] = cid[i];
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int k = 2; k <= g_index_budget_d; k <<= 1) {
+#pragma unroll 1
+          for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int c = tid; c < g_index_budget_d / 2; c += 256) {
+              const int i = (c / j) * 2 * j + (c % j), p = i + j;
+              const int a = sel[i], b = sel[p];
+              if ((a > b) == ((i & k) == 0)) { sel[i] = b; sel[p] = a; }
+            }
+            __syncthreads();
+          }
+        }
+        for (int i = tid; i < g_index_budget_d; i += 256) selected[i] = sel[i];
+        return;
+      }
+    }
+    __syncthreads();
   }
   if (n <= 8192) {
     __shared__ unsigned wh[8][256];
@@ -1669,4 +1786,187 @@ k_index_select_tmax(const uint16_t* __restrict__ out_tiled,
     }
   }
   for (int i = tid; i < 512; i += 256) selected[(size_t)q * 512 + i] = sel[i];
+}
+
+// ---------------------------------------------------------------------------
+// k_index_scores_wmma32_q8: 8-bit (q8_128) iu8-WMMA replacement for
+// k_index_scores_wmma32<false>.
+//   - Same [32 query tokens (128 head-rows) x 128 keys] CTA tile and exact
+//     same output layout ([nb_blocks][count_pad][128] f16 scores + [count][nb_blocks*8]
+//     16-key group maxima) for seamless reuse of k_index_select_tmax.
+//   - Uses v_wmma_i32_16x16x16_iu8_w32 (53.7 TOPS on gfx1151 == f16 WMMA),
+//     halving key/query bandwidth and staging K=64 per stage (2 stages instead
+//     of 4) in the same bank-conflict-free 80B-stride LDS geometry.
+//   - Integer dot products are exact and order-independent, matching
+//     k_index_scores_p1_q8 / k_index_scores_vg_q8 before f16 score rounding.
+typedef int isel_i32x4 __attribute__((ext_vector_type(4)));
+typedef int isel_i32x8 __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ isel_i32x4 isel_ld16_i8(const int8_t* p) {
+  isel_i32x4 v;
+  const uint4 u = *reinterpret_cast<const uint4*>(p);
+  memcpy(&v, &u, 16);
+  return v;
+}
+
+__global__ void __launch_bounds__(256, 2)
+k_index_scores_wmma32_q8(const int8_t* __restrict__ q8,
+                         const float* __restrict__ qs,
+                         const int8_t* __restrict__ keys8,
+                         const float* __restrict__ ks,
+                         uint16_t* __restrict__ out_tiled,
+                         uint16_t* __restrict__ tmax_row,
+                         int nb, int count, int first, int count_pad,
+                         int tmax_stride) {
+  const int bx = (int)blockIdx.x, by = (int)blockIdx.y;
+  const int q0 = by * 32, n0 = bx * 128;
+  const int q_end = min(q0 + 32, count);
+  if (q0 >= count || n0 >= min(nb, (first + q_end) / 4)) return;
+
+  constexpr int LSA = 64 + 16;        // 80 bytes (64 int8 + 16B bank pad)
+  constexpr int BREG = 8 * LSA + 16;  // 656 bytes (matches FP16 wmma32 bank geometry)
+  __shared__ struct {
+    union {
+      struct {
+        __align__(16) int8_t As[128 * LSA];
+        __align__(16) int8_t Bs[16 * BREG];
+      } K;
+      struct {
+        __align__(16) uint16_t OutS[32][128];
+        __align__(16) uint16_t TmaxS[32][8];
+      } O;
+    } u;
+    float Qs_sc[128];
+    float Ks_sc[128];
+  } smem;
+
+  const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+  if (tid < 128) {
+    smem.Qs_sc[tid] = (q0 + (tid >> 2) < count) ? qs[(size_t)q0 * 4 + tid] : 0.f;
+    smem.Ks_sc[tid] = (n0 + tid < nb) ? ks[n0 + tid] : 0.f;
+  }
+
+  const int wm0 = (w >> 1) * 32, wp0 = (w & 1) * 64;
+  const int base_ = lane >> 1;
+  const int qrowA = (lane & 1) ? ((lane & 16) ? base_ : ((base_ + 4) & 7))
+                               : ((lane & 16) ? 8 + ((base_ + 4) & 7) : base_);
+  uint32_t aoff[2], boff[4];
+#pragma unroll
+  for (int i = 0; i < 2; i++) aoff[i] = (uint32_t)((wm0 + i * 16 + qrowA) * LSA);
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const int pl = wp0 + j * 16 + (lane & 15);
+    boff[j] = (uint32_t)((pl >> 3) * BREG + (pl & 7) * LSA);
+  }
+
+  isel_i32x8 acc[2][4];
+#pragma unroll
+  for (int i = 0; i < 2; i++)
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+#pragma unroll
+      for (int e = 0; e < 8; e++) acc[i][j][e] = 0;
+
+  auto stage_k64 = [&](uint4 pq0, uint4 pq1, uint4 pk0, uint4 pk1) {
+    const int row = tid >> 2, c16 = (tid & 3) * 16;
+    *reinterpret_cast<uint4*>(&smem.u.K.As[row * LSA + c16]) = pq0;
+    *reinterpret_cast<uint4*>(&smem.u.K.As[(row + 64) * LSA + c16]) = pq1;
+    *reinterpret_cast<uint4*>(&smem.u.K.Bs[(row >> 3) * BREG + (row & 7) * LSA + c16]) = pk0;
+    *reinterpret_cast<uint4*>(&smem.u.K.Bs[((row + 64) >> 3) * BREG + ((row + 64) & 7) * LSA + c16]) = pk1;
+  };
+  auto fetch_k64 = [&](int ks_off, uint4& pq0, uint4& pq1, uint4& pk0, uint4& pk1) {
+    const int row = tid >> 2, c16 = ks_off + (tid & 3) * 16;
+    pq0 = (q0 + (row >> 2) < count)
+              ? *reinterpret_cast<const uint4*>(q8 + (size_t)(q0 * 4 + row) * 128 + c16)
+              : make_uint4(0, 0, 0, 0);
+    pq1 = (q0 + ((row + 64) >> 2) < count)
+              ? *reinterpret_cast<const uint4*>(q8 + (size_t)(q0 * 4 + row + 64) * 128 + c16)
+              : make_uint4(0, 0, 0, 0);
+    pk0 = (n0 + row < nb)
+              ? *reinterpret_cast<const uint4*>(keys8 + (size_t)(n0 + row) * 128 + c16)
+              : make_uint4(0, 0, 0, 0);
+    pk1 = (n0 + row + 64 < nb)
+              ? *reinterpret_cast<const uint4*>(keys8 + (size_t)(n0 + row + 64) * 128 + c16)
+              : make_uint4(0, 0, 0, 0);
+  };
+
+  uint4 pq0, pq1, pk0, pk1;
+  fetch_k64(0, pq0, pq1, pk0, pk1);
+#pragma unroll
+  for (int s = 0; s < 2; s++) {
+    stage_k64(pq0, pq1, pk0, pk1);
+    idx_lds_sync();
+    if (s == 0) fetch_k64(64, pq0, pq1, pk0, pk1);
+#pragma unroll
+    for (int kh = 0; kh < 4; kh++) {
+      isel_i32x4 af[2], bf[4];
+#pragma unroll
+      for (int i = 0; i < 2; i++)
+        af[i] = isel_ld16_i8(&smem.u.K.As[0] + aoff[i] + kh * 16);
+#pragma unroll
+      for (int j = 0; j < 4; j++)
+        bf[j] = isel_ld16_i8(&smem.u.K.Bs[0] + boff[j] + kh * 16);
+#pragma unroll
+      for (int i = 0; i < 2; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+          acc[i][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+              true, af[i], true, bf[j], acc[i][j], false);
+    }
+    if (s == 0) idx_lds_sync();
+  }
+
+  idx_lds_sync();
+  const int cl = lane & 15, hhalf = lane >> 4;
+#pragma unroll
+  for (int i = 0; i < 2; i++) {
+    const int r0 = wm0 + i * 16 + hhalf * 8;
+    const float qs0 = smem.Qs_sc[r0 + 0], qs1 = smem.Qs_sc[r0 + 1],
+                qs2 = smem.Qs_sc[r0 + 2], qs3 = smem.Qs_sc[r0 + 3];
+    const float qs4 = smem.Qs_sc[r0 + 4], qs5 = smem.Qs_sc[r0 + 5],
+                qs6 = smem.Qs_sc[r0 + 6], qs7 = smem.Qs_sc[r0 + 7];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      const int col = wp0 + j * 16 + cl;
+      const float ksc = smem.Ks_sc[col];
+      float s0 = fmaxf(0.f, (float)acc[i][j][0] * (qs0 * ksc)) +
+                 fmaxf(0.f, (float)acc[i][j][1] * (qs1 * ksc)) +
+                 fmaxf(0.f, (float)acc[i][j][2] * (qs2 * ksc)) +
+                 fmaxf(0.f, (float)acc[i][j][3] * (qs3 * ksc));
+      float s1 = fmaxf(0.f, (float)acc[i][j][4] * (qs4 * ksc)) +
+                 fmaxf(0.f, (float)acc[i][j][5] * (qs5 * ksc)) +
+                 fmaxf(0.f, (float)acc[i][j][6] * (qs6 * ksc)) +
+                 fmaxf(0.f, (float)acc[i][j][7] * (qs7 * ksc));
+      const uint16_t h0 = isel_f2h(s0 * 0.08838834764831845f);
+      const uint16_t h1 = isel_f2h(s1 * 0.08838834764831845f);
+      const int tok0 = (wm0 >> 2) + i * 4 + hhalf * 2;
+      smem.u.O.OutS[tok0][col] = h0;
+      smem.u.O.OutS[tok0 + 1][col] = h1;
+      const int g0_abs = q0 + tok0, g1_abs = g0_abs + 1;
+      const int lim0 = min(nb, (first + g0_abs + 1) / 4);
+      const int lim1 = min(nb, (first + g1_abs + 1) / 4);
+      unsigned m0 = (g0_abs < count && n0 + col < lim0) ? (unsigned)h0 : 0u;
+      unsigned m1 = (g1_abs < count && n0 + col < lim1) ? (unsigned)h1 : 0u;
+#pragma unroll
+      for (int o = 8; o > 0; o >>= 1) {
+        m0 = max(m0, __shfl_xor_sync(~0ull, m0, o));
+        m1 = max(m1, __shfl_xor_sync(~0ull, m1, o));
+      }
+      if (cl == 0) {
+        const int g_loc = (wp0 >> 4) + j;
+        smem.u.O.TmaxS[tok0][g_loc] = (uint16_t)m0;
+        smem.u.O.TmaxS[tok0 + 1][g_loc] = (uint16_t)m1;
+      }
+    }
+  }
+  idx_lds_sync();
+  uint16_t* dst_base = out_tiled + ((size_t)bx * count_pad + q0) * 128;
+  const uint4* src4 = reinterpret_cast<const uint4*>(&smem.u.O.OutS[0][0]);
+  uint4* dst4 = reinterpret_cast<uint4*>(dst_base);
+  dst4[tid] = src4[tid];
+  dst4[tid + 256] = src4[tid + 256];
+  if (tid < 32 && q0 + tid < count) {
+    *(uint4*)(tmax_row + (size_t)(q0 + tid) * tmax_stride + (bx << 3)) =
+        *(const uint4*)(&smem.u.O.TmaxS[tid][0]);
+  }
 }

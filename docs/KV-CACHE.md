@@ -16,9 +16,14 @@
   载荷都保留原始编码字节。快照格式标签与 schema 指纹隔离各编码
   （BF16 标签 2、FP16 标签 16、Q8 标签 8）：行大小相同不构成复用授权，
   不同编码的快照不能互相恢复。
-- 稀疏 indexer 与 GDN 状态保持各自的存储精度，与 KV 选择无关。默认启用 FP16
-  WMMA 分块评分与 16-key 组最大值剪枝 Top-512 选择（`QWENOX_INDEX_F16=0` 或
-  `QWENOX_INDEX_FAST=0` 可分别回退）。
+- 稀疏 indexer 与 GDN 状态保持各自的存储精度，与 KV 选择无关。indexer 默认采用
+  `q8_128` 8-bit 量化（按 128 维块对称 INT8 + 每块 1 个 FP32 scale，`132 B/block`）：
+  decode 使用 8-lane `uint4` + `sudot4` 评分与 16-block 组最大值（`tmax16`）精确剪枝
+  Top-512 选择；prefill 使用 `iu8` WMMA 分块评分与 `k_index_select_tmax` 选择；
+  verify 与小批量回退使用逐行等价的 `k_index_scores_vg_q8`。SSD 快照通过
+  `has_ik=2` 字段与 FP32/FP16 indexer 快照（`has_ik=1`）严格隔离，不可互读。
+  设 `QWENOX_INDEX_Q8=0` 可回退至 FP32/FP16 indexer（其 FP16 WMMA 与快速选择阶段
+  仍可分别由 `QWENOX_INDEX_F16=0`、`QWENOX_INDEX_FAST=0` 关闭）。
 - BF16 与 FP16 分配全上下文的转置 V 缓存（BTV），默认开启 WMMA 稀疏 prefill：
   单层 KV 在单个 32 MiB MALL 分区以内（默认 `<= 32K` token）时走 query 块并集
   （`hq/hkv == 12` 为 4-query 并集，`hq/hkv == 8` 可由 `QWENOX_QSA_UNION8` 控制 8-query
@@ -90,3 +95,9 @@ FP16/BF16 在目标机 gfx1151，2026-11-18：完整内核套件通过（13 项 
 token。KLD/困惑度、32K 以上上下文、更广并发与性能调优是在更改 BF16
 默认值之前需要另行评估的项目；Q8 尤其是功能实现完成、质量评估待做的
 状态。模型权重不受影响。
+
+`q8_128` 稀疏 indexer 在目标机 gfx1151（TheRock 10.1 / HIP 7.16，Qwen4-35B-A3B HGN ht4 + ngram + MTP Q8_0），2026-12-08：
+
+- 内核回归：`index_q8_quant_gather` 与 4 组 `index_q8_wmma32_tmax`（含 `nb=16384` 与全平局用例）全部通过（`qbad=0`、`kbad=0`、`p1bad=0`、`selbad=0`、`exact=1`）。
+- 精度与确定性：8K 稀疏 KLD（`kld-ctx 8192`，4 chunk，16,380 稀疏位，相对 FP32 indexer 参照）`mean_kld=0.048827`、`p999_kld=5.3903`、`ppl_q=7.1421`（FP16 indexer 对照 `mean_kld=0.047638`、`p999_kld=6.2868`、`ppl_q=7.1895`）；40K（`QWENOX_KV_PAGED=1`、`QWENOX_QSA_ZONE=1`）3 组不同偏移下 AR 与 MTP-4 greedy 输出逐 token 一致；5120-token SSD `kvsnap` 保存/冷重启/恢复（含 MTP）与 RAM 续写 24/24 token 逐位一致，且 `QWENOX_INDEX_Q8=0` 正确拒绝 `has_ik=2` 快照。
+- 长上下文性能与功耗（`tools/power/power_guard.py --abort-on-violation`）：131K MTP-4（分页 BF16 KV）decode `71.1 tok/s`（FP16 indexer 对照 `66.3 tok/s`，+7.2%），PPT `avg=107.5 W / max=112.1 W`（`0.0 s > 120 W`，PASS），indexer 显存 `0.046 GiB`；262K AR（分页 Q8 KV）decode `68.6 tok/s`（FP16 indexer 对照 `62.3 tok/s`，+10.1%），PPT `max=115.1 W`（`0.0 s > 120 W`），indexer 显存 `0.090 GiB`。

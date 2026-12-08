@@ -191,7 +191,7 @@ embedding 分配中途失败也会清理部分分配、返回请求级错误，�
   依赖单流 `g_str` 顺序保证串行可见性（`QWENOX_BIND_SYNC=1` 可恢复每槽
   `hipDeviceSynchronize()` 供诊断）。
 - **投机验证的行不变性**（`QWENOX_SPEC_ROW_INVARIANT`，默认开）：投机验证与拒绝
-  后的前缀重放固定使用逐行等价的 FP32 indexer 评分，并禁用该路径上的提前 BF16
+  后的前缀重放固定使用逐行等价的 `q8_128`（`QWENOX_INDEX_Q8=0` 时为 FP32）indexer 评分，并禁用该路径上的提前 BF16
   gate、MoE LUT 和 QSA union，避免动态 γ 或并发调度改变 greedy / fixed-seed 输出。
   `=0` 恢复快速路径和更高吞吐，但近似平局处可能重新出现输出分叉；普通 prefill
   不受此开关影响。
