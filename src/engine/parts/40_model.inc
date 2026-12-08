@@ -5073,6 +5073,8 @@ struct GpuModel {
   // (A) and d_RhatB (B); every step ends on A (the mixer read) as before.
   bool hcf_on_ = false;
   bool hcf_q8_on_ = false;
+  bool hcf_q8_has_q8_ = false;
+  bool hcf_q8_has_bf16_ = false;
   bool hcf_q8g64_on_ = false;
   float* d_RhatB = nullptr;
   float* hcf_part_ = nullptr;
@@ -5096,7 +5098,7 @@ struct GpuModel {
     return true;
   }
   bool hcf_check(const char* prefix) { return hcf_check_dt(prefix, 24); }
-  bool hcf_check_q8(const char* prefix, bool need_inj) {
+  bool hcf_check_q8(const char* prefix, bool need_inj, bool& has_q8, bool& has_bf16) {
     char b[160];
     const uint64_t rb = (uint64_t)g_cfg.rb(), gr = (uint64_t)g_cfg.gr_rank;
     if (need_inj) {
@@ -5108,14 +5110,21 @@ struct GpuModel {
     }
     snprintf(b, sizeof b, "%s.input_mix_weight_down.weight", prefix);
     const Tensor* td = ckpt.find(b);
-    if (!td || td->dtype != 8) return false;
+    if (!td || (td->dtype != 8 && td->dtype != 0)) return false;
     const WView wd = wview(*td);
     if (wd.rows != gr || wd.cols != rb) return false;
+    if (td->dtype == 8 && ((rb % 32) != 0 || (gr % 32) != 0)) return false;
+    if (td->dtype == 0 && ((rb % 8) != 0 || rb < 1024)) return false;
     snprintf(b, sizeof b, "%s.input_mix_weight_up.weight", prefix);
     const Tensor* tu = ckpt.find(b);
-    if (!tu || tu->dtype != 8) return false;
+    if (!tu || (tu->dtype != 8 && tu->dtype != 0)) return false;
     const WView wu = wview(*tu);
-    return wu.rows == rb && wu.cols == gr && (gr % 32) == 0 && gr < 1024;
+    if (wu.rows != rb || wu.cols != gr || gr >= 1024) return false;
+    if (tu->dtype == 8 && (gr % 32) != 0) return false;
+    if (tu->dtype == 0 && (gr % 8) != 0) return false;
+    has_q8 |= (td->dtype == 8 || tu->dtype == 8);
+    has_bf16 |= (td->dtype == 0 || tu->dtype == 0);
+    return true;
   }
   void hcf_init() {
     if (env_zero("QWENOX_HC_FUSE")) return;
@@ -5123,12 +5132,13 @@ struct GpuModel {
     char p[128];
     if (g_cfg.d <= 4096 && g_dense_rowfast && (g_cfg.rb() % 8) == 0 && g_cfg.rb() >= 2048 &&
         !env_zero("QWENOX_GR_COMBINE_SIG")) {
-      bool q8_ok = hcf_check_q8("hyper_connection_mixer", false);
+      bool has_q8 = false, has_bf16 = false;
+      bool q8_ok = hcf_check_q8("hyper_connection_mixer", false, has_q8, has_bf16);
       for (int l = 0; q8_ok && l < g_cfg.layers; l++) {
         snprintf(p, sizeof p, "layers.%d.attn_hyper_connection", l);
-        q8_ok = q8_ok && hcf_check_q8(p, true);
+        q8_ok = q8_ok && hcf_check_q8(p, true, has_q8, has_bf16);
         snprintf(p, sizeof p, "layers.%d.mlp_hyper_connection", l);
-        q8_ok = q8_ok && hcf_check_q8(p, true);
+        q8_ok = q8_ok && hcf_check_q8(p, true, has_q8, has_bf16);
       }
       if (q8_ok) {
         DALLOC(&d_RhatB, (size_t)g_cfg.rb() * 4);
@@ -5139,7 +5149,12 @@ struct GpuModel {
         CK(hipMemset(hcf_bar_, 0, 16));
         hcf_rh_ = d_Rhat;
         hcf_q8_on_ = true;
-        fprintf(stderr, "HC fusion: on (P=1 decode q8g32+bf16, 2 launches per HC)\n");
+        hcf_q8_has_q8_ = has_q8;
+        hcf_q8_has_bf16_ = has_bf16;
+        const char* tag = (has_q8 && has_bf16) ? "q8g32+bf16 mixed"
+                          : has_bf16           ? "bf16"
+                                               : "q8g32+bf16";
+        fprintf(stderr, "HC fusion: on (P=1 decode %s, 2 launches per HC)\n", tag);
         return;
       }
     }
@@ -5247,9 +5262,14 @@ struct GpuModel {
         return;
       }
       gemv_silu(dn, hcf_rh_, d_t320);
-      q8g32_hc_up_combine_f32_st((const int8_t*)up.data,
-                                 (const __half*)(up.data + up.rows * up.cols), d_t320, hcf_rh_,
-                                 x_out, (uint64_t)g_cfg.d, up.cols, g_str);
+      if (up.dtype == 0) {
+        bf16_hc_up_combine_f32_st((const uint16_t*)up.data, d_t320, hcf_rh_, x_out,
+                                  (uint64_t)g_cfg.d, up.cols, g_str);
+      } else {
+        q8g32_hc_up_combine_f32_st((const int8_t*)up.data,
+                                   (const __half*)(up.data + up.rows * up.cols), d_t320, hcf_rh_,
+                                   x_out, (uint64_t)g_cfg.d, up.cols, g_str);
+      }
       hcf_ready_ = false;
       return;
     }
@@ -6308,6 +6328,45 @@ struct GpuModel {
             bf16_hc_up_combine_st(pn, (const uint16_t*)wup.data, d_t320b + (size_t)off * gr,
                                   d_Rhatbf16 + (size_t)off * rb, d_xb + (size_t)off * gd,
                                   d_xbf16 + (size_t)off * gd, (uint64_t)gd, (uint64_t)gr, g_str);
+          }
+          xf16_src = d_xb;
+          xf16_xs = xf16_K = gd;
+          xf16_P = P;
+          return;
+        }
+      }
+      // 混合精度 (q8g32 + bf16) 小 P (P<=8) 两段式融合 HC（如 UD-Q8_K_XL 中 down=Q8_0, up=BF16）。
+      if (q8_fuse && bf16_hc_fuse && prefill_fused && gr_bf16 && P >= 1 && P <= 8 && br == 4 &&
+          (wdn.dtype == 8 || wdn.dtype == 0) && wdn.cols == (uint64_t)rb &&
+          wdn.rows == (uint64_t)gr &&
+          ((((uintptr_t)d_Rhatbf16 | (uintptr_t)d_t320b | (uintptr_t)d_xb | (uintptr_t)d_xbf16) & 15) == 0)) {
+        snprintf(buf, sizeof buf, "%s.input_mix_weight_up.weight", prefix.c_str());
+        const WView wup = wview(ckpt.at(buf));
+        const bool dn_ok = wdn.dtype == 8
+                               ? ((gr % 32) == 0 && (rb % 32) == 0)
+                               : ((gr % 8) == 0 && (rb % 8) == 0 && rb >= 1024);
+        const bool up_ok = wup.rows == (uint64_t)rb && wup.cols == (uint64_t)gr &&
+                           ((wup.dtype == 8 && (gr % 32) == 0 && (rb % 32) == 0) ||
+                            (wup.dtype == 0 && (gr % 8) == 0 && (rb % 8) == 0 && rb >= 1024));
+        if (dn_ok && up_ok && wdn.dtype != wup.dtype) {
+          if (wdn.dtype == 8) {
+            static const bool brow_r = !env_zero("QWENOX_BROW_R");
+            const bool use_br = brow_r && P >= 3 && P <= 5;
+            q8g32_gemv_brow_silu_st(P, use_br, (const int8_t*)wdn.data,
+                                    (const __half*)(wdn.data + wdn.rows * wdn.cols),
+                                    d_Rhatbf16, d_t320b, wdn.rows, wdn.cols, (uint64_t)rb, g_str);
+          } else {
+            bf16_gemv_brow_silu_st(P, true, (const uint16_t*)wdn.data, d_Rhatbf16, d_t320b,
+                                   wdn.rows, wdn.cols, (uint64_t)rb, g_str);
+          }
+          if (wup.dtype == 8) {
+            q8g32_hc_up_combine_st(P, (const int8_t*)wup.data,
+                                   (const __half*)(wup.data + wup.rows * wup.cols),
+                                   d_t320b, d_Rhatbf16, d_xb, d_xbf16, (uint64_t)gd, (uint64_t)gr,
+                                   g_str);
+          } else {
+            bf16_hc_up_combine_st(P, (const uint16_t*)wup.data, d_t320b, d_Rhatbf16, d_xb,
+                                  d_xbf16, (uint64_t)gd, (uint64_t)gr, g_str);
           }
           xf16_src = d_xb;
           xf16_xs = xf16_K = gd;

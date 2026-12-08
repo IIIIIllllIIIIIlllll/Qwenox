@@ -4693,16 +4693,25 @@ static std::string build_weights_json(const GpuModel& m, const kvsnap::Cfg& kvs)
   std::vector<AccelItem> accels;
   // 1. HC fusion kernels (decode + verify)
   {
-    const bool on = m.hcf_active() || m.vhc_on_;
+    const bool on = m.hcf_active() || m.vhc_on_ || m.vhc_q8_d2048_on_;
     std::string det;
     if (on) {
-      if (m.hcf_active())
-        det += m.hcf_q8_on_ ? "decode(q8g32)"
-                            : (m.hcf_q8g64_on_ ? "decode(q8g64)" : "decode(q6g64)");
+      if (m.hcf_active()) {
+        if (m.hcf_q8_on_) {
+          det += (m.hcf_q8_has_q8_ && m.hcf_q8_has_bf16_) ? "decode(q8g32+bf16)"
+                 : m.hcf_q8_has_bf16_                     ? "decode(bf16)"
+                                                          : "decode(q8g32)";
+        } else {
+          det += m.hcf_q8g64_on_ ? "decode(q8g64)" : "decode(q6g64)";
+        }
+      }
       if (m.vhc_on_) {
         if (!det.empty()) det += " + ";
         det += m.vhc_fused_on_ ? "verify(grid-fused)" : "verify(2-launch)";
         det += (m.vhc_dtype_ == 8 || m.vhc_dtype_ == 7) ? "/q8" : "/q6";
+      } else if (m.vhc_q8_d2048_on_) {
+        if (!det.empty()) det += " + ";
+        det += "verify(1-launch)/q8";
       }
     } else if (m.cvec_.on()) {
       det = "disabled by CVEC";
