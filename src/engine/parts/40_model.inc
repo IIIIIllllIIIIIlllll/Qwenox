@@ -146,6 +146,7 @@ struct GpuModel {
     // The short-window table is slot-local too: reusing a slot must not let
     // an earlier request change this request's proposals or sampling stream.
     jx_ngram.reset();
+    pld_ctl_.reset();
   }
 
   // device state
@@ -1275,14 +1276,51 @@ struct GpuModel {
   // V2 MTP drafter calibrated economic continuation gate (mtp.spec_cost.*).
   // All five f32 tensors (cal_g[50], abar_g[8], cal_s[50], abar_s[8], t[2])
   // must be present; otherwise falls back to the fixed confidence thresholds.
+  // Exact marginal-value rule:
+  //   T = steady-state ms/token (t_g greedy, t_s sampled)
+  //   S = prod_{i=0..d} cal[floor(50 * p_i)]
+  //   1) Keep vs drop token d (d >= 1): if S * T_eff < v_ms[d+2] - v_ms[d+1] + dv_ctx -> drop (return d)
+  //   2) Continue to d+1 vs stop:       if S * abar[d+2] * T_eff >= H + v_ms[d+3] - v_ms[d+2] + dv_ctx -> continue (-1)
+  //                                     else stop (return d+1)
   struct SpecCostCal {
     bool on = false;
     float cal_g[50] = {};
     float abar_g[8] = {};
     float cal_s[50] = {};
     float abar_s[8] = {};
+    float v_ms[9] = {0.f, 13.3f, 16.9f, 20.6f, 22.7f, 25.1f, 27.4f, 29.9f, 30.8f};
+    float h_g = 1.45f;
+    float h_s = 1.74f;
     float t_g = 0.f;
     float t_s = 0.f;
+
+    void init_geometry(int d_model, int experts) {
+      if (experts >= 128 && d_model <= 2048) {
+        // 35B-A3B HGN (gfx1151 measured VGRAPH verify + fdot2 g2_h + auto QDV1 draft)
+        const float vm[9] = {0.f, 13.3f, 16.9f, 20.4f, 22.7f, 25.1f, 27.5f, 29.9f, 32.3f};
+        memcpy(v_ms, vm, sizeof(v_ms));
+        h_g = 1.50f;
+        h_s = 1.95f;
+      } else if (experts >= 128) {
+        // 80B-A3B HGN
+        const float vm[9] = {0.f, 24.1f, 28.4f, 32.1f, 36.0f, 40.3f, 44.7f, 49.5f, 55.2f};
+        memcpy(v_ms, vm, sizeof(v_ms));
+        h_g = 1.28f;
+        h_s = 2.00f;
+      } else {
+        // Dense 27B
+        const float vm[9] = {0.f, 69.5f, 73.1f, 76.7f, 80.3f, 83.9f, 87.5f, 91.1f, 94.6f};
+        memcpy(v_ms, vm, sizeof(v_ms));
+        h_g = 2.06f;
+        h_s = 2.50f;
+      }
+    }
+
+    static float ctx_row_extra(int ctx_pos) {
+      if (ctx_pos < 16384) return 0.f;
+      const float ex = ((float)ctx_pos * 0.03035f - 497.37f) * 0.001f;
+      return ex > 0.f ? ex : 0.f;
+    }
 
     float cal(bool sample, float p) const {
       int b = (int)(p * 50.f);
@@ -1291,32 +1329,166 @@ struct GpuModel {
       return sample ? cal_s[b] : cal_g[b];
     }
 
-    // After observing draft step j (0-based, k = j+1 drafts produced, planned
-    // cap gd <= 8), update prefix survival s_acc and expected committed tokens
-    // e_cur (both init 1.f before j=0) and return true iff continuing to some
-    // m in [k+1, min(gd, 8)] beats the current rate e_cur / (T + k).
-    bool should_continue(bool sample, int j, int gd, float p_obs,
-                         float& s_acc, float& e_cur) const {
-      const int k = j + 1;
+    // Returns -1 to continue drafting step d+1, or >=1 (either d if dropping
+    // token d, or d+1 if keeping token d and stopping).
+    int step_decision(bool sample, int d, int gd, float p_obs, float& s_acc,
+                      int ctx_pos = 0) const {
       const float a = cal(sample, p_obs);
       s_acc *= a;
-      e_cur += s_acc;
-      if (k >= gd) return false;
-      const float T = sample ? t_s : t_g;
-      const float* abar = sample ? abar_s : abar_g;
-      const float cur_rate = e_cur / (T + (float)k);
-      float s = s_acc;
-      float e = e_cur;
-      const int mmax = std::min(gd, 8);
-      for (int m = k + 1; m <= mmax; ++m) {
-        s *= abar[m - 1];
-        e += s;
-        if (e / (T + (float)m) > cur_rate) return true;
+      const int k = d + 1;
+      const float dv_ctx = ctx_row_extra(ctx_pos);
+      const float T_eff = (sample ? t_s : t_g) + 1.37f * dv_ctx;
+      const float H = sample ? h_s : h_g;
+      // Decision 1 (d >= 1): drop just-drafted token d if its marginal value < marginal verify cost
+      if (d >= 1 && d <= 6) {
+        const float dv_keep = (v_ms[d + 2] - v_ms[d + 1]) + dv_ctx;
+        if (s_acc * T_eff < dv_keep) return d;
       }
-      return false;
+      if (k >= gd || d >= 6) return k;
+      // Decision 2: continue drafting token d+1 iff expected value >= draft + marginal verify cost
+      const float* abar = sample ? abar_s : abar_g;
+      const float s_next = s_acc * abar[d + 2];
+      const float dv_next = (v_ms[d + 3] - v_ms[d + 2]) + dv_ctx;
+      if (s_next * T_eff >= H + dv_next) return -1;
+      return k;
     }
   };
   SpecCostCal spec_cost_;
+
+  // Cost-gated lossless Prompt Lookup Decoding (PLD): 0 ms suffix match + copy
+  // pointer from recent token history, gated by Halogen lookup893 per-step
+  // Bernoulli EWMA and verify cost surplus (hands back to MTP if surplus <= 0).
+  struct PldCostCtl {
+    double acc_ema = 3.6;    // Halogen lookup893 prior: r0 = 3.6 / 4.0 = 0.90
+    double prop_ema = 4.0;
+    int64_t copy_pos = -1;   // continuation cursor inside chist after full-accept PLD
+    long rounds = 0;
+    long drafted = 0;
+    long accepted = 0;
+    long from_copy = 0;
+    long ceded = 0;          // matches handed back to MTP by cost gate
+
+    void reset() {
+      acc_ema = 3.6;
+      prop_ema = 4.0;
+      copy_pos = -1;
+      rounds = drafted = accepted = from_copy = ceded = 0;
+    }
+
+    // Per-observed-step Bernoulli EWMA (only the a accepted tokens + the 1
+    // tested rejection position are observed; untested tail behind a rejection
+    // is never penalized).
+    void update(int acc, int prop) {
+      ++rounds;
+      drafted += prop;
+      accepted += acc;
+      const int n_obs = acc + (acc < prop ? 1 : 0);
+      for (int c = 0; c < n_obs; ++c) {
+        acc_ema = acc_ema * 0.97 + (c < acc ? 1.0 : 0.0);
+        prop_ema = prop_ema * 0.97 + 1.0;
+      }
+      if (acc == prop && copy_pos >= 0) {
+        copy_pos += (int64_t)prop + 1;
+      } else {
+        copy_pos = -1;
+      }
+    }
+
+    static bool sampled_on() {
+      static const bool on = !env_zero("QWENOX_PLD_SAMPLED");
+      return on;
+    }
+
+    static bool greedy_on() {
+      static const bool on = !env_zero("QWENOX_PLD_GREEDY");
+      return on;
+    }
+
+    // Search backward in recent chist (up to 16384 tokens) for a copy-pointer
+    // continuation or the most recent >=4-gram match ending with (c3, c2, c1, cur).
+    // Picks optimal length m* in 1..min(L, max_m) maximizing E(m) * T - v_ms[m+1] - c_ov;
+    // returns 0 (with gentle prior relaxation) if surplus <= 0.
+    int propose(const std::vector<int64_t>& chist, int cur, int max_m,
+                const SpecCostCal& sc, bool sample, int ctx_pos,
+                std::vector<int>& out, const std::unordered_set<int>* eos = nullptr) {
+      out.clear();
+      const size_t n = chist.size();
+      if (max_m < 1 || n < 4) return 0;
+      const int cap = std::min(max_m, 7);
+      size_t best_pos = 0;
+      bool found = false;
+      bool used_copy = false;
+      if (copy_pos >= 0 && (size_t)copy_pos + 1 < n && chist[(size_t)copy_pos] == (int64_t)cur) {
+        best_pos = (size_t)copy_pos;
+        found = true;
+        used_copy = true;
+      } else {
+        copy_pos = -1;
+        const int64_t c0 = (int64_t)cur;
+        const int64_t c1 = chist[n - 1];
+        const int64_t c2 = chist[n - 2];
+        const int64_t c3 = chist[n - 3];
+        const size_t lo = (n > 16384) ? (n - 16384) : 3;
+        for (size_t i = n - 1; i >= lo; --i) {
+          if (chist[i] == c0 && chist[i - 1] == c1 && chist[i - 2] == c2 && chist[i - 3] == c3) {
+            if (i + 1 < n) {
+              best_pos = i;
+              found = true;
+              break;  // most recent >=4-gram match wins immediately
+            }
+          }
+          if (i == lo) break;
+        }
+      }
+      if (!found) return 0;
+      const int avail = std::min(cap, (int)(n - 1 - best_pos));
+      if (avail < 1) return 0;
+      int L = avail;
+      if (eos) {
+        for (int j = 0; j < avail; ++j) {
+          if (eos->count((int)chist[best_pos + 1 + (size_t)j])) {
+            L = j + 1;
+            break;
+          }
+        }
+      }
+      double r = prop_ema > 1e-9 ? acc_ema / prop_ema : 0.0;
+      if (r < 0.0) r = 0.0;
+      if (r > 1.0) r = 1.0;
+      const double dv_ctx = (double)SpecCostCal::ctx_row_extra(ctx_pos);
+      const double T_ref = (sc.on ? (double)(sample ? sc.t_s : sc.t_g)
+                                  : (sample ? 10.2 : 9.8)) + 1.37 * dv_ctx;
+      const double c_ov = 0.97;
+      double best_surplus = 0.0;
+      int best_m = 0;
+      double e_tok = 1.0;
+      double r_pow = 1.0;
+      for (int m = 1; m <= L; ++m) {
+        r_pow *= r;
+        e_tok += r_pow;
+        const double v_cost = (double)sc.v_ms[m + 1] + (double)m * dv_ctx;
+        const double surplus = e_tok * T_ref - v_cost - c_ov;
+        if (surplus > best_surplus) {
+          best_surplus = surplus;
+          best_m = m;
+        }
+      }
+      if (best_m <= 0) {
+        ++ceded;
+        copy_pos = -1;
+        // Exact Halogen lookup893 relaxation toward prior (3.6, 4.0)
+        acc_ema = acc_ema * 0.97 + 0.108;
+        prop_ema = prop_ema * 0.97 + 0.120;
+        return 0;
+      }
+      copy_pos = (int64_t)best_pos;
+      if (used_copy) ++from_copy;
+      out.resize((size_t)best_m);
+      for (int j = 0; j < best_m; ++j) out[(size_t)j] = (int)chist[best_pos + 1 + (size_t)j];
+      return best_m;
+    }
+  };
+  PldCostCtl pld_ctl_;
 
   static constexpr int kVGMaxP = 16;   // graphs for P in [2, 16]
   static constexpr int kVGMaxSeg = 16; // 1 + layers/4 QSA segments
@@ -1341,7 +1513,7 @@ struct GpuModel {
   std::array<hipGraphExec_t, 2> mg_samp_exec_{}; // per-slot MTP step + zero-copy top-k graphs
   std::array<int8_t, 2> mg_samp_state_{};        // 0=cold, 1=warmed, 2=ready, -1=failed
 #define QWENOX_SLOT_FIELDS(X)                                                    \
-  X(pos) X(ple_ringpos) X(chist) X(ngram) X(jx_ngram) X(ng_gate) X(ng_cs) X(mtp_pos)     \
+  X(pos) X(ple_ringpos) X(chist) X(ngram) X(jx_ngram) X(ng_gate) X(ng_cs) X(pld_ctl_) X(mtp_pos) \
   X(kv_seq) X(d_ptab)                                                         \
   X(mrope_active_) X(rope_delta_) X(mrope_pos_) X(mrope_grids_) X(d_rdelta)   \
   X(img_inj) X(img_hash_) X(d_img_emb) X(img_emb_rows) X(img_emb_cap)         \
@@ -2147,7 +2319,8 @@ struct GpuModel {
           }
         }
         mtp_avail = true;
-        if (const char* esc = getenv("QWENOX_SPEC_COST"); esc && esc[0] && esc[0] != '0') {
+        spec_cost_.init_geometry(g_cfg.d, g_cfg.experts);
+        if (!env_zero("QWENOX_SPEC_COST")) {
           const Tensor* cg = ckpt.find("mtp.spec_cost.cal_g");
           const Tensor* ag = ckpt.find("mtp.spec_cost.abar_g");
           const Tensor* cs = ckpt.find("mtp.spec_cost.cal_s");
@@ -2162,12 +2335,8 @@ struct GpuModel {
             memcpy(spec_cost_.abar_s, as->data, sizeof(spec_cost_.abar_s));
             float tv[2] = {};
             memcpy(tv, ct->data, sizeof(tv));
-            // On high-sparsity MoE (e.g. 256 experts top-8), each extra verify row
-            // activates ~6-7 additional unique experts, raising marginal step cost
-            // (draft + verify_row) by ~3.5x relative to pure draft cost.
-            const float moe_scale = (g_cfg.experts >= 128) ? (1.f / 3.5f) : 1.f;
-            spec_cost_.t_g = tv[0] * moe_scale;
-            spec_cost_.t_s = tv[1] * moe_scale;
+            spec_cost_.t_g = tv[0];
+            spec_cost_.t_s = tv[1];
             if (const char* et = getenv("QWENOX_SPEC_COST_T"); et && *et) {
               float t0 = 0.f, t1 = 0.f;
               int nc = sscanf(et, "%f,%f", &t0, &t1);
@@ -9095,6 +9264,7 @@ struct GpuModel {
       const bool use_g2 = (gu_m >= 1 && gu_m <= 4) && d_gx_exp != nullptr && P * k <= 512 &&
                           !env_zero("QWENOX_HT4R_G2");
       if (use_g2) {
+        static const bool g2_f16 = !env_zero("QWENOX_HT4R_G2_F16");
         KP("moe:route");
         if (E == 512)
           launch_k_moe_group2(1, 1, 1, 256, 0, d_topidsb, P, k, 16, d_gx_exp, d_gx_n, d_gx_sl,
@@ -9102,14 +9272,27 @@ struct GpuModel {
         else
           launch_k_moe_group(1, 1, 1, 128, 0, d_topidsb, P, k, 16, d_gx_exp, d_gx_n, d_gx_sl,
                              d_gx_ng, g_str);
-        KP("moe:rot_in");
-        v2_rot(d_xb, d, d_eyb, d, gu.suh, nullptr, d, P);  // d_eyb free until reduce
-        KP("moe:up");
-        launch_k_ht43_moe_gu_mid_g2(P * k, gu.data, gu.svh, dn.suh, d_eyb, d_gx_exp, d_gx_n,
-                                    d_gx_sl, d_gx_ng, d_hidb, d, mid, k, g_str, gu_m);
-        KP("moe:down");
-        launch_k_ht4r_moe_dn_g2(P * k, dn.data, dn.svh, d_hidb, d_topwb, d_gx_exp, d_gx_n,
-                                d_gx_sl, d_gx_ng, (float*)d_guvb, d, mid, k, 16, g_str, dn_m);
+        if (g2_f16) {
+          __half* x16 = (__half*)d_eyb;
+          __half* hid16 = (__half*)d_hidb;
+          KP("moe:rot_in");
+          v2_rot(d_xb, d, x16, d, gu.suh, nullptr, d, P, true);  // d_eyb free until reduce
+          KP("moe:up");
+          launch_k_ht43_moe_gu_mid_g2_h(P * k, gu.data, gu.svh, dn.suh, x16, d_gx_exp, d_gx_n,
+                                        d_gx_sl, d_gx_ng, hid16, d, mid, k, g_str, gu_m);
+          KP("moe:down");
+          launch_k_ht4r_moe_dn_g2_h(P * k, dn.data, dn.svh, hid16, d_topwb, d_gx_exp, d_gx_n,
+                                    d_gx_sl, d_gx_ng, (float*)d_guvb, d, mid, k, 16, g_str, dn_m);
+        } else {
+          KP("moe:rot_in");
+          v2_rot(d_xb, d, d_eyb, d, gu.suh, nullptr, d, P);  // d_eyb free until reduce
+          KP("moe:up");
+          launch_k_ht43_moe_gu_mid_g2(P * k, gu.data, gu.svh, dn.suh, d_eyb, d_gx_exp, d_gx_n,
+                                      d_gx_sl, d_gx_ng, d_hidb, d, mid, k, g_str, gu_m);
+          KP("moe:down");
+          launch_k_ht4r_moe_dn_g2(P * k, dn.data, dn.svh, d_hidb, d_topwb, d_gx_exp, d_gx_n,
+                                  d_gx_sl, d_gx_ng, (float*)d_guvb, d, mid, k, 16, g_str, dn_m);
+        }
       } else {
         const int tile_cap = (P <= 8) ? 4 : 8;
         KP("moe:route");
@@ -13266,18 +13449,22 @@ struct GpuModel {
     if (!d_arr) CK(hipMalloc(&d_arr, 8 * sizeof(float)));
     return d_arr;
   }
-  // 读回逐步置信度，在第一个未通过门控的草稿后收链（它仍被验证，返回 j+1）。
+  // 读回逐步置信度，在第一个未通过门控的草稿后收链（spec_cost 可直接丢弃低收益尾 token）。
   // 全程通过则返回原 g。gd = 本轮实际草稿步数（≥1）。
   int conf_truncate(int g, int gd, float th, const float* d_arr) {
     float ph[8];
     CK(hipMemcpy(ph, d_arr, (size_t)gd * sizeof(float), hipMemcpyDeviceToHost));
-    float sc_s = 1.f, sc_e = 1.f;
+    float sc_s = 1.f;
     const int cap = std::min(gd, g);
+    if (spec_cost_.on) {
+      for (int j = 0; j < cap; j++) {
+        const int dec = spec_cost_.step_decision(false, j, cap, ph[j], sc_s, pos);
+        if (dec >= 0) return dec;
+      }
+      return cap;
+    }
     for (int j = 0; j < cap - 1; j++) {
-      const bool cont = spec_cost_.on
-                            ? spec_cost_.should_continue(false, j, cap, ph[j], sc_s, sc_e)
-                            : (ph[j] >= th);
-      if (!cont) return j + 1;
+      if (ph[j] < th) return j + 1;
     }
     return g;
   }
@@ -13285,19 +13472,18 @@ struct GpuModel {
   // 一致；QWENOX_SAMPLED_GATE 已随门控默认化退役）：第二个草稿需第一次
   // 抽中的概率 >= t1，第三个起各需前一次抽中 >= t2。
   static float sampled_gate(int k) { return k ? 0.98f : 0.95f; }
-  // True when drafting should stop after step j (of g planned). sparse = the
-  // prepared sparse probabilities, else dense = prepared full-vocab probs;
-  // qlp = log q of the drawn draft token (from draw_prepared/draw_sparse).
-  bool spec_conf_stop(int j, int g, const std::vector<float>* sparse,
-                      const std::vector<float>& dense, float qlp,
-                      float* sc_s = nullptr, float* sc_e = nullptr) {
+  // Returns -1 to continue drafting, or >= 1 (final g to verify; may be j if
+  // spec_cost drops the just-drafted token j, or j + 1 to keep and stop).
+  int spec_conf_decide(int j, int g, const std::vector<float>* sparse,
+                       const std::vector<float>& dense, float qlp,
+                       float* sc_s = nullptr) {
     (void)sparse;
     (void)dense;
-    if (j + 1 >= g) return false;
     const float p = expf(qlp);
-    if (spec_cost_.on && sc_s && sc_e)
-      return !spec_cost_.should_continue(true, j, g, p, *sc_s, *sc_e);
-    return p < (j == 0 ? sampled_gate(0) : sampled_gate(1));
+    if (spec_cost_.on && sc_s)
+      return spec_cost_.step_decision(true, j, g, p, *sc_s, pos);
+    if (j + 1 >= g) return j + 1;
+    return (p < (j == 0 ? sampled_gate(0) : sampled_gate(1))) ? (j + 1) : -1;
   }
 
 
@@ -13478,6 +13664,8 @@ struct GpuModel {
     int depth_hits[8] = {0}, depth_tot[8] = {0};
     int rounds = 0, rollbacks = 0;
     double t_draft = 0, t_verify = 0, t_roll = 0, t_ingest = 0;
+    pld_ctl_.reset();
+    std::vector<int> pld_buf;
     auto ms = [](auto a, auto b) {
       return std::chrono::duration<double, std::milli>(b - a).count();
     };
@@ -13489,16 +13677,30 @@ struct GpuModel {
                        gen - (int)out.size());
       // D2-S2a row budget + D2 阶段 3 occupancy γ (round-top snapshot of the
       // rendezvous membership; may return 0 = batched AR round).
-      g = occ.pick(g, vseg_active_fn ? vseg_active_fn() : 1, (int)kVSnapRows);
+      const int vseg_live = vseg_active_fn ? vseg_active_fn() : 1;
+      g = occ.pick(g, vseg_live, (int)kVSnapRows);
       const int gd = std::max(1, g);  // draft steps: γ = 0 still writes MTP KV at q
       size_t chist_sz = chist.size();
+      const int cur0 = cur;
+      bool is_pld = false;
+      int pld_m = 0;
+      if (PldCostCtl::greedy_on() && g >= 1 && vseg_live <= 1 && !ws_lent_ && d_mtap) {
+        const int pld_cap = std::min({7, g, gen - (int)out.size(), maxctx - pos - 1});
+        pld_m = pld_ctl_.propose(chist, cur, pld_cap, spec_cost_, false, pos, pld_buf, eos);
+      }
+      if (pld_m > 0) {
+        is_pld = true;
+        g = pld_m;
+        for (int j = 0; j < g; ++j) drafts[j] = pld_buf[(size_t)j];
+        CK(hipMemcpyAsync(d_mtap, d_R, (size_t)g_cfg.rb() * 4, hipMemcpyDeviceToDevice, g_str));
+      }
       mtp_ckpt_save();
       auto t0 = std::chrono::steady_clock::now();
       // D2-S3c: hand the whole draft burst to the rendezvous pool (one
       // batched cross-slot pass per step, bit-identical to the serial burst
       // below); false = this round keeps the serial burst.
       const bool dr_done =
-          dr_join && dr_pool_fn(*this, DrSeg{bound_, gd, cur, drafts.data()});
+          is_pld || (dr_join && dr_pool_fn(*this, DrSeg{bound_, gd, cur, drafts.data()}));
       if (!dr_done) {
       // draft 1 used the committed (h_q, cur): its indexer ring rows are
       // truth. Later drafts pollute the ring; save/restore around them.
@@ -13521,25 +13723,27 @@ struct GpuModel {
         if (d_conf && conf_early && gd > 1) {
           float p0 = 1.f;
           CK(hipMemcpy(&p0, d_conf, sizeof(float), hipMemcpyDeviceToHost));
-          float sc_s = 1.f, sc_e = 1.f;
-          const bool go0 = spec_cost_.on
-                               ? spec_cost_.should_continue(false, 0, gd, p0, sc_s, sc_e)
-                               : (p0 >= gth);
-          if (go0) {
+          float sc_s = 1.f;
+          const int dec0 = spec_cost_.on
+                               ? spec_cost_.step_decision(false, 0, gd, p0, sc_s, pos)
+                               : (p0 >= gth ? -1 : 1);
+          if (dec0 < 0) {
             for (; produced < gd; ++produced) {
               const int j = produced;
               mtp_step(d_mR, 0, nullptr, true, d_argmax_arr + j - 1,
                        d_argmax_arr + j);
-              if (j + 1 < gd) {
+              if (j + 1 < gd || spec_cost_.on) {
                 top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
                 float pj = 1.f;
                 CK(hipMemcpy(&pj, d_conf + j, sizeof(float), hipMemcpyDeviceToHost));
-                const bool goj = spec_cost_.on
-                                     ? spec_cost_.should_continue(false, j, gd, pj, sc_s, sc_e)
-                                     : (pj >= gth);
-                if (!goj) { ++produced; break; }
+                const int decj = spec_cost_.on
+                                     ? spec_cost_.step_decision(false, j, gd, pj, sc_s, pos)
+                                     : (pj >= gth ? -1 : (j + 1));
+                if (decj >= 0) { produced = decj; break; }
               }
             }
+          } else {
+            produced = dec0;
           }
           CK(hipMemcpy(drafts.data(), d_argmax_arr, (size_t)produced * sizeof(int),
                        hipMemcpyDeviceToHost));
@@ -13563,24 +13767,27 @@ struct GpuModel {
         if (d_conf && conf_early && gd > 1) {
           float p0 = 1.f;
           CK(hipMemcpy(&p0, d_conf, sizeof(float), hipMemcpyDeviceToHost));
-          float sc_s = 1.f, sc_e = 1.f;
-          const bool go0 = spec_cost_.on
-                               ? spec_cost_.should_continue(false, 0, gd, p0, sc_s, sc_e)
-                               : (p0 >= gth);
-          if (go0) {
+          float sc_s = 1.f;
+          const int dec0 = spec_cost_.on
+                               ? spec_cost_.step_decision(false, 0, gd, p0, sc_s, pos)
+                               : (p0 >= gth ? -1 : 1);
+          if (dec0 < 0) {
             for (; produced < gd && !(eos && eos->count(drafts[produced - 1])); ++produced) {
               const int j = produced;
               drafts[j] = mtp_step(d_mR, drafts[j - 1]);
-              if (j + 1 < gd) {
+              if (eos && eos->count(drafts[j])) { ++produced; break; }
+              if (j + 1 < gd || spec_cost_.on) {
                 top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
                 float pj = 1.f;
                 CK(hipMemcpy(&pj, d_conf + j, sizeof(float), hipMemcpyDeviceToHost));
-                const bool goj = spec_cost_.on
-                                     ? spec_cost_.should_continue(false, j, gd, pj, sc_s, sc_e)
-                                     : (pj >= gth);
-                if (!goj) { ++produced; break; }
+                const int decj = spec_cost_.on
+                                     ? spec_cost_.step_decision(false, j, gd, pj, sc_s, pos)
+                                     : (pj >= gth ? -1 : (j + 1));
+                if (decj >= 0) { produced = decj; break; }
               }
             }
+          } else {
+            produced = dec0;
           }
           g = std::min(g, produced);
         } else {
@@ -13692,20 +13899,31 @@ struct GpuModel {
         restore_dR_row(d, vsnap_row0_);
         cur = v[d];
       }
+      if (is_pld) pld_ctl_.update(a, g);
       // Keep committed token history exact regardless of ple_on (used by PLE and jx_ngram).
       chist.resize(chist_sz);
       chist.insert(chist.end(), vt.begin(), vt.begin() + d + 1);
       auto t4 = std::chrono::steady_clock::now();
-      // Rebuild MTP KV over committed positions q+1..q+d with trunk taps
-      // (d_Rb rows of the state-advancing pass) and committed tokens.
-      CK(hipMemcpyAsync(d_miraw, d_mring_ckpt, 512 * 4, hipMemcpyDeviceToDevice,
-                        g_str));
-      if (d > 0) {
-        std::vector<int> mtoks(drafts.begin(), drafts.begin() + d);
-        mtp_ingest_b(spec_taps(d, vsnap_row0_), mtoks, d, q + 1);
+      // Rebuild MTP KV over committed positions with trunk taps and committed tokens.
+      if (is_pld) {
+        if (d > 0)
+          CK(hipMemcpyAsync(d_mtap + g_cfg.rb(), spec_taps(d, vsnap_row0_),
+                            (size_t)d * g_cfg.rb() * 4, hipMemcpyDeviceToDevice, g_str));
+        std::vector<int> mtoks;
+        mtoks.reserve((size_t)d + 1);
+        mtoks.push_back(cur0);
+        for (int j = 0; j < d; j++) mtoks.push_back(drafts[j]);
+        mtp_ingest_b(d_mtap, mtoks, d + 1, q);
       } else {
-        mtp_pos = q + 1;
-        CK(hipMemcpyAsync(d_mpos, &mtp_pos, 4, hipMemcpyHostToDevice, g_str));
+        CK(hipMemcpyAsync(d_miraw, d_mring_ckpt, 512 * 4, hipMemcpyDeviceToDevice,
+                          g_str));
+        if (d > 0) {
+          std::vector<int> mtoks(drafts.begin(), drafts.begin() + d);
+          mtp_ingest_b(spec_taps(d, vsnap_row0_), mtoks, d, q + 1);
+        } else {
+          mtp_pos = q + 1;
+          CK(hipMemcpyAsync(d_mpos, &mtp_pos, 4, hipMemcpyHostToDevice, g_str));
+        }
       }
       if (stop) break;
       auto t5 = std::chrono::steady_clock::now();
@@ -13730,6 +13948,9 @@ struct GpuModel {
               "\nspec time: draft=%.0fms verify=%.0fms rollback+reprefill=%.0fms "
               "ingest=%.0fms\n",
               t_draft, t_verify, t_roll, t_ingest);
+      if (pld_ctl_.rounds > 0 || pld_ctl_.ceded > 0)
+        fprintf(stderr, "spec pld: rounds=%ld drafted=%ld accepted=%ld ceded=%ld\n",
+                pld_ctl_.rounds, pld_ctl_.drafted, pld_ctl_.accepted, pld_ctl_.ceded);
     }
     gctl.report("spec");
     occ.report("spec");
@@ -14043,25 +14264,27 @@ struct GpuModel {
             int produced = 1;
             float p0 = 1.f;
             CK(hipMemcpy(&p0, d_conf, sizeof(float), hipMemcpyDeviceToHost));
-            float sc_s = 1.f, sc_e = 1.f;
-            const bool go0 = spec_cost_.on
-                                 ? spec_cost_.should_continue(false, 0, gd, p0, sc_s, sc_e)
-                                 : (p0 >= gth);
-            if (go0) {
+            float sc_s = 1.f;
+            const int dec0 = spec_cost_.on
+                                 ? spec_cost_.step_decision(false, 0, gd, p0, sc_s, pos)
+                                 : (p0 >= gth ? -1 : 1);
+            if (dec0 < 0) {
               for (; produced < gd; ++produced) {
                 const int j = produced;
                 mtp_step(d_mR, 0, nullptr, true, d_argmax_arr + j - 1,
                          d_argmax_arr + j);
-                if (j + 1 < gd) {
+                if (j + 1 < gd || spec_cost_.on) {
                   top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
                   float pj = 1.f;
                   CK(hipMemcpy(&pj, d_conf + j, sizeof(float), hipMemcpyDeviceToHost));
-                  const bool goj = spec_cost_.on
-                                       ? spec_cost_.should_continue(false, j, gd, pj, sc_s, sc_e)
-                                       : (pj >= gth);
-                  if (!goj) { ++produced; break; }
+                  const int decj = spec_cost_.on
+                                       ? spec_cost_.step_decision(false, j, gd, pj, sc_s, pos)
+                                       : (pj >= gth ? -1 : (j + 1));
+                  if (decj >= 0) { produced = decj; break; }
                 }
               }
+            } else {
+              produced = dec0;
             }
             CK(hipMemcpy(drafts.data(), d_argmax_arr, (size_t)produced * sizeof(int),
                          hipMemcpyDeviceToHost));
@@ -14085,24 +14308,26 @@ struct GpuModel {
             int produced = 1;
             float p0 = 1.f;
             CK(hipMemcpy(&p0, d_conf, sizeof(float), hipMemcpyDeviceToHost));
-            float sc_s = 1.f, sc_e = 1.f;
-            const bool go0 = spec_cost_.on
-                                 ? spec_cost_.should_continue(false, 0, gd, p0, sc_s, sc_e)
-                                 : (p0 >= gth);
-            if (go0) {
+            float sc_s = 1.f;
+            const int dec0 = spec_cost_.on
+                                 ? spec_cost_.step_decision(false, 0, gd, p0, sc_s, pos)
+                                 : (p0 >= gth ? -1 : 1);
+            if (dec0 < 0) {
               for (; produced < gd; ++produced) {
                 const int j = produced;
                 drafts[j] = mtp_step(d_mR, drafts[j - 1]);
-                if (j + 1 < gd) {
+                if (j + 1 < gd || spec_cost_.on) {
                   top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
                   float pj = 1.f;
                   CK(hipMemcpy(&pj, d_conf + j, sizeof(float), hipMemcpyDeviceToHost));
-                  const bool goj = spec_cost_.on
-                                       ? spec_cost_.should_continue(false, j, gd, pj, sc_s, sc_e)
-                                       : (pj >= gth);
-                  if (!goj) { ++produced; break; }
+                  const int decj = spec_cost_.on
+                                       ? spec_cost_.step_decision(false, j, gd, pj, sc_s, pos)
+                                       : (pj >= gth ? -1 : (j + 1));
+                  if (decj >= 0) { produced = decj; break; }
                 }
               }
+            } else {
+              produced = dec0;
             }
             g = std::min(g, produced);
           } else {
@@ -14275,8 +14500,8 @@ struct GpuModel {
     // Draw draft j from its logits row. src: d_logits after the serial
     // mtp_step, a batched step's row of d_logits_b (C7), or nullptr when
     // the serial dense mtp_step already filled q_rows[j]. False = stop
-    // drafting after this step (sampled / spec_cost gate), g = j + 1.
-    float sc_s = 1.f, sc_e = 1.f;
+    // drafting after this step (sampled / spec_cost gate), g = dec (j or j+1).
+    float sc_s = 1.f;
     auto draw = [&](int j, const float* src) -> bool {
       bool dense = true;
       if (smg) {
@@ -14312,10 +14537,14 @@ struct GpuModel {
             draft_sampler.draw_sparse(q_sd[j], &draft_lps[j], false);
         q_sparse[j] = 1;
       }
-      if ((eos && eos->count(drafts[j])) ||
-          spec_conf_stop(j, g, q_sparse[j] ? &q_sd[j].pr : nullptr, q_rows[j],
-                         draft_lps[j], &sc_s, &sc_e)) {
+      if (eos && eos->count(drafts[j])) {
         g = j + 1;
+        return false;
+      }
+      const int dec = spec_conf_decide(j, g, q_sparse[j] ? &q_sd[j].pr : nullptr,
+                                       q_rows[j], draft_lps[j], &sc_s);
+      if (dec >= 0) {
+        g = dec;
         return false;
       }
       return true;
@@ -14342,9 +14571,13 @@ struct GpuModel {
             drafts[j] = draft_sampler.draw_sparse(q_sd[j], &draft_lps[j], false);
             q_sparse[j] = 1;
             tok = drafts[j];
-            if ((eos && eos->count(drafts[j])) ||
-                spec_conf_stop(j, g, &q_sd[j].pr, q_rows[j], draft_lps[j], &sc_s, &sc_e)) {
+            if (eos && eos->count(drafts[j])) {
               g = j + 1;
+              return false;
+            }
+            const int dec = spec_conf_decide(j, g, &q_sd[j].pr, q_rows[j], draft_lps[j], &sc_s);
+            if (dec >= 0) {
+              g = dec;
               return false;
             }
             return true;
@@ -14366,11 +14599,12 @@ struct GpuModel {
           sms_prep(draft_sampler, 0, true, q_sd[j]);
           drafts[j] = draft_sampler.draw_sparse(q_sd[j], &draft_lps[j], false);
           q_sparse[j] = 1;
-          if ((eos && eos->count(drafts[j])) ||
-              spec_conf_stop(j, g, &q_sd[j].pr, q_rows[j],
-                             draft_lps[j], &sc_s, &sc_e)) {
+          if (eos && eos->count(drafts[j])) {
             g = j + 1;
             more = false;
+          } else {
+            const int dec = spec_conf_decide(j, g, &q_sd[j].pr, q_rows[j], draft_lps[j], &sc_s);
+            if (dec >= 0) { g = dec; more = false; }
           }
         } else if (gres == 0) {
           // Candidate overflow: d_logits is pristine; run dense draw on it.
@@ -14387,10 +14621,12 @@ struct GpuModel {
           }
           draft_sampler.prepare(q_rows[j]);
           drafts[j] = draft_sampler.draw_prepared(q_rows[j], &draft_lps[j], false);
-          if ((eos && eos->count(drafts[j])) ||
-              spec_conf_stop(j, g, nullptr, q_rows[j], draft_lps[j], &sc_s, &sc_e)) {
+          if (eos && eos->count(drafts[j])) {
             g = j + 1;
             more = false;
+          } else {
+            const int dec = spec_conf_decide(j, g, nullptr, q_rows[j], draft_lps[j], &sc_s);
+            if (dec >= 0) { g = dec; more = false; }
           }
         } else {
           mtp_step(j ? d_mR : d_R, j ? drafts[j - 1] : cur, nullptr, false);
@@ -14489,6 +14725,8 @@ struct GpuModel {
     std::vector<int> sa_g(sa.on ? sa.W : 0, 0), sa_a(sa.on ? sa.W : 0, 0);
     int sa_pos = 0, sa_cnt = 0, sa_prop = 0, sa_acc = 0;
     int sa_cools = 0, sa_serial_toks = 0;
+    pld_ctl_.reset();
+    std::vector<int> pld_buf;
     auto ms = [](auto a, auto b) {
       return std::chrono::duration<double, std::milli>(b - a).count();
     };
@@ -14501,6 +14739,20 @@ struct GpuModel {
       int g = std::min(plan,
                        gen - (int)out.size());
       size_t chist_sz = chist.size();
+      const int cur0 = cur;
+      bool is_pld = false;
+      int pld_m = 0;
+      const bool single_stream = (!pool_verify || !vseg_active_fn || vseg_active_fn() <= 1);
+      if (PldCostCtl::sampled_on() && single_stream && !ws_lent_ && d_mtap && g >= 1) {
+        const int pld_cap = std::min({7, g, gen - (int)out.size(), maxctx - pos - 1});
+        pld_m = pld_ctl_.propose(chist, cur, pld_cap, spec_cost_, true, pos, pld_buf, eos);
+      }
+      if (pld_m > 0) {
+        is_pld = true;
+        g = pld_m;
+        for (int j = 0; j < g; ++j) drafts[j] = pld_buf[(size_t)j];
+        CK(hipMemcpyAsync(d_mtap, d_R, (size_t)g_cfg.rb() * 4, hipMemcpyDeviceToDevice, g_str));
+      }
       mtp_ckpt_save();
       Sampler draft_sampler = sampler.fork_stream(
           0xd1b54a32d192ed03ull ^ (uint64_t)(q + 1));
@@ -14511,10 +14763,12 @@ struct GpuModel {
       // replays the filter chain on <= top_k candidates per row. The dense
       // path remains as fallback (top_k unset/>64, overflow).
       const bool smg = sms_gpu_active(sampler) && sms_round_shared(sampler);
-      std::vector<typename Sampler::SDist> q_sd(smg ? g : 0);
+      std::vector<typename Sampler::SDist> q_sd(smg && !is_pld ? g : 0);
       std::vector<char> q_sparse(g, 0);
-      sample_draft_burst(cur, g, g, sampler, draft_sampler, smg, pool_draft,
-                         drafts, draft_lps, q_rows, q_sd, q_sparse, eos);
+      if (!is_pld) {
+        sample_draft_burst(cur, g, g, sampler, draft_sampler, smg, pool_draft,
+                           drafts, draft_lps, q_rows, q_sd, q_sparse, eos);
+      }
       auto t1 = std::chrono::steady_clock::now();
       std::vector<int> vt;
       vt.reserve(g + 1);
@@ -14523,8 +14777,8 @@ struct GpuModel {
       spec_snap = true;
       vsnap_row0_ = 0;  // D2-S2a: serial verify always packs at row 0
       bool smg_v = false;
-      if (!(pool_verify && sample_verify_pool(vt, q + 1, sampler, smg, pool_ids,
-                                               pool_vals, verify_logits, smg_v))) {
+      if (!(!is_pld && pool_verify && sample_verify_pool(vt, q + 1, sampler, smg, pool_ids,
+                                                         pool_vals, verify_logits, smg_v))) {
         static const bool svf = !env_zero("QWENOX_SVF");
         // P3-Bs: graph replay of the same verify pass (logits land in
         // d_logits_b); eager fallback while the per-P graph warms or misfits.
@@ -14569,43 +14823,74 @@ struct GpuModel {
         }
         return q_rows[r];
       };
-      for (; a < g; a++) {
-        float px, qx;
-        const bool q_sp = q_sparse[a];
-        if (smg_v && q_sp) {
-          sms_prep(target_view, a, false, p_sd[a]);
-          px = Sampler::sdist_prob(p_sd[a], drafts[a]);
-          qx = Sampler::sdist_prob(q_sd[a], drafts[a]);
-        } else {
+      if (is_pld) {
+        // Exact lossless rejection sampling against 1-hot proposal q(drafts[a]) = 1:
+        // accept with probability p(drafts[a]); on rejection sample residual p(x) for x != drafts[a].
+        for (; a < g; a++) {
+          float px;
           if (smg_v) {
-            // Sparse verify but dense draft row: materialize p densely.
             sms_prep(target_view, a, false, p_sd[a]);
-            p_row.assign(g_cfg.vocab, 0.0f);
-            for (size_t u = 0; u < p_sd[a].ids.size(); u++)
-              p_row[p_sd[a].ids[u]] = p_sd[a].pr[u];
+            px = Sampler::sdist_prob(p_sd[a], drafts[a]);
           } else {
             std::copy_n(verify_logits.data() + (size_t)a * g_cfg.vocab,
                         g_cfg.vocab, p_row.data());
             target_view.prepare(p_row);
+            px = p_row[drafts[a]];
           }
-          px = p_row[drafts[a]];
-          qx = q_dense(a)[drafts[a]];
+          draft_lps[a] = px > 0.0f ? logf(px) : -INFINITY;
+          if (accept_sampler.uniform() >= (double)px) break;
+          target_view.remember(drafts[a]);
         }
-        draft_lps[a] = px > 0.0f ? logf(px) : -INFINITY;
-        double threshold = qx > 0.0f ? std::min(1.0, (double)px / qx) : 0.0;
-        if (accept_sampler.uniform() >= threshold) break;
-        target_view.remember(drafts[a]);
+      } else {
+        for (; a < g; a++) {
+          float px, qx;
+          const bool q_sp = q_sparse[a];
+          if (smg_v && q_sp) {
+            sms_prep(target_view, a, false, p_sd[a]);
+            px = Sampler::sdist_prob(p_sd[a], drafts[a]);
+            qx = Sampler::sdist_prob(q_sd[a], drafts[a]);
+          } else {
+            if (smg_v) {
+              // Sparse verify but dense draft row: materialize p densely.
+              sms_prep(target_view, a, false, p_sd[a]);
+              p_row.assign(g_cfg.vocab, 0.0f);
+              for (size_t u = 0; u < p_sd[a].ids.size(); u++)
+                p_row[p_sd[a].ids[u]] = p_sd[a].pr[u];
+            } else {
+              std::copy_n(verify_logits.data() + (size_t)a * g_cfg.vocab,
+                          g_cfg.vocab, p_row.data());
+              target_view.prepare(p_row);
+            }
+            px = p_row[drafts[a]];
+            qx = q_dense(a)[drafts[a]];
+          }
+          draft_lps[a] = px > 0.0f ? logf(px) : -INFINITY;
+          double threshold = qx > 0.0f ? std::min(1.0, (double)px / qx) : 0.0;
+          if (accept_sampler.uniform() >= threshold) break;
+          target_view.remember(drafts[a]);
+        }
       }
 
       int next;
       float next_lp = 0.0f;
       target_view.rng = sampler.rng;
       if (a < g) {
-        next = (smg_v && q_sparse[a])
-                   ? target_view.sample_residual_sparse(p_sd[a], q_sd[a],
-                                                        &next_lp)
-                   : target_view.sample_residual(p_row, q_dense(a),
-                                                 &next_lp);
+        if (is_pld) {
+          if (smg_v) {
+            typename Sampler::SDist q1;
+            q1.ids.push_back(drafts[a]);
+            q1.pr.push_back(1.0f);
+            next = target_view.sample_residual_sparse(p_sd[a], q1, &next_lp);
+          } else {
+            next = target_view.sample_residual_onehot(p_row, drafts[a], &next_lp);
+          }
+        } else {
+          next = (smg_v && q_sparse[a])
+                     ? target_view.sample_residual_sparse(p_sd[a], q_sd[a],
+                                                          &next_lp)
+                     : target_view.sample_residual(p_row, q_dense(a),
+                                                   &next_lp);
+        }
       } else if (smg_v) {
         sms_prep(target_view, g, false, p_sd[g]);
         next = target_view.draw_sparse(p_sd[g], &next_lp, false);
@@ -14617,6 +14902,7 @@ struct GpuModel {
       }
       sampler.rng = target_view.rng;
       auto t2 = std::chrono::steady_clock::now();
+      if (is_pld) pld_ctl_.update(a, g);
       for (int j = 0; j < g; j++) {
         depth_tot[j]++;
         if (j < a) depth_hits[j]++;
@@ -14670,7 +14956,6 @@ struct GpuModel {
           CK(hipMemcpyAsync(d_ring + (size_t)(p % 9) * g_cfg.rb(),
                             ckring + (size_t)(p % 9) * g_cfg.rb(), (size_t)g_cfg.rb() * 4,
                             hipMemcpyDeviceToDevice, g_str));
-        chist.resize(chist_sz + d + 1);
         pos = q + d + 2;
         ple_ringpos = pos % 9;
         CK(hipMemcpyAsync(d_pos, &pos, 4, hipMemcpyHostToDevice, g_str));
@@ -14679,15 +14964,29 @@ struct GpuModel {
         restore_dR_row(d, vsnap_row0_);
         cur = stopped_token >= 0 ? stopped_token : next;
       }
+      // Keep committed token history exact regardless of ple_on (used by PLE and PLD).
+      chist.resize(chist_sz);
+      chist.insert(chist.end(), vt.begin(), vt.begin() + d + 1);
       auto t4 = std::chrono::steady_clock::now();
-      CK(hipMemcpyAsync(d_miraw, d_mring_ckpt, 512 * 4,
-                        hipMemcpyDeviceToDevice, g_str));
-      if (d > 0) {
-        std::vector<int> mtoks(drafts.begin(), drafts.begin() + d);
-        mtp_ingest_b(spec_taps(d, vsnap_row0_), mtoks, d, q + 1);
+      if (is_pld) {
+        if (d > 0)
+          CK(hipMemcpyAsync(d_mtap + g_cfg.rb(), spec_taps(d, vsnap_row0_),
+                            (size_t)d * g_cfg.rb() * 4, hipMemcpyDeviceToDevice, g_str));
+        std::vector<int> mtoks;
+        mtoks.reserve((size_t)d + 1);
+        mtoks.push_back(cur0);
+        for (int j = 0; j < d; j++) mtoks.push_back(drafts[j]);
+        mtp_ingest_b(d_mtap, mtoks, d + 1, q);
       } else {
-        mtp_pos = q + 1;
-        CK(hipMemcpyAsync(d_mpos, &mtp_pos, 4, hipMemcpyHostToDevice, g_str));
+        CK(hipMemcpyAsync(d_miraw, d_mring_ckpt, 512 * 4,
+                          hipMemcpyDeviceToDevice, g_str));
+        if (d > 0) {
+          std::vector<int> mtoks(drafts.begin(), drafts.begin() + d);
+          mtp_ingest_b(spec_taps(d, vsnap_row0_), mtoks, d, q + 1);
+        } else {
+          mtp_pos = q + 1;
+          CK(hipMemcpyAsync(d_mpos, &mtp_pos, 4, hipMemcpyHostToDevice, g_str));
+        }
       }
       vsnap_row0_ = 0;
       if (stop) break;
@@ -14711,7 +15010,8 @@ struct GpuModel {
         sa_acc += a;
         sa_pos = (sa_pos + 1) % sa.W;
         if (sa_cnt == sa.W && sa_prop > 0 &&
-            (float)sa_acc / (float)sa_prop < sa.floor) {
+            (float)sa_acc / (float)sa_prop < sa.floor &&
+            (float)(sa_acc + sa.W) / (float)sa.W < 1.55f) {
           sa_cnt = sa_pos = sa_prop = sa_acc = 0;
           sa_cools++;
           const int cool_max = std::min({sa.R, maxbatch_cap, gen - (int)out.size()});
@@ -14785,6 +15085,9 @@ struct GpuModel {
             "\nspec-sample time: draft=%.0fms verify=%.0fms "
             "rollback=%.0fms ingest=%.0fms\n",
             t_draft, t_verify, t_roll, t_ingest);
+    if (pld_ctl_.rounds > 0 || pld_ctl_.ceded > 0)
+      fprintf(stderr, "spec-sample pld: rounds=%ld drafted=%ld accepted=%ld ceded=%ld\n",
+              pld_ctl_.rounds, pld_ctl_.drafted, pld_ctl_.accepted, pld_ctl_.ceded);
     gctl.report("spec-sample");
     last_spec_rounds = rounds;
     last_spec_commit = (int)out.size();
@@ -15191,6 +15494,20 @@ struct GpuModel {
                      (int)kVSnapRows);
         const int gd = std::max(1, g);
         size_t chist_sz = chist.size();
+        const int cur0 = cur;
+        bool is_pld = false;
+        const int joint_live = vr_on && vseg_active_fn ? vseg_active_fn() : 0;
+        if (PldCostCtl::sampled_on() && occ.eff_b(joint_live) <= 1 && !ws_lent_ && d_mtap && g >= 1) {
+          std::vector<int> pld_buf;
+          const int pld_cap = std::min({7, g, gen - (int)out.size(), maxctx - pos - 1});
+          const int pld_m = pld_ctl_.propose(chist, cur, pld_cap, spec_cost_, true, pos, pld_buf);
+          if (pld_m > 0) {
+            is_pld = true;
+            g = pld_m;
+            for (int j = 0; j < g; ++j) drafts[j] = pld_buf[(size_t)j];
+            CK(hipMemcpyAsync(d_mtap, d_R, (size_t)g_cfg.rb() * 4, hipMemcpyDeviceToDevice, g_str));
+          }
+        }
         mtp_ckpt_save();
         Sampler draft_sampler = sampler.fork_stream(
             0xd1b54a32d192ed03ull ^ (uint64_t)(q + 1));
@@ -15198,11 +15515,13 @@ struct GpuModel {
             0x3c6ef372fe94f82aull ^ (uint64_t)(q + 1));
         auto t = std::chrono::steady_clock::now();
         // GPU sampling prep (direction A), as in spec_loop_sample.
-        std::vector<typename Sampler::SDist> q_sd(smg ? gd : 0);
+        std::vector<typename Sampler::SDist> q_sd(smg && !is_pld ? gd : 0);
         std::vector<char> q_sparse(gd, 0);
         rp_lap(RP_PRE);
-        sample_draft_burst(cur, g, gd, sampler, draft_sampler, smg, dr_on,
-                           drafts, draft_lps, q_rows, q_sd, q_sparse);
+        if (!is_pld) {
+          sample_draft_burst(cur, g, gd, sampler, draft_sampler, smg, dr_on,
+                             drafts, draft_lps, q_rows, q_sd, q_sparse);
+        }
         // 联合起草（采样路径）：MTP 草稿链定稿后按扩展历史再查 ngram 表，
         // 命中的接续接在链尾同一轮 verify。g_mtp 是链内边界：[0, g_mtp) 是
         // 头草稿（p/q 拒绝采样，q 来自草稿头）；[g_mtp, g) 是查表接续（无
@@ -15214,9 +15533,8 @@ struct GpuModel {
         // its occupancy policy fixes the peer count. Otherwise peers entering
         // or leaving the rendezvous can change how many ngram tokens are
         // verified, and hence the request's sampling stream.
-        const int joint_live = vr_on && vseg_active_fn ? vseg_active_fn() : 0;
         const int jcap = occ.eff_b(joint_live) > 1 ? 7 : 8;
-        if (joint_sampled_on() && g >= 1 && g < jcap && ng_open && want > g) {
+        if (!is_pld && joint_sampled_on() && g >= 1 && g < jcap && ng_open && want > g) {
           std::vector<int64_t> ext(chist.begin(), chist.end());
           ext.push_back(cur);
           for (int j = 0; j + 1 < g; j++) ext.push_back(drafts[j]);
@@ -15236,7 +15554,7 @@ struct GpuModel {
         spec_snap = true;  // capture per-row rollback snapshots during verify
         vsnap_row0_ = 0;  // D2-S2a: serial verify always packs at row 0
         bool smg_v = false, pooled = false;
-        if (vr_on) {
+        if (vr_on && !is_pld) {
           rp_lap(RP_VERIFY);
           pooled = sample_verify_pool(vt, q + 1, sampler, smg, pool_ids,
                                       pool_vals, verify_logits, smg_v);
@@ -15289,6 +15607,23 @@ struct GpuModel {
         int jx_cont = -1;  // 查表接续位的错位修正（抽中的即是目标分布的一抽）
         float jx_cont_lp = 0.0f;
         bool jx_drew = false;  // 接续位在主码流上抽过（target_view 不可回卷）
+        if (is_pld) {
+          for (; a < g; a++) {
+            float px;
+            if (smg_v) {
+              sms_prep(target_view, a, false, p_sd[a]);
+              px = Sampler::sdist_prob(p_sd[a], drafts[a]);
+            } else {
+              std::copy_n(verify_logits.data() + (size_t)a * g_cfg.vocab,
+                          g_cfg.vocab, p_row.data());
+              target_view.prepare(p_row);
+              px = p_row[drafts[a]];
+            }
+            draft_lps[a] = px > 0.0f ? logf(px) : -INFINITY;
+            if (accept_sampler.uniform() >= (double)px) break;
+            target_view.remember(drafts[a]);
+          }
+        } else {
         for (; a < g; a++) {
           if (a >= g_mtp) {
             // 查表接续位：无 q 的确定性提案，对齐抽中即提交（采样 ngram 轮
@@ -15336,6 +15671,7 @@ struct GpuModel {
           if (accept_sampler.uniform() >= threshold) break;
           target_view.remember(drafts[a]);
         }
+        }
         int next;
         float next_lp = 0.0f;
         if (!jx_drew)
@@ -15344,11 +15680,22 @@ struct GpuModel {
           next = jx_cont;  // 接续位错位：修正即目标分布的一抽，无残差
           next_lp = jx_cont_lp;
         } else if (a < g) {
-          next = (smg_v && q_sparse[a])
-                     ? target_view.sample_residual_sparse(p_sd[a], q_sd[a],
-                                                          &next_lp)
-                     : target_view.sample_residual(p_row, q_dense(a),
-                                                   &next_lp);
+          if (is_pld) {
+            if (smg_v) {
+              typename Sampler::SDist q1;
+              q1.ids.push_back(drafts[a]);
+              q1.pr.push_back(1.0f);
+              next = target_view.sample_residual_sparse(p_sd[a], q1, &next_lp);
+            } else {
+              next = target_view.sample_residual_onehot(p_row, drafts[a], &next_lp);
+            }
+          } else {
+            next = (smg_v && q_sparse[a])
+                       ? target_view.sample_residual_sparse(p_sd[a], q_sd[a],
+                                                            &next_lp)
+                       : target_view.sample_residual(p_row, q_dense(a),
+                                                     &next_lp);
+          }
         } else if (smg_v) {
           sms_prep(target_view, g, false, p_sd[g]);
           next = target_view.draw_sparse(p_sd[g], &next_lp, false);
@@ -15359,6 +15706,7 @@ struct GpuModel {
           next = target_view.draw_prepared(p_row, &next_lp, false);
         }
         sampler.rng = target_view.rng;
+        if (is_pld) pld_ctl_.update(a, g);
         for (int j = 0; j < g; j++) {
           depth_tot[j]++;
           if (j < a) depth_hits[j]++;
@@ -15422,15 +15770,26 @@ struct GpuModel {
         // or not ple_on made the verify append (as spec_loop_chain).
         chist.resize(chist_sz);
         chist.insert(chist.end(), vt.begin(), vt.begin() + d + 1);
-        // MTP self-repair over committed positions q+1..q+d.
-        CK(hipMemcpyAsync(d_miraw, d_mring_ckpt, 512 * 4,
-                          hipMemcpyDeviceToDevice, g_str));
-        if (d > 0) {
-          std::vector<int> mtoks(drafts.begin(), drafts.begin() + d);
-          mtp_ingest_b(spec_taps(d, vsnap_row0_), mtoks, d, q + 1);
+        // MTP self-repair over committed positions.
+        if (is_pld) {
+          if (d > 0)
+            CK(hipMemcpyAsync(d_mtap + g_cfg.rb(), spec_taps(d, vsnap_row0_),
+                              (size_t)d * g_cfg.rb() * 4, hipMemcpyDeviceToDevice, g_str));
+          std::vector<int> mtoks;
+          mtoks.reserve((size_t)d + 1);
+          mtoks.push_back(cur0);
+          for (int j = 0; j < d; j++) mtoks.push_back(drafts[j]);
+          mtp_ingest_b(d_mtap, mtoks, d + 1, q);
         } else {
-          mtp_pos = q + 1;
-          CK(hipMemcpyAsync(d_mpos, &mtp_pos, 4, hipMemcpyHostToDevice, g_str));
+          CK(hipMemcpyAsync(d_miraw, d_mring_ckpt, 512 * 4,
+                            hipMemcpyDeviceToDevice, g_str));
+          if (d > 0) {
+            std::vector<int> mtoks(drafts.begin(), drafts.begin() + d);
+            mtp_ingest_b(spec_taps(d, vsnap_row0_), mtoks, d, q + 1);
+          } else {
+            mtp_pos = q + 1;
+            CK(hipMemcpyAsync(d_mpos, &mtp_pos, 4, hipMemcpyHostToDevice, g_str));
+          }
         }
         vsnap_row0_ = 0;
         rp_lap(RP_COMMIT);

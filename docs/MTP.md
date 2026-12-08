@@ -37,7 +37,7 @@ GGUF 与 HGN + MTP 部署默认自动构建高频子词表（GGUF 读取内嵌�
 - **`q8g32` 小批量投影（`QWENOX_BROW_F32`）**：平面 `q8g32` 的验证批次 `P = 2..8` 多行 GEMV（`k_q8g32_gemv_mlpr`、`k_q8g32_gemv_fused4`）启用下一组权重软件预取；FP32 输入的长行矩阵（`cols >= 4096` 且 `rows <= 4096`，如 QSA `o_proj`）默认走 `k_q8g32_gemv_brow`（设 `QWENOX_BROW_F32=0` 可关闭）。
 - **4-branch `d=2048, gr=256` 单发射验证 HC 融合（`QWENOX_VHC_Q8_FUSED`）**：对于 `q8g32` 权重的 `d=2048, gr=256` 4-branch HC 模型，`P = 1..8` 在设备可同时驻留 40 个 256 线程 block 时默认启用 40-block 单发射网格同步融合算子 `k_vhc_q8_d2048_fused`（合并 `scatter_norm_inj`、`hc_down + silu` 与 `hc_up + sigmoid combine`；设 `QWENOX_VHC_Q8_FUSED=0` 可退回 3-launch 路径）。
 - **4-branch `d=2560, gr=320` 与 `d=2048, gr=256` 无死锁双发射验证 HC 融合（`QWENOX_VHC_2K`）**：对于 `q6g64`（如 HGN v2）或 `q8g32`（如 GGUF `UD-Q4_K_XL` / `i4r`）权重的 `d=2560, gr=320` 4-branch HC 模型，以及 `q8g64` 权重的 `d=2048, gr=256` 4-branch HC 模型（如 35B HGN），`P = 1..8` 在未启用 `QWENOX_VHC_FUSED` 时默认走 2-kernel 融合路径 `launch_k_vhc_q6_d2560_2k` / `launch_k_vhc_q8_d2560_2k` / `launch_k_vhc_q8g64_d2048_2k`（down kernel 使 4 路 split-K 与 4 个分支一一对应，在片内完成单分支 `scatter_norm_inj` 并直接喂给 WMMA `hc_down + silu`；up kernel 执行 2-tile WMMA `hc_up + sigmoid combine` 并就地写回各自不相交通道的残差 `R`；无网格自旋栅栏，设 `QWENOX_VHC_2K=0` 可退回 3-launch 路径）。`q8g64` 权重的 MTP `P = 1` 草稿阶段同步复用 `launch_k_hcf_down_c8k_q8g64` / `launch_k_hcf_upc_128_q8g64`（及 `d=2560` 对应版本），常规 `q8g64` 单行与多行投影（`k_q8g64_gemv` / `k_q8g64_gemv_mr`）按每组 4 lane 合并 16B/4B 访存。
-- **HT4 验证 MoE `g2`、小批量 HT4 门控与 BF16 QSA Split-K**：Halogen 0.22+ 3-bit/4-bit HT4 路由专家在验证阶段启用 `g2` 双专家融合内核（`k_ht43_moe_gu_mid_g2` / `k_ht4r_moe_dn_g2`）；单路 `ht4r`/`ht4`（`dtype 26/27`）稠密投影在 `P < QWENOX_HT_WMMA_MINP`（默认 `3`，多槽并发会合固定 `1`）时走 `k_ht_gemv`、`P >= 3` 走 `ht_wmma`；BF16 KV 的单路稀疏验证（`nsparse <= 2048`）启用 Split-K `qsa_wmma_split_st` + `k_qsa_flash_combine_v2`（设 `QWENOX_QSA_VFY_SPLIT=0` 关闭）。
+- **HT4 验证 MoE `g2`、小批量 HT4 门控与 BF16 QSA Split-K**：Halogen 0.22+ 3-bit/4-bit HT4 路由专家在验证阶段默认启用 FP16 激活与 `v_dot2acc_f32_f16` (`fdot2`) 的 `g2` 融合内核（`k_ht43_moe_gu_mid_g2_h` / `k_ht4r_moe_dn_g2_h`，设 `QWENOX_HT4R_G2_F16=0` 可退回 FP32 `g2`）；单路 `ht4r`/`ht4`（`dtype 26/27`）稠密投影在 `P < QWENOX_HT_WMMA_MINP`（默认 `3`，多槽并发会合固定 `1`）时走 `k_ht_gemv`、`P >= 3` 走 `ht_wmma`；BF16 KV 的单路稀疏验证（`nsparse <= 2048`）启用 Split-K `qsa_wmma_split_st` + `k_qsa_flash_combine_v2`（设 `QWENOX_QSA_VFY_SPLIT=0` 关闭）。
 - **35B Q4C-P GDN 验证前端融合**：`nqkv=8192, hv=32, cols=2048` 且 `in_proj_a/b` 为 `q4cp` 的 GDN 层在单路验证 `P = 1..8` 下通过 `launch_k_gdnf_q4cp_verify_pre_b` 单次融合完成 `conv1d + silu + l2norm + a/b 投影 + 卷积/行状态快照`。
 
 ## 草稿长度 γ
@@ -51,7 +51,9 @@ GGUF 与 HGN + MTP 部署默认自动构建高频子词表（GGUF 读取内嵌�
 MTP_GAMMA=2 bash start_hgn.sh    # GGUF 权重用 start_gguf.sh
 ```
 
-**修改 γ 只需重启引擎，不需要重新编译。** 启动器在 `MTP_GAMMA > 0` 时把它导出为 `QWENOX_SPEC_GAMMA`；手动启动引擎时也可以直接设 `QWENOX_SPEC_GAMMA=2`。默认置信门阈值（θ = 0.9 / 0.95 / 0.98）为内置常量。当外置 V2 草稿头携带全部 5 张 `mtp.spec_cost.*`（`cal_g` / `abar_g` / `cal_s` / `abar_s` / `t`）f32 校准张量时，这些小张量留宿主机不占 GPU 权重池；设 `QWENOX_SPEC_COST=1` 可启用校准成本门控（并将 greedy auto 上限提至 7；高稀疏 MoE 默认按验证行边际开销折算 `T / 3.5`，可用 `QWENOX_SPEC_COST_T=Tg[,Ts]` 显式覆盖）。
+**修改 γ 只需重启引擎，不需要重新编译。** 启动器在 `MTP_GAMMA > 0` 时把它导出为 `QWENOX_SPEC_GAMMA`；手动启动引擎时也可以直接设 `QWENOX_SPEC_GAMMA=2`。当外置 V2 草稿头携带全部 5 张 `mtp.spec_cost.*`（`cal_g` / `abar_g` / `cal_s` / `abar_s` / `t`）f32 校准张量时，这些小张量留宿主机不占 GPU 权重池，并**默认启用校准边际成本门控**（greedy auto 上限为 7；以稳态每 token 耗时 `T` 结合几何验证耗时表 `v_ms[1..8]` 与草稿步耗时 `H` 逐 step 判定保留/丢弃尾 token 及是否继续起草，`ctx >= 16384` 自动叠加线性注意力行成本；可用 `QWENOX_SPEC_COST=0` 退回固定置信门 θ = 0.9 / 0.95 / 0.98，或用 `QWENOX_SPEC_COST_T=Tg[,Ts]` 显式覆盖 `T`）。
+
+- **成本门控无损 Prompt Lookup（`QWENOX_PLD_SAMPLED` / `QWENOX_PLD_GREEDY`）**：单路 MTP 轮在调用草稿头前默认尝试在最近 16K 历史中做 `>= 4`-gram 后缀匹配与全接受续拷指针（0 ms 草稿开销，最多 7 个 token），按请求级在线逐位伯努利 EWMA 接受率与成本净收益 `E(m)·T - v_ms[m+1] - c_ov > 0` 决定长度 `m*`（净收益不大于 0 时自动让回 MTP 头并温和回拉先验）。采样模式下对 1-hot 提案执行严格无损拒绝采样与残差重采样，输出分布与串行采样一致；设 `QWENOX_PLD_SAMPLED=0` 或 `QWENOX_PLD_GREEDY=0` 可分别关闭。
 
 γ 是全局设置，不支持逐请求修改：请求 JSON 里加 `gamma` 字段无效。
 

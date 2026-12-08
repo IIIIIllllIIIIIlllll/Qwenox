@@ -465,4 +465,24 @@ struct HostSampler {
     }
     return sel;
   }
+
+  // Dense residual against a 1-hot proposal q(excl) = 1: renormalized p(x) for x != excl.
+  int sample_residual_onehot(const std::vector<float>& p, int excl, float* lp) {
+    double z = 0.0;
+    const int n = (int)p.size();
+    for (int i = 0; i < n; i++)
+      if (i != excl && p[i] > 0.0f) z += p[i];
+    if (z <= 0.0) return draw_prepared(p, lp, false);
+    double u = uniform() * z;
+    int sel = -1;
+    for (int i = 0; i < n; i++) {
+      if (i == excl || p[i] <= 0.0f) continue;
+      sel = i;
+      u -= p[i];
+      if (u <= 0.0) break;
+    }
+    if (sel < 0) return draw_prepared(p, lp, false);
+    if (lp) *lp = p[sel] > 0.0f ? logf(p[sel]) : -INFINITY;
+    return sel;
+  }
 };

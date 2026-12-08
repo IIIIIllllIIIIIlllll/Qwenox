@@ -6253,6 +6253,107 @@ int main() {
 
       TCK(hipFree(dw)); TCK(hipFree(dx)); TCK(hipFree(dxb)); TCK(hipFree(dy));
     }
+
+    // (d) FP16 fdot2 expert-grouped verify MoE kernels (k_ht43_moe_gu_mid_g2_h & k_ht4r_moe_dn_g2_h)
+    // Verify Mode 1..4 (both ns=1 and ns>1 deduped groups) against FP32 g2 reference.
+    {
+      const int P = 5, K = 4, E = 8, D = 256, MID = 256, ID_STR = 16;
+      std::vector<float> hx((size_t)P * D);
+      std::vector<__half> hx16((size_t)P * D);
+      for (size_t i = 0; i < hx.size(); i++) {
+        hx[i] = 0.25f * frand();
+        hx16[i] = __float2half(hx[i]);
+      }
+      std::vector<int> htopids((size_t)P * ID_STR, 0);
+      std::vector<float> htopw((size_t)P * ID_STR, 0.0f);
+      // Mix of shared (ns>1: experts 0,1,2) and singleton (ns=1: experts 3..7) groups
+      const int assign[5][4] = {
+          {0, 1, 3, 4}, {0, 2, 5, 1}, {0, 1, 2, 6}, {2, 7, 0, 1}, {1, 2, 0, 3},
+      };
+      for (int p = 0; p < P; p++) {
+        for (int s = 0; s < K; s++) {
+          htopids[(size_t)p * ID_STR + s] = assign[p][s];
+          htopw[(size_t)p * ID_STR + s] = 0.25f + 0.05f * (float)s;
+        }
+      }
+      std::vector<float> hgu_svh((size_t)E * 2 * MID), hdn_suh((size_t)E * MID),
+          hdn_svh((size_t)E * D);
+      for (auto& v : hgu_svh) v = 0.5f + 0.3f * frand();
+      for (auto& v : hdn_suh) v = 0.5f + 0.3f * frand();
+      for (auto& v : hdn_svh) v = 0.5f + 0.3f * frand();
+
+      float* dx = dup(hx);
+      __half* dx16 = dup(hx16);
+      int* dtopids = dup(htopids);
+      float* dtopw = dup(htopw);
+      float* dgu_svh = dup(hgu_svh);
+      float* ddn_suh = dup(hdn_suh);
+      float* ddn_svh = dup(hdn_svh);
+      int *dgexp = nullptr, *dgn = nullptr, *dgsl = nullptr, *dngrp = nullptr;
+      TCK(hipMalloc(&dgexp, (size_t)P * K * sizeof(int)));
+      TCK(hipMalloc(&dgn, (size_t)P * K * sizeof(int)));
+      TCK(hipMalloc(&dgsl, (size_t)P * K * 48 * sizeof(int)));
+      TCK(hipMalloc(&dngrp, sizeof(int)));
+      launch_k_moe_group(1, 1, 1, 128, 0, dtopids, P, K, ID_STR, dgexp, dgn, dgsl, dngrp, g_str);
+
+      float* dhid_f = dalloc((size_t)P * K * MID);
+      __half* dhid_h = nullptr;
+      TCK(hipMalloc(&dhid_h, (size_t)P * K * MID * sizeof(__half)));
+      float* dpairs_f = dalloc((size_t)P * K * D);
+      float* dpairs_h = dalloc((size_t)P * K * D);
+      float* dacc_f = dalloc((size_t)P * D);
+      float* dacc_h = dalloc((size_t)P * D);
+
+      for (int mode = 1; mode <= 4; mode++) {
+        const bool is_l3 = (mode == 2 || mode == 4);
+        const size_t gbytes = is_l3 ? 768u : 1024u;
+        const size_t gu_bytes = (size_t)E * (size_t)(MID / 128) * (size_t)(D / 128) * 16u * gbytes;
+        const size_t dn_bytes = (size_t)E * (size_t)(D / 128) * (size_t)(MID / 128) * 8u * gbytes;
+        std::vector<uint8_t> hgu(gu_bytes), hdn(dn_bytes);
+        uint32_t st = 0x12345678u + (uint32_t)mode * 997u;
+        auto nxt = [&]() -> uint8_t {
+          st = st * 1664525u + 1013904223u;
+          return (uint8_t)(st >> 24);
+        };
+        for (auto& b : hgu) b = nxt();
+        for (auto& b : hdn) b = nxt();
+        uint8_t *dgu = dup(hgu), *ddn = dup(hdn);
+
+        launch_k_ht43_moe_gu_mid_g2(P * K, dgu, dgu_svh, ddn_suh, dx, dgexp, dgn, dgsl, dngrp,
+                                    dhid_f, D, MID, K, g_str, mode);
+        launch_k_ht4r_moe_dn_g2(P * K, ddn, ddn_svh, dhid_f, dtopw, dgexp, dgn, dgsl, dngrp,
+                                dpairs_f, D, MID, K, ID_STR, g_str, mode);
+        launch_k_ht4r_reduce_slot_f32(dpairs_f, nullptr, nullptr, dacc_f, P, D, K, g_str);
+
+        launch_k_ht43_moe_gu_mid_g2_h(P * K, dgu, dgu_svh, ddn_suh, dx16, dgexp, dgn, dgsl, dngrp,
+                                      dhid_h, D, MID, K, g_str, mode);
+        launch_k_ht4r_moe_dn_g2_h(P * K, ddn, ddn_svh, dhid_h, dtopw, dgexp, dgn, dgsl, dngrp,
+                                  dpairs_h, D, MID, K, ID_STR, g_str, mode);
+        launch_k_ht4r_reduce_slot_f32(dpairs_h, nullptr, nullptr, dacc_h, P, D, K, g_str);
+        TCK(hipStreamSynchronize(g_str));
+
+        std::vector<float> of = dget(dacc_f, (size_t)P * D);
+        std::vector<float> oh = dget(dacc_h, (size_t)P * D);
+        double max_abs = 0.0, ref_rms = 0.0, err_sq = 0.0;
+        for (size_t i = 0; i < of.size(); i++) {
+          double diff = fabs((double)oh[i] - (double)of[i]);
+          if (diff > max_abs) max_abs = diff;
+          ref_rms += (double)of[i] * (double)of[i];
+          err_sq += diff * diff;
+        }
+        double rel_rms = sqrt(err_sq / std::max(1e-12, ref_rms));
+        char nm[64];
+        snprintf(nm, sizeof nm, "ht4r_moe_g2_h_mode%d_relrms", mode);
+        check(nm, rel_rms, 5e-3);
+        TCK(hipFree(dgu));
+        TCK(hipFree(ddn));
+      }
+      TCK(hipFree(dx)); TCK(hipFree(dx16)); TCK(hipFree(dtopids)); TCK(hipFree(dtopw));
+      TCK(hipFree(dgu_svh)); TCK(hipFree(ddn_suh)); TCK(hipFree(ddn_svh));
+      TCK(hipFree(dgexp)); TCK(hipFree(dgn)); TCK(hipFree(dgsl)); TCK(hipFree(dngrp));
+      TCK(hipFree(dhid_f)); TCK(hipFree(dhid_h)); TCK(hipFree(dpairs_f)); TCK(hipFree(dpairs_h));
+      TCK(hipFree(dacc_f)); TCK(hipFree(dacc_h));
+    }
   }
 
   printf(fails ? "== %d FAILURES ==\n" : "== ALL PASS ==\n", fails);
