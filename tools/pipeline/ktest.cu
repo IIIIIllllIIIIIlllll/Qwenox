@@ -2326,6 +2326,49 @@ int main() {
     TCK(hipFree(dw));
     TCK(hipFree(dout));
   }
+  {
+    // Odd row count + C=320 (340B row stride: 4B-aligned, non-8B-aligned, matches HC up)
+    const int R = 17, C = 320, gpr = C / 64;
+    const size_t rstride = (size_t)C + (size_t)gpr * 4;
+    std::vector<uint8_t> w((size_t)R * rstride);
+    std::vector<float> wref((size_t)R * C);
+    uint32_t st = 0x91827364u;
+    for (int r = 0; r < R; r++) {
+      uint8_t* rp = w.data() + (size_t)r * rstride;
+      for (int g = 0; g < gpr; g++) {
+        st = st * 1664525u + 1013904223u;
+        float sc = 0.002f + 0.0001f * (float)((st >> 24) & 31);
+        st = st * 1664525u + 1013904223u;
+        float mn = -0.3f + 0.01f * (float)((st >> 24) & 63);
+        __half sm[2] = {__float2half(sc), __float2half(mn)};
+        memcpy(rp + C + g * 4, sm, 4);
+        float sh = __half2float(sm[0]), mh = __half2float(sm[1]);
+        for (int j = 0; j < 64; j++) {
+          st = st * 1664525u + 1013904223u;
+          uint8_t c = (uint8_t)(st >> 24);
+          rp[g * 64 + j] = c;
+          wref[(size_t)r * C + g * 64 + j] = (float)c * sh + mh;
+        }
+      }
+    }
+    uint8_t* dw = dup(w);
+    uint16_t* dout;
+    TCK(hipMalloc(&dout, (size_t)R * C * 2));
+    k_dequant_q8g64_bf16<<<(R * C / 64 + 255) / 256, 256>>>(dw, dout, R, C);
+    std::vector<uint16_t> o((size_t)R * C);
+    TCK(hipMemcpy(o.data(), dout, o.size() * 2, hipMemcpyDeviceToHost));
+    double mx = 0;
+    for (size_t i = 0; i < o.size(); i++) {
+      uint32_t u = (uint32_t)o[i] << 16;
+      float f;
+      memcpy(&f, &u, 4);
+      double d = fabs(f - bf16_round(wref[i]));
+      mx = std::max(mx, d);
+    }
+    check("dequant_q8g64_bf16_c320", mx, 1e-6);
+    TCK(hipFree(dw));
+    TCK(hipFree(dout));
+  }
 
   // ---- 6. k_gr_combine_b / k_gr_write_b / k_axpy_sg ----
   {
@@ -6341,6 +6384,8 @@ int main() {
       TCK(hipMalloc(&dhid16, (size_t)P * K * MID * sizeof(__half)));
       TCK(hipMalloc(&dpairs16, (size_t)P * K * D * sizeof(__half)));
       float *dacc_w16 = dalloc((size_t)P * D), *dacc_w64 = dalloc((size_t)P * D);
+      float *dacc_f16 = dalloc((size_t)P * D), *dacc_f64 = dalloc((size_t)P * D),
+            *dacc_f128 = dalloc((size_t)P * D);
 
       for (int mode = 1; mode <= 4; mode++) {
         const bool is_l3 = (mode == 2 || mode == 4);
@@ -6384,17 +6429,42 @@ int main() {
                               dpairs16, D, MID, g_str, mode);
         launch_k_ht4r_reduce_f16(dpairs16, dpairids, nullptr, false, nullptr, dacc_w64, false,
                                  nullptr, nullptr, P, D, K, g_str);
+
+        launch_k_ht4r_wmma_gu_mid(16, hntiles, dgu, dgu_svh, ddn_suh, dx16, dtokidx, dtiles,
+                                  dntiles, dhid16, D, MID, g_str, mode);
+        launch_k_ht4r_wmma_dn(16, hntiles, ddn, ddn_svh, dhid16, dpweight, dtiles, dntiles,
+                              dpairs16, D, MID, g_str, mode);
+        launch_k_ht4r_reduce_f16(dpairs16, dpairids, nullptr, false, nullptr, dacc_f16, false,
+                                 nullptr, nullptr, P, D, K, g_str);
+
+        launch_k_ht4r_wmma_gu_mid(64, hntiles, dgu, dgu_svh, ddn_suh, dx16, dtokidx, dtiles,
+                                  dntiles, dhid16, D, MID, g_str, mode);
+        launch_k_ht4r_wmma_dn(64, hntiles, ddn, ddn_svh, dhid16, dpweight, dtiles, dntiles,
+                              dpairs16, D, MID, g_str, mode);
+        launch_k_ht4r_reduce_f16(dpairs16, dpairids, nullptr, false, nullptr, dacc_f64, false,
+                                 nullptr, nullptr, P, D, K, g_str);
+
+        launch_k_ht4r_wmma_gu_mid(128, hntiles, dgu, dgu_svh, ddn_suh, dx16, dtokidx, dtiles,
+                                  dntiles, dhid16, D, MID, g_str, mode);
+        launch_k_ht4r_wmma_dn(128, hntiles, ddn, ddn_svh, dhid16, dpweight, dtiles, dntiles,
+                              dpairs16, D, MID, g_str, mode);
+        launch_k_ht4r_reduce_f16(dpairs16, dpairids, nullptr, false, nullptr, dacc_f128, false,
+                                 nullptr, nullptr, P, D, K, g_str);
         TCK(hipStreamSynchronize(g_str));
 
         std::vector<float> of = dget(dacc_f, (size_t)P * D);
         std::vector<float> oh = dget(dacc_h, (size_t)P * D);
         std::vector<float> ow16 = dget(dacc_w16, (size_t)P * D);
         std::vector<float> ow64 = dget(dacc_w64, (size_t)P * D);
-        double ref_rms = 0.0, err_sq = 0.0, w16_sq = 0.0, w16_64 = 0.0;
+        std::vector<float> of16 = dget(dacc_f16, (size_t)P * D);
+        std::vector<float> of64 = dget(dacc_f64, (size_t)P * D);
+        std::vector<float> of128 = dget(dacc_f128, (size_t)P * D);
+        double ref_rms = 0.0, err_sq = 0.0, w16_sq = 0.0, w16_64 = 0.0, fused_diff = 0.0;
         for (size_t i = 0; i < of.size(); i++) {
           double diff = fabs((double)oh[i] - (double)of[i]);
           double wd = fabs((double)ow16[i] - (double)of[i]);
           if (ow16[i] != ow64[i]) w16_64 = 1.0;
+          if (of16[i] != ow16[i] || of64[i] != ow16[i] || of128[i] != ow16[i]) fused_diff = 1.0;
           ref_rms += (double)of[i] * (double)of[i];
           err_sq += diff * diff;
           w16_sq += wd * wd;
@@ -6406,6 +6476,8 @@ int main() {
         check(nm, rel_rms, 5e-3);
         snprintf(nm, sizeof nm, "ht4r_wmma_bn16_mode%d_vs_bn64", mode);
         check(nm, w16_64, 0.0);
+        snprintf(nm, sizeof nm, "ht4r_wmma_gumid_mode%d_bitexact", mode);
+        check(nm, fused_diff, 0.0);
         snprintf(nm, sizeof nm, "ht4r_wmma_bn16_mode%d_relrms", mode);
         check(nm, w16_rms, 5e-3);
         TCK(hipFree(dgu));
@@ -6415,11 +6487,107 @@ int main() {
       TCK(hipFree(dtiles)); TCK(hipFree(dntiles));
       TCK(hipFree(dguv16)); TCK(hipFree(dhid16)); TCK(hipFree(dpairs16));
       TCK(hipFree(dacc_w16)); TCK(hipFree(dacc_w64));
+      TCK(hipFree(dacc_f16)); TCK(hipFree(dacc_f64)); TCK(hipFree(dacc_f128));
       TCK(hipFree(dx)); TCK(hipFree(dx16)); TCK(hipFree(dtopids)); TCK(hipFree(dtopw));
       TCK(hipFree(dgu_svh)); TCK(hipFree(ddn_suh)); TCK(hipFree(ddn_svh));
       TCK(hipFree(dgexp)); TCK(hipFree(dgn)); TCK(hipFree(dgsl)); TCK(hipFree(dngrp));
       TCK(hipFree(dhid_f)); TCK(hipFree(dhid_h)); TCK(hipFree(dpairs_f)); TCK(hipFree(dpairs_h));
       TCK(hipFree(dacc_f)); TCK(hipFree(dacc_h));
+    }
+
+    // (e) Multi-chunk BN=64/BN=128 fused gu_mid & dn bit-exact test (count=117 > 64, modes 0..4)
+    {
+      const int P = 117, D = 256, MID = 256;
+      std::vector<__half> hx16((size_t)P * D);
+      for (size_t i = 0; i < hx16.size(); i++) hx16[i] = __float2half(0.25f * frand());
+      std::vector<float> hgu_svh(2 * MID), hdn_suh(MID), hdn_svh(D), hpweight(P);
+      for (auto& v : hgu_svh) v = 0.5f + 0.3f * frand();
+      for (auto& v : hdn_suh) v = 0.5f + 0.3f * frand();
+      for (auto& v : hdn_svh) v = 0.5f + 0.3f * frand();
+      for (int i = 0; i < P; i++) hpweight[i] = 0.2f + 0.005f * (float)i;
+      std::vector<int> htokidx(P);
+      for (int i = 0; i < P; i++) htokidx[i] = (i * 37 + 11) % P;  // scrambled gather order
+      MoeTile t128[1] = {MoeTile{0, 0, P}};
+      MoeTile t64[2] = {MoeTile{0, 0, 64}, MoeTile{0, 64, P - 64}};
+      int n128 = 1, n64 = 2;
+      __half* dx16 = dup(hx16);
+      float *dgu_svh = dup(hgu_svh), *ddn_suh = dup(hdn_suh), *ddn_svh = dup(hdn_svh),
+            *dpweight = dup(hpweight);
+      int* dtokidx = dup(htokidx);
+      MoeTile *dt128 = nullptr, *dt64 = nullptr;
+      int *dn128 = nullptr, *dn64 = nullptr;
+      TCK(hipMalloc(&dt128, sizeof(t128)));
+      TCK(hipMemcpy(dt128, t128, sizeof(t128), hipMemcpyHostToDevice));
+      TCK(hipMalloc(&dt64, sizeof(t64)));
+      TCK(hipMemcpy(dt64, t64, sizeof(t64), hipMemcpyHostToDevice));
+      TCK(hipMalloc(&dn128, sizeof(int)));
+      TCK(hipMemcpy(dn128, &n128, sizeof(int), hipMemcpyHostToDevice));
+      TCK(hipMalloc(&dn64, sizeof(int)));
+      TCK(hipMemcpy(dn64, &n64, sizeof(int), hipMemcpyHostToDevice));
+      __half *dguv16 = nullptr, *dhid_ref = nullptr, *dhid_128 = nullptr, *dhid_64 = nullptr,
+             *dp_ref = nullptr, *dp_128 = nullptr, *dp_64 = nullptr;
+      TCK(hipMalloc(&dguv16, (size_t)P * 2 * MID * sizeof(__half)));
+      TCK(hipMalloc(&dhid_ref, (size_t)P * MID * sizeof(__half)));
+      TCK(hipMalloc(&dhid_128, (size_t)P * MID * sizeof(__half)));
+      TCK(hipMalloc(&dhid_64, (size_t)P * MID * sizeof(__half)));
+      TCK(hipMalloc(&dp_ref, (size_t)P * D * sizeof(__half)));
+      TCK(hipMalloc(&dp_128, (size_t)P * D * sizeof(__half)));
+      TCK(hipMalloc(&dp_64, (size_t)P * D * sizeof(__half)));
+
+      for (int mode = 0; mode <= 4; mode++) {
+        const bool is_l3 = (mode == 2 || mode == 4);
+        const size_t gbytes = is_l3 ? 768u : 1024u;
+        const size_t gu_bytes = (size_t)(MID / 128) * (size_t)(D / 128) * 16u * gbytes;
+        const size_t dn_bytes = (size_t)(D / 128) * (size_t)(MID / 128) * 8u * gbytes;
+        std::vector<uint8_t> hgu(gu_bytes), hdn(dn_bytes);
+        uint32_t st = 0x51a7b3c9u + (uint32_t)mode * 1319u;
+        for (auto& b : hgu) { st = st * 1664525u + 1013904223u; b = (uint8_t)(st >> 24); }
+        for (auto& b : hdn) { st = st * 1664525u + 1013904223u; b = (uint8_t)(st >> 24); }
+        uint8_t *dgu = dup(hgu), *ddn = dup(hdn);
+
+        launch_k_ht4r_wmma_gu(128, 1, dgu, dgu_svh, dx16, dtokidx, dt128, dn128, dguv16, D, MID,
+                              g_str, mode);
+        launch_k_ht4r_mid_rot_h(1, dguv16, ddn_suh, dt128, dn128, dhid_ref, MID, g_str);
+        launch_k_ht4r_wmma_dn(128, 1, ddn, ddn_svh, dhid_ref, dpweight, dt128, dn128, dp_ref, D,
+                              MID, g_str, mode);
+
+        launch_k_ht4r_wmma_gu_mid(128, 1, dgu, dgu_svh, ddn_suh, dx16, dtokidx, dt128, dn128,
+                                  dhid_128, D, MID, g_str, mode);
+        launch_k_ht4r_wmma_dn(128, 1, ddn, ddn_svh, dhid_128, dpweight, dt128, dn128, dp_128, D,
+                              MID, g_str, mode);
+
+        launch_k_ht4r_wmma_gu_mid(64, 2, dgu, dgu_svh, ddn_suh, dx16, dtokidx, dt64, dn64,
+                                  dhid_64, D, MID, g_str, mode);
+        launch_k_ht4r_wmma_dn(64, 2, ddn, ddn_svh, dhid_64, dpweight, dt64, dn64, dp_64, D, MID,
+                              g_str, mode);
+        TCK(hipStreamSynchronize(g_str));
+
+        std::vector<uint16_t> hr((size_t)P * MID), h128((size_t)P * MID), h64((size_t)P * MID);
+        std::vector<uint16_t> pr((size_t)P * D), p128((size_t)P * D), p64((size_t)P * D);
+        TCK(hipMemcpy(hr.data(), dhid_ref, hr.size() * 2, hipMemcpyDeviceToHost));
+        TCK(hipMemcpy(h128.data(), dhid_128, h128.size() * 2, hipMemcpyDeviceToHost));
+        TCK(hipMemcpy(h64.data(), dhid_64, h64.size() * 2, hipMemcpyDeviceToHost));
+        TCK(hipMemcpy(pr.data(), dp_ref, pr.size() * 2, hipMemcpyDeviceToHost));
+        TCK(hipMemcpy(p128.data(), dp_128, p128.size() * 2, hipMemcpyDeviceToHost));
+        TCK(hipMemcpy(p64.data(), dp_64, p64.size() * 2, hipMemcpyDeviceToHost));
+        double hdiff = 0.0, pdiff = 0.0;
+        for (size_t i = 0; i < hr.size(); i++)
+          if (h128[i] != hr[i] || h64[i] != hr[i]) hdiff = 1.0;
+        for (size_t i = 0; i < pr.size(); i++)
+          if (p128[i] != pr[i] || p64[i] != pr[i]) pdiff = 1.0;
+        char nm[64];
+        snprintf(nm, sizeof nm, "ht4r_wmma_p117_gumid_m%d_bitexact", mode);
+        check(nm, hdiff, 0.0);
+        snprintf(nm, sizeof nm, "ht4r_wmma_p117_dn_m%d_bitexact", mode);
+        check(nm, pdiff, 0.0);
+        TCK(hipFree(dgu));
+        TCK(hipFree(ddn));
+      }
+      TCK(hipFree(dx16)); TCK(hipFree(dgu_svh)); TCK(hipFree(ddn_suh)); TCK(hipFree(ddn_svh));
+      TCK(hipFree(dpweight)); TCK(hipFree(dtokidx));
+      TCK(hipFree(dt128)); TCK(hipFree(dt64)); TCK(hipFree(dn128)); TCK(hipFree(dn64));
+      TCK(hipFree(dguv16)); TCK(hipFree(dhid_ref)); TCK(hipFree(dhid_128)); TCK(hipFree(dhid_64));
+      TCK(hipFree(dp_ref)); TCK(hipFree(dp_128)); TCK(hipFree(dp_64));
     }
   }
 

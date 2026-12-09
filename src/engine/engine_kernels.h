@@ -254,12 +254,34 @@ constexpr float kRs128 = 0.0883883476483184405f;  // 1 / sqrt(128)
 
 #ifdef __HIPCC__
 // Unnormalized in-wave FWHT of 128 values (lo' = lo + hi, hi' = lo - hi).
+// On gfx1151 (wave32), all 5 intra-wave XOR stages use VALU DPP / permlane
+// (zero ds_bpermute / LDS pipe contention) and are bit-identical to __shfl_xor.
+__device__ __forceinline__ float fwht_xor_peer(float v, int s) {
+#if defined(__gfx1151__)
+  const int u = (int)__float_as_uint(v);
+  int p;
+  if (s == 1)
+    p = __builtin_amdgcn_mov_dpp(u, 0xb1, 0xf, 0xf, true);
+  else if (s == 2)
+    p = __builtin_amdgcn_mov_dpp(u, 0x4e, 0xf, 0xf, true);
+  else if (s == 4)
+    p = __builtin_amdgcn_permlane16(u, u, 0x32107654, (int)0xba98fedc, false, false);
+  else if (s == 8)
+    p = __builtin_amdgcn_permlane16(u, u, (int)0xfedcba98, 0x76543210, false, false);
+  else
+    p = __builtin_amdgcn_permlanex16(u, u, 0x76543210, (int)0xfedcba98, false, false);
+  return __uint_as_float((uint32_t)p);
+#else
+  return __shfl_xor(v, s, 32);
+#endif
+}
+
 __device__ __forceinline__ void fwht128(float& v0, float& v1, float& v2, float& v3,
                                         int lane) {
 #pragma unroll
   for (int s = 1; s < 32; s <<= 1) {
-    const float p0 = __shfl_xor(v0, s, 32), p1 = __shfl_xor(v1, s, 32);
-    const float p2 = __shfl_xor(v2, s, 32), p3 = __shfl_xor(v3, s, 32);
+    const float p0 = fwht_xor_peer(v0, s), p1 = fwht_xor_peer(v1, s);
+    const float p2 = fwht_xor_peer(v2, s), p3 = fwht_xor_peer(v3, s);
     const bool hi = (lane & s) != 0;
     v0 = hi ? p0 - v0 : v0 + p0;
     v1 = hi ? p1 - v1 : v1 + p1;
@@ -1262,6 +1284,7 @@ void launch_k_ht4r_mid_rot_grp(int max_tiles, const float* guv, const float* dn_
 void launch_k_ht4r_moe_dn_grp(int max_tiles, const uint8_t* codes, const float* svh, const float* hid, const float* pweight, const MoeTile* tiles, const int* ntiles, float* pairs, int d, int mid, hipStream_t st_, int mode = 0, int max_cnt = 8);
 void launch_k_ht4r_reduce_f32(const float* pairs, const int* pairids, const float* ey, const float* sg, float* acc_out, int P, int d, int k, hipStream_t st_);
 void launch_k_ht4r_wmma_gu(int bn, int max_tiles, const uint8_t* codes, const float* svh, const __half* x16, const int* tokidx, const MoeTile* tiles, const int* ntiles, __half* guv16, int d, int mid, hipStream_t st_, int mode = 0);
+void launch_k_ht4r_wmma_gu_mid(int bn, int max_tiles, const uint8_t* codes, const float* gu_svh, const float* dn_suh, const __half* x16, const int* tokidx, const MoeTile* tiles, const int* ntiles, __half* hid16, int d, int mid, hipStream_t st_, int mode = 0);
 void launch_k_ht4r_mid_rot_h(int max_tiles, const __half* guv16, const float* dn_suh, const MoeTile* tiles, const int* ntiles, __half* hid16, int mid, hipStream_t st_);
 void launch_k_ht4r_wmma_dn(int bn, int max_tiles, const uint8_t* codes, const float* svh, const __half* hid16, const float* pweight, const MoeTile* tiles, const int* ntiles, __half* pairs16, int d, int mid, hipStream_t st_, int mode = 0);
 void launch_k_ht4r_reduce_f16(const __half* pairs16, const int* pairids, const void* ey, bool ey_bf16, const float* sg, void* acc_out, bool out_bf16, const float* w4hc, uint16_t* Rhc, int P, int d, int k, hipStream_t st_);

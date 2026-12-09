@@ -112,21 +112,42 @@ __global__ void k_dequant_q4cp_bf16(const uint8_t* __restrict__ codes,
   }
 }
 
-// --- q8g64 full dequant to bf16: w'[r][c] = code*s + m (one thread per 64-col group)
+// --- q8g64 full dequant to bf16: w'[r][c] = code*s + m (8 coalesced threads per 64-col group)
+// Keeps the same launch geometry (1 block per 256 groups, 256 threads) as callers & ktest,
+// while turning 32-way strided 1B/2B accesses into coalesced 4B loads + 16B uint4 stores.
 __global__ void k_dequant_q8g64_bf16(const uint8_t* __restrict__ w,
                                      uint16_t* __restrict__ out, uint64_t rows,
                                      uint64_t cols) {
-  uint64_t gpr = cols / 64;
-  uint64_t gid = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x;
-  if (gid >= rows * gpr) return;
-  uint64_t r = gid / gpr, g = gid % gpr;
-  const uint8_t* rp = w + r * (cols + gpr * 4);
-  const uint8_t* codes = rp + g * 64;
-  const __half* sm = (const __half*)(rp + cols + g * 4);
-  float s = __half2float(sm[0]), mn = __half2float(sm[1]);
-  uint16_t* o = out + r * cols + g * 64;
+  const uint64_t gpr = cols >> 6;
+  const uint64_t total_groups = rows * gpr;
+  const uint64_t g_base = (uint64_t)blockIdx.x * 256;
+  const int tid = threadIdx.x;
+  const int sub = tid & 7;          // 0..7 -> 8 consecutive cols per thread
+  const int grp_in_pass = tid >> 3;  // 32 groups per pass
+  const uint64_t rstride = cols + gpr * 4;
 #pragma unroll
-  for (int j = 0; j < 64; j++) o[j] = f2bf(codes[j] * s + mn);
+  for (int pass = 0; pass < 8; pass++) {
+    const uint64_t gid = g_base + (uint64_t)pass * 32 + (uint64_t)grp_in_pass;
+    if (gid >= total_groups) return;
+    const uint64_t r = gid / gpr, g = gid - r * gpr;
+    const uint8_t* rp = w + r * rstride;
+    // rstride = cols + (cols/64)*4 is always 4B-aligned (not always 8B-aligned, e.g. cols=320 -> 340B).
+    const uint8_t* cp = rp + g * 64 + (uint64_t)sub * 8;
+    const uint32_t c0 = *(const uint32_t*)(cp);
+    const uint32_t c1 = *(const uint32_t*)(cp + 4);
+    const uint32_t sm = *(const uint32_t*)(rp + cols + g * 4);
+    const float s = __half2float(__ushort_as_half((unsigned short)(sm & 0xffffu)));
+    const float mn = __half2float(__ushort_as_half((unsigned short)(sm >> 16)));
+    const uint32_t p0 = (uint32_t)f2bf((float)(c0 & 0xffu) * s + mn) |
+                        ((uint32_t)f2bf((float)((c0 >> 8) & 0xffu) * s + mn) << 16);
+    const uint32_t p1 = (uint32_t)f2bf((float)((c0 >> 16) & 0xffu) * s + mn) |
+                        ((uint32_t)f2bf((float)(c0 >> 24) * s + mn) << 16);
+    const uint32_t p2 = (uint32_t)f2bf((float)(c1 & 0xffu) * s + mn) |
+                        ((uint32_t)f2bf((float)((c1 >> 8) & 0xffu) * s + mn) << 16);
+    const uint32_t p3 = (uint32_t)f2bf((float)((c1 >> 16) & 0xffu) * s + mn) |
+                        ((uint32_t)f2bf((float)(c1 >> 24) * s + mn) << 16);
+    *(uint4*)(out + r * cols + g * 64 + (uint64_t)sub * 8) = make_uint4(p0, p1, p2, p3);
+  }
 }
 
 // --- q8g32 planar full dequant to bf16 (8 coalesced threads per 32-col group)

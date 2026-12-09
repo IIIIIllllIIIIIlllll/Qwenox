@@ -9297,8 +9297,8 @@ struct GpuModel {
       }
       KP("moe:route");
       moe_routing.run(d_topidsb, d_topwb, d_tokidx, d_pweight, d_eoff, d_pairids, P, k, E);
-      const bool use_hyb = !use_bn16 && d_moetilesA != nullptr && d_moentilesA != nullptr &&
-                           (int64_t)P * k >= 32 * E;
+      const bool use_hyb = !use_bn16 && d_moetilesA != nullptr &&
+                           d_moentilesA != nullptr && (int64_t)P * k >= 32 * E;
       int max_tiles = 0;
       const int max_tiles_a = std::min(E, P * k);
       if (use_bn16) {
@@ -9326,23 +9326,16 @@ struct GpuModel {
       }
       KP("moe:up");
       if (use_bn16) {
-        launch_k_ht4r_wmma_gu(16, max_tiles, gu.data, gu.svh, x16, d_tokidx, d_moetiles,
-                              d_moentiles, guv16, d, mid, g_str, gu_m);
+        launch_k_ht4r_wmma_gu_mid(16, max_tiles, gu.data, gu.svh, dn.suh, x16, d_tokidx,
+                                  d_moetiles, d_moentiles, hid16, d, mid, g_str, gu_m);
       } else if (use_hyb) {
-        launch_k_ht4r_wmma_gu(128, max_tiles, gu.data, gu.svh, x16, d_tokidx, d_moetiles,
-                              d_moentiles, guv16, d, mid, g_str, gu_m);
-        launch_k_ht4r_wmma_gu(64, max_tiles_a, gu.data, gu.svh, x16, d_tokidx, d_moetilesA,
-                              d_moentilesA, guv16, d, mid, g_str, gu_m);
+        launch_k_ht4r_wmma_gu_mid(128, max_tiles, gu.data, gu.svh, dn.suh, x16, d_tokidx,
+                                  d_moetiles, d_moentiles, hid16, d, mid, g_str, gu_m);
+        launch_k_ht4r_wmma_gu_mid(64, max_tiles_a, gu.data, gu.svh, dn.suh, x16, d_tokidx,
+                                  d_moetilesA, d_moentilesA, hid16, d, mid, g_str, gu_m);
       } else {
-        launch_k_ht4r_wmma_gu(64, max_tiles, gu.data, gu.svh, x16, d_tokidx, d_moetiles, d_moentiles,
-                              guv16, d, mid, g_str, gu_m);
-      }
-      KP("moe:mid");
-      if (use_hyb) {
-        launch_k_ht4r_mid_rot_h(max_tiles, guv16, dn.suh, d_moetiles, d_moentiles, hid16, mid, g_str);
-        launch_k_ht4r_mid_rot_h(max_tiles_a, guv16, dn.suh, d_moetilesA, d_moentilesA, hid16, mid, g_str);
-      } else {
-        launch_k_ht4r_mid_rot_h(max_tiles, guv16, dn.suh, d_moetiles, d_moentiles, hid16, mid, g_str);
+        launch_k_ht4r_wmma_gu_mid(64, max_tiles, gu.data, gu.svh, dn.suh, x16, d_tokidx,
+                                  d_moetiles, d_moentiles, hid16, d, mid, g_str, gu_m);
       }
       KP("moe:down");
       if (use_bn16) {
