@@ -80,7 +80,7 @@ spec time: draft=688ms verify=2250ms rollback+reprefill=1ms ingest=3ms
 
 - `spec:` summarizes greedy rounds and `spec-sample:` sampling rounds; focus on tok/s, commit/round (average tokens committed per round — higher is better) and the draft/verify/rollback timings.
 - The `1:x 2:y 3:z` in depth acc are the **cumulative** proportions of accepting the first 1/2/3 drafts, not independent per-layer hit rates.
-- The overall acceptance rate in the log is accepted drafts / proposed drafts. Shortening γ often makes this percentage look better without making generation faster: a 30% acceptance rate at γ=3 means about 0.9 drafts accepted on average; including the round's verification token, that is roughly 1.9 tokens/round.
+- The overall acceptance rate in the log is accepted drafts / proposed drafts across speculative rounds only (excluding plain serial tokens emitted during adaptive cooldown or fallback; `commit/round` follows the same scope). Shortening γ often makes this percentage look better without making generation faster: a 30% acceptance rate at γ=3 means about 0.9 drafts accepted on average; including the round's verification token, that is roughly 1.9 tokens/round.
 
 Tuning advice: if the first draft's acceptance is high but the later ones drop quickly, try γ=1/2 first; if the first is also low, shortening γ mainly reduces waste, and you should also compare whether `QWENOX_DRAFTER=serial` is faster. Choose by stable actual generation tok/s and output quality, not by acceptance rate alone.
 

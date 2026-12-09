@@ -3741,12 +3741,12 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
       const double siv = std::chrono::duration<double>(now - dl_snap_last).count();
       if (siv >= 0.05 || (dl_snap_last_ngen == 0 && ngen > 0)) {
         const double dt = siv > 1e-4 ? siv : (el > 1e-4 ? el : 0.05);
+        const int snap_acc = std::max(0, m.live_spec_commits - m.live_spec_rounds);
         perfsnap::write_decode(s, (uint64_t)g.req, (uint64_t)ngen,
                                (ngen - dl_snap_last_ngen) / dt,
                                el > 0 ? ngen / el : 0.0,
                                m.live_spec_rounds > 0 && m.live_spec_proposed
-                                   ? 100.0 * (m.live_spec_commits - m.live_spec_rounds) /
-                                         (double)m.live_spec_proposed
+                                   ? 100.0 * snap_acc / (double)m.live_spec_proposed
                                    : -1.0);
         dl_snap_last = now;
         dl_snap_last_ngen = ngen;
@@ -3754,7 +3754,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
       double iv = std::chrono::duration<double>(now - dl_last).count();
       if (iv < 1.0) return;
       if (m.live_spec_rounds > 0) {
-        int acc_n = m.live_spec_commits - m.live_spec_rounds;
+        const int acc_n = std::max(0, m.live_spec_commits - m.live_spec_rounds);
         fprintf(stderr,
                 "%s req %lld | n_decoded = %d | t = %.0f s | tg = %.1f "
                 "tok/s (avg %.1f) | accept %.1f%% (%d/%d)\n",
@@ -4344,17 +4344,16 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
                 log_ts(), (long long)g.req, mtp_p > 0 ? (double)mtp_a / mtp_p : 0.0, mtp_a,
                 mtp_p, m.last_ng_proposed > 0 ? (double)m.last_ng_accepted / m.last_ng_proposed : 0.0,
                 m.last_ng_accepted, m.last_ng_proposed, m.last_ng_rounds);
-        int acc_n = m.live_spec_commits - m.live_spec_rounds;
         fprintf(stderr,
                 "%s req %lld | draft acceptance = %.3f (%d accepted / %d "
                 "proposed), mean len = %.2f, drafter %s\n",
                 log_ts(), (long long)g.req,
-                m.live_spec_proposed
-                    ? (double)acc_n / m.live_spec_proposed
+                m.last_spec_proposed
+                    ? (double)all_acc / m.last_spec_proposed
                     : 0.0,
-                acc_n, m.live_spec_proposed,
+                all_acc, m.last_spec_proposed,
                 m.last_spec_rounds
-                    ? (double)m.live_spec_commits / m.last_spec_rounds
+                    ? (double)m.last_spec_commit / m.last_spec_rounds
                     : 0.0,
                 use_chain ? (chain_mtp ? "chain" : "ngram")
                           : (use_ngram ? "ngram" : "mtp"));

@@ -13587,10 +13587,10 @@ struct GpuModel {
       live_spec_proposed = last_spec_proposed;
       if (stop) break;
     }
-    last_spec_commit = (int)out.size();
+    last_spec_commit = accepted + last_spec_rounds;
     fprintf(stderr, "%s ngram: tokens=%d rounds=%d accepted=%d proposed=%d "
                     "fallback=%d rollbacks=%d verify=%.1fms replay=%.1fms\n",
-            log_ts(), last_spec_commit, last_spec_rounds, accepted,
+            log_ts(), (int)out.size(), last_spec_rounds, accepted,
             last_spec_proposed, fallback, last_spec_rollbacks, verify_ms,
             replay_ms);
     return out;
@@ -13903,7 +13903,7 @@ struct GpuModel {
     const bool dr_join = dr_worker_ok();
     OccGamma occ(false, nslots, dr_join);
     int depth_hits[8] = {0}, depth_tot[8] = {0};
-    int rounds = 0, rollbacks = 0;
+    int rounds = 0, rollbacks = 0, spec_accepted = 0;
     double t_draft = 0, t_verify = 0, t_roll = 0, t_ingest = 0;
     pld_ctl_.reset();
     std::vector<int> pld_buf;
@@ -14088,9 +14088,6 @@ struct GpuModel {
       if (g > 0) gctl.update(g, a);  // γ = 0 rounds carry no draft evidence
       occ.update(g, a);
       rounds++;
-      live_spec_rounds = rounds;
-      live_spec_proposed += g;
-      live_spec_commits = (int)out.size();  // pre-emit; one round of lag is fine
       // emit() streams each committed token as it lands; returning false
       // stops the round and leaves THIS token out of the trunk state (eos,
       // or cancel after it was streamed — the next turn re-ingests it via
@@ -14105,6 +14102,10 @@ struct GpuModel {
       }
       for (int j = 0; j < d; j++) out.push_back(drafts[j]);
       if (keep_v) out.push_back(v[a]);
+      spec_accepted += d;
+      live_spec_rounds = rounds;
+      live_spec_proposed += g;
+      live_spec_commits = spec_accepted + rounds;
       auto t3 = std::chrono::steady_clock::now();
       if (!stop && d == g) {
         gdn_commit(g + 1);  // GDN S: replay all rows (verify left it read-only)
@@ -14176,12 +14177,13 @@ struct GpuModel {
     double sec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - T0)
             .count();
+    const int spec_commits = spec_accepted + rounds;
     if (!bench_quiet) {
       fprintf(stderr,
               "\nspec: %d tokens in %.2f s = %.1f tok/s | rounds=%d commit/round=%.2f "
               "rollbacks=%d\n",
               (int)out.size(), sec, out.size() / sec, rounds,
-              (double)out.size() / rounds, rollbacks);
+              rounds ? (double)spec_commits / rounds : 0.0, rollbacks);
       fprintf(stderr, "spec depth acc:");
       for (int j = 0; j < 8 && depth_tot[j]; j++)
         fprintf(stderr, " %d:%.3f", j + 1, (double)depth_hits[j] / depth_tot[j]);
@@ -14196,7 +14198,7 @@ struct GpuModel {
     gctl.report("spec");
     occ.report("spec");
     last_spec_rounds = rounds;
-    last_spec_commit = (int)out.size();
+    last_spec_commit = spec_commits;
     last_spec_proposed = live_spec_proposed;
     last_spec_rollbacks = rollbacks;
     return out;
@@ -14693,21 +14695,21 @@ struct GpuModel {
       }
       ++last_spec_rounds;
       live_spec_rounds = last_spec_rounds;
-      live_spec_commits = (int)out.size();
+      live_spec_commits = accepted + last_spec_rounds;
       live_spec_proposed = last_spec_proposed;
       if (stop) break;
     }
     double sec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - T0)
             .count();
-    last_spec_commit = (int)out.size();
+    last_spec_commit = accepted + last_spec_rounds;
     last_spec_rollbacks = ng_roll + mtp_roll;
     fprintf(stderr,
             "%s chain: %d tokens in %.2f s = %.1f tok/s | rounds=%d (ngram=%d "
             "mtp=%d) commit/round=%.2f accepted=%d proposed=%d rollbacks=%d\n",
             log_ts(), (int)out.size(), sec, sec > 0 ? out.size() / sec : 0.0,
             last_spec_rounds, ng_rounds, mtp_rounds,
-            last_spec_rounds ? (double)out.size() / last_spec_rounds : 0.0,
+            last_spec_rounds ? (double)last_spec_commit / last_spec_rounds : 0.0,
             accepted, last_spec_proposed, last_spec_rollbacks);
     if (mtp_rounds) {
       fprintf(stderr, "chain mtp depth acc:");
@@ -14953,7 +14955,7 @@ struct GpuModel {
     std::vector<int> pool_ids;
     std::vector<float> pool_vals;
     int depth_hits[8] = {0}, depth_tot[8] = {0};
-    int rounds = 0, rollbacks = 0;
+    int rounds = 0, rollbacks = 0, spec_accepted = 0;
     double t_draft = 0, t_verify = 0, t_roll = 0, t_ingest = 0;
     // halogen-style adaptive cooldown (fixed W=32, floor=0.35, R=64). When
     // acceptance over the last W rounds drops below floor, decode R tokens
@@ -15152,9 +15154,6 @@ struct GpuModel {
       }
       gctl.update(g, a);
       rounds++;
-      live_spec_rounds = rounds;
-      live_spec_proposed += g;
-      live_spec_commits = (int)out.size();  // pre-emit; one round of lag is fine
 
       int d = a, stopped_token = -1;
       bool stop = false, keep_next = true;
@@ -15180,6 +15179,10 @@ struct GpuModel {
         out.push_back(next);
         sampler.remember(next);
       }
+      spec_accepted += d;
+      live_spec_rounds = rounds;
+      live_spec_proposed += g;
+      live_spec_commits = spec_accepted + rounds;
 
       auto t3 = std::chrono::steady_clock::now();
       if (!stop && d == g) {
@@ -15312,11 +15315,12 @@ struct GpuModel {
     double sec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - T0)
             .count();
+    const int spec_commits = spec_accepted + rounds;
     fprintf(stderr,
             "\nspec-sample: %d tokens in %.2f s = %.1f tok/s | rounds=%d "
             "commit/round=%.2f rollbacks=%d\n",
             (int)out.size(), sec, out.size() / sec, rounds,
-            rounds ? (double)out.size() / rounds : 0.0, rollbacks);
+            rounds ? (double)spec_commits / rounds : 0.0, rollbacks);
     if (sa_cools > 0)
       fprintf(stderr, "spec-sample adapt: cooldowns=%d serial_toks=%d\n",
               sa_cools, sa_serial_toks);
@@ -15333,7 +15337,7 @@ struct GpuModel {
               pld_ctl_.rounds, pld_ctl_.drafted, pld_ctl_.accepted, pld_ctl_.ceded);
     gctl.report("spec-sample");
     last_spec_rounds = rounds;
-    last_spec_commit = (int)out.size();
+    last_spec_commit = spec_commits;
     last_spec_proposed = live_spec_proposed;
     last_spec_rollbacks = rollbacks;
     return out;
@@ -16067,14 +16071,14 @@ struct GpuModel {
       }
       ++last_spec_rounds;
       live_spec_rounds = last_spec_rounds;
-      live_spec_commits = (int)out.size();
+      live_spec_commits = accepted + last_spec_rounds;
       live_spec_proposed = last_spec_proposed;
       if (stop) break;
     }
     double sec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - T0)
             .count();
-    last_spec_commit = (int)out.size();
+    last_spec_commit = accepted + last_spec_rounds;
     last_spec_rollbacks = ng_roll + mtp_roll;
     fprintf(stderr,
             "%s chain-sample: %d tokens in %.2f s = %.1f tok/s | rounds=%d "
@@ -16082,7 +16086,7 @@ struct GpuModel {
             "proposed=%d rollbacks=%d joint-ext=%d/%d\n",
             log_ts(), (int)out.size(), sec, sec > 0 ? out.size() / sec : 0.0,
             last_spec_rounds, ng_rounds, mtp_rounds, fallback,
-            last_spec_rounds ? (double)out.size() / last_spec_rounds : 0.0,
+            last_spec_rounds ? (double)last_spec_commit / last_spec_rounds : 0.0,
             accepted, last_spec_proposed, last_spec_rollbacks, jx_tokens,
             jx_rounds);
     if (ng_rounds)
