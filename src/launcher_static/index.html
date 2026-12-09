@@ -352,7 +352,7 @@ zh:{
   wv_gguf:"GGUF", wv_ggufs:"分片 GGUF，内嵌词表",
   gguf_tok:"GGUF 权重内嵌词表，不需要 tokenizer 目录。",
   hgn_35b_note:"Qwen4-35B HGN 支持 *-ngram.hgn 或同架构 .gguf 借用 PLE 表；MTP 草稿头与视觉塔均支持 .hgn 或 .gguf。当 n-gram 表或 MTP 草稿头指向 .gguf 时，词表目录可留空（直接复用内嵌 35B 词表与聊天模板）。",
-  mtp_v2_note:"v2 主模型已内嵌 8-bit MTP 草稿头，无需单独文件；是否做 MTP 由推理页的「启用 MTP 投机草稿」开关决定。",
+  mtp_v2_note:"v2 主模型已内嵌 MTP 草稿头，关闭「MTP 草稿」即可直接使用；如需替换为外置草稿头（如 drafter-r2 / drafter-r2-ht4 .hgn 或同维度 mtp-*.gguf），启用上方「MTP 草稿」选择文件即可。是否做 MTP 由推理页的「启用 MTP 投机草稿」开关决定。",
   browse:"浏览…", enable:"启用", env_tag:"环境变量",
   env_help:"该项被同名环境变量覆盖，这里改了也不生效",
   ex_ok:"✓ 已找到", ex_no:"找不到", ex_nodir:"目录不存在", ex_notok:"目录里没有 tokenizer.json",
@@ -446,7 +446,7 @@ en:{
   wv_gguf:"GGUF", wv_ggufs:"sharded GGUF, embedded tokenizer",
   gguf_tok:"GGUF embeds the tokenizer; no tokenizer directory needed.",
   hgn_35b_note:"Qwen4-35B HGN accepts *-ngram.hgn or a matching .gguf for PLE; MTP draft and vision tower accept .hgn or .gguf. When n-gram or MTP points to a .gguf, tokenizer dir can be left empty (uses embedded 35B tokenizer & chat template).",
-  mtp_v2_note:"The v2 main model embeds an 8-bit MTP draft head — no separate file needed. Whether MTP runs is controlled by the inference tab's MTP switch.",
+  mtp_v2_note:"The v2 main model embeds an MTP draft head, used automatically when MTP draft is off; enable MTP draft above to override it with an external drafter .hgn (e.g. drafter-r2 / drafter-r2-ht4) or matching mtp-*.gguf. Whether MTP runs is controlled by the inference tab's MTP switch.",
   browse:"Browse…", enable:"Enable", env_tag:"env",
   env_help:"Overridden by an environment variable; edits here have no effect",
   ex_ok:"✓ found", ex_no:"not found", ex_nodir:"directory missing", ex_notok:"no tokenizer.json in this directory",
@@ -711,13 +711,12 @@ const fieldOn = f => (!f.plat || f.plat === S.plat);
 const fieldVisible = (f, wv, model) => {
   const m = normModel(model ?? S.draft?.model);
   const ew = effWvOf(wv ?? S.draft?.wv, m);
-  if (f.k === "MTP_FILE" && ew === "v2" && m !== "qwen4-35b") return false;
   return fieldOn(f) && (!f.models || f.models.includes(m)) && (!f.wv || f.wv.includes(ew));
 };
 const isGgufPath = p => String(p || "").trim().toLowerCase().endsWith(".gguf");
-const hgnHasGgufTok = (d, ew, m) => ew !== "gguf" && (
+const hgnHasGgufTok = (d, ew) => ew !== "gguf" && (
   isGgufPath(eff(d, "NGRAM_FILE")) ||
-  ((ew === "v1" || m === "qwen4-35b") && isGgufPath(eff(d, "MTP_FILE")))
+  isGgufPath(eff(d, "MTP_FILE"))
 );
 
 function draftFromCfg(){
@@ -810,12 +809,18 @@ function profileFromCfg(){
 function profileMatches(data){
   const c = S.cfg;
   const dm = normModel(data.model), cm = normModel(c?.model);
-  if (!c || dm !== cm || effWvOf(data.weights_ver, dm) !== effWvOf(c.weights_ver, cm)) return false;
+  const ew = effWvOf(c?.weights_ver, cm);
+  if (!c || dm !== cm || effWvOf(data.weights_ver, dm) !== ew) return false;
   for (const [k, v] of Object.entries(data)){
     if (k === "weights_ver" || k === "model") continue;
     const f = FMAP[k];
-    if (f && !fieldVisible(f, effWvOf(c.weights_ver, cm), cm)) continue;
+    if (f && !fieldVisible(f, ew, cm)) continue;
     if (String(c.values?.[k] ?? "") !== String(v)) return false;
+  }
+  for (const k of PF_WKEYS[ew]){
+    const f = FMAP[k];
+    if (f && f.opt && fieldVisible(f, ew, cm) && !(k in data) && String(c.values?.[k] ?? "") !== "")
+      return false;
   }
   return true;
 }
@@ -1358,7 +1363,7 @@ function preflight(){
   }
   const hgnGgufTok = wv !== "gguf" && (
     isGgufPath(fl.NGRAM_FILE?.path) ||
-    ((wv === "v1" || m === "qwen4-35b") && isGgufPath(fl.MTP_FILE?.path))
+    isGgufPath(fl.MTP_FILE?.path)
   );
   if (wv !== "gguf" && !hgnGgufTok && fl.TOKENIZER_JSON)
     out.push({k:"TOKENIZER_JSON", st: fl.TOKENIZER_JSON.exists ? "ok" : "bad", note: fl.TOKENIZER_JSON.path});
@@ -1609,8 +1614,12 @@ async function doSwitch(name){
   const data = S.prof[name];
   if (!data) return;
   const vals = {};
-  for (const [k, v] of Object.entries(data)) if (k !== "weights_ver" && k !== "model") vals[k] = String(v);
   const pm = normModel(data.model), pwv = effWvOf(data.weights_ver, pm);
+  for (const k of PF_WKEYS[pwv]){
+    const f = FMAP[k];
+    if (f && f.opt && fieldVisible(f, pwv, pm) && !(k in data)) vals[k] = "";
+  }
+  for (const [k, v] of Object.entries(data)) if (k !== "weights_ver" && k !== "model") vals[k] = String(v);
   try{
     await api("/api/config", "POST", {values:vals, model:pm, weights_ver:pwv});
     await reloadCfg();
