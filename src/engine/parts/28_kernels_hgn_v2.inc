@@ -2125,7 +2125,9 @@ __global__ __launch_bounds__(1024) void k_hcf_wn_q8g64(const uint8_t* __restrict
                                                        const float* __restrict__ y,
                                                        const float* __restrict__ nw,
                                                        float* __restrict__ rh_new,
-                                                       float* __restrict__ w4, float eps) {
+                                                       float* __restrict__ w4, float eps,
+                                                       const float* __restrict__ se_ey = nullptr,
+                                                       const float* __restrict__ se_sg = nullptr) {
   constexpr int d = 2560, st = 10880;
   const int b = blockIdx.x, tid = threadIdx.x, wv = tid >> 5, li = tid & 31;
   __shared__ float sp[5];
@@ -2172,6 +2174,7 @@ __global__ __launch_bounds__(1024) void k_hcf_wn_q8g64(const uint8_t* __restrict
   float w = sp[0] + sp[1] + sp[2] + sp[3] + sp[4];
   if (tid == 0) w4[b] = w;
   const float s2 = 2.f / (1.f + expf(-w * 0.25f));
+  const float sg = se_ey ? (1.f / (1.f + expf(-se_sg[0]))) : 0.f;
   float* Rb = R + (size_t)b * d;
   float rv[4];
   float ss = 0.f;
@@ -2179,7 +2182,12 @@ __global__ __launch_bounds__(1024) void k_hcf_wn_q8g64(const uint8_t* __restrict
   for (int k = 0; k < 4; k++) {
     const int i = tid + k * 1024;
     if (i < d) {
-      float v = Rb[i] + s2 * y[i];
+      float yi = y[i];
+      if (se_ey) {
+        yi = fmaf(sg, se_ey[i], yi);
+        asm volatile("" : "+v"(yi));
+      }
+      float v = Rb[i] + s2 * yi;
       Rb[i] = v;
       rv[k] = v;
       ss += v * v;
@@ -5557,23 +5565,28 @@ __global__ __launch_bounds__(256, 4) void k_hcf_upc_q4_d2048(const uint8_t* __re
   }
 }
 
-// 1-launch fused P=1 Q8 router GEMV + softmax + Top-8 (E = 256, cols % 512 == 0)
-// + optional fused input rotation (x * gu_suh -> FWHT128 / sqrt(128) -> xr) and
+// 1-launch fused P=1 Q8 router GEMV + softmax + Top-K (E = 256/K = 8 or E = 512/K = 10, cols % 512 == 0)
+// + optional fused input rotation (x * gu_suh -> FWHT128 / sqrt(128) -> xr [f32 or f16]) and
 // d_moeacc zeroing for ht4r/ht43 MoE.
-// Grid: 32, Block: 256 (32 blocks x 8 waves/block x 1 row/wave = 256 rows).
+// Grid: E/8, Block: 256 (E/8 blocks x 8 waves/block x 1 row/wave = E rows).
+template <int E, int K, bool OutF16>
 __global__ __launch_bounds__(256) void k_router_q8_topk_p1(
     const int8_t* __restrict__ rq, const float* __restrict__ rsc, const float* __restrict__ x,
     int cols, float* __restrict__ logits, int* __restrict__ ids, float* __restrict__ ws,
     int* __restrict__ cnt, VizTap vt,
-    const float* __restrict__ gu_suh = nullptr, float* __restrict__ xr = nullptr,
+    const float* __restrict__ gu_suh = nullptr, void* __restrict__ xr = nullptr,
     float* __restrict__ moeacc_zero = nullptr) {
+  static_assert(E == 256 || E == 512, "k_router_q8_topk_p1 supports E = 256 or 512");
+  static_assert(K == 8 || K == 10, "k_router_q8_topk_p1 supports K = 8 or 10");
+  constexpr int kGrid = E / 8;
+  constexpr int J = E / 32;
   const int tid = (int)threadIdx.x;
   const int lane = tid & 31, wv = tid >> 5;
   const int bid = (int)blockIdx.x;
   const int nblk128 = cols >> 7;
-  if (bid < 16) {
+  if (bid < nblk128) {
     if (gu_suh && xr && wv == 0) {
-      for (int blk = bid; blk < nblk128; blk += 16) {
+      for (int blk = bid; blk < nblk128; blk += kGrid) {
         const int base = blk * 128;
         float v[4];
 #pragma unroll
@@ -5582,12 +5595,19 @@ __global__ __launch_bounds__(256) void k_router_q8_topk_p1(
           v[j] = x[i] * gu_suh[i];
         }
         hv2::fwht128(v[0], v[1], v[2], v[3], lane);
+        if constexpr (OutF16) {
+          __half* xr16 = (__half*)xr;
 #pragma unroll
-        for (int j = 0; j < 4; j++) xr[base + j * 32 + lane] = v[j] * hv2::kRs128;
+          for (int j = 0; j < 4; j++) xr16[base + j * 32 + lane] = __float2half(v[j] * hv2::kRs128);
+        } else {
+          float* xr32 = (float*)xr;
+#pragma unroll
+          for (int j = 0; j < 4; j++) xr32[base + j * 32 + lane] = v[j] * hv2::kRs128;
+        }
       }
     }
     if (moeacc_zero && wv == 1) {
-      for (int blk = bid; blk < nblk128; blk += 16) {
+      for (int blk = bid; blk < nblk128; blk += kGrid) {
         const int base = blk * 128;
 #pragma unroll
         for (int j = 0; j < 4; j++) moeacc_zero[base + j * 32 + lane] = 0.f;
@@ -5622,13 +5642,11 @@ __global__ __launch_bounds__(256) void k_router_q8_topk_p1(
   __shared__ int s_last;
   __threadfence();
   __syncthreads();
-  if (tid == 0) s_last = (atomicAdd(cnt, 1) == 31);
+  if (tid == 0) s_last = (atomicAdd(cnt, 1) == (kGrid - 1));
   __syncthreads();
   if (!s_last) return;
   __threadfence();
   if (wv == 0) {
-    constexpr int J = 8;
-    constexpr int K = 8;
     float v[J], p[J];
 #pragma unroll
     for (int j = 0; j < J; j++) v[j] = __builtin_nontemporal_load(logits + lane + 32 * j);
@@ -6624,10 +6642,25 @@ QWENOX_TU_API void launch_k_q8g32_to_q4g64(int gx, int gy, int gz, int nb, int l
   k_q8g32_to_q4g64<<<dim3(gx, gy, gz), nb, lds, st_>>>(src_q, src_s, dst, st4, R, C);
 }
 QWENOX_TU_API void launch_k_router_q8_topk_p1(const int8_t* rq, const float* rsc, const float* x, int cols, float* logits, int* ids, float* ws, int* cnt, VizTap vt,
-                                      const float* gu_suh, float* xr, hipStream_t st_,
-                                      float* moeacc_zero QWENOX_DEF_ARG(nullptr)) {
-  k_router_q8_topk_p1<<<32, 256, 0, st_>>>(
-      rq, rsc, x, cols, logits, ids, ws, cnt, vt, gu_suh, xr, moeacc_zero);
+                                      const float* gu_suh, void* xr, hipStream_t st_,
+                                      float* moeacc_zero QWENOX_DEF_ARG(nullptr),
+                                      int experts QWENOX_DEF_ARG(256), int topk QWENOX_DEF_ARG(8),
+                                      bool xr_f16 QWENOX_DEF_ARG(false)) {
+  if (experts == 512 && topk == 10) {
+    if (xr_f16)
+      k_router_q8_topk_p1<512, 10, true><<<64, 256, 0, st_>>>(
+          rq, rsc, x, cols, logits, ids, ws, cnt, vt, gu_suh, xr, moeacc_zero);
+    else
+      k_router_q8_topk_p1<512, 10, false><<<64, 256, 0, st_>>>(
+          rq, rsc, x, cols, logits, ids, ws, cnt, vt, gu_suh, xr, moeacc_zero);
+  } else {
+    if (xr_f16)
+      k_router_q8_topk_p1<256, 8, true><<<32, 256, 0, st_>>>(
+          rq, rsc, x, cols, logits, ids, ws, cnt, vt, gu_suh, xr, moeacc_zero);
+    else
+      k_router_q8_topk_p1<256, 8, false><<<32, 256, 0, st_>>>(
+          rq, rsc, x, cols, logits, ids, ws, cnt, vt, gu_suh, xr, moeacc_zero);
+  }
 }
 QWENOX_TU_API void launch_k_hcf_q8_d2048_fused(const uint8_t* w_dn, const uint8_t* w_up,
                                        const float* rhat, float* tout, uint64_t* bar,
@@ -6636,11 +6669,13 @@ QWENOX_TU_API void launch_k_hcf_q8_d2048_fused(const uint8_t* w_dn, const uint8_
 }
 QWENOX_TU_API void launch_k_hcf_wn_q8g64(bool norm, const uint8_t* wq, const float* rh_old,
                                          float* R, const float* y, const float* nw, float* rh_new,
-                                         float* w4, float eps, hipStream_t st_) {
+                                         float* w4, float eps, hipStream_t st_,
+                                         const float* se_ey QWENOX_DEF_ARG(nullptr),
+                                         const float* se_sg QWENOX_DEF_ARG(nullptr)) {
   if (norm)
-    k_hcf_wn_q8g64<true><<<4, 1024, 0, st_>>>(wq, rh_old, R, y, nw, rh_new, w4, eps);
+    k_hcf_wn_q8g64<true><<<4, 1024, 0, st_>>>(wq, rh_old, R, y, nw, rh_new, w4, eps, se_ey, se_sg);
   else
-    k_hcf_wn_q8g64<false><<<4, 1024, 0, st_>>>(wq, rh_old, R, y, nw, rh_new, w4, eps);
+    k_hcf_wn_q8g64<false><<<4, 1024, 0, st_>>>(wq, rh_old, R, y, nw, rh_new, w4, eps, se_ey, se_sg);
 }
 QWENOX_TU_API void launch_k_hcf_wn_q8g64_d2048(bool norm, const uint8_t* wq, const float* rh_old,
                                                float* R, const float* y, const float* nw,

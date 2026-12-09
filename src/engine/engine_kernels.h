@@ -881,7 +881,8 @@ void launch_k_vhc_q8g64_d2048_2k(bool do_scat, int P,
                                  float* xo, uint16_t* xo16, hipStream_t st_);
 void launch_k_hcf_wn_q8g64(bool norm, const uint8_t* wq, const float* rh_old,
                            float* R, const float* y, const float* nw, float* rh_new,
-                           float* w4, float eps, hipStream_t st_);
+                           float* w4, float eps, hipStream_t st_,
+                           const float* se_ey = nullptr, const float* se_sg = nullptr);
 void launch_k_hcf_wn_q8g64_d2048(bool norm, const uint8_t* wq, const float* rh_old,
                                  float* R, const float* y, const float* nw, float* rh_new,
                                  float* w4, float eps, hipStream_t st_,
@@ -1265,7 +1266,7 @@ void launch_k_hcf_upc_coal(int gx, int gy, int gz, int nb, int lds, const uint8_
 void launch_k_hcf_upc_q4(int gx, int gy, int gz, int nb, int lds, const uint8_t* wq, const float* t, const float* rh, float* xo, int st4, hipStream_t st_);
 void launch_k_hcf_upc_q4_d2048(int gx, int gy, int gz, int nb, int lds, const uint8_t* wq, const float* t, const float* rh, float* xo, int st4, hipStream_t st_);
 void launch_k_q8g32_to_q4g64(int gx, int gy, int gz, int nb, int lds, const int8_t* src_q, const __half* src_s, uint8_t* dst, int st4, int R, int C, hipStream_t st_);
-void launch_k_router_q8_topk_p1(const int8_t* rq, const float* rsc, const float* x, int cols, float* logits, int* ids, float* ws, int* cnt, VizTap vt, const float* gu_suh, float* xr, hipStream_t st_, float* moeacc_zero = nullptr);
+void launch_k_router_q8_topk_p1(const int8_t* rq, const float* rsc, const float* x, int cols, float* logits, int* ids, float* ws, int* cnt, VizTap vt, const float* gu_suh, void* xr, hipStream_t st_, float* moeacc_zero = nullptr, int experts = 256, int topk = 8, bool xr_f16 = false);
 void launch_k_hcf_q8_d2048_fused(const uint8_t* w_dn, const uint8_t* w_up, const float* rhat, float* tout, uint64_t* bar, float* xo, hipStream_t st_);
 void launch_k_hcf_wn_v2(int gx, int gy, int gz, int nb, int lds, const uint8_t* wq, int C, int st, int gps, int ns, const float* rh_old, float* R, const float* y, const float* nw, float* rh_new, float* w4, int d, float eps, hipStream_t st_);
 void launch_k_hcf_wn_v1(int gx, int gy, int gz, int nb, int lds, const uint8_t* wq, int C, int st, int gps, int ns, const float* rh_old, float* R, const float* y, const float* nw, float* rh_new, float* w4, int d, float eps, hipStream_t st_);
@@ -1277,6 +1278,8 @@ void launch_k_ht4r_deq_bf16(int gx, int gy, int gz, int nb, int lds, const uint8
 void launch_k_ht4r_deq_bf16_h(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K, hipStream_t st_);
 void launch_k_ht4n_deq_bf16(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K, hipStream_t st_);
 void launch_k_ht4n_deq_bf16_h(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K, hipStream_t st_);
+void launch_k_ht43_moe_gu_mid_h(const uint8_t* codes, const float* gu_svh, const float* dn_suh, const __half* x_rot, const int* topids, __half* hid, int P, int k, int d, int mid, int id_stride, hipStream_t st_, int mode);
+void launch_k_ht4r_moe_dn_h(const uint8_t* codes, const float* svh, const __half* hid, const int* topids, const float* topw, float* acc_out, int P, int k, int d, int mid, int id_stride, hipStream_t st_, int mode);
 void launch_k_ht43_moe_gu_mid(const uint8_t* codes, const float* gu_svh, const float* dn_suh, const float* x_rot, const int* topids, float* hid, int P, int k, int d, int mid, int id_stride, hipStream_t st_, int mode);
 void launch_k_ht43_moe_gu_mid_g2(int max_groups, const uint8_t* codes, const float* gu_svh, const float* dn_suh, const float* x_rot, const int* gexp, const int* gn, const int* gsl, const int* ngrp, float* hid, int d, int mid, int k, hipStream_t st_, int mode);
 void launch_k_ht4r_moe_dn_g2(int max_groups, const uint8_t* codes, const float* svh, const float* hid, const float* topw, const int* gexp, const int* gn, const int* gsl, const int* ngrp, float* pairs, int d, int mid, int k, int id_stride, hipStream_t st_, int mode);

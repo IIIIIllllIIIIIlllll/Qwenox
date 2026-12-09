@@ -99,9 +99,8 @@ __device__ __forceinline__ void decode_word_val8(uint32_t cur, int lane, float w
     const int rsh = 32 - (end_bit - (iw_end << 5));
     const uint32_t w2 = __shfl(cur, iw_end, 32);
     const uint32_t w1 = __shfl(cur, iw_end ? (iw_end - 1) : 23, 32);
-    const uint32_t w0 = __shfl(cur, (iw_end >= 2) ? (iw_end - 2) : (iw_end + 22), 32);
     const uint32_t lo32 = __builtin_amdgcn_alignbit(w1, w2, rsh);
-    const uint32_t hi32 = __builtin_amdgcn_alignbit(w0, w1, rsh);
+    const uint32_t hi32 = w1 >> rsh;
     decode_val2<Mode>(__builtin_amdgcn_alignbit(hi32, lo32, 21),
                       __builtin_amdgcn_alignbit(hi32, lo32, 18), wv[0], wv[1]);
     decode_val2<Mode>(lo32 >> 15, lo32 >> 12, wv[2], wv[3]);
@@ -144,9 +143,8 @@ __device__ __forceinline__ void decode_cw_h4(uint32_t cur, int lane, uint32_t ow
     const int rsh = 32 - (end_bit - (iw_end << 5));
     const uint32_t w2 = __shfl(cur, iw_end, 32);
     const uint32_t w1 = __shfl(cur, iw_end ? (iw_end - 1) : 23, 32);
-    const uint32_t w0 = __shfl(cur, (iw_end >= 2) ? (iw_end - 2) : (iw_end + 22), 32);
     const uint32_t lo32 = __builtin_amdgcn_alignbit(w1, w2, rsh);
-    const uint32_t hi32 = __builtin_amdgcn_alignbit(w0, w1, rsh);
+    const uint32_t hi32 = w1 >> rsh;
     own[0] = decode_h2<Mode>(__builtin_amdgcn_alignbit(hi32, lo32, 21),
                              __builtin_amdgcn_alignbit(hi32, lo32, 18));
     own[1] = decode_h2<Mode>(lo32 >> 15, lo32 >> 12);
@@ -171,8 +169,26 @@ __device__ __forceinline__ float dot8_h4_f4(const uint32_t wh[4], const float* x
 
 using f16x2_t = _Float16 __attribute__((ext_vector_type(2)));
 
-__device__ __forceinline__ float dot8_h4_h4(const uint32_t wh[4], const __half* xp, float a) {
-  const uint4 xv = *(const uint4*)xp;
+__device__ __forceinline__ void lds_sync() {
+  __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+
+template <int Mode>
+__device__ __forceinline__ void decode_l3_lds_h4(const uint32_t* qp, int iw_end, int iw_prev,
+                                                 int rsh, uint32_t own[4]) {
+  static_assert(is_l3_mode<Mode>(), "decode_l3_lds_h4 is for L3 modes 2/4");
+  const uint32_t w2 = qp[iw_end];
+  const uint32_t w1 = qp[iw_prev];
+  const uint32_t lo32 = __builtin_amdgcn_alignbit(w1, w2, rsh);
+  const uint32_t hi32 = w1 >> rsh;
+  own[0] = decode_h2<Mode>(__builtin_amdgcn_alignbit(hi32, lo32, 21),
+                           __builtin_amdgcn_alignbit(hi32, lo32, 18));
+  own[1] = decode_h2<Mode>(lo32 >> 15, lo32 >> 12);
+  own[2] = decode_h2<Mode>(lo32 >> 9, lo32 >> 6);
+  own[3] = decode_h2<Mode>(lo32 >> 3, lo32);
+}
+
+__device__ __forceinline__ float dot8_h4_xv(const uint32_t wh[4], const uint4& xv, float a) {
   f16x2_t w0, w1, w2, w3, x0, x1, x2, x3;
   memcpy(&w0, &wh[0], 4);
   memcpy(&x0, &xv.x, 4);
@@ -187,6 +203,11 @@ __device__ __forceinline__ float dot8_h4_h4(const uint32_t wh[4], const __half* 
   a = __builtin_amdgcn_fdot2(w2, x2, a, false);
   a = __builtin_amdgcn_fdot2(w3, x3, a, false);
   return a;
+}
+
+__device__ __forceinline__ float dot8_h4_h4(const uint32_t wh[4], const __half* xp, float a) {
+  const uint4 xv = *(const uint4*)xp;
+  return dot8_h4_xv(wh, xv, a);
 }
 
 }  // namespace ht4r
@@ -513,6 +534,241 @@ __global__ __launch_bounds__(256) void k_ht43_moe_gu_mid(
 #pragma unroll
     for (int j = 0; j < 4; j++) dst[j * 32 + lane] = vh[j] * hv2::kRs128;
   }
+}
+
+// FP16-activation / v_dot2acc_f32_f16 P=1 gate_up + SiLU*up + dn.suh + FWHT-128 -> hid16.
+// Unified 256t uint4 coalesced -> LDS + tx+1 register prefetch for Mode 1..4 (L3: 12 KB, L4: 16 KB).
+template <int Mode>
+__global__ __launch_bounds__(256) void k_ht43_moe_gu_mid_h(
+    const uint8_t* __restrict__ codes, const float* __restrict__ gu_svh,
+    const float* __restrict__ dn_suh, const __half* __restrict__ x_rot,
+    const int* __restrict__ topids, __half* __restrict__ hid,
+    int P, int k, int d, int mid, int id_stride) {
+  static_assert(Mode >= 1 && Mode <= 4, "k_ht43_moe_gu_mid_h is for Mode 1..4");
+  constexpr bool kL3 = ht4r::is_l3_mode<Mode>();
+  constexpr size_t kPairBytes = kL3 ? (16u * 768u) : (16u * 1024u);
+  __shared__ uint32_t s_tile[kL3 ? 3072 : 4096];
+  __shared__ float sz_g[128];
+  __shared__ float sz_u[128];
+
+  const int slot = (int)blockIdx.x;
+  const int p = slot / k;
+  const int s = slot - p * k;
+  if (p >= P) return;
+  const int e = topids[(size_t)p * id_stride + s];
+  const int ty_pair = (int)blockIdx.y;
+  const int nty_half = mid >> 7;
+  const int ntx = d >> 7;
+  const int tid = (int)threadIdx.x;
+  const int lane = tid & 31;
+  const int w = tid >> 5;
+  const int lane_hi8 = (lane >> 4) * 8;
+  const int end_bit = 24 * lane + 24;
+  const int iw_end = (end_bit - 1) >> 5;
+  const int iw_prev = iw_end ? (iw_end - 1) : 23;
+  const int rsh = 32 - (end_bit - (iw_end << 5));
+  const __half* xp_base = x_rot + (size_t)p * (size_t)d;
+
+  const uint8_t* row_tiles =
+      codes + ((size_t)e * (size_t)nty_half + (size_t)ty_pair) * (size_t)ntx * kPairBytes;
+
+  float acc_g = 0.0f, acc_u = 0.0f;
+  if (ntx > 0) {
+    const uint4* s0 = (const uint4*)row_tiles;
+    uint4 p0 = s0[tid], p1 = s0[tid + 256], p2 = s0[tid + 512];
+    uint4 p3 = kL3 ? make_uint4(0, 0, 0, 0) : s0[tid + 768];
+    for (int tx = 0; tx < ntx; tx++) {
+      if (tx > 0) ht4r::lds_sync();
+      uint4* dst4 = (uint4*)s_tile;
+      dst4[tid] = p0;
+      dst4[tid + 256] = p1;
+      dst4[tid + 512] = p2;
+      if constexpr (!kL3) dst4[tid + 768] = p3;
+      ht4r::lds_sync();
+      if (tx + 1 < ntx) {
+        const uint4* sn = (const uint4*)(row_tiles + (size_t)(tx + 1) * kPairBytes);
+        p0 = sn[tid];
+        p1 = sn[tid + 256];
+        p2 = sn[tid + 512];
+        if constexpr (!kL3) p3 = sn[tid + 768];
+      }
+      const __half* xtx = xp_base + tx * 128 + lane_hi8;
+#pragma unroll
+      for (int g = 0; g < 8; g++) {
+        const uint4 xv = *(const uint4*)(xtx + g * 16);
+        uint32_t wh[4];
+        if constexpr (kL3) {
+          ht4r::decode_l3_lds_h4<Mode>(s_tile + (2 * g) * 192 + w * 24, iw_end, iw_prev, rsh, wh);
+          acc_g = ht4r::dot8_h4_xv(wh, xv, acc_g);
+          ht4r::decode_l3_lds_h4<Mode>(s_tile + (2 * g + 1) * 192 + w * 24, iw_end, iw_prev, rsh,
+                                       wh);
+          acc_u = ht4r::dot8_h4_xv(wh, xv, acc_u);
+        } else {
+          ht4r::decode_cw_h4<Mode>(s_tile[(2 * g) * 256 + w * 32 + lane], lane, wh);
+          acc_g = ht4r::dot8_h4_xv(wh, xv, acc_g);
+          ht4r::decode_cw_h4<Mode>(s_tile[(2 * g + 1) * 256 + w * 32 + lane], lane, wh);
+          acc_u = ht4r::dot8_h4_xv(wh, xv, acc_u);
+        }
+      }
+    }
+  }
+
+  acc_g += __shfl_xor(acc_g, 16, 32);
+  acc_u += __shfl_xor(acc_u, 16, 32);
+  if (lane < 16) {
+    sz_g[w * 16 + lane] = acc_g;
+    sz_u[w * 16 + lane] = acc_u;
+  }
+  __syncthreads();
+
+  if (w == 0) {
+    float vg[4], vu[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      vg[j] = sz_g[j * 32 + lane];
+      vu[j] = sz_u[j * 32 + lane];
+    }
+    hv2::fwht128(vg[0], vg[1], vg[2], vg[3], lane);
+    hv2::fwht128(vu[0], vu[1], vu[2], vu[3], lane);
+    const float* sv_g = gu_svh + (size_t)e * (size_t)(2 * mid) + (size_t)ty_pair * 128u;
+    const float* sv_u = sv_g + mid;
+    const float* su = dn_suh + (size_t)e * (size_t)mid + (size_t)ty_pair * 128u;
+    float vh[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      const int r = j * 32 + lane;
+      const float gv = vg[j] * hv2::kRs128 * sv_g[r];
+      const float uv = vu[j] * hv2::kRs128 * sv_u[r];
+      vh[j] = (gv / (1.0f + __expf(-gv))) * uv * su[r];
+    }
+    hv2::fwht128(vh[0], vh[1], vh[2], vh[3], lane);
+    __half* dst = hid + (size_t)slot * (size_t)mid + (size_t)ty_pair * 128u;
+#pragma unroll
+    for (int j = 0; j < 4; j++) dst[j * 32 + lane] = __float2half(vh[j] * hv2::kRs128);
+  }
+}
+
+// FP16-activation / v_dot2acc_f32_f16 P=1 down_proj -> atomicAdd into acc_out.
+// Double-buffered uint4 -> LDS + tx+1 register prefetch (1 lds_sync/tx) for Mode 1..4.
+template <int Mode>
+__global__ __launch_bounds__(256, 3) void k_ht4r_moe_dn_h(
+    const uint8_t* __restrict__ codes, const float* __restrict__ svh,
+    const __half* __restrict__ hid, const int* __restrict__ topids,
+    const float* __restrict__ topw, float* __restrict__ acc_out,
+    int P, int k, int d, int mid, int id_stride) {
+  static_assert(Mode >= 1 && Mode <= 4, "k_ht4r_moe_dn_h is for Mode 1..4");
+  constexpr bool kL3 = ht4r::is_l3_mode<Mode>();
+  constexpr size_t kTileBytes = kL3 ? (8u * 768u) : (8u * 1024u);
+  __shared__ uint32_t s_tile[2][kL3 ? 1536 : 2048];
+  __shared__ float sz[128];
+
+  const int slot = (int)blockIdx.x;
+  const int p = slot / k;
+  const int s = slot - p * k;
+  if (p >= P) return;
+  const int e = topids[(size_t)p * id_stride + s];
+  const float rw = topw[(size_t)p * id_stride + s];
+  const int ty = (int)blockIdx.y;
+  const int nty = d >> 7;
+  const int ntx = mid >> 7;
+  const int tid = (int)threadIdx.x;
+  const int lane = tid & 31;
+  const int w = tid >> 5;
+  const int lane_hi8 = (lane >> 4) * 8;
+  const int end_bit = 24 * lane + 24;
+  const int iw_end = (end_bit - 1) >> 5;
+  const int iw_prev = iw_end ? (iw_end - 1) : 23;
+  const int rsh = 32 - (end_bit - (iw_end << 5));
+
+  const uint8_t* row_tiles =
+      codes + ((size_t)e * (size_t)nty + (size_t)ty) * (size_t)ntx * kTileBytes;
+  const __half* hp_base = hid + (size_t)slot * (size_t)mid;
+
+  float acc = 0.0f;
+  if (ntx > 0) {
+    const uint4* s0 = (const uint4*)row_tiles;
+    uint4 p0 = s0[tid];
+    uint4 p1 = (!kL3 || tid < 128) ? s0[tid + 256] : make_uint4(0, 0, 0, 0);
+    for (int tx = 0; tx < ntx; tx++) {
+      const int cur = tx & 1;
+      uint4* dst4 = (uint4*)s_tile[cur];
+      dst4[tid] = p0;
+      if (!kL3 || tid < 128) dst4[tid + 256] = p1;
+      ht4r::lds_sync();
+      if (tx + 1 < ntx) {
+        const uint4* sn = (const uint4*)(row_tiles + (size_t)(tx + 1) * kTileBytes);
+        p0 = sn[tid];
+        if (!kL3 || tid < 128) p1 = sn[tid + 256];
+      }
+      const __half* xtx = hp_base + tx * 128 + lane_hi8;
+#pragma unroll
+      for (int g = 0; g < 8; g++) {
+        uint32_t wh[4];
+        if constexpr (kL3)
+          ht4r::decode_l3_lds_h4<Mode>(s_tile[cur] + g * 192 + w * 24, iw_end, iw_prev, rsh, wh);
+        else
+          ht4r::decode_cw_h4<Mode>(s_tile[cur][g * 256 + w * 32 + lane], lane, wh);
+        acc = ht4r::dot8_h4_h4(wh, xtx + g * 16, acc);
+      }
+    }
+  }
+
+  acc += __shfl_xor(acc, 16, 32);
+  if (lane < 16) sz[w * 16 + lane] = acc;
+  __syncthreads();
+
+  if (w == 0) {
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++) v[j] = sz[j * 32 + lane];
+    hv2::fwht128(v[0], v[1], v[2], v[3], lane);
+    const float* sv = svh + (size_t)e * (size_t)d + (size_t)ty * 128u;
+    float* dst = acc_out + (size_t)p * (size_t)d + (size_t)ty * 128u;
+    const float scale = hv2::kRs128 * rw;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      const int r = j * 32 + lane;
+      atomicAdd(&dst[r], v[j] * scale * sv[r]);
+    }
+  }
+}
+
+QWENOX_TU_API void launch_k_ht43_moe_gu_mid_h(const uint8_t* codes, const float* gu_svh,
+                                              const float* dn_suh, const __half* x_rot,
+                                              const int* topids, __half* hid, int P, int k, int d,
+                                              int mid, int id_stride, hipStream_t st_, int mode) {
+  const dim3 grid((unsigned)(P * k), (unsigned)(mid / 128), 1);
+  if (mode == 4)
+    k_ht43_moe_gu_mid_h<4><<<grid, 256, 0, st_>>>(
+        codes, gu_svh, dn_suh, x_rot, topids, hid, P, k, d, mid, id_stride);
+  else if (mode == 3)
+    k_ht43_moe_gu_mid_h<3><<<grid, 256, 0, st_>>>(
+        codes, gu_svh, dn_suh, x_rot, topids, hid, P, k, d, mid, id_stride);
+  else if (mode == 2)
+    k_ht43_moe_gu_mid_h<2><<<grid, 256, 0, st_>>>(
+        codes, gu_svh, dn_suh, x_rot, topids, hid, P, k, d, mid, id_stride);
+  else
+    k_ht43_moe_gu_mid_h<1><<<grid, 256, 0, st_>>>(
+        codes, gu_svh, dn_suh, x_rot, topids, hid, P, k, d, mid, id_stride);
+}
+
+QWENOX_TU_API void launch_k_ht4r_moe_dn_h(const uint8_t* codes, const float* svh, const __half* hid,
+                                          const int* topids, const float* topw, float* acc_out,
+                                          int P, int k, int d, int mid, int id_stride,
+                                          hipStream_t st_, int mode) {
+  const dim3 grid((unsigned)(P * k), (unsigned)(d / 128), 1);
+  if (mode == 4)
+    k_ht4r_moe_dn_h<4><<<grid, 256, 0, st_>>>(
+        codes, svh, hid, topids, topw, acc_out, P, k, d, mid, id_stride);
+  else if (mode == 3)
+    k_ht4r_moe_dn_h<3><<<grid, 256, 0, st_>>>(
+        codes, svh, hid, topids, topw, acc_out, P, k, d, mid, id_stride);
+  else if (mode == 2)
+    k_ht4r_moe_dn_h<2><<<grid, 256, 0, st_>>>(
+        codes, svh, hid, topids, topw, acc_out, P, k, d, mid, id_stride);
+  else
+    k_ht4r_moe_dn_h<1><<<grid, 256, 0, st_>>>(
+        codes, svh, hid, topids, topw, acc_out, P, k, d, mid, id_stride);
 }
 
 QWENOX_TU_API void launch_k_ht43_moe_gu_mid(const uint8_t* codes, const float* gu_svh,
@@ -1224,9 +1480,10 @@ QWENOX_TU_API void launch_k_ht4r_moe_dn_g2(int max_groups, const uint8_t* codes,
 }
 
 // FP16-activation / v_dot2acc_f32_f16 expert-grouped verify gate_up + SiLU*up + dn.suh + FWHT-128 -> hid16.
-// Same layout & contract as k_ht43_moe_gu_mid_g2, using 128-bit FP16 loads and native RDNA3.5 fdot2.
+// 256t coalesced uint4 -> LDS (L3: 12 KB, L4: 16 KB) + tx+1 register prefetch + shared x loads across gate/up;
+// single-pass up to TM=5 tokens per expert (eliminates DRAM weight re-reads for P<=5 MTP verify).
 template <int Mode>
-__global__ __launch_bounds__(512, 2) void k_ht43_moe_gu_mid_g2_h(
+__global__ __launch_bounds__(256) void k_ht43_moe_gu_mid_g2_h(
     const uint8_t* __restrict__ codes, const float* __restrict__ gu_svh,
     const float* __restrict__ dn_suh, const __half* __restrict__ x_rot,
     const int* __restrict__ gexp, const int* __restrict__ gn,
@@ -1243,46 +1500,71 @@ __global__ __launch_bounds__(512, 2) void k_ht43_moe_gu_mid_g2_h(
   const int ntx = d >> 7;
   const int tid = (int)threadIdx.x;
   const int lane = tid & 31;
-  const int w = tid >> 5;      // 0..15
-  const int which = w >> 3;    // 0 = gate, 1 = up
-  const int q = w & 7;         // 0..7
+  const int w = tid >> 5;  // 0..7
   const int lane_hi8 = (lane >> 4) * 8;
 
-  __shared__ float sz[2][2][128];
-  __shared__ int s_slots[2];
-  __shared__ int s_toks[2];
+  constexpr bool kL3 = ht4r::is_l3_mode<Mode>();
+  constexpr size_t kPairBytes = kL3 ? (16u * 768u) : (16u * 1024u);
+  __shared__ uint32_t s_tile[kL3 ? 3072 : 4096];
+  __shared__ float sz[2][5][128];
 
-  constexpr size_t kGBytes = ht4r::is_l3_mode<Mode>() ? 768u : 1024u;
-  constexpr size_t kPairBytes = 16u * kGBytes;
   const uint8_t* row_tiles =
       codes + ((size_t)e * (size_t)nty_half + (size_t)ty_pair) * (size_t)ntx * kPairBytes;
 
+  const int end_bit = 24 * lane + 24;
+  const int iw_end = (end_bit - 1) >> 5;
+  const int iw_prev = iw_end ? (iw_end - 1) : 23;
+  const int rsh = 32 - (end_bit - (iw_end << 5));
+
   if (ns == 1) {
     const int s0 = sl[0];
-    const __half* xp_base = x_rot + (size_t)(s0 / k) * (size_t)d;
-    float a0 = 0.0f;
-    for (int tx = 0; tx < ntx; tx++) {
-      const uint8_t* tb = row_tiles + (size_t)tx * kPairBytes;
-      const __half* xtx = xp_base + tx * 128 + lane_hi8;
-#pragma nounroll
-      for (int gh = 0; gh < 2; gh++) {
-        uint32_t cw[4];
-#pragma unroll
-        for (int gi = 0; gi < 4; gi++) {
-          const int g = gh * 4 + gi;
-          cw[gi] = ht4r::load_g_word<Mode>(tb + (size_t)(2 * g + which) * kGBytes, q, lane);
+    const __half* xp0 = x_rot + (size_t)(s0 / k) * (size_t)d;
+    float ag = 0.0f, au = 0.0f;
+    if (ntx > 0) {
+      const uint4* sp = (const uint4*)row_tiles;
+      uint4 p0 = sp[tid], p1 = sp[tid + 256], p2 = sp[tid + 512];
+      uint4 p3 = kL3 ? make_uint4(0, 0, 0, 0) : sp[tid + 768];
+      for (int tx = 0; tx < ntx; tx++) {
+        if (tx > 0) ht4r::lds_sync();
+        uint4* dst4 = (uint4*)s_tile;
+        dst4[tid] = p0;
+        dst4[tid + 256] = p1;
+        dst4[tid + 512] = p2;
+        if constexpr (!kL3) dst4[tid + 768] = p3;
+        ht4r::lds_sync();
+        if (tx + 1 < ntx) {
+          const uint4* sn = (const uint4*)(row_tiles + (size_t)(tx + 1) * kPairBytes);
+          p0 = sn[tid];
+          p1 = sn[tid + 256];
+          p2 = sn[tid + 512];
+          if constexpr (!kL3) p3 = sn[tid + 768];
         }
+        const __half* xtx = xp0 + tx * 128 + lane_hi8;
 #pragma unroll
-        for (int gi = 0; gi < 4; gi++) {
-          const int g = gh * 4 + gi;
+        for (int g = 0; g < 8; g++) {
+          const uint4 xv = *(const uint4*)(xtx + g * 16);
           uint32_t wh[4];
-          ht4r::decode_cw_h4<Mode>(cw[gi], lane, wh);
-          a0 = ht4r::dot8_h4_h4(wh, xtx + g * 16, a0);
+          if constexpr (kL3) {
+            ht4r::decode_l3_lds_h4<Mode>(s_tile + (2 * g) * 192 + w * 24, iw_end, iw_prev, rsh, wh);
+            ag = ht4r::dot8_h4_xv(wh, xv, ag);
+            ht4r::decode_l3_lds_h4<Mode>(s_tile + (2 * g + 1) * 192 + w * 24, iw_end, iw_prev, rsh,
+                                         wh);
+            au = ht4r::dot8_h4_xv(wh, xv, au);
+          } else {
+            ht4r::decode_cw_h4<Mode>(s_tile[(2 * g) * 256 + w * 32 + lane], lane, wh);
+            ag = ht4r::dot8_h4_xv(wh, xv, ag);
+            ht4r::decode_cw_h4<Mode>(s_tile[(2 * g + 1) * 256 + w * 32 + lane], lane, wh);
+            au = ht4r::dot8_h4_xv(wh, xv, au);
+          }
         }
       }
     }
-    a0 += __shfl_xor(a0, 16, 32);
-    if (lane < 16) sz[which][0][q * 16 + lane] = a0;
+    ag += __shfl_xor(ag, 16, 32);
+    au += __shfl_xor(au, 16, 32);
+    if (lane < 16) {
+      sz[0][0][w * 16 + lane] = ag;
+      sz[1][0][w * 16 + lane] = au;
+    }
     __syncthreads();
     if (w == 0) {
       float vg[4], vu[4];
@@ -1312,44 +1594,115 @@ __global__ __launch_bounds__(512, 2) void k_ht43_moe_gu_mid_g2_h(
     return;
   }
 
-  for (int b0 = 0; b0 < ns; b0 += 2) {
-    const int nb = min(2, ns - b0);
-    if (tid < 2) {
-      const int s = sl[b0 + (tid < nb ? tid : 0)];
-      s_slots[tid] = s;
-      s_toks[tid] = s / k;
-    }
-    __syncthreads();
-    const __half* xp0 = x_rot + (size_t)s_toks[0] * (size_t)d;
-    const __half* xp1 = x_rot + (size_t)s_toks[1] * (size_t)d;
-    float a0 = 0.0f, a1 = 0.0f;
-    for (int tx = 0; tx < ntx; tx++) {
-      const uint8_t* tb = row_tiles + (size_t)tx * kPairBytes;
-      const int base_col = tx * 128 + lane_hi8;
-#pragma nounroll
-      for (int gh = 0; gh < 2; gh++) {
-        uint32_t cw[4];
-#pragma unroll
-        for (int gi = 0; gi < 4; gi++) {
-          const int g = gh * 4 + gi;
-          cw[gi] = ht4r::load_g_word<Mode>(tb + (size_t)(2 * g + which) * kGBytes, q, lane);
+  for (int b0 = 0; b0 < ns; b0 += 5) {
+    const int nb = min(5, ns - b0);
+    const int s0 = sl[b0];
+    const int s1 = (nb > 1) ? sl[b0 + 1] : s0;
+    const int s2 = (nb > 2) ? sl[b0 + 2] : s0;
+    const int s3 = (nb > 3) ? sl[b0 + 3] : s0;
+    const int s4 = (nb > 4) ? sl[b0 + 4] : s0;
+    const __half* xp0 = x_rot + (size_t)(s0 / k) * (size_t)d;
+    const __half* xp1 = x_rot + (size_t)(s1 / k) * (size_t)d;
+    const __half* xp2 = x_rot + (size_t)(s2 / k) * (size_t)d;
+    const __half* xp3 = x_rot + (size_t)(s3 / k) * (size_t)d;
+    const __half* xp4 = x_rot + (size_t)(s4 / k) * (size_t)d;
+    float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f, ag4 = 0.0f;
+    float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f, au4 = 0.0f;
+    if (ntx > 0) {
+      const uint4* sp = (const uint4*)row_tiles;
+      uint4 p0 = sp[tid], p1 = sp[tid + 256], p2 = sp[tid + 512];
+      uint4 p3 = kL3 ? make_uint4(0, 0, 0, 0) : sp[tid + 768];
+      for (int tx = 0; tx < ntx; tx++) {
+        if (tx > 0) ht4r::lds_sync();
+        uint4* dst4 = (uint4*)s_tile;
+        dst4[tid] = p0;
+        dst4[tid + 256] = p1;
+        dst4[tid + 512] = p2;
+        if constexpr (!kL3) dst4[tid + 768] = p3;
+        ht4r::lds_sync();
+        if (tx + 1 < ntx) {
+          const uint4* sn = (const uint4*)(row_tiles + (size_t)(tx + 1) * kPairBytes);
+          p0 = sn[tid];
+          p1 = sn[tid + 256];
+          p2 = sn[tid + 512];
+          if constexpr (!kL3) p3 = sn[tid + 768];
         }
+        const int base_col = tx * 128 + lane_hi8;
 #pragma unroll
-        for (int gi = 0; gi < 4; gi++) {
-          const int g = gh * 4 + gi;
-          uint32_t wh[4];
-          ht4r::decode_cw_h4<Mode>(cw[gi], lane, wh);
+        for (int g = 0; g < 8; g++) {
+          uint32_t wg[4], wu[4];
+          if constexpr (kL3) {
+            ht4r::decode_l3_lds_h4<Mode>(s_tile + (2 * g) * 192 + w * 24, iw_end, iw_prev, rsh, wg);
+            ht4r::decode_l3_lds_h4<Mode>(s_tile + (2 * g + 1) * 192 + w * 24, iw_end, iw_prev, rsh,
+                                         wu);
+          } else {
+            ht4r::decode_cw_h4<Mode>(s_tile[(2 * g) * 256 + w * 32 + lane], lane, wg);
+            ht4r::decode_cw_h4<Mode>(s_tile[(2 * g + 1) * 256 + w * 32 + lane], lane, wu);
+          }
           const int col = base_col + g * 16;
-          a0 = ht4r::dot8_h4_h4(wh, xp0 + col, a0);
-          if (nb > 1) a1 = ht4r::dot8_h4_h4(wh, xp1 + col, a1);
+          uint4 xv = *(const uint4*)(xp0 + col);
+          ag0 = ht4r::dot8_h4_xv(wg, xv, ag0);
+          au0 = ht4r::dot8_h4_xv(wu, xv, au0);
+          if (nb > 1) {
+            xv = *(const uint4*)(xp1 + col);
+            ag1 = ht4r::dot8_h4_xv(wg, xv, ag1);
+            au1 = ht4r::dot8_h4_xv(wu, xv, au1);
+          }
+          if (nb > 2) {
+            xv = *(const uint4*)(xp2 + col);
+            ag2 = ht4r::dot8_h4_xv(wg, xv, ag2);
+            au2 = ht4r::dot8_h4_xv(wu, xv, au2);
+          }
+          if (nb > 3) {
+            xv = *(const uint4*)(xp3 + col);
+            ag3 = ht4r::dot8_h4_xv(wg, xv, ag3);
+            au3 = ht4r::dot8_h4_xv(wu, xv, au3);
+          }
+          if (nb > 4) {
+            xv = *(const uint4*)(xp4 + col);
+            ag4 = ht4r::dot8_h4_xv(wg, xv, ag4);
+            au4 = ht4r::dot8_h4_xv(wu, xv, au4);
+          }
         }
       }
     }
-    a0 += __shfl_xor(a0, 16, 32);
-    if (lane < 16) sz[which][0][q * 16 + lane] = a0;
+    ag0 += __shfl_xor(ag0, 16, 32);
+    au0 += __shfl_xor(au0, 16, 32);
+    if (lane < 16) {
+      sz[0][0][w * 16 + lane] = ag0;
+      sz[1][0][w * 16 + lane] = au0;
+    }
     if (nb > 1) {
-      a1 += __shfl_xor(a1, 16, 32);
-      if (lane < 16) sz[which][1][q * 16 + lane] = a1;
+      ag1 += __shfl_xor(ag1, 16, 32);
+      au1 += __shfl_xor(au1, 16, 32);
+      if (lane < 16) {
+        sz[0][1][w * 16 + lane] = ag1;
+        sz[1][1][w * 16 + lane] = au1;
+      }
+    }
+    if (nb > 2) {
+      ag2 += __shfl_xor(ag2, 16, 32);
+      au2 += __shfl_xor(au2, 16, 32);
+      if (lane < 16) {
+        sz[0][2][w * 16 + lane] = ag2;
+        sz[1][2][w * 16 + lane] = au2;
+      }
+    }
+    if (nb > 3) {
+      ag3 += __shfl_xor(ag3, 16, 32);
+      au3 += __shfl_xor(au3, 16, 32);
+      if (lane < 16) {
+        sz[0][3][w * 16 + lane] = ag3;
+        sz[1][3][w * 16 + lane] = au3;
+      }
+    }
+    if (nb > 4) {
+      ag4 += __shfl_xor(ag4, 16, 32);
+      au4 += __shfl_xor(au4, 16, 32);
+      if (lane < 16) {
+        sz[0][4][w * 16 + lane] = ag4;
+        sz[1][4][w * 16 + lane] = au4;
+      }
     }
     __syncthreads();
     if (w < nb) {
@@ -1373,17 +1726,18 @@ __global__ __launch_bounds__(512, 2) void k_ht43_moe_gu_mid_g2_h(
         vh[j] = (gv / (1.0f + __expf(-gv))) * uv * su[r];
       }
       hv2::fwht128(vh[0], vh[1], vh[2], vh[3], lane);
-      __half* dst = hid + (size_t)s_slots[w] * (size_t)mid + (size_t)ty_pair * 128u;
+      __half* dst = hid + (size_t)sl[b0 + w] * (size_t)mid + (size_t)ty_pair * 128u;
 #pragma unroll
       for (int j = 0; j < 4; j++) dst[j * 32 + lane] = __float2half(vh[j] * hv2::kRs128);
     }
-    if (b0 + 2 < ns) __syncthreads();
+    if (b0 + 5 < ns) __syncthreads();
   }
 }
 
 // FP16-activation / v_dot2acc_f32_f16 expert-grouped verify down_proj -> FP32 pairs.
+// Single-pass up to TM=5 tokens per expert; Mode 1..4 use double-buffered uint4 -> LDS + tx+1 prefetch (1 sync/tx).
 template <int Mode>
-__global__ __launch_bounds__(256, 4) void k_ht4r_moe_dn_g2_h(
+__global__ __launch_bounds__(256, 3) void k_ht4r_moe_dn_g2_h(
     const uint8_t* __restrict__ codes, const float* __restrict__ svh,
     const __half* __restrict__ hid, const float* __restrict__ topw,
     const int* __restrict__ gexp, const int* __restrict__ gn,
@@ -1402,35 +1756,73 @@ __global__ __launch_bounds__(256, 4) void k_ht4r_moe_dn_g2_h(
   const int w = tid >> 5;
   const int lane_hi8 = (lane >> 4) * 8;
 
-  __shared__ float sz[2][128];
-  __shared__ int s_slots[2];
-
-  constexpr size_t kGBytes = ht4r::is_l3_mode<Mode>() ? 768u : 1024u;
+  constexpr bool kL3 = ht4r::is_l3_mode<Mode>();
+  constexpr bool kUseLds = (Mode >= 1 && Mode <= 4);
+  constexpr size_t kGBytes = kL3 ? 768u : 1024u;
   constexpr size_t kTileBytes = 8u * kGBytes;
+  __shared__ uint32_t s_tile[2][kUseLds ? (kL3 ? 1536 : 2048) : 1];
+  __shared__ float sz[5][128];
+
   const uint8_t* row_tiles =
       codes + ((size_t)e * (size_t)nty + (size_t)ty) * (size_t)ntx * kTileBytes;
+
+  const int end_bit = 24 * lane + 24;
+  const int iw_end = (end_bit - 1) >> 5;
+  const int iw_prev = iw_end ? (iw_end - 1) : 23;
+  const int rsh = 32 - (end_bit - (iw_end << 5));
 
   if (ns == 1) {
     const int s0 = sl[0];
     const __half* hp_base = hid + (size_t)s0 * (size_t)mid;
     float a0 = 0.0f;
-    for (int tx = 0; tx < ntx; tx++) {
-      const uint8_t* tb = row_tiles + (size_t)tx * kTileBytes;
-      const __half* htx = hp_base + tx * 128 + lane_hi8;
-#pragma nounroll
-      for (int gh = 0; gh < 2; gh++) {
-        uint32_t cw[4];
+    if constexpr (kUseLds) {
+      if (ntx > 0) {
+        const uint4* sp = (const uint4*)row_tiles;
+        uint4 p0 = sp[tid];
+        uint4 p1 = (!kL3 || tid < 128) ? sp[tid + 256] : make_uint4(0, 0, 0, 0);
+        for (int tx = 0; tx < ntx; tx++) {
+          const int cur = tx & 1;
+          uint4* dst4 = (uint4*)s_tile[cur];
+          dst4[tid] = p0;
+          if (!kL3 || tid < 128) dst4[tid + 256] = p1;
+          ht4r::lds_sync();
+          if (tx + 1 < ntx) {
+            const uint4* sn = (const uint4*)(row_tiles + (size_t)(tx + 1) * kTileBytes);
+            p0 = sn[tid];
+            if (!kL3 || tid < 128) p1 = sn[tid + 256];
+          }
+          const __half* htx = hp_base + tx * 128 + lane_hi8;
 #pragma unroll
-        for (int gi = 0; gi < 4; gi++) {
-          const int g = gh * 4 + gi;
-          cw[gi] = ht4r::load_g_word<Mode>(tb + (size_t)g * kGBytes, w, lane);
+          for (int g = 0; g < 8; g++) {
+            uint32_t wh[4];
+            if constexpr (kL3)
+              ht4r::decode_l3_lds_h4<Mode>(s_tile[cur] + g * 192 + w * 24, iw_end, iw_prev, rsh,
+                                           wh);
+            else
+              ht4r::decode_cw_h4<Mode>(s_tile[cur][g * 256 + w * 32 + lane], lane, wh);
+            a0 = ht4r::dot8_h4_h4(wh, htx + g * 16, a0);
+          }
         }
+      }
+    } else {
+      for (int tx = 0; tx < ntx; tx++) {
+        const uint8_t* tb = row_tiles + (size_t)tx * kTileBytes;
+        const __half* htx = hp_base + tx * 128 + lane_hi8;
+#pragma nounroll
+        for (int gh = 0; gh < 2; gh++) {
+          uint32_t cw[4];
 #pragma unroll
-        for (int gi = 0; gi < 4; gi++) {
-          const int g = gh * 4 + gi;
-          uint32_t wh[4];
-          ht4r::decode_cw_h4<Mode>(cw[gi], lane, wh);
-          a0 = ht4r::dot8_h4_h4(wh, htx + g * 16, a0);
+          for (int gi = 0; gi < 4; gi++) {
+            const int g = gh * 4 + gi;
+            cw[gi] = ht4r::load_g_word<Mode>(tb + (size_t)g * 1024u, w, lane);
+          }
+#pragma unroll
+          for (int gi = 0; gi < 4; gi++) {
+            const int g = gh * 4 + gi;
+            uint32_t wh[4];
+            ht4r::decode_cw_h4<Mode>(cw[gi], lane, wh);
+            a0 = ht4r::dot8_h4_h4(wh, htx + g * 16, a0);
+          }
         }
       }
     }
@@ -1455,32 +1847,77 @@ __global__ __launch_bounds__(256, 4) void k_ht4r_moe_dn_g2_h(
     return;
   }
 
-  for (int b0 = 0; b0 < ns; b0 += 2) {
-    const int nb = min(2, ns - b0);
-    if (tid < 2) s_slots[tid] = sl[b0 + (tid < nb ? tid : 0)];
-    __syncthreads();
-    const __half* hp0 = hid + (size_t)s_slots[0] * (size_t)mid;
-    const __half* hp1 = hid + (size_t)s_slots[1] * (size_t)mid;
-    float a0 = 0.0f, a1 = 0.0f;
-    for (int tx = 0; tx < ntx; tx++) {
-      const uint8_t* tb = row_tiles + (size_t)tx * kTileBytes;
-      const int base_col = tx * 128 + lane_hi8;
-#pragma nounroll
-      for (int gh = 0; gh < 2; gh++) {
-        uint32_t cw[4];
+  for (int b0 = 0; b0 < ns; b0 += 5) {
+    const int nb = min(5, ns - b0);
+    const int s0 = sl[b0];
+    const int s1 = (nb > 1) ? sl[b0 + 1] : s0;
+    const int s2 = (nb > 2) ? sl[b0 + 2] : s0;
+    const int s3 = (nb > 3) ? sl[b0 + 3] : s0;
+    const int s4 = (nb > 4) ? sl[b0 + 4] : s0;
+    const __half* hp0 = hid + (size_t)s0 * (size_t)mid;
+    const __half* hp1 = hid + (size_t)s1 * (size_t)mid;
+    const __half* hp2 = hid + (size_t)s2 * (size_t)mid;
+    const __half* hp3 = hid + (size_t)s3 * (size_t)mid;
+    const __half* hp4 = hid + (size_t)s4 * (size_t)mid;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
+    if constexpr (kUseLds) {
+      if (ntx > 0) {
+        const uint4* sp = (const uint4*)row_tiles;
+        uint4 p0 = sp[tid];
+        uint4 p1 = (!kL3 || tid < 128) ? sp[tid + 256] : make_uint4(0, 0, 0, 0);
+        for (int tx = 0; tx < ntx; tx++) {
+          const int cur = tx & 1;
+          uint4* dst4 = (uint4*)s_tile[cur];
+          dst4[tid] = p0;
+          if (!kL3 || tid < 128) dst4[tid + 256] = p1;
+          ht4r::lds_sync();
+          if (tx + 1 < ntx) {
+            const uint4* sn = (const uint4*)(row_tiles + (size_t)(tx + 1) * kTileBytes);
+            p0 = sn[tid];
+            if (!kL3 || tid < 128) p1 = sn[tid + 256];
+          }
+          const int base_col = tx * 128 + lane_hi8;
 #pragma unroll
-        for (int gi = 0; gi < 4; gi++) {
-          const int g = gh * 4 + gi;
-          cw[gi] = ht4r::load_g_word<Mode>(tb + (size_t)g * kGBytes, w, lane);
+          for (int g = 0; g < 8; g++) {
+            uint32_t wh[4];
+            if constexpr (kL3)
+              ht4r::decode_l3_lds_h4<Mode>(s_tile[cur] + g * 192 + w * 24, iw_end, iw_prev, rsh,
+                                           wh);
+            else
+              ht4r::decode_cw_h4<Mode>(s_tile[cur][g * 256 + w * 32 + lane], lane, wh);
+            const int col = base_col + g * 16;
+            a0 = ht4r::dot8_h4_h4(wh, hp0 + col, a0);
+            if (nb > 1) a1 = ht4r::dot8_h4_h4(wh, hp1 + col, a1);
+            if (nb > 2) a2 = ht4r::dot8_h4_h4(wh, hp2 + col, a2);
+            if (nb > 3) a3 = ht4r::dot8_h4_h4(wh, hp3 + col, a3);
+            if (nb > 4) a4 = ht4r::dot8_h4_h4(wh, hp4 + col, a4);
+          }
         }
+      }
+    } else {
+      for (int tx = 0; tx < ntx; tx++) {
+        const uint8_t* tb = row_tiles + (size_t)tx * kTileBytes;
+        const int base_col = tx * 128 + lane_hi8;
+#pragma nounroll
+        for (int gh = 0; gh < 2; gh++) {
+          uint32_t cw[4];
 #pragma unroll
-        for (int gi = 0; gi < 4; gi++) {
-          const int g = gh * 4 + gi;
-          uint32_t wh[4];
-          ht4r::decode_cw_h4<Mode>(cw[gi], lane, wh);
-          const int col = base_col + g * 16;
-          a0 = ht4r::dot8_h4_h4(wh, hp0 + col, a0);
-          if (nb > 1) a1 = ht4r::dot8_h4_h4(wh, hp1 + col, a1);
+          for (int gi = 0; gi < 4; gi++) {
+            const int g = gh * 4 + gi;
+            cw[gi] = ht4r::load_g_word<Mode>(tb + (size_t)g * 1024u, w, lane);
+          }
+#pragma unroll
+          for (int gi = 0; gi < 4; gi++) {
+            const int g = gh * 4 + gi;
+            uint32_t wh[4];
+            ht4r::decode_cw_h4<Mode>(cw[gi], lane, wh);
+            const int col = base_col + g * 16;
+            a0 = ht4r::dot8_h4_h4(wh, hp0 + col, a0);
+            if (nb > 1) a1 = ht4r::dot8_h4_h4(wh, hp1 + col, a1);
+            if (nb > 2) a2 = ht4r::dot8_h4_h4(wh, hp2 + col, a2);
+            if (nb > 3) a3 = ht4r::dot8_h4_h4(wh, hp3 + col, a3);
+            if (nb > 4) a4 = ht4r::dot8_h4_h4(wh, hp4 + col, a4);
+          }
         }
       }
     }
@@ -1490,6 +1927,18 @@ __global__ __launch_bounds__(256, 4) void k_ht4r_moe_dn_g2_h(
       a1 += __shfl_xor(a1, 16, 32);
       if (lane < 16) sz[1][w * 16 + lane] = a1;
     }
+    if (nb > 2) {
+      a2 += __shfl_xor(a2, 16, 32);
+      if (lane < 16) sz[2][w * 16 + lane] = a2;
+    }
+    if (nb > 3) {
+      a3 += __shfl_xor(a3, 16, 32);
+      if (lane < 16) sz[3][w * 16 + lane] = a3;
+    }
+    if (nb > 4) {
+      a4 += __shfl_xor(a4, 16, 32);
+      if (lane < 16) sz[4][w * 16 + lane] = a4;
+    }
     __syncthreads();
     if (w < nb) {
       float v[4];
@@ -1497,7 +1946,7 @@ __global__ __launch_bounds__(256, 4) void k_ht4r_moe_dn_g2_h(
       for (int j = 0; j < 4; j++) v[j] = sz[w][j * 32 + lane];
       hv2::fwht128(v[0], v[1], v[2], v[3], lane);
       const float* sv = svh + (size_t)e * (size_t)d + (size_t)ty * 128u;
-      const int sw = s_slots[w];
+      const int sw = sl[b0 + w];
       const int pw = sw / k;
       const float scale = hv2::kRs128 * topw[(size_t)pw * id_stride + (sw - pw * k)];
       float* dst = pairs + (size_t)sw * (size_t)d + (size_t)ty * 128u;
@@ -1507,7 +1956,7 @@ __global__ __launch_bounds__(256, 4) void k_ht4r_moe_dn_g2_h(
         dst[r] = v[j] * scale * sv[r];
       }
     }
-    if (b0 + 2 < ns) __syncthreads();
+    if (b0 + 5 < ns) __syncthreads();
   }
 }
 
@@ -1519,16 +1968,16 @@ QWENOX_TU_API void launch_k_ht43_moe_gu_mid_g2_h(int max_groups, const uint8_t* 
                                                  hipStream_t st_, int mode) {
   const dim3 grid((unsigned)(mid / 128), (unsigned)max_groups, 1);
   if (mode == 4)
-    k_ht43_moe_gu_mid_g2_h<4><<<grid, 512, 0, st_>>>(
+    k_ht43_moe_gu_mid_g2_h<4><<<grid, 256, 0, st_>>>(
         codes, gu_svh, dn_suh, x_rot, gexp, gn, gsl, ngrp, hid, d, mid, k);
   else if (mode == 3)
-    k_ht43_moe_gu_mid_g2_h<3><<<grid, 512, 0, st_>>>(
+    k_ht43_moe_gu_mid_g2_h<3><<<grid, 256, 0, st_>>>(
         codes, gu_svh, dn_suh, x_rot, gexp, gn, gsl, ngrp, hid, d, mid, k);
   else if (mode == 2)
-    k_ht43_moe_gu_mid_g2_h<2><<<grid, 512, 0, st_>>>(
+    k_ht43_moe_gu_mid_g2_h<2><<<grid, 256, 0, st_>>>(
         codes, gu_svh, dn_suh, x_rot, gexp, gn, gsl, ngrp, hid, d, mid, k);
   else
-    k_ht43_moe_gu_mid_g2_h<1><<<grid, 512, 0, st_>>>(
+    k_ht43_moe_gu_mid_g2_h<1><<<grid, 256, 0, st_>>>(
         codes, gu_svh, dn_suh, x_rot, gexp, gn, gsl, ngrp, hid, d, mid, k);
 }
 
