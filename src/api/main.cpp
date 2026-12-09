@@ -1626,6 +1626,7 @@ const OverrideField kOverrideFields[] = {
     {"top_p", 'n', 0.0, 1.0},
     {"top_k", 'i', 0, 2147483647.0},
     {"min_p", 'n', 0.0, 1.0},
+    {"seed", 'i', -1, 2147483647.0},  // -1 = random per request (strips a client seed)
     {"presence_penalty", 'n', -2.0, 2.0},
     {"frequency_penalty", 'n', -2.0, 2.0},
     {"repeat_last_n", 'i', -1, 2147483647.0},
@@ -1833,6 +1834,18 @@ void apply_overrides(json* body, Api api, http::Response* r) {
             } else if (!has_rp && !has_alias) {
                 (*body)["repeat_penalty"] = e["value"];
                 changed.push_back(k);
+            }
+        } else if (k == "seed") {
+            // -1 means random per request: "force" strips a client-pinned
+            // seed so the parser's random path runs; "default" only applies
+            // when the client omitted seed, which is already random.
+            if (e["value"].get<long long>() < 0) {
+                if (e["mode"] == "force" && body->contains("seed") && !(*body)["seed"].is_null()) {
+                    body->erase("seed");
+                    changed.push_back(k);
+                }
+            } else {
+                put(*body, "seed", e, k);
             }
         } else {
             put(*body, k.c_str(), e, k);

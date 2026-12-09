@@ -159,6 +159,18 @@ python tools/api/api_disconnect_test.py --api build/qwenox-win.exe --slots 2
 
 成功时末尾输出 `RESULT PASS`。
 
+### API 服务端覆盖验证
+
+`tools/api/api_override_verify.sh` 验证 `/admin/overrides` 服务端参数覆盖（控制台「采样」子页）的功能、持久化与鉴权。覆盖校验（非法字段/模式/取值返回 400）、强制/默认值/上限语义、贪心与思考字段改写、`seed` 覆盖（固定种子的改写与注入、`-1` 剥掉客户端固定种子恢复每次请求随机）、`X-Qwenox-Overrides` 响应头、重启后覆盖表从文件恢复以及 `QWENOX_API_ADMIN_KEY` 管理密钥鉴权。
+
+脚本在 Linux 下用生产环境变量（`start_hgn.sh --check`）于 `:8732` 起真实引擎、`:8733` 起测试 API，需要 `gfx1151` GPU 与已配置的模型；覆盖表写入临时文件，不影响 `data/api-overrides.json`。先运行 `bash build.sh api`（可用 `SKIP_BUILD=1` 跳过构建），再执行：
+
+```bash
+bash tools/api/api_override_verify.sh
+```
+
+成功时最后一行输出 `API OVERRIDE VERIFY: PASS`；脚本自动停止本次启动的引擎与 API 并删除临时目录，运行日志保留在 `logs/apiovr-*.log`。
+
 ## 启动服务
 
 构建完成后的模型准备、网页启动器、无图形环境备用方式和停止方法统一见 [QUICKSTART.md](QUICKSTART.md)，本文不再重复启动步骤。

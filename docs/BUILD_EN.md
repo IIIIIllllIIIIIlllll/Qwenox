@@ -140,6 +140,18 @@ python3 tools/api/chat_template_ab_test.py --tpl-cli build/tpl_cli \
 
 Every case must have the same success/failure status on both sides, and successful renders must match byte for byte. Success ends with `PASS: <count> comparisons, 0 failures`. Repeat `--gguf` for additional weights. The test only reads GGUF metadata and creates no files.
 
+### API Server-Override Verification
+
+`tools/api/api_override_verify.sh` verifies the `/admin/overrides` server-side parameter overrides (the console's Sampling page): function, persistence, and authorization. It covers validation (unknown fields/modes/out-of-range values return 400), force/default/cap semantics, greedy and thinking-field rewrites, `seed` overrides (fixed-seed rewrite and injection; `-1` strips a client-pinned seed so each request is random again), the `X-Qwenox-Overrides` response header, override-table reload across restarts, and `QWENOX_API_ADMIN_KEY` authorization.
+
+On Linux the script starts a real engine on `:8732` and a test API on `:8733` with the production environment (`start_hgn.sh --check`), requiring a `gfx1151` GPU and a configured model; the override table is written to a temporary file and `data/api-overrides.json` is never touched. Run `bash build.sh api` first (or `SKIP_BUILD=1` to skip the build), then:
+
+```bash
+bash tools/api/api_override_verify.sh
+```
+
+Success ends with `API OVERRIDE VERIFY: PASS`. The script stops the engine and API it started and removes the temporary directory; run logs stay in `logs/apiovr-*.log`.
+
 ## Starting the Service
 
 For model preparation, the web launcher, the headless fallback, and service

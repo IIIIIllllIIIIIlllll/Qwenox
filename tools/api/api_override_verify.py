@@ -109,6 +109,8 @@ def run_main(file):
         ("未知模式", {"top_p": {"mode": "bogus", "value": 0.5}}),
         ("缺 value", {"top_p": {"mode": "force"}}),
         ("max_tokens = 0", {"max_tokens": {"mode": "force", "value": 0}}),
+        ("seed 小于 -1", {"seed": {"mode": "force", "value": -2}}),
+        ("seed 非整数", {"seed": {"mode": "force", "value": 1.5}}),
     ]:
         st, _, text = set_table(bad)
         check("拒绝非法覆盖：" + name + " -> 400", st == 400, "%s %s" % (st, text[:200]))
@@ -202,6 +204,31 @@ def run_main(file):
     st, ov, out, rs, n, raw = chat({"temperature": 0, "enable_thinking": False, "max_tokens": 8})
     check("强制上限：客户端更小的 max_tokens=8 保持不变", st == 200 and n <= 8 and "max_tokens" not in ov,
           "%s %s %s" % (st, n, ov))
+
+    st, j, text = set_table({"seed": {"mode": "force", "value": 4242}})
+    check("设置强制 seed=4242 表成功", st == 200, text)
+    sbody = {"temperature": 1.2, "enable_thinking": False, "max_tokens": 24}
+    st, ov1, out1, rs1, n1, raw = chat(sbody)
+    st2, ov2, out2, rs2, n2, raw2 = chat(sbody)
+    check("强制 seed=4242：两次采样输出逐位一致",
+          st == 200 and st2 == 200 and out1 and out1 == out2, "%r vs %r" % (out1, out2))
+    check("强制 seed=4242：覆盖头列出 seed", "seed" in ov1 and "seed" in ov2, "%s %s" % (ov1, ov2))
+    st, ov, out, rs, n, raw = chat(dict(sbody, seed=7))
+    check("强制 seed=4242：客户端 seed=7 被改写", st == 200 and "seed" in ov, "%s %s" % (st, ov))
+
+    st, j, text = set_table({"seed": {"mode": "force", "value": -1}})
+    check("设置强制 seed=-1 表成功", st == 200, text)
+    st, ov, out, rs, n, raw = chat(dict(sbody, seed=7))
+    check("强制 seed=-1：客户端固定种子被剥掉", st == 200 and "seed" in ov, "%s %s" % (st, ov))
+    st, ov, out, rs, n, raw = chat(sbody)
+    check("强制 seed=-1：客户端不传 seed 时不改写", st == 200 and "seed" not in ov, "%s %s" % (st, ov))
+
+    st, j, text = set_table({"seed": {"mode": "default", "value": 4242}})
+    check("设置默认值 seed=4242 表成功", st == 200, text)
+    st, ov, out, rs, n, raw = chat(sbody)
+    check("默认值 seed：客户端不传 -> 注入", st == 200 and "seed" in ov, "%s %s" % (st, ov))
+    st, ov, out, rs, n, raw = chat(dict(sbody, seed=7))
+    check("默认值 seed：客户端传了 -> 不改写", st == 200 and "seed" not in ov, "%s %s" % (st, ov))
 
     st, j, text = set_table({"overrides": PERSIST_TABLE})
     check("设置持久化测试表（{overrides: ...} 包装格式）",
