@@ -7,7 +7,7 @@
  *   请求页无筛选条件时走 /reqstat/page 服务端分页（可翻阅全部历史）；
  *   设了筛选条件回退到 tail 最近 1000 条内存过滤。用量页走 /reqstat/usage
  *   的小时聚合（后端进程内缓存，已结束的小时只扫描一次），前端再按本地日汇总。
- * - 界面风格（卡带 / 打孔机 / 构成主义 / Frutiger Aero）存 localStorage，<html data-style> 切换皮肤，见"界面风格"一节。
+ * - 界面风格（卡带 / 打孔机 / 构成主义 / Frutiger Aero / 褪色包装 / 千禧艺术字）存 localStorage，<html data-style> 切换皮肤，见"界面风格"一节。
  */
 
 // ---------------- 多语言 ----------------
@@ -16,7 +16,9 @@ const I18N = {
   zh: {
     "app.title": "Qwenox 控制台",
     "hint.theme": "切换明暗主题",
-    "hint.style": "切换界面风格（卡带 / 打孔机 / 构成主义 / Frutiger Aero / 褪色包装 / 千禧艺术字）",
+    "hint.style": "切换界面风格",
+    "style.cassette": "卡带", "style.punch": "打孔机", "style.constructivist": "构成主义",
+    "style.aero": "Frutiger Aero", "style.faded": "褪色包装", "style.wordart": "千禧艺术字",
     "nav.overview": "总览", "nav.weights": "权重", "nav.usage": "用量", "nav.requests": "请求", "nav.logs": "日志",
     "common.loading": "加载中…",
     "common.refresh": "刷新", "common.all": "全部", "common.read_failed": "读取失败",
@@ -204,7 +206,9 @@ const I18N = {
   en: {
     "app.title": "Qwenox console",
     "hint.theme": "toggle light/dark theme",
-    "hint.style": "switch UI style (cassette / punch card / constructivist / Frutiger Aero / faded / WordArt)",
+    "hint.style": "Switch UI style",
+    "style.cassette": "Cassette", "style.punch": "Punch card", "style.constructivist": "Constructivist",
+    "style.aero": "Frutiger Aero", "style.faded": "Faded packaging", "style.wordart": "Millennium WordArt",
     "nav.overview": "Overview", "nav.weights": "Weights", "nav.usage": "Usage", "nav.requests": "Requests", "nav.logs": "Logs",
     "common.loading": "Loading…",
     "common.refresh": "Refresh", "common.all": "All", "common.read_failed": "read failed",
@@ -465,8 +469,8 @@ document.getElementById("theme-btn").addEventListener("click", () => {
 
 // ---------------- 界面风格 ----------------
 // 每种风格一份 skin-<名>.css，规则全部挂在 <html data-style="<名>"> 下，页面预加载全部皮肤，
-// 切换只改属性。旋钮按 STYLES 顺序轮换，data-pos 决定指针角度。
-// 新增风格：STYLES 加一项；index.html 加 link 与首帧脚本白名单；各皮肤的旋钮 CSS 加档位。
+// 切换只改属性。#style-sel 下拉直接选风格，无需轮换。
+// 新增风格：STYLES 加一项；index.html 加 link、下拉 option 与首帧脚本白名单。
 const STYLES = ["cassette", "punch", "constructivist", "aero", "faded", "wordart"];
 // 显示累计请求数的风格（打孔机读卡计数器 / 构成主义海报大数字 / 褪色包装小票流水号 / 千禧艺术字访客计数器）
 const COUNT_STYLES = ["punch", "constructivist", "faded", "wordart"];
@@ -474,7 +478,7 @@ const COUNT_STYLES = ["punch", "constructivist", "faded", "wordart"];
 function applyStyle(s) {
   if (!STYLES.includes(s)) s = STYLES[0];
   document.documentElement.dataset.style = s;
-  document.getElementById("style-btn").dataset.pos = s;
+  document.getElementById("style-sel").value = s;
   try { localStorage.setItem("qwenox-style", s); } catch (e) { /* 隐私模式 */ }
   if (COUNT_STYLES.includes(s)) readerCountRefresh();
 }
@@ -483,9 +487,8 @@ function initStyle() {
   try { saved = localStorage.getItem("qwenox-style"); } catch (e) { /* 同上 */ }
   applyStyle(saved || document.documentElement.dataset.style);
 }
-document.getElementById("style-btn").addEventListener("click", () => {
-  const cur = STYLES.indexOf(document.documentElement.dataset.style);
-  applyStyle(STYLES[(cur + 1) % STYLES.length]);
+document.getElementById("style-sel").addEventListener("change", (e) => {
+  applyStyle(e.target.value);
   if (currentPage === "usage") drawUsageChart();  // 图表颜色/字体跟随皮肤
 });
 

@@ -610,10 +610,14 @@ html[data-theme="dark"] .ov-alert-title { color: #ff6b5e; }
     <span class="led"><i class="lamp lamp-warn" data-i18n-title="led.warn_tip" title="告警"></i>WARN</span>
   </div>
   <div class="sidebar-foot">
-    <button class="style-knob" id="style-btn" data-pos="cassette" data-i18n-title="hint.style" title="切换界面风格">
-      <span class="sk-scale"><span class="sk-a">CASSETTE</span><span class="sk-b">PUNCH</span><span class="sk-c">CONSTRUCT</span><span class="sk-d">AERO</span><span class="sk-e">FADED</span><span class="sk-f">WORDART</span></span>
-      <span class="sk-dial"><span class="sk-pointer"></span></span>
-    </button>
+    <select id="style-sel" data-i18n-title="hint.style" title="切换界面风格">
+      <option value="cassette" data-i18n="style.cassette">卡带</option>
+      <option value="punch" data-i18n="style.punch">打孔机</option>
+      <option value="constructivist" data-i18n="style.constructivist">构成主义</option>
+      <option value="aero" data-i18n="style.aero">Frutiger Aero</option>
+      <option value="faded" data-i18n="style.faded">褪色包装</option>
+      <option value="wordart" data-i18n="style.wordart">千禧艺术字</option>
+    </select>
     <button class="hw-switch" id="lang-btn">
       <span class="hw-switch-slot"><span class="hw-switch-knob"></span></span>
       <span class="hw-switch-label">EN</span>

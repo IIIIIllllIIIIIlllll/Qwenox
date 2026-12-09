@@ -759,51 +759,6 @@
 }
 [data-style="punch"] .hw-switch.on .hw-switch-knob { transform: translateY(16px); }
 
-/* 风格旋钮：每个档位一种风格，以后加风格就是多一个档位 */
-[data-style="punch"] .style-knob {
-  display: grid;
-  justify-items: center;
-  gap: 4px;
-  padding: 0; border: 0; background: none;
-  color: var(--hw-panel-ink);
-  cursor: pointer;
-}
-[data-style="punch"] .sk-scale {
-  display: flex; gap: 12px;
-  font: 700 9px/1 var(--f-hw); letter-spacing: .1em;
-  color: var(--hw-panel-sub);
-}
-[data-style="punch"] .style-knob[data-pos="punch"] .sk-b,
-[data-style="punch"] .style-knob[data-pos="cassette"] .sk-a,
-[data-style="punch"] .style-knob[data-pos="constructivist"] .sk-c,
-[data-style="punch"] .style-knob[data-pos="aero"] .sk-d,
-[data-style="punch"] .style-knob[data-pos="faded"] .sk-e,
-[data-style="punch"] .style-knob[data-pos="wordart"] .sk-f { color: #ffd98a; }
-[data-style="punch"] .sk-dial {
-  position: relative;
-  width: 40px; height: 40px;
-  border-radius: 50%;
-  background:
-    repeating-conic-gradient(rgba(255, 255, 255, .06) 0 6deg, transparent 6deg 12deg),
-    radial-gradient(circle at 38% 32%, #4a4f55, #15181b 70%);
-  box-shadow: 0 0 0 3px #0e1318, 0 3px 6px rgba(0, 0, 0, .6), inset 0 1px 0 rgba(255, 255, 255, .2);
-  transition: transform .25s cubic-bezier(.5, 1.6, .5, 1);
-}
-[data-style="punch"] .sk-pointer {
-  position: absolute;
-  left: 50%; top: 4px;
-  width: 3px; height: 14px;
-  margin-left: -1.5px;
-  border-radius: 1px;
-  background: #f0ece2;
-}
-[data-style="punch"] .style-knob[data-pos="cassette"] .sk-dial { transform: rotate(-75deg); }
-[data-style="punch"] .style-knob[data-pos="punch"] .sk-dial { transform: rotate(-45deg); }
-[data-style="punch"] .style-knob[data-pos="constructivist"] .sk-dial { transform: rotate(-15deg); }
-[data-style="punch"] .style-knob[data-pos="aero"] .sk-dial { transform: rotate(15deg); }
-[data-style="punch"] .style-knob[data-pos="faded"] .sk-dial { transform: rotate(45deg); }
-[data-style="punch"] .style-knob[data-pos="wordart"] .sk-dial { transform: rotate(75deg); }
-
 /* ================= 铭牌 ================= */
 [data-style="punch"] .plate { grid-area: plate; display: flex; align-items: center; gap: 18px; }
 [data-style="punch"] .plate-tag {
@@ -945,11 +900,10 @@
   [data-style="punch"] .nav-btn { height: 40px; padding: 5px 6px; font-size: 13px; }
   [data-style="punch"] .leds { gap: 14px; }
   [data-style="punch"] .sidebar-foot { gap: 16px; }
-  [data-style="punch"] .sk-scale { display: none; }
 }
 /* 右侧装饰件（磁带轮 / 读卡机 / 寄存器灯）是推理状态指示，减少动画时照常动 */
 @media (prefers-reduced-motion: reduce) {
   [data-style="punch"] .page { animation: none; }
   [data-style="punch"] .brand-dot.busy { animation: none; }
-  [data-style="punch"] .nav-btn, [data-style="punch"] .hw-switch-knob, [data-style="punch"] .sk-dial, [data-style="punch"] .bar-fill { transition: none; }
+  [data-style="punch"] .nav-btn, [data-style="punch"] .hw-switch-knob, [data-style="punch"] .bar-fill { transition: none; }
 }

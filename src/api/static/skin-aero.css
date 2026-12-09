@@ -411,19 +411,6 @@
 [data-style="aero"] .hw-switch-knob { position: absolute; left: 2px; top: 2px; width: 16px; height: 16px; border-radius: 50%; background: radial-gradient(circle at 32% 24%, #fff, #e2f5f7 43%, #9fc8d2 78%, #f2ffff); box-shadow: 0 2px 4px rgba(15, 66, 88, .4), inset 0 1px 1px #fff; transition: transform .18s ease; }
 [data-style="aero"] .hw-switch.on .hw-switch-slot { background: linear-gradient(#36c9ec, #008fc9); }
 [data-style="aero"] .hw-switch.on .hw-switch-knob { transform: translateX(18px); }
-[data-style="aero"] .style-knob { display: grid; justify-items: center; gap: 5px; padding: 0; border: 0; background: none; color: var(--ink-mid); cursor: pointer; }
-[data-style="aero"] .sk-scale { display: flex; gap: 8px; font: 600 8px/1 var(--f-aero); letter-spacing: .03em; }
-[data-style="aero"] .sk-scale span { opacity: .55; }
-[data-style="aero"] .style-knob[data-pos="cassette"] .sk-a, [data-style="aero"] .style-knob[data-pos="punch"] .sk-b, [data-style="aero"] .style-knob[data-pos="constructivist"] .sk-c, [data-style="aero"] .style-knob[data-pos="aero"] .sk-d, [data-style="aero"] .style-knob[data-pos="faded"] .sk-e, [data-style="aero"] .style-knob[data-pos="wordart"] .sk-f { opacity: 1; color: var(--blue-deep); }
-[data-style="aero"] .sk-dial { position: relative; width: 38px; height: 38px; border: 1px solid rgba(38, 112, 139, .4); border-radius: 50%; background: radial-gradient(circle at 32% 24%, #fff, #e0f5f8 38%, #94c7d5 72%, #f1ffff 76%, #6d9faf); box-shadow: 0 3px 7px rgba(12, 67, 89, .35), inset 0 1px 2px #fff; transition: transform .25s cubic-bezier(.5, 1.6, .5, 1); }
-[data-style="aero"] .sk-pointer { position: absolute; left: 50%; top: 4px; width: 3px; height: 14px; margin-left: -1.5px; border-radius: 3px; background: #006da9; box-shadow: 0 1px 0 #fff; }
-[data-style="aero"] .style-knob[data-pos="cassette"] .sk-dial { transform: rotate(-75deg); }
-[data-style="aero"] .style-knob[data-pos="punch"] .sk-dial { transform: rotate(-45deg); }
-[data-style="aero"] .style-knob[data-pos="constructivist"] .sk-dial { transform: rotate(-15deg); }
-[data-style="aero"] .style-knob[data-pos="aero"] .sk-dial { transform: rotate(15deg); }
-[data-style="aero"] .style-knob[data-pos="faded"] .sk-dial { transform: rotate(45deg); }
-[data-style="aero"] .style-knob[data-pos="wordart"] .sk-dial { transform: rotate(75deg); }
-
 [data-style="aero"] .plate { grid-area: plate; display: flex; align-items: center; }
 [data-style="aero"] .plate-tag { padding: 5px 16px; border: 1px solid rgba(255, 255, 255, .7); border-radius: 999px; background: linear-gradient(rgba(246, 255, 255, .72), rgba(159, 216, 226, .48)); color: var(--ink-mid); font: 600 11px/1 var(--f-aero); letter-spacing: .16em; box-shadow: inset 0 1px 0 #fff, 0 2px 5px rgba(4, 65, 85, .18); }
 [data-style="aero"] .plate-aero { width: 58px; height: 3px; margin-left: 10px; border-radius: 3px; background: linear-gradient(90deg, #5cecff, transparent); }
@@ -463,7 +450,6 @@
   [data-style="aero"] .console { padding: 8px 16px; }
   [data-style="aero"] .nav-btn { height: 34px; }
   [data-style="aero"] .aero-scene { height: 185px; }
-  [data-style="aero"] .sk-dial { width: 32px; height: 32px; }
 }
 @media (max-width: 980px) {
   [data-style="aero"] .chassis { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); grid-template-areas: "console" "crt"; padding: 10px; gap: 12px; }
@@ -491,9 +477,8 @@
   [data-style="aero"] .nav-btn { flex: 1 0 auto; height: 33px; padding: 0 11px; font-size: 12px; }
   [data-style="aero"] .leds { gap: 11px; }
   [data-style="aero"] .sidebar-foot { gap: 14px; }
-  [data-style="aero"] .sk-scale { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   [data-style="aero"] .page, [data-style="aero"] .aero-scene, [data-style="aero"] .aero-bubble, [data-style="aero"] .brand-dot.busy { animation: none; }
-  [data-style="aero"] .nav-btn, [data-style="aero"] .hw-switch-knob, [data-style="aero"] .sk-dial, [data-style="aero"] .bar-fill { transition: none; }
+  [data-style="aero"] .nav-btn, [data-style="aero"] .hw-switch-knob, [data-style="aero"] .bar-fill { transition: none; }
 }

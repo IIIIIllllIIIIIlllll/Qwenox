@@ -761,35 +761,6 @@
 [data-style="wordart"] .hw-switch-knob { position: absolute; left: 2px; top: 1px; width: 16px; height: 16px; border: 2px solid #000; border-radius: 50%; background: #fff; transition: transform .18s ease; }
 [data-style="wordart"] .hw-switch.on .hw-switch-knob { transform: translateX(16px); background: #ffff00; }
 
-/* 风格旋钮：6 档彩盘 */
-[data-style="wordart"] .style-knob { display: grid; justify-items: center; gap: 4px; padding: 0; border: 0; background: none; color: var(--ink); cursor: pointer; }
-[data-style="wordart"] .sk-scale { display: flex; gap: 8px; font: 900 8px/1 var(--f-hei); letter-spacing: .03em; }
-[data-style="wordart"] .sk-scale span { opacity: .55; }
-[data-style="wordart"] .style-knob[data-pos="cassette"] .sk-a,
-[data-style="wordart"] .style-knob[data-pos="punch"] .sk-b,
-[data-style="wordart"] .style-knob[data-pos="constructivist"] .sk-c,
-[data-style="wordart"] .style-knob[data-pos="aero"] .sk-d,
-[data-style="wordart"] .style-knob[data-pos="faded"] .sk-e,
-[data-style="wordart"] .style-knob[data-pos="wordart"] .sk-f { opacity: 1; color: #ff0077; text-shadow: 0 0 6px #ffee00; }
-[data-style="wordart"][data-theme="dark"] .style-knob[data-pos="wordart"] .sk-f { color: #ffee00; text-shadow: 0 0 6px #ff00cc; }
-[data-style="wordart"] .sk-dial {
-  position: relative;
-  width: 36px;
-  height: 36px;
-  border: 2px solid #000;
-  border-radius: 50%;
-  background: conic-gradient(#ff0099, #ffee00, #00ff66, #00ddff, #9900ff, #ff0099);
-  box-shadow: 2px 2px 0 #1b0038, inset 0 1px 2px #fff;
-  transition: transform .25s cubic-bezier(.5, 1.6, .5, 1);
-}
-[data-style="wordart"] .sk-pointer { position: absolute; left: 50%; top: 3px; width: 4px; height: 14px; margin-left: -2px; border: 1px solid #000; border-radius: 2px; background: #fff; }
-[data-style="wordart"] .style-knob[data-pos="cassette"] .sk-dial { transform: rotate(-75deg); }
-[data-style="wordart"] .style-knob[data-pos="punch"] .sk-dial { transform: rotate(-45deg); }
-[data-style="wordart"] .style-knob[data-pos="constructivist"] .sk-dial { transform: rotate(-15deg); }
-[data-style="wordart"] .style-knob[data-pos="aero"] .sk-dial { transform: rotate(15deg); }
-[data-style="wordart"] .style-knob[data-pos="faded"] .sk-dial { transform: rotate(45deg); }
-[data-style="wordart"] .style-knob[data-pos="wordart"] .sk-dial { transform: rotate(75deg); }
-
 /* ================= 底部老站页脚铭牌 ================= */
 [data-style="wordart"] .plate {
   grid-area: plate;
@@ -846,7 +817,6 @@
   [data-style="wordart"] .wa-stage { min-height: 190px; padding: 10px 8px; }
   [data-style="wordart"] .wa-hero-line1 { font-size: 22px; }
   [data-style="wordart"] .wa-hero-line2 { font-size: 29px; }
-  [data-style="wordart"] .sk-dial { width: 32px; height: 32px; }
 }
 @media (max-width: 980px) {
   [data-style="wordart"] .chassis { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); grid-template-areas: "console" "crt"; padding: 8px; gap: 10px; }
@@ -859,7 +829,6 @@
   [data-style="wordart"] .main { padding: 0 12px 12px; font-size: 13px; }
   [data-style="wordart"] .wa-marquee { margin: 6px -12px 0; }
   [data-style="wordart"] .page-head h1 { font-size: 24px; }
-  [data-style="wordart"] .sk-scale { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   [data-style="wordart"] .page,
@@ -871,5 +840,5 @@
   [data-style="wordart"] .bar-fill,
   [data-style="wordart"] .pill.busy,
   [data-style="wordart"] .brand-dot.busy { animation: none; }
-  [data-style="wordart"] .nav-btn, [data-style="wordart"] .hw-switch-knob, [data-style="wordart"] .sk-dial, [data-style="wordart"] .bar-fill { transition: none; }
+  [data-style="wordart"] .nav-btn, [data-style="wordart"] .hw-switch-knob, [data-style="wordart"] .bar-fill { transition: none; }
 }

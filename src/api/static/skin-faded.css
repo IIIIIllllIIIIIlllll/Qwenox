@@ -872,24 +872,16 @@ html[lang="en"][data-style="faded"] #req-table td:nth-child(12)::before { conten
 [data-style="faded"] body:has(#busy-dot.down, #busy-dot.exited) .lamp-warn { border-color: #E8B7B4; background: #D98E8A; }
 @keyframes fade-blink { 50% { opacity: .35; } }
 [data-style="faded"] .sidebar-foot { display: flex; align-items: center; gap: 14px; }
-/* 风格旋钮：印在封口上的刻度盘 */
-[data-style="faded"] .style-knob { display: flex; align-items: center; gap: 7px; padding: 0; border: 0; background: none; color: inherit; cursor: pointer; }
-[data-style="faded"] .sk-scale { display: flex; flex-direction: column; font: 600 8px/1.05 var(--f-pack); letter-spacing: .03em; text-align: right; }
-[data-style="faded"] .sk-scale span { opacity: .5; }
-[data-style="faded"] .style-knob[data-pos="cassette"] .sk-a,
-[data-style="faded"] .style-knob[data-pos="punch"] .sk-b,
-[data-style="faded"] .style-knob[data-pos="constructivist"] .sk-c,
-[data-style="faded"] .style-knob[data-pos="aero"] .sk-d,
-[data-style="faded"] .style-knob[data-pos="faded"] .sk-e,
-[data-style="faded"] .style-knob[data-pos="wordart"] .sk-f { opacity: 1; }
-[data-style="faded"] .sk-dial { position: relative; width: 30px; height: 30px; border: 1.5px solid #E6E0CE; border-radius: 50%; transition: transform .25s cubic-bezier(.5, 1.5, .5, 1); }
-[data-style="faded"] .sk-pointer { position: absolute; left: 50%; top: 2px; width: 2px; height: 11px; margin-left: -1px; background: #E6E0CE; }
-[data-style="faded"] .style-knob[data-pos="cassette"] .sk-dial { transform: rotate(-75deg); }
-[data-style="faded"] .style-knob[data-pos="punch"] .sk-dial { transform: rotate(-45deg); }
-[data-style="faded"] .style-knob[data-pos="constructivist"] .sk-dial { transform: rotate(-15deg); }
-[data-style="faded"] .style-knob[data-pos="aero"] .sk-dial { transform: rotate(15deg); }
-[data-style="faded"] .style-knob[data-pos="faded"] .sk-dial { transform: rotate(45deg); }
-[data-style="faded"] .style-knob[data-pos="wordart"] .sk-dial { transform: rotate(75deg); }
+/* 底条上的风格下拉：封口条是深青色，笔迹/箭头改用包装纸浅色 */
+[data-style="faded"] #style-sel {
+  border-bottom-color: rgba(230, 224, 206, .55);
+  color: #E6E0CE;
+  font: 600 12px/1.3 var(--f-pack);
+  letter-spacing: .06em;
+  background:
+    linear-gradient(45deg, transparent 50%, #E6E0CE 50%) right 3px top 55% / 5px 5px no-repeat,
+    linear-gradient(-45deg, transparent 50%, #E6E0CE 50%) right 0 top 55% / 5px 5px no-repeat;
+}
 [data-style="faded"] .hw-switch { display: flex; align-items: center; gap: 5px; padding: 0; border: 0; background: none; color: inherit; font: 600 11px/1 var(--f-pack); cursor: pointer; }
 [data-style="faded"] .hw-switch-slot { position: relative; width: 30px; height: 16px; border: 1.5px solid #E6E0CE; }
 [data-style="faded"] .hw-switch-knob { position: absolute; left: 2px; top: 2px; width: 9px; height: 9px; background: #E6E0CE; transition: transform .18s ease; }
@@ -926,7 +918,6 @@ html[lang="en"][data-style="faded"] #req-table td:nth-child(12)::before { conten
   [data-style="faded"] .crt-glass { left: 8px; width: calc(100% - 16px); top: 80px; bottom: 8px; transform: none; }
   [data-style="faded"] .main { padding: 20px 16px 24px; font-size: 13px; }
   [data-style="faded"] .fade-tape { width: 70px; }
-  [data-style="faded"] .sk-scale { display: none; }
 }
 @media (max-height: 700px) {
   [data-style="faded"] .fade-logo { font-size: 44px; top: 14px; }
@@ -936,5 +927,5 @@ html[lang="en"][data-style="faded"] #req-table td:nth-child(12)::before { conten
 }
 @media (prefers-reduced-motion: reduce) {
   [data-style="faded"] .brand-dot.busy, [data-style="faded"] .brand-dot.starting { animation: none; }
-  [data-style="faded"] .sk-dial, [data-style="faded"] .hw-switch-knob, [data-style="faded"] .btn.primary { transition: none; }
+  [data-style="faded"] .hw-switch-knob, [data-style="faded"] .btn.primary { transition: none; }
 }
