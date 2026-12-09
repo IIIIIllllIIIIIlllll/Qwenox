@@ -1109,7 +1109,6 @@ std::vector<Check> validate(const Model& model) {
     if (rope <= 1 && max_context > rope_original)
         warn(TR("未开启 YaRN 且 MAX_CONTEXT 超过原生上下文，超出部分的位置编码未验证",
                 "YaRN is off and MAX_CONTEXT exceeds the native context; positions beyond it are unverified"));
-    const long effective_pool = std::max(max_context, kv_pool);
     if (kv_pool > 0 && kv_pool < max_context) {
 #ifdef _WIN32
         fail(TR("Windows 要求 KV_POOL_TOKENS=0 或不小于 MAX_CONTEXT",
@@ -1117,16 +1116,6 @@ std::vector<Check> validate(const Model& model) {
 #else
         hint(TR("KV_POOL_TOKENS 小于 MAX_CONTEXT：Linux 按 MAX_CONTEXT 计算有效池",
                 "KV_POOL_TOKENS < MAX_CONTEXT: Linux sizes the effective pool by MAX_CONTEXT"));
-#endif
-    }
-    const long kv_pool_limit = (model.get("KV_TYPE") == "q8" || model.get("KV_TYPE") == "nvfp4") ? 1048576 : 524288;
-    if (effective_pool > kv_pool_limit) {
-#ifdef _WIN32
-        fail(TR("有效 KV 池超过 Windows 上限（q8/nvfp4 为 1M，其他 512K）",
-                "Effective KV pool exceeds the Windows limit (1M for q8/nvfp4, 512K otherwise)"));
-#else
-        warn(TR("有效 KV 池超过 Windows 上限（q8/nvfp4 为 1M，其他 512K）：Linux 可尝试，但这份配置不能直接用于 Windows",
-                "Effective KV pool exceeds the Windows limit (1M for q8/nvfp4, 512K otherwise): fine to try on Linux, but this config will not work on Windows"));
 #endif
     }
 
