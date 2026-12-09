@@ -588,6 +588,23 @@ html[lang="en"][data-style="faded"] #req-table td:nth-child(12)::before { conten
 [data-style="faded"] .pager { padding-top: 8px; font-size: 13px; }
 [data-style="faded"] .pager-ctl { display: flex; align-items: baseline; gap: 10px; margin-left: auto; white-space: nowrap; }
 
+/* 日志：表格 → 逐条流水（只改显示，不改 DOM）。时间 + 级别一行，
+   分类 · 来源 · 接口一行（\A 强制换行），详情整块随文换行。 */
+[data-style="faded"] #log-table { font-size: 13px; }
+[data-style="faded"] #log-table thead { display: none; }
+[data-style="faded"] #log-table tbody tr { display: block; padding: 8px 0; border-bottom: 1px dashed var(--th); }
+[data-style="faded"] #log-table tbody tr:last-child { border-bottom: 0; }
+[data-style="faded"] #log-table td { display: inline; white-space: normal; }
+[data-style="faded"] #log-table td:nth-child(1) { font-weight: 700; }
+[data-style="faded"] #log-table td:nth-child(2) { margin-left: 8px; }
+[data-style="faded"] #log-table td:nth-child(3),
+[data-style="faded"] #log-table td:nth-child(4),
+[data-style="faded"] #log-table td:nth-child(5) { font-size: 12px; color: var(--th-mid); }
+[data-style="faded"] #log-table td:nth-child(3)::before { content: "\A"; white-space: pre; }
+[data-style="faded"] #log-table td:nth-child(4)::before,
+[data-style="faded"] #log-table td:nth-child(5)::before { content: " · "; }
+[data-style="faded"] #log-table td.log-detail-cell { display: block; min-width: 0; max-width: none; margin-top: 4px; }
+
 /* 采样：参数表 → 定制单（参数名 / 模式 / 手写值 / 说明） */
 [data-style="faded"] #ovr-table thead { display: none; }
 [data-style="faded"] #ovr-table tr { display: grid; grid-template-columns: 1fr auto; align-items: end; column-gap: 12px; padding: 7px 0; border-bottom: 1px dashed var(--th); }
