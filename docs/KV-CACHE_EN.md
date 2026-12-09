@@ -45,7 +45,10 @@ The engine selects storage precisions for the **main model trunk** and the **MTP
   leaving half of MALL for Q and output traffic) for MALL-pinned zone-split reduction with in-place FP32 online-softmax
   accumulation (`QWENOX_QSA_WMMA=0`, `QWENOX_QSA_UNION=0`,
   `QWENOX_QSA_UNION8=0`, and `QWENOX_QSA_ZONE=0` disable the respective paths;
-  `QWENOX_QSA_ZONE>=512` sets the zone width in blocks). Both Q8 and NVFP4 keep
+  `QWENOX_QSA_ZONE>=512` sets the zone width in blocks). On non-zone paths with
+  BF16 `q_proj` output, the output sigmoid gate and BF16 conversion are fused
+  directly into the WMMA attention epilogue (`QWENOX_QSA_GATE_FUSE=0` disables
+  this fusion and falls back to the standalone gate kernel). Both Q8 and NVFP4 keep
   row-major K/V without a full-context transposed twin and expand one layer at
   a time into a BF16 K + transposed V scratch workspace to share the same path
   for ordinary prefill chunks.

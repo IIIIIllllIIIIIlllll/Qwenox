@@ -34,6 +34,7 @@
   `QWENOX_QSA_ZONE`（默认 `b_zone = 4096` 块 = 16 MiB/KV 头，为 Q 与输出留出一半 MALL 空间）按 KV 分区逐趟归并并在 FP32 输出缓冲区上按 online softmax 原地合成
   （保持各趟 KV 分区常驻 MALL；`QWENOX_QSA_WMMA=0`、`QWENOX_QSA_UNION=0`、`QWENOX_QSA_UNION8=0`、
   `QWENOX_QSA_ZONE=0` 可分别关闭对应路径，`QWENOX_QSA_ZONE>=512` 指定分区块宽）。
+  非分区路径在 `q_proj` 输出为 BF16 时将输出 sigmoid 门控与 BF16 转换直接融合进 WMMA 注意力尾声（`QWENOX_QSA_GATE_FUSE=0` 可关闭并回退到独立门控核）。
   Q8 与 NVFP4 均不常驻全上下文转置孪生，普通大块 prefill 按单层工作区展开为 BF16 K 与转置 V 并复用同一路径。
 - 262144 池化 token、12 个主干层加 MTP（不含 guard 页与 indexer）的
   缓存数组体积：BF16 或 FP16 + 转置 V ≈ 9.50 GiB；纯行主序 ≈ 6.50 GiB；

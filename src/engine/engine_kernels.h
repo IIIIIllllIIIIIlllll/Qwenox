@@ -1195,7 +1195,9 @@ void qsa_wmma_st(bool tv, bool paged, bool dense, int kvt, const float* q,
                  const void* kc, const void* vc, const uint16_t* vct, float* out, int P,
                  int dh, int hkv, int hq, const int* selected, int first, int kbase,
                  const int* ptab, const int* dvb, int dvb_edge, int grid_x,
-                 int grid_y, hipStream_t st);
+                 int grid_y, hipStream_t st,
+                 const uint16_t* qg_bf16 = nullptr,
+                 uint16_t* out_bf16 = nullptr);
 void g_index_budget_sync_st(int budget);
 void g_index_budget_sync_gemv_st(int budget);
 void qsa_wmma_split_st(bool paged, int kvt, const float* q, const void* kc,
@@ -1208,12 +1210,16 @@ void qsa_wmma_u_st(bool paged, int kvt, const float* q, const void* kc,
                    const uint16_t* vct, float* out, int dh, int hkv, int hq,
                    const uint32_t* ublk, const uint16_t* umask, const int* ucount,
                    int cap, int g0, int kbase, const int* ptab, int dvb_P,
-                   const int* dvb, int grid_x, int grid_y, hipStream_t st);
+                   const int* dvb, int grid_x, int grid_y, hipStream_t st,
+                   const uint16_t* qg_bf16 = nullptr,
+                   uint16_t* out_bf16 = nullptr);
 void qsa_wmma_u8_st(bool paged, int kvt, const float* q, const void* kc,
                     const uint16_t* vct, float* out, int dh, int hkv, int hq,
                     const uint32_t* ublk, const uint32_t* umask, const int* ucount,
                     int cap, int g0, int kbase, const int* ptab, int dvb_P,
-                    const int* dvb, int grid_x, int grid_y, hipStream_t st);
+                    const int* dvb, int grid_x, int grid_y, hipStream_t st,
+                    const uint16_t* qg_bf16 = nullptr,
+                    uint16_t* out_bf16 = nullptr);
 void qsa_wmma_zone_st(bool paged, int kvt, const float* q_sparse, const void* kc,
                       const uint16_t* vct, float* out_sparse, uint16_t* q16_ws,
                       float2* ml_ws, int hkv, int hq, const int* sel_sparse,
@@ -1231,6 +1237,7 @@ void launch_k_gdn_conv_l2n_b_v1(int gx, int gy, int gz, int nb, int lds, const u
 void launch_k_gdn_conv_l2n_vseg(int gx, int gy, int gz, int nb, int lds, const float* x, const float* cw, float* out, GdnVSegs sg, int qkv, int nqk, float qscale, hipStream_t st_);
 void launch_k_gdn_fused_v2(int gx, int gy, int gz, int nb, int lds, const float* qkv, const float* gb, const float* bb, float* Sg, float* out, int P, int qkvstride, hipStream_t st_);
 void launch_k_gdn_fused_v1(int gx, int gy, int gz, int nb, int lds, const uint16_t* qkv, const float* gb, const float* bb, float* Sg, uint16_t* out, int P, int qkvstride, hipStream_t st_);
+void launch_k_gdn_fused_gn_v1(int gx, int gy, int gz, int nb, int lds, const uint16_t* qkv, const float* gb, const float* bb, float* Sg, const uint16_t* zb, const float* gnw, float eps, int zstride, uint16_t* out_bf16, int P, int qkvstride, hipStream_t st_);
 void launch_k_gdn_inter(int gx, int gy, int gz, int nb, int lds, const float* qkv, float* S, float* out, const float* ws, int P, int qkvstride, hipStream_t st_);
 void launch_k_gdn_inter_strip(int gx, int gy, int gz, int nb, int lds, const float* qkv, float* S, float* out, const float* ws, int P, int qkvstride, hipStream_t st_);
 void launch_k_gdn_intra_v2(int gx, int gy, int gz, int nb, int lds, const float* qkv, const float* gb, const float* bb, float* ws, int P, int qkvstride, hipStream_t st_);

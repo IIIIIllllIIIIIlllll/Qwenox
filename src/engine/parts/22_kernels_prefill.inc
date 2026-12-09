@@ -1806,7 +1806,9 @@ __device__ __forceinline__ void qsa_wmma_body(
     int hkv, int hq, const int* __restrict__ selected, int first, int kbase,
     const int* __restrict__ ptab, const int* __restrict__ dvb, int dvb_edge,
     int split_idx = 0, int nsplit = 1, float* __restrict__ pacc = nullptr,
-    float* __restrict__ pml = nullptr) {
+    float* __restrict__ pml = nullptr,
+    const uint16_t* __restrict__ qg_bf16 = nullptr,
+    uint16_t* __restrict__ out_bf16 = nullptr) {
   (void)ptab;
   // P3-B: dvb carries the batch base on device (graph capture). dvb_edge:
   // 0 = full sparse range [max(kb,qsa_index_first()), kb+P) (grid == P), 1 = union right
@@ -2118,13 +2120,32 @@ __device__ __forceinline__ void qsa_wmma_body(
     }
     return;
   }
-  float* ob = out + ((size_t)qrow * hq + kvh * (hq / hkv)) * dh;
+  const int hqk = hq / hkv;
+  if (out_bf16) {
+    const uint16_t* qb_g =
+        qg_bf16 + (size_t)qrow * (2 * hq * dh) + (size_t)kvh * hqk * 512 + 256;
+    uint16_t* ob16 = out_bf16 + ((size_t)qrow * hq + kvh * hqk) * dh;
+#pragma unroll
+    for (int dt = 0; dt < 2; ++dt)
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        int r = (lane < 16) ? e : 8 + e;
+        if (r < hqk) {
+          const int d = w * 32 + dt * 16 + c16;
+          const float v = acc[dt][e] * (1.f / lsum[e]);
+          const float g = __uint_as_float((uint32_t)qb_g[(size_t)r * 512 + d] << 16);
+          ob16[(size_t)r * dh + d] = f2bf(v / (1.f + expf(-g)));
+        }
+      }
+    return;
+  }
+  float* ob = out + ((size_t)qrow * hq + kvh * hqk) * dh;
 #pragma unroll
   for (int dt = 0; dt < 2; ++dt)
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
       int r = (lane < 16) ? e : 8 + e;
-      if (r < hq / hkv) ob[(size_t)r * dh + w * 32 + dt * 16 + c16] = acc[dt][e] * (1.f / lsum[e]);
+      if (r < hqk) ob[(size_t)r * dh + w * 32 + dt * 16 + c16] = acc[dt][e] * (1.f / lsum[e]);
     }
 }
 template <bool TransposedV = false, bool Paged = false, bool Dense = false,
@@ -2135,10 +2156,13 @@ __global__ void __launch_bounds__(256)
                float* __restrict__ out, int P,
                int dh, int hkv, int hq, const int* __restrict__ selected,
                int first, int kbase = 0, const int* __restrict__ ptab = nullptr,
-               const int* __restrict__ dvb = nullptr, int dvb_edge = 0) {
+               const int* __restrict__ dvb = nullptr, int dvb_edge = 0,
+               const uint16_t* __restrict__ qg_bf16 = nullptr,
+               uint16_t* __restrict__ out_bf16 = nullptr) {
   qsa_wmma_body<TransposedV, Paged, Dense>(
       (int)blockIdx.x, (int)blockIdx.y, q, kc, vc, vct, out, P, dh, hkv, hq,
-      selected, first, kbase, ptab, dvb, dvb_edge);
+      selected, first, kbase, ptab, dvb, dvb_edge, 0, 1, nullptr, nullptr,
+      qg_bf16, out_bf16);
 }
 #define QSA_WMMA_NSPLIT 8
 template <bool TransposedV = false, bool Paged = false, bool Dense = false,
@@ -2676,7 +2700,9 @@ __global__ void __launch_bounds__(256)
                  const uint16_t* __restrict__ umask,
                  const int* __restrict__ ucount, int cap, int g0, int kbase,
                  const int* __restrict__ ptab = nullptr, int dvb_P = 0,
-                 const int* __restrict__ dvb = nullptr) {
+                 const int* __restrict__ dvb = nullptr,
+                 const uint16_t* __restrict__ qg_bf16 = nullptr,
+                 uint16_t* __restrict__ out_bf16 = nullptr) {
   (void)ptab;
   constexpr int HQK = NQ * 4;
   constexpr int NROWS = NQ * 16;
@@ -2938,9 +2964,26 @@ __global__ void __launch_bounds__(256)
     for (int c = 0; c < 4; ++c) {
       const int rr = 4 * c + (lane >> 3), dq = 4 * (lane & 7);
       const int row = 16 * i + rr, qi = row / HQK, h = row - HQK * qi;
-      float* dst = out + ((size_t)(tok0 + qi) * hq + kvh * hqk + h) * dh +
-                   32 * w + dq;
-      *(float4*)dst = *(const float4*)(ostage + rr * 32 + dq);
+      const float4 v = *(const float4*)(ostage + rr * 32 + dq);
+      if (out_bf16) {
+        const int h_abs = kvh * hqk + h;
+        const uint2 u = *reinterpret_cast<const uint2*>(
+            qg_bf16 + (size_t)(tok0 + qi) * (2 * hq * dh) +
+            (size_t)h_abs * 512 + 256 + 32 * w + dq);
+        const uint16_t o0 = f2bf(v.x / (1.f + expf(-__uint_as_float((u.x & 0xFFFFu) << 16))));
+        const uint16_t o1 = f2bf(v.y / (1.f + expf(-__uint_as_float(u.x & 0xFFFF0000u))));
+        const uint16_t o2 = f2bf(v.z / (1.f + expf(-__uint_as_float((u.y & 0xFFFFu) << 16))));
+        const uint16_t o3 = f2bf(v.w / (1.f + expf(-__uint_as_float(u.y & 0xFFFF0000u))));
+        *reinterpret_cast<uint2*>(out_bf16 +
+                                  ((size_t)(tok0 + qi) * hq + h_abs) * dh +
+                                  32 * w + dq) =
+            make_uint2((uint32_t)o0 | ((uint32_t)o1 << 16),
+                       (uint32_t)o2 | ((uint32_t)o3 << 16));
+      } else {
+        float* dst = out + ((size_t)(tok0 + qi) * hq + kvh * hqk + h) * dh +
+                     32 * w + dq;
+        *(float4*)dst = v;
+      }
     }
     __syncthreads();
   }
@@ -2958,7 +3001,9 @@ __global__ void __launch_bounds__(256)
                   const uint32_t* __restrict__ umask,
                   const int* __restrict__ ucount, int cap, int g0, int kbase,
                   const int* __restrict__ ptab = nullptr, int dvb_P = 0,
-                  const int* __restrict__ dvb = nullptr) {
+                  const int* __restrict__ dvb = nullptr,
+                  const uint16_t* __restrict__ qg_bf16 = nullptr,
+                  uint16_t* __restrict__ out_bf16 = nullptr) {
   (void)ptab;
   constexpr int NQ = 4;
   constexpr int NROWS = 64;
@@ -3208,9 +3253,26 @@ __global__ void __launch_bounds__(256)
     for (int c = 0; c < 4; ++c) {
       const int rr = 4 * c + (lane >> 3), dq = 4 * (lane & 7);
       const int row = 16 * i + rr, qi = row >> 3, h = row & 7;
-      float* dst = out + ((size_t)(tok0 + qi) * hq + kvh * 8 + h) * dh +
-                   32 * w + dq;
-      *(float4*)dst = *(const float4*)(ostage + rr * 32 + dq);
+      const float4 v = *(const float4*)(ostage + rr * 32 + dq);
+      if (out_bf16) {
+        const int h_abs = kvh * 8 + h;
+        const uint2 u = *reinterpret_cast<const uint2*>(
+            qg_bf16 + (size_t)(tok0 + qi) * (2 * hq * dh) +
+            (size_t)h_abs * 512 + 256 + 32 * w + dq);
+        const uint16_t o0 = f2bf(v.x / (1.f + expf(-__uint_as_float((u.x & 0xFFFFu) << 16))));
+        const uint16_t o1 = f2bf(v.y / (1.f + expf(-__uint_as_float(u.x & 0xFFFF0000u))));
+        const uint16_t o2 = f2bf(v.z / (1.f + expf(-__uint_as_float((u.y & 0xFFFFu) << 16))));
+        const uint16_t o3 = f2bf(v.w / (1.f + expf(-__uint_as_float(u.y & 0xFFFF0000u))));
+        *reinterpret_cast<uint2*>(out_bf16 +
+                                  ((size_t)(tok0 + qi) * hq + h_abs) * dh +
+                                  32 * w + dq) =
+            make_uint2((uint32_t)o0 | ((uint32_t)o1 << 16),
+                       (uint32_t)o2 | ((uint32_t)o3 << 16));
+      } else {
+        float* dst = out + ((size_t)(tok0 + qi) * hq + kvh * 8 + h) * dh +
+                     32 * w + dq;
+        *(float4*)dst = v;
+      }
     }
     __syncthreads();
   }

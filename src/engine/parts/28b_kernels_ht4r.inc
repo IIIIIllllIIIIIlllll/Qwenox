@@ -2498,9 +2498,7 @@ __global__ __launch_bounds__(256) void k_ht4r_reduce_f16(
 
   float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f, s4 = 0.f, s5 = 0.f, s6 = 0.f, s7 = 0.f;
   const int* pids = pairids + (size_t)p * (size_t)k;
-  for (int s = 0; s < k; s++) {
-    const int sl = pids[s];
-    const uint4 raw = *(const uint4*)(pairs16 + (size_t)sl * (size_t)d + col);
+  auto acc_raw = [&](const uint4& raw) {
     const __half2 h0 = *(const __half2*)&raw.x;
     const __half2 h1 = *(const __half2*)&raw.y;
     const __half2 h2 = *(const __half2*)&raw.z;
@@ -2509,6 +2507,25 @@ __global__ __launch_bounds__(256) void k_ht4r_reduce_f16(
     s2 += __low2float(h1); s3 += __high2float(h1);
     s4 += __low2float(h2); s5 += __high2float(h2);
     s6 += __low2float(h3); s7 += __high2float(h3);
+  };
+  if (k == 8) {
+    const int4 p0 = *reinterpret_cast<const int4*>(pids);
+    const int4 p1 = *reinterpret_cast<const int4*>(pids + 4);
+    const uint4 r0 = *(const uint4*)(pairs16 + (size_t)p0.x * (size_t)d + col);
+    const uint4 r1 = *(const uint4*)(pairs16 + (size_t)p0.y * (size_t)d + col);
+    const uint4 r2 = *(const uint4*)(pairs16 + (size_t)p0.z * (size_t)d + col);
+    const uint4 r3 = *(const uint4*)(pairs16 + (size_t)p0.w * (size_t)d + col);
+    acc_raw(r0); acc_raw(r1); acc_raw(r2); acc_raw(r3);
+    const uint4 r4 = *(const uint4*)(pairs16 + (size_t)p1.x * (size_t)d + col);
+    const uint4 r5 = *(const uint4*)(pairs16 + (size_t)p1.y * (size_t)d + col);
+    const uint4 r6 = *(const uint4*)(pairs16 + (size_t)p1.z * (size_t)d + col);
+    const uint4 r7 = *(const uint4*)(pairs16 + (size_t)p1.w * (size_t)d + col);
+    acc_raw(r4); acc_raw(r5); acc_raw(r6); acc_raw(r7);
+  } else {
+    for (int s = 0; s < k; s++) {
+      const int sl = pids[s];
+      acc_raw(*(const uint4*)(pairs16 + (size_t)sl * (size_t)d + col));
+    }
   }
   if (ey && sg) {
     const float g = 1.0f / (1.0f + __expf(-sg[p]));
@@ -2533,13 +2550,18 @@ __global__ __launch_bounds__(256) void k_ht4r_reduce_f16(
     }
   }
   if constexpr (HcFuse) {
-    const float* wt = w4hc + (size_t)p * 4u;
+    const float4 w4 = *reinterpret_cast<const float4*>(w4hc + (size_t)p * 4u);
     uint16_t* Rt = Rhc + (size_t)p * 4u * (size_t)d + col;
-#pragma unroll
-    for (int b2 = 0; b2 < 4; b2++) {
-      const float inj = 2.0f / (1.0f + __expf(-wt[b2] * 0.25f));
-      uint4* rp = (uint4*)(Rt + (size_t)b2 * (size_t)d);
-      const uint4 cur = *rp;
+    uint4* rp0 = (uint4*)(Rt);
+    uint4* rp1 = (uint4*)(Rt + (size_t)d);
+    uint4* rp2 = (uint4*)(Rt + (size_t)2u * (size_t)d);
+    uint4* rp3 = (uint4*)(Rt + (size_t)3u * (size_t)d);
+    const uint4 c0 = *rp0, c1 = *rp1, c2 = *rp2, c3 = *rp3;
+    const float inj0 = 2.0f / (1.0f + __expf(-w4.x * 0.25f));
+    const float inj1 = 2.0f / (1.0f + __expf(-w4.y * 0.25f));
+    const float inj2 = 2.0f / (1.0f + __expf(-w4.z * 0.25f));
+    const float inj3 = 2.0f / (1.0f + __expf(-w4.w * 0.25f));
+    auto pack_hc = [&](const uint4& cur, float inj) -> uint4 {
       uint4 out;
       out.x = (uint32_t)f2bf(fmaf(inj, s0, bf2f((uint16_t)(cur.x & 0xffffu)))) |
               ((uint32_t)f2bf(fmaf(inj, s1, bf2f((uint16_t)(cur.x >> 16)))) << 16);
@@ -2549,8 +2571,12 @@ __global__ __launch_bounds__(256) void k_ht4r_reduce_f16(
               ((uint32_t)f2bf(fmaf(inj, s5, bf2f((uint16_t)(cur.z >> 16)))) << 16);
       out.w = (uint32_t)f2bf(fmaf(inj, s6, bf2f((uint16_t)(cur.w & 0xffffu)))) |
               ((uint32_t)f2bf(fmaf(inj, s7, bf2f((uint16_t)(cur.w >> 16)))) << 16);
-      *rp = out;
-    }
+      return out;
+    };
+    *rp0 = pack_hc(c0, inj0);
+    *rp1 = pack_hc(c1, inj1);
+    *rp2 = pack_hc(c2, inj2);
+    *rp3 = pack_hc(c3, inj3);
   } else if constexpr (OutBf16) {
     uint4 out;
     out.x = (uint32_t)f2bf(s0) | ((uint32_t)f2bf(s1) << 16);

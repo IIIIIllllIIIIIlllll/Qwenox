@@ -3377,6 +3377,61 @@ int main() {
            "qsa_wmma_u", mabsu, mrelu, mabsuv, tola, tolr,
            (mabsu <= tola && mrelu <= tolr) ? "PASS" : "FAIL");
     if (mabsu > tola || mrelu > tolr) fails++;
+    // Fused sigmoid gate epilogue (qg_bf16 -> out_bf16) must be bit-identical
+    // to unfused k_qsa_wmma / k_qsa_wmma_u + k_sigmoid_gate_bf16_v4.
+    {
+      const int QDIM = HQ * DH;
+      std::mt19937 rng_qg(98765);
+      std::uniform_real_distribution<float> dist_qg(-1.5f, 1.5f);
+      std::vector<uint16_t> hqg((size_t)P * 2 * QDIM);
+      for (auto& v : hqg) v = bf16_bits(dist_qg(rng_qg));
+      uint16_t *dqg = nullptr, *dg5_ref = nullptr, *dg5_fus = nullptr,
+               *dgu_ref = nullptr, *dgu_fus = nullptr;
+      TCK(hipMalloc(&dqg, hqg.size() * 2));
+      TCK(hipMemcpy(dqg, hqg.data(), hqg.size() * 2, hipMemcpyHostToDevice));
+      const size_t ob = (size_t)P * QDIM * 2;
+      TCK(hipMalloc(&dg5_ref, ob));
+      TCK(hipMalloc(&dg5_fus, ob));
+      TCK(hipMalloc(&dgu_ref, ob));
+      TCK(hipMalloc(&dgu_fus, ob));
+      TCK(hipMemset(dg5_ref, 0, ob));
+      TCK(hipMemset(dg5_fus, 0, ob));
+      TCK(hipMemset(dgu_ref, 0, ob));
+      TCK(hipMemset(dgu_fus, 0, ob));
+      const uint64_t n4 = (uint64_t)P * QDIM / 4;
+      k_sigmoid_gate_bf16_v4<false, uint16_t><<<(unsigned)((n4 + 255) / 256), 256>>>(
+          dout5, dqg, dg5_ref, n4, P, QDIM);
+      k_sigmoid_gate_bf16_v4<false, uint16_t><<<(unsigned)((n4 + 255) / 256), 256>>>(
+          doutu, dqg, dgu_ref, n4, P, QDIM);
+      k_qsa_wmma<true><<<dim3(P - FIRST, HKV), 256>>>(
+          dq, dkc, dvc, dvct, dout5, P, DH, HKV, HQ, sel0, FIRST, 0, nullptr,
+          nullptr, 0, dqg, dg5_fus);
+      k_qsa_wmma_u<<<dim3(NG, HKV), 256>>>(
+          dq, dkc, dvct, doutu, DH, HKV, HQ, dublk, dumask, ducount, QSA_UCAP,
+          G0, 0, nullptr, 0, nullptr, dqg, dgu_fus);
+      TCK(hipGetLastError());
+      std::vector<uint16_t> g5r((size_t)P * QDIM), g5f((size_t)P * QDIM),
+          gur((size_t)P * QDIM), guf((size_t)P * QDIM);
+      TCK(hipMemcpy(g5r.data(), dg5_ref, ob, hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(g5f.data(), dg5_fus, ob, hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(gur.data(), dgu_ref, ob, hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(guf.data(), dgu_fus, ob, hipMemcpyDeviceToHost));
+      int d5 = 0, du = 0;
+      for (size_t i = (size_t)FIRST * QDIM; i < (size_t)P * QDIM; i++)
+        d5 += (g5r[i] != g5f[i]);
+      for (size_t i = (size_t)G0 * QDIM; i < (size_t)P * QDIM; i++)
+        du += (gur[i] != guf[i]);
+      printf("%-28s bfdiff=%d  %s\n", "qsa_wmma_gate_fuse", d5,
+             d5 == 0 ? "PASS" : "FAIL");
+      printf("%-28s bfdiff=%d  %s\n", "qsa_wmma_u_gate_fuse", du,
+             du == 0 ? "PASS" : "FAIL");
+      fails += (d5 != 0) + (du != 0);
+      TCK(hipFree(dqg));
+      TCK(hipFree(dg5_ref));
+      TCK(hipFree(dg5_fus));
+      TCK(hipFree(dgu_ref));
+      TCK(hipFree(dgu_fus));
+    }
     TCK(hipFree(dq));
     TCK(hipFree(dkc));
     TCK(hipFree(dvc));
@@ -4445,6 +4500,135 @@ int main() {
         TCK(hipFree(dxr));
         TCK(hipFree(dsr));
       }
+    }
+    // Fused GDN scan + gated RMSNorm -> BF16 (P=131 non-multiple of 64, nonzero S)
+    {
+      const int P = 131, HV = 48, DK = 128, QKV = 10240, ZS = HV * DK;
+      std::mt19937 rng_gn(20261209);
+      auto uf = [&](float lo, float hi) {
+        return std::uniform_real_distribution<float>(lo, hi)(rng_gn);
+      };
+      std::vector<uint16_t> hx16((size_t)P * QKV), hz16((size_t)P * ZS);
+      std::vector<float> hg((size_t)P * HV), hb((size_t)P * HV),
+          hs0((size_t)HV * DK * DK), hgnw(DK);
+      auto f2h_bits = [](float f) -> uint16_t {
+        __half h = __float2half(f);
+        uint16_t b = 0;
+        memcpy(&b, &h, 2);
+        return b;
+      };
+      for (int t = 0; t < P; t++) {
+        for (int kh = 0; kh < 16; kh++) {
+          float sq = 0.f, sk = 0.f, qv[128], kv[128];
+          for (int d = 0; d < 128; d++) {
+            qv[d] = uf(-1.f, 1.f);
+            kv[d] = uf(-1.f, 1.f);
+            sq += qv[d] * qv[d];
+            sk += kv[d] * kv[d];
+          }
+          float iq = (1.f / sqrtf(sq + 1e-6f)) / sqrtf(128.f),
+                ik = 1.f / sqrtf(sk + 1e-6f);
+          for (int d = 0; d < 128; d++) {
+            hx16[(size_t)t * QKV + kh * 128 + d] = f2h_bits(qv[d] * iq);
+            hx16[(size_t)t * QKV + 2048 + kh * 128 + d] = f2h_bits(kv[d] * ik);
+          }
+        }
+        for (int i = 4096; i < QKV; i++)
+          hx16[(size_t)t * QKV + i] = f2h_bits(uf(-0.5f, 0.5f));
+        for (int i = 0; i < ZS; i++) hz16[(size_t)t * ZS + i] = bf16_bits(uf(-2.f, 2.f));
+        for (int h = 0; h < HV; h++) {
+          hg[(size_t)t * HV + h] = uf(-0.8f, -0.02f);
+          hb[(size_t)t * HV + h] = uf(0.05f, 0.9f);
+        }
+      }
+      for (auto& v : hs0) v = uf(-0.2f, 0.2f);
+      for (auto& v : hgnw) v = uf(0.5f, 1.5f);
+      uint16_t *dx1 = nullptr, *dx2 = nullptr, *dz = nullptr, *do1 = nullptr, *do2 = nullptr;
+      float *dg = nullptr, *db = nullptr, *ds1 = nullptr, *ds2 = nullptr, *dgnw = nullptr;
+      TCK(hipMalloc(&dx1, hx16.size() * 2));
+      TCK(hipMalloc(&dx2, hx16.size() * 2));
+      TCK(hipMalloc(&dz, hz16.size() * 2));
+      TCK(hipMalloc(&do1, (size_t)P * ZS * 2));
+      TCK(hipMalloc(&do2, (size_t)P * ZS * 2));
+      TCK(hipMemcpy(dx1, hx16.data(), hx16.size() * 2, hipMemcpyHostToDevice));
+      TCK(hipMemcpy(dx2, hx16.data(), hx16.size() * 2, hipMemcpyHostToDevice));
+      TCK(hipMemcpy(dz, hz16.data(), hz16.size() * 2, hipMemcpyHostToDevice));
+      dg = dup(hg);
+      db = dup(hb);
+      ds1 = dup(hs0);
+      ds2 = dup(hs0);
+      dgnw = dup(hgnw);
+      k_gdn_fused<uint16_t, false><<<HV, 1024>>>(dx1, dg, db, ds1, dx1, P, QKV);
+      k_gdn_gatednorm_b<true, false, uint16_t, uint16_t><<<dim3(HV, (P + 31) / 32), 128>>>(
+          dx1 + 4096, dz, dgnw, nullptr, 1e-6f, QKV, ZS, do1, P);
+      k_gdn_fused<uint16_t, true><<<HV, 1024>>>(dx2, dg, db, ds2, nullptr, P, QKV, dz,
+                                                dgnw, 1e-6f, ZS, do2);
+      TCK(hipGetLastError());
+      auto s1 = dget(ds1, hs0.size()), s2 = dget(ds2, hs0.size());
+      std::vector<uint16_t> o1((size_t)P * ZS), o2((size_t)P * ZS);
+      TCK(hipMemcpy(o1.data(), do1, o1.size() * 2, hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(o2.data(), do2, o2.size() * 2, hipMemcpyDeviceToHost));
+      const bool s_exact = memcmp(s1.data(), s2.data(), s1.size() * sizeof(float)) == 0;
+      std::vector<float> f1(o1.size()), f2(o2.size());
+      for (size_t i = 0; i < o1.size(); i++) {
+        f1[i] = bf16_value(o1[i]);
+        f2[i] = bf16_value(o2[i]);
+      }
+      const double rel = rel_diff(f1, f2);
+      const bool ok = s_exact && rel < 5e-3;
+      printf("%-28s s_bitexact=%d rel=%.3e  %s\n", "gdn_fused_gn_fp16",
+             (int)s_exact, rel, ok ? "PASS" : "FAIL");
+      fails += !ok;
+      TCK(hipFree(dx1));
+      TCK(hipFree(dx2));
+      TCK(hipFree(dz));
+      TCK(hipFree(do1));
+      TCK(hipFree(do2));
+      TCK(hipFree(dg));
+      TCK(hipFree(db));
+      TCK(hipFree(ds1));
+      TCK(hipFree(ds2));
+      TCK(hipFree(dgnw));
+    }
+    // Register sliding-window k_gdn_conv_l2n_b_strip must be bit-exact vs k_gdn_conv_l2n_b
+    {
+      const int P = 71, QKV = 10240, NQK = 16;
+      std::mt19937 rng_c(20261210);
+      auto uc = [&](float lo, float hi) {
+        return std::uniform_real_distribution<float>(lo, hi)(rng_c);
+      };
+      std::vector<uint16_t> hx((size_t)P * QKV);
+      std::vector<float> hcw((size_t)QKV * 4), hst((size_t)3 * QKV);
+      for (auto& v : hx) v = bf16_bits(uc(-1.5f, 1.5f));
+      for (auto& v : hcw) v = uc(-0.5f, 0.5f);
+      for (auto& v : hst) v = uc(-1.5f, 1.5f);
+      uint16_t *dx = nullptr, *do_ref = nullptr, *do_str = nullptr;
+      TCK(hipMalloc(&dx, hx.size() * 2));
+      TCK(hipMemcpy(dx, hx.data(), hx.size() * 2, hipMemcpyHostToDevice));
+      TCK(hipMalloc(&do_ref, hx.size() * 2));
+      TCK(hipMalloc(&do_str, hx.size() * 2));
+      float* dcw = dup(hcw);
+      float* dst = dup(hst);
+      const int nqkv_blk = (QKV + 1023) / 1024;
+      const float qscale = 1.f / sqrtf(128.f);
+      k_gdn_conv_l2n_b<uint16_t, uint16_t><<<dim3(nqkv_blk, P), 256>>>(
+          dx, dcw, dst, do_ref, P, QKV, NQK, qscale);
+      k_gdn_conv_l2n_b_strip<uint16_t, uint16_t, 32><<<dim3(nqkv_blk, (P + 31) / 32), 256>>>(
+          dx, dcw, dst, do_str, P, QKV, NQK, qscale);
+      TCK(hipGetLastError());
+      std::vector<uint16_t> oref(hx.size()), ostr(hx.size());
+      TCK(hipMemcpy(oref.data(), do_ref, oref.size() * 2, hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(ostr.data(), do_str, ostr.size() * 2, hipMemcpyDeviceToHost));
+      int diff = 0;
+      for (size_t i = 0; i < oref.size(); i++) diff += (oref[i] != ostr[i]);
+      printf("%-28s diff=%d  %s\n", "gdn_conv_l2n_strip", diff,
+             diff == 0 ? "PASS" : "FAIL");
+      fails += (diff != 0);
+      TCK(hipFree(dx));
+      TCK(hipFree(do_ref));
+      TCK(hipFree(do_str));
+      TCK(hipFree(dcw));
+      TCK(hipFree(dst));
     }
   }
 

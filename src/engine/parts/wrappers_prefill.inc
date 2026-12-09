@@ -64,17 +64,23 @@ QWENOX_TU_API void qsa_flash_bf16_st(int kvt, const float* q, const void* kc, co
 
 // bool combos at call sites: (tv, paged, dense) in
 // {(F,F,F), (F,F,T), (F,T,F), (F,T,T), (T,F,F), (T,F,T), (T,T,F), (T,T,T)}.
+#ifdef QWENOX_SPLIT_TU
+#define QSA_DEF_NULL
+#else
+#define QSA_DEF_NULL = nullptr
+#endif
 QWENOX_TU_API void qsa_wmma_st(bool tv, bool paged, bool dense, int kvt, const float* q,
                                const void* kc, const void* vc, const uint16_t* vct,
                                float* out, int P, int dh, int hkv, int hq,
                                const int* selected, int first, int kbase, const int* ptab,
                                const int* dvb, int dvb_edge, int grid_x, int grid_y,
-                               hipStream_t st) {
+                               hipStream_t st, const uint16_t* qg_bf16 QSA_DEF_NULL,
+                               uint16_t* out_bf16 QSA_DEF_NULL) {
   const dim3 grid((unsigned)grid_x, (unsigned)grid_y);
 #define QSAW(TV, PG, DN, KV)                                                              \
   k_qsa_wmma<TV, PG, DN, KV><<<grid, 256, 0, st>>>(                                       \
       q, (const KV*)kc, (const KV*)vc, vct, out, P, dh, hkv, hq, selected, first, kbase,  \
-      ptab, dvb, dvb_edge)
+      ptab, dvb, dvb_edge, qg_bf16, out_bf16)
 #define QSAW_K(TV, PG, DN)             \
   do {                                 \
     if (kvt == 4)                      \
@@ -115,18 +121,20 @@ QWENOX_TU_API void qsa_wmma_u_st(bool paged, int kvt, const float* q, const void
                                  const uint32_t* ublk, const uint16_t* umask,
                                  const int* ucount, int cap, int g0, int kbase,
                                  const int* ptab, int dvb_P, const int* dvb,
-                                 int grid_x, int grid_y, hipStream_t st) {
+                                 int grid_x, int grid_y, hipStream_t st,
+                                 const uint16_t* qg_bf16 QSA_DEF_NULL,
+                                 uint16_t* out_bf16 QSA_DEF_NULL) {
   const dim3 grid((unsigned)grid_x, (unsigned)grid_y);
 #define QSAWU(PG, KV)                                                                       \
   do {                                                                                      \
     if (hq / hkv == 8)                                                                      \
       k_qsa_wmma_u<PG, KV, 2><<<grid, 256, 0, st>>>(                                        \
           q, (const KV*)kc, vct, out, dh, hkv, hq, ublk, umask, ucount, cap, g0, kbase,     \
-          ptab, dvb_P, dvb);                                                                \
+          ptab, dvb_P, dvb, qg_bf16, out_bf16);                                             \
     else                                                                                    \
       k_qsa_wmma_u<PG, KV, 3><<<grid, 256, 0, st>>>(                                        \
           q, (const KV*)kc, vct, out, dh, hkv, hq, ublk, umask, ucount, cap, g0, kbase,     \
-          ptab, dvb_P, dvb);                                                                \
+          ptab, dvb_P, dvb, qg_bf16, out_bf16);                                             \
   } while (0)
 #define QSAWU_K(PG)             \
   do {                          \
@@ -148,12 +156,14 @@ QWENOX_TU_API void qsa_wmma_u8_st(bool paged, int kvt, const float* q, const voi
                                   const uint32_t* ublk, const uint32_t* umask,
                                   const int* ucount, int cap, int g0, int kbase,
                                   const int* ptab, int dvb_P, const int* dvb,
-                                  int grid_x, int grid_y, hipStream_t st) {
+                                  int grid_x, int grid_y, hipStream_t st,
+                                  const uint16_t* qg_bf16 QSA_DEF_NULL,
+                                  uint16_t* out_bf16 QSA_DEF_NULL) {
   const dim3 grid((unsigned)grid_x, (unsigned)grid_y);
 #define QSAWU8(PG, KV)                                                                 \
   k_qsa_wmma_u8<PG, KV><<<grid, 256, 0, st>>>(                                         \
       q, (const KV*)kc, vct, out, dh, hkv, hq, ublk, umask, ucount, cap, g0, kbase,    \
-      ptab, dvb_P, dvb)
+      ptab, dvb_P, dvb, qg_bf16, out_bf16)
 #define QSAWU8_K(PG)             \
   do {                           \
     if (kvt == 2)                \
