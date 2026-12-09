@@ -242,7 +242,9 @@ std::string error_json(const std::string& message, const std::string& type,
                   {"param", nullptr},
                   {"code", code == "null" ? nlohmann::ordered_json(nullptr)
                                           : nlohmann::ordered_json(code)}};
-    return e.dump();
+    // Messages can embed bytes from external input (e.g. image decoder
+    // errors); replace invalid UTF-8 instead of throwing out of a handler.
+    return e.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
 }
 
 Server::~Server() {
@@ -326,7 +328,15 @@ void Server::run() {
         }
         try {
             std::thread([this, fd, remote] {
-                serve_connection(fd, remote);
+                // serve_connection handles its own errors; this catch is the
+                // last resort so a stray exception can never escape the
+                // detached thread and terminate the process. The fd is still
+                // open here (serve_connection only closes it on the way out).
+                try {
+                    serve_connection(fd, remote);
+                } catch (...) {
+                    sock_close_fd(fd);
+                }
                 active_connections_.fetch_sub(1, std::memory_order_acq_rel);
             }).detach();
         } catch (const std::exception&) {

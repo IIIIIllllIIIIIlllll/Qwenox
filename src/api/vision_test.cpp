@@ -176,6 +176,30 @@ void test_decode_images() {
     }
 }
 
+// 错位 PNG（IEND 前少 1 字节）：stb_image 会把错位读到的 chunk 原始字节填进
+// 失败原因串。错误串会进入 JSON 错误响应，必须保持可打印 ASCII。
+void test_corrupt_png_error_ascii() {
+    constexpr char kOnePixelPng[] =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAA"
+        "SUVORK5CYII=";
+    std::vector<uint8_t> bytes;
+    std::string error;
+    check(vision::decode_image_url(std::string("data:image/png;base64,") + kOnePixelPng,
+                                   &bytes, &error),
+          "错位PNG 基准图解码", error);
+    bytes.erase(bytes.end() - 13);
+    vision::Frame frame;
+    error.clear();
+    check(!vision::preprocess(bytes, &frame, &error) && !error.empty(),
+          "错位PNG 拒绝", error);
+    check(std::all_of(error.begin(), error.end(),
+                      [](char c) {
+                          const unsigned char u = static_cast<unsigned char>(c);
+                          return u >= 0x20 && u <= 0x7e;
+                      }),
+          "错位PNG 错误串可打印ASCII", error);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -187,6 +211,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     test_decode_images();
+    test_corrupt_png_error_ascii();
     if (decode_only) {
         std::puts("RESULT PASS");
         return 0;

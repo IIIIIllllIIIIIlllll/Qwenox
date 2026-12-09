@@ -178,7 +178,8 @@ std::string meta_json(const Record& r, const std::filesystem::path& file) {
     j["headers"] = json::object();
     for (const auto& [name, value] : r.headers)
         if (safe_header(name)) j["headers"][name] = value;
-    return j.dump();
+    // Header values come from the client and need not be valid UTF-8.
+    return j.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
 }  // namespace
