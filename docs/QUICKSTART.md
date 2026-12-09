@@ -88,7 +88,7 @@ http://127.0.0.1:8729
 
 选择 GGUF 主模型文件时，启动器会读取 GGUF 头部元数据；若文件所属模型与当前所选模型不符，会在路径下方提示并提供一键切换。模型选择通过 `# start_win: model=` 写入 `service.conf`，并随左侧方案一并保存与切换。
 
-启动器内置**显存预估与启动前检查**（`GET /api/config` 与 `POST /api/mem_estimate`）：仅读取权重文件头（不加载权重），按当前配置实时估算权重（排除不进显存的 PLE 表）、KV 缓存、Prefill 工作区、视觉塔与状态杂项的显存占用，并在保存栏与“运行”页启动前检查中展示分项条与余量；当余量不足（尤其启用视觉塔时）会标红提示并给出 `KV_POOL_TOKENS`、`PREFILL_CHUNK`、`KV_TYPE` 的可省显存建议，点击启动时弹出确认提醒。
+启动器内置**显存预估与启动前检查**（`GET /api/config` 与 `POST /api/mem_estimate`）：仅读取权重文件头（不加载权重），按当前配置实时估算权重（排除不进显存的 PLE 表）、KV 缓存、Prefill 工作区、视觉塔与状态杂项的显存占用，并在保存栏与“运行”页启动前检查中展示分项条与余量；当余量不足（尤其启用视觉塔时）会标红提示并给出 `KV_POOL_TOKENS`、`PREFILL_CHUNK`、`KV_TYPE` 的可省显存建议，点击启动时弹出确认提醒。显存总量按平台实测：Linux 读取 `/sys/class/drm/card*/device/mem_info_gtt_total`（GTT 池），Windows 动态加载 `build\amdhip64_7.dll` 通过 HIP 查询（不可用时回退为物理内存的保守估计），并按 devarena 单次分配上限封顶（默认 95 GiB，可用 `ARENA_CAP_GB` 覆盖）。
 
 Windows 需要在 BIOS 中为 GPU 划分 **96 GiB 显存**。如果默认 KV 页池过大，可在启动器中减小 `KV_POOL_TOKENS`。
 

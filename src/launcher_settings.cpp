@@ -1635,8 +1635,24 @@ static SysMemInfo detect_sys_mem() {
         m.ram_total_gib = static_cast<double>(st.ullTotalPhys) / kGiB;
         m.ram_avail_gib = static_cast<double>(st.ullAvailPhys) / kGiB;
     }
+    // 显存总量：动态加载 HIP 实测（启动器不链 amdhip64，DLL 缺失只降级不阻塞）。
+    // 全路径 + LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR：相对路径跟工作目录走会加载失败，
+    // 且 amdhip64_7.dll 的依赖 DLL 也在 build\ 下，该 flag 把 DLL 自身目录纳入依赖搜索。
+    double gpu_gib = 0.0;
+    const std::string hip_dll = g_root + "\\build\\amdhip64_7.dll";
+    if (HMODULE hip = LoadLibraryExA(hip_dll.c_str(), nullptr,
+                                     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+                                         LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)) {
+        auto p_init = reinterpret_cast<int (*)(unsigned int)>(GetProcAddress(hip, "hipInit"));
+        auto p_info =
+            reinterpret_cast<int (*)(size_t*, size_t*)>(GetProcAddress(hip, "hipMemGetInfo"));
+        size_t free_b = 0, total_b = 0;
+        if (p_init && p_info && p_init(0) == 0 && p_info(&free_b, &total_b) == 0 && total_b > 0)
+            gpu_gib = static_cast<double>(total_b) / kGiB;
+    }
+    if (gpu_gib <= 0.0) gpu_gib = m.ram_total_gib;  // HIP 不可用时的保守回退
     // Windows devarena 单次上限 95 GiB（可由 ARENA_CAP_GB 覆盖）
-    m.gpu_total_gib = m.ram_total_gib > 0.0 ? std::min(95.0, m.ram_total_gib) : 95.0;
+    m.gpu_total_gib = gpu_gib > 0.0 ? std::min(95.0, gpu_gib) : 95.0;
 #else
     if (FILE* f = fopen("/proc/meminfo", "r")) {
         char line[256];
