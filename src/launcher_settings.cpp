@@ -1733,6 +1733,7 @@ static void gguf_type_block(uint32_t t, uint32_t& be, uint32_t& bb) {
         case 39: be = 32; bb = 17; return;        // MXFP4
         case 42: be = 64; bb = 18; return;        // Q2_0
         case 256: be = 128; bb = 66; return;      // QWENOX_I4R
+        case 257: be = 128; bb = 64; return;      // QWENOX_HT4R
         default: be = 0; bb = 0; return;
     }
 }
