@@ -5663,9 +5663,9 @@ struct GpuModel {
         hipblasLtMatmulPreferenceCreate(&pref);
         hipblasLtMatmulPreferenceSetAttribute(
             pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt_ws_bytes, sizeof(lt_ws_bytes));
-        hipblasLtMatmulHeuristicResult_t hres[32];
+        hipblasLtMatmulHeuristicResult_t hres[64];
         int nres = 0;
-        hipblasLtMatmulAlgoGetHeuristic(lth, e.opd, e.Al, bBl, bCl, bDl, pref, 32, hres, &nres);
+        hipblasLtMatmulAlgoGetHeuristic(lth, e.opd, e.Al, bBl, bCl, bDl, pref, 64, hres, &nres);
         hipblasLtMatrixLayoutDestroy(bBl);
         hipblasLtMatrixLayoutDestroy(bCl);
         hipblasLtMatrixLayoutDestroy(bDl);
@@ -5715,14 +5715,18 @@ struct GpuModel {
                    hres[2].state == HIPBLAS_STATUS_SUCCESS &&
                    hres[2].workspaceSize <= lt_ws_bytes && try_run(2)) {
           bi = 2;
-        } else if (N == 8192 && K == 2048 && Pb >= 4096 && nres > 6 &&
-                   hres[6].state == HIPBLAS_STATUS_SUCCESS &&
-                   hres[6].workspaceSize <= lt_ws_bytes && try_run(6)) {
-          bi = 6;
+        } else if (N == 8192 && K == 2048 && Pb >= 4096 && nres > 0 &&
+                   hres[0].state == HIPBLAS_STATUS_SUCCESS &&
+                   hres[0].workspaceSize <= lt_ws_bytes && try_run(0)) {
+          bi = 0;
         } else if (N == 8192 && K == 2048 && Pb < 4096 && nres > 14 &&
                    hres[14].state == HIPBLAS_STATUS_SUCCESS &&
                    hres[14].workspaceSize <= lt_ws_bytes && try_run(14)) {
           bi = 14;
+        } else if (N == 4096 && K == 2048 && Pb >= 8192 && nres > 52 &&
+                   hres[52].state == HIPBLAS_STATUS_SUCCESS &&
+                   hres[52].workspaceSize <= lt_ws_bytes && try_run(52)) {
+          bi = 52;
         } else if (N == 4096 && K == 2048 && Pb >= 4096 && nres > 0 &&
                    hres[0].state == HIPBLAS_STATUS_SUCCESS &&
                    hres[0].workspaceSize <= lt_ws_bytes && try_run(0)) {
@@ -5731,11 +5735,15 @@ struct GpuModel {
                    hres[3].state == HIPBLAS_STATUS_SUCCESS &&
                    hres[3].workspaceSize <= lt_ws_bytes && try_run(3)) {
           bi = 3;
-        } else if (N == 2048 && K == 4096 && Pb >= 8192 && nres > 12 &&
+        } else if (N == 2048 && K == 4096 && Pb >= 8192 && nres > 57 &&
+                   hres[57].state == HIPBLAS_STATUS_SUCCESS &&
+                   hres[57].workspaceSize <= lt_ws_bytes && try_run(57)) {
+          bi = 57;
+        } else if (N == 2048 && K == 4096 && Pb >= 4096 && nres > 12 &&
                    hres[12].state == HIPBLAS_STATUS_SUCCESS &&
                    hres[12].workspaceSize <= lt_ws_bytes && try_run(12)) {
           bi = 12;
-        } else if (N == 2048 && K == 4096 && Pb < 8192 && nres > 0 &&
+        } else if (N == 2048 && K == 4096 && Pb < 4096 && nres > 0 &&
                    hres[0].state == HIPBLAS_STATUS_SUCCESS &&
                    hres[0].workspaceSize <= lt_ws_bytes && try_run(0)) {
           bi = 0;
@@ -5763,11 +5771,15 @@ struct GpuModel {
                    hres[2].state == HIPBLAS_STATUS_SUCCESS &&
                    hres[2].workspaceSize <= lt_ws_bytes && try_run(2)) {
           bi = 2;
-        } else if (N == 256 && K == 8192 && Pb >= 8192 && nres > 2 &&
-                   hres[2].state == HIPBLAS_STATUS_SUCCESS &&
-                   hres[2].workspaceSize <= lt_ws_bytes && try_run(2)) {
-          bi = 2;
-        } else if (N == 256 && K == 8192 && Pb < 8192 && nres > 1 &&
+        } else if (N == 256 && K == 8192 && Pb >= 16384 && nres > 23 &&
+                   hres[23].state == HIPBLAS_STATUS_SUCCESS &&
+                   hres[23].workspaceSize <= lt_ws_bytes && try_run(23)) {
+          bi = 23;
+        } else if (N == 256 && K == 8192 && Pb >= 4096 && Pb < 16384 && nres > 0 &&
+                   hres[0].state == HIPBLAS_STATUS_SUCCESS &&
+                   hres[0].workspaceSize <= lt_ws_bytes && try_run(0)) {
+          bi = 0;
+        } else if (N == 256 && K == 8192 && Pb < 4096 && nres > 1 &&
                    hres[1].state == HIPBLAS_STATUS_SUCCESS &&
                    hres[1].workspaceSize <= lt_ws_bytes && try_run(1)) {
           bi = 1;
@@ -6119,10 +6131,10 @@ struct GpuModel {
         hipblasLtMatmulPreferenceSetAttribute(
             pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt_ws_bytes,
             sizeof(lt_ws_bytes));
-        hipblasLtMatmulHeuristicResult_t hres[8];
+        hipblasLtMatmulHeuristicResult_t hres[16];
         int nres = 0;
         hipblasLtMatmulAlgoGetHeuristic(lth, e.opd, e.Al, bBl, bCl, bDl, pref,
-                                        8, hres, &nres);
+                                        16, hres, &nres);
         hipblasLtMatrixLayoutDestroy(bBl);
         hipblasLtMatrixLayoutDestroy(bCl);
         hipblasLtMatrixLayoutDestroy(bDl);
@@ -6136,8 +6148,12 @@ struct GpuModel {
           return true;
         };
         int bi = -1;
-        if (nres > 4 && hres[4].state == HIPBLAS_STATUS_SUCCESS &&
-            hres[4].workspaceSize <= lt_ws_bytes && try_run(4))
+        if (N == 256 && K == 2048 && nres > 6 &&
+            hres[6].state == HIPBLAS_STATUS_SUCCESS &&
+            hres[6].workspaceSize <= lt_ws_bytes && try_run(6))
+          bi = 6;
+        else if (nres > 4 && hres[4].state == HIPBLAS_STATUS_SUCCESS &&
+                 hres[4].workspaceSize <= lt_ws_bytes && try_run(4))
           bi = 4;
         else {  // fallback: time all candidates
           double best = 1e30;
@@ -6785,9 +6801,9 @@ struct GpuModel {
   // GDN in/out projections over P rows starting at the given workspace rows.
   // Row-invariant gemv (ktest ri_*): a row's result does not depend on P, so
   // one R-row call equals per-segment calls bit for bit.
-  void gdn_proj_in_b(int l, int P, float* xb, float* qkvb, float* g48b,
+  bool gdn_proj_in_b(int l, int P, float* xb, float* qkvb, float* g48b,
                      float* beta48b, float* zb, bool skip_ab = false,
-                     bool bf16_io = false) {
+                     bool bf16_io = false, float* ab_merged = nullptr) {
     char buf[128];
     KP_SUB("gdn:proj");
     if (!bf16_io) hess_acc_l(l, "attn_in", xb, P, g_cfg.d);
@@ -6839,7 +6855,7 @@ struct GpuModel {
           gemm(wb, xb, beta48b, P);
         }
         KP_SUB_END();
-        return;
+        return false;
       }
     }
     if (q8_fuse && !bf16_io && npu_z_nr == 0 && P >= 1 && P <= 8 &&
@@ -6887,15 +6903,40 @@ struct GpuModel {
           gemm(wb, xb, beta48b, P);
         }
         KP_SUB_END();
-        return;
+        return false;
       }
     }
     gemm(wqkv, xb, qkvb, P, 0, nullptr, bf16_io ? (uint16_t*)qkvb : nullptr);
+    bool ab_is_merged = false;
     if (!skip_ab) {
       snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_a.weight", l);
-      gemm(wview(ckpt.at(buf)), xb, g48b, P);
+      const WView wa = wview(ckpt.at(buf));
       snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_b.weight", l);
-      gemm(wview(ckpt.at(buf)), xb, beta48b, P);
+      const WView wb = wview(ckpt.at(buf));
+      static const bool ab_merge_on = !env_zero("QWENOX_GDN_AB_MERGE");
+      if (ab_merge_on && ab_merged && P >= 1024 && !getenv("QWENOX_GEMM_RB") &&
+          wa.rows == wb.rows && wa.cols == wb.cols && wa.dtype != 0 &&
+          wa.rows * wa.cols * 4 <= ((size_t)64 << 20)) {
+        const size_t half = (size_t)wa.rows * wa.cols;
+        const uint16_t* ap = dpf_lookup(wa);
+        if (ap && dpf_lookup(wb) == ap + half) {
+          wpre_override_ = ap;
+        } else {
+          KP_SUB("ht_deq");
+          dpf_deq(wa, d_wbf16, g_str);
+          dpf_deq(wb, d_wbf16 + half, g_str);
+          KP_SUB_END();
+          wpre_override_ = d_wbf16;
+        }
+        WView m = wa;
+        m.rows = 2 * wa.rows;
+        gemm(m, xb, ab_merged, P);
+        wpre_override_ = nullptr;
+        ab_is_merged = true;
+      } else {
+        gemm(wa, xb, g48b, P);
+        gemm(wb, xb, beta48b, P);
+      }
     }
     snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_z.weight", l);
 #ifdef QWENOX_NPU
@@ -6909,6 +6950,7 @@ struct GpuModel {
 #endif
     gemm(wview(ckpt.at(buf)), xb, zb, P, 0, nullptr, bf16_io ? (uint16_t*)zb : nullptr);
     KP_SUB_END();
+    return ab_is_merged;
   }
   void gdn_proj_out_b(int l, int P, float* convb, float* yb, uint16_t* xbf16b) {
     char buf[128];
@@ -7034,7 +7076,8 @@ struct GpuModel {
     const bool gdn_bf16_io = !state_only && !gdn_loop && !usnap && !vpre && convl2_env &&
                              P >= 1024 && P <= 65535 && lt_bf16_on();
     const bool gdn_conv_f16 = conv_f16_env && gdn_bf16_io && gdn_fused && !gdn_nosplit && !ung;
-    if (!state_only) gdn_proj_in_b(l, P, xb, qkvb, g48b, beta48b, zb, vpre, gdn_bf16_io);
+    float* const ab_buf = (!state_only && !gdn_loop && r0 == 0) ? d_guvb : nullptr;
+    const bool ab_merged = !state_only && gdn_proj_in_b(l, P, xb, qkvb, g48b, beta48b, zb, vpre, gdn_bf16_io, ab_buf);
     float* convst = slot_d_convst(bs) + (size_t)gi * 3 * nqkv;
     const float* cw = d_convw + (size_t)gi * nqkv * 4;
     const float* Alog = d_Alog + (size_t)gi * hv;
@@ -7087,7 +7130,10 @@ struct GpuModel {
             launch_k_convst_update_v1((nqkv + 255) / 256, 1, 1, 256, 0, cs.d_cconvst + (size_t)gi * 3 * nqkv, qkv16, cs.r, nqkv, g_str);
         }
         launch_k_convst_update_v1((nqkv + 255) / 256, 1, 1, 256, 0, convst, qkv16, P, nqkv, g_str);
-        launch_k_gdn_gates(P, 1, 1, 64, 0, g48b, beta48b, Alog, dtb, g48b, beta48b, hv, hv, g_str);
+        if (ab_merged)
+          launch_k_gdn_gates(P, 1, 1, 64, 0, ab_buf, ab_buf + hv, Alog, dtb, g48b, beta48b, hv, hv, g_str, 2 * hv);
+        else
+          launch_k_gdn_gates(P, 1, 1, 64, 0, g48b, beta48b, Alog, dtb, g48b, beta48b, hv, hv, g_str);
         KP_SUB_END();
       } else {
       if (cl2)
@@ -7104,7 +7150,10 @@ struct GpuModel {
       launch_k_convst_update_v2((nqkv + 255) / 256, 1, 1, 256, 0, convst, qkvb, P, nqkv, g_str);
       if (!cl2)
         launch_k_l2norm_qk_b(16, P, 1, 128, 0, convb, 128, qscale, nqkv, 16, g_str);
-      launch_k_gdn_gates(P, 1, 1, 64, 0, g48b, beta48b, Alog, dtb, g48b, beta48b, hv, hv, g_str);
+      if (ab_merged)
+        launch_k_gdn_gates(P, 1, 1, 64, 0, ab_buf, ab_buf + hv, Alog, dtb, g48b, beta48b, hv, hv, g_str, 2 * hv);
+      else
+        launch_k_gdn_gates(P, 1, 1, 64, 0, g48b, beta48b, Alog, dtb, g48b, beta48b, hv, hv, g_str);
       KP_SUB_END();
       }
       }

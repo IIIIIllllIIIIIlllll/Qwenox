@@ -2765,14 +2765,15 @@ __global__ void k_gdn_gates(const float* __restrict__ a, const float* __restrict
                             const float* __restrict__ A_log,
                             const float* __restrict__ dt_bias,
                             float* __restrict__ g_out, float* __restrict__ beta_out,
-                            int hv, int stride) {
+                            int hv, int stride, int in_stride = 0) {
   int h = threadIdx.x;
   if (h >= hv) return;
-  size_t off = (size_t)blockIdx.x * stride;
-  a += off;
-  b += off;
-  g_out += off;
-  beta_out += off;
+  size_t ioff = (size_t)blockIdx.x * (in_stride ? in_stride : stride);
+  size_t ooff = (size_t)blockIdx.x * stride;
+  a += ioff;
+  b += ioff;
+  g_out += ooff;
+  beta_out += ooff;
   float sp = a[h] + dt_bias[h];
   sp = sp > 20.f ? sp : log1pf(expf(sp));
   g_out[h] = -expf(A_log[h]) * sp;
@@ -4820,8 +4821,8 @@ QWENOX_TU_API void launch_k_gdn_gatednorm_b_v4(int gx, int gy, int gz, int nb, i
   k_gdn_gatednorm_b<true, true, float, float><<<dim3(gx, gy, gz), nb, lds, st_>>>(y, z, w, out, eps, ys, zs, bf16, P);
 }
 QWENOX_TU_API void launch_k_gdn_gates(int gx, int gy, int gz, int nb, int lds, const float* a, const float* b, const float* A_log, const float* dt_bias, float* g_out, float* beta_out, int hv, int stride,
-                               hipStream_t st_) {
-  k_gdn_gates<<<dim3(gx, gy, gz), nb, lds, st_>>>(a, b, A_log, dt_bias, g_out, beta_out, hv, stride);
+                               hipStream_t st_, int in_stride QWENOX_DEF_ARG(0)) {
+  k_gdn_gates<<<dim3(gx, gy, gz), nb, lds, st_>>>(a, b, A_log, dt_bias, g_out, beta_out, hv, stride, in_stride);
 }
 QWENOX_TU_API void launch_k_gdn_norm_128(int gx, int gy, int gz, int nb, int lds, const float* ytmp, const float* z, const float* w_gn, float* out, float eps,
                                hipStream_t st_) {

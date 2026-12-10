@@ -2692,7 +2692,7 @@ __device__ __forceinline__ void qsa_lds_sync() {
           : "memory");
 }
 template <bool Paged = false, class KVT = uint16_t, int NQ = 3>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, NQ == 2 ? 2 : 1)
     k_qsa_wmma_u(const float* __restrict__ q, const KVT* __restrict__ kc,
                  const uint16_t* __restrict__ vct, float* __restrict__ out,
                  int dh, int hkv, int hq,
@@ -2779,67 +2779,39 @@ __global__ void __launch_bounds__(256)
 
   uint4 bb = make_uint4(0, 0, 0, 0);
   uint32_t m01 = 0, m23 = 0;
-  qw_shortx16 kf[2];
-  if (nchunks > 0) {
-    load_desc(0, bb, m01, m23);
-    load_k(bb, kf);
-  }
 
 #pragma unroll 1
   for (int c = 0; c < nchunks; ++c) {
-    qw_floatx8 sc[NQ];
+    load_desc(c, bb, m01, m23);
+    qw_shortx16 kf[2];
+    load_k(bb, kf);
+    qw_floatx8 sc_own = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int i = 0; i < NQ; ++i) {
-#pragma unroll
-      for (int e = 0; e < 8; ++e) sc[i][e] = 0.f;
+      qw_floatx8 sci = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
       for (int t = 0; t < 2; ++t)
-        sc[i] = qw_mma<KVT>(kf[t], qf[i][t], sc[i]);
+        sci = qw_mma<KVT>(kf[t], qf[i][t], sci);
+      if (i == w) {
+        sc_own = sci;
+      } else {
+        part[i][w][lane * 2 + 0] = make_float4(sci[0], sci[1], sci[2], sci[3]);
+        part[i][w][lane * 2 + 1] = make_float4(sci[4], sci[5], sci[6], sci[7]);
+      }
     }
-    // V：vct 转置 cache，lane r 持有维 32w+16t+r 的 4 块 x 4 slot（16 key）
+    // V：vct 转置 cache，lane r 持有维 32w+16t+r 的 4 块 x 4 slot（16 key）。
+    // 在 barrier 前发射 V 读，与 softmax/barrier 重叠且直接解包进 vf（零临时数组）。
     qw_shortx16 vf[2];
-    {
-      const uint16_t* vb[4];
 #pragma unroll
-      for (int j = 0; j < 4; ++j)
-      {
+    for (int t = 0; t < 2; ++t) {
+      uint2* dst = reinterpret_cast<uint2*>(&vf[t]);
+      const size_t d4 = (size_t)(32 * w + 16 * t + r) * 4;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
         int vbk = blk_of(bb, j);
         if constexpr (Paged) vbk = ik_blk(ptab, vbk);
-        vb[j] = vct + (((size_t)vbk * hkv + kvh) * dh) * 4;
-      }
-#pragma unroll
-      for (int t = 0; t < 2; ++t) {
-        const int d = 32 * w + 16 * t + r;
-        uint2 pk[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) pk[j] = *(const uint2*)(vb[j] + d * 4);
-        short tmp[16];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          tmp[4 * j + 0] = (short)(pk[j].x & 0xFFFFu);
-          tmp[4 * j + 1] = (short)(pk[j].x >> 16);
-          tmp[4 * j + 2] = (short)(pk[j].y & 0xFFFFu);
-          tmp[4 * j + 3] = (short)(pk[j].y >> 16);
-        }
-        memcpy(&vf[t], tmp, 32);
-      }
-    }
-    // 预取下一 chunk 的描述符与 K fragment
-    uint4 nbb = make_uint4(0, 0, 0, 0);
-    uint32_t nm01 = 0, nm23 = 0;
-    qw_shortx16 kfn[2];
-    if (c + 1 < nchunks) {
-      load_desc(c + 1, nbb, nm01, nm23);
-      load_k(nbb, kfn);
-    } else {
-      kfn[0] = kf[0];
-      kfn[1] = kf[1];
-    }
-#pragma unroll
-    for (int i = 0; i < NQ; ++i) {
-      if (i != w) {
-        part[i][w][lane * 2 + 0] = make_float4(sc[i][0], sc[i][1], sc[i][2], sc[i][3]);
-        part[i][w][lane * 2 + 1] = make_float4(sc[i][4], sc[i][5], sc[i][6], sc[i][7]);
+        dst[j] = *reinterpret_cast<const uint2*>(
+            vct + (((size_t)vbk * hkv + kvh) * (size_t)dh) * 4 + d4);
       }
     }
     qsa_lds_sync();
@@ -2847,13 +2819,10 @@ __global__ void __launch_bounds__(256)
       // owner：归约 8 个 warp 的 32 维 partial -> 全 256 维 Sᵀ，再 softmax
       float scf[8];
 #pragma unroll
-      for (int e = 0; e < 8; ++e) scf[e] = 0.f;
+      for (int e = 0; e < 8; ++e) scf[e] = sc_own[e];
 #pragma unroll
       for (int w2 = 0; w2 < 8; ++w2) {
-        if (w2 == w) {
-#pragma unroll
-          for (int e = 0; e < 8; ++e) scf[e] += sc[w][e];
-        } else {
+        if (w2 != w) {
           const float4 a = part[w][w2][lane * 2 + 0], b = part[w][w2][lane * 2 + 1];
           scf[0] += a.x; scf[1] += a.y; scf[2] += a.z; scf[3] += a.w;
           scf[4] += b.x; scf[5] += b.y; scf[6] += b.z; scf[7] += b.w;
@@ -2888,34 +2857,24 @@ __global__ void __launch_bounds__(256)
       ls += __shfl_xor_sync(~0ull, ls, 16);
       l = l * alpha + ls;
       m = mnew;
-      // P 量化（KVT 编码）并按自然 key 序摆进 ptile（WMMA C 布局回不去 A，LDS 回转）
+      // P 量化（KVT 编码）并按自然 key 序摆进 ptile（直接打包 uint4，零 ph[16] 临时栈）
       uint32_t pp[4], po[4];
 #pragma unroll
       for (int e2 = 0; e2 < 4; ++e2) {
         pp[e2] = (uint32_t)qw_f2bits<KVT>(p[2 * e2]) | ((uint32_t)qw_f2bits<KVT>(p[2 * e2 + 1]) << 16);
         po[e2] = (uint32_t)__shfl_xor_sync(~0ull, (int)pp[e2], 16);
       }
-      uint16_t ph[16];
-#pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        const uint16_t mine = (e & 1) ? (uint16_t)(pp[e >> 1] >> 16)
-                                      : (uint16_t)(pp[e >> 1] & 0xffffu);
-        const uint16_t other = (e & 1) ? (uint16_t)(po[e >> 1] >> 16)
-                                       : (uint16_t)(po[e >> 1] & 0xffffu);
-        ph[2 * e] = hi ? other : mine;
-        ph[2 * e + 1] = hi ? mine : other;
-      }
       if (hi == 0) {
         ptile[w][r * 2 + 0] = make_uint4(
-            (uint32_t)ph[0] | ((uint32_t)ph[1] << 16),
-            (uint32_t)ph[2] | ((uint32_t)ph[3] << 16),
-            (uint32_t)ph[4] | ((uint32_t)ph[5] << 16),
-            (uint32_t)ph[6] | ((uint32_t)ph[7] << 16));
+            (pp[0] & 0xFFFFu) | ((po[0] & 0xFFFFu) << 16),
+            (pp[0] >> 16) | (po[0] & 0xFFFF0000u),
+            (pp[1] & 0xFFFFu) | ((po[1] & 0xFFFFu) << 16),
+            (pp[1] >> 16) | (po[1] & 0xFFFF0000u));
         ptile[w][r * 2 + 1] = make_uint4(
-            (uint32_t)ph[8] | ((uint32_t)ph[9] << 16),
-            (uint32_t)ph[10] | ((uint32_t)ph[11] << 16),
-            (uint32_t)ph[12] | ((uint32_t)ph[13] << 16),
-            (uint32_t)ph[14] | ((uint32_t)ph[15] << 16));
+            (pp[2] & 0xFFFFu) | ((po[2] & 0xFFFFu) << 16),
+            (pp[2] >> 16) | (po[2] & 0xFFFF0000u),
+            (pp[3] & 0xFFFFu) | ((po[3] & 0xFFFFu) << 16),
+            (pp[3] >> 16) | (po[3] & 0xFFFF0000u));
         alpha_s[16 * w + r] = alpha;
       }
     }
@@ -2942,9 +2901,6 @@ __global__ void __launch_bounds__(256)
       for (int t = 0; t < 2; ++t)
         O[i][t] = qw_mma<KVT>(vf[t], pf, O[i][t]);
     }
-    kf[0] = kfn[0];
-    kf[1] = kfn[1];
-    bb = nbb; m01 = nm01; m23 = nm23;
   }
 
   if (w < NQ && hi == 0) l_s[16 * w + r] = l;
