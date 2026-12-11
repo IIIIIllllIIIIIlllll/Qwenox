@@ -1083,8 +1083,38 @@ GenOutcome run_generation(GenSpec& spec,
     bool first_piece = true;
     long long emitted = 0;
     auto t0 = std::chrono::steady_clock::now();
+    // The effective sampling exactly as it goes on the wire (mirrors the
+    // suffix logic of build_gen_request): the client may have omitted every
+    // parameter, so this line is the only record of what the engine was
+    // actually asked to do.
+    std::string samp = p.sample ? "sampled" : "greedy";
+    if (p.sample) {
+        char b[128];
+        std::snprintf(b, sizeof b, " temp=%g top_k=%d top_p=%g min_p=%g seed=%llu(%s)",
+                      (double)p.temp, p.top_k, (double)p.top_p, (double)p.min_p,
+                      p.seed, p.seeded ? "pinned" : "random");
+        samp += b;
+    }
+    if (p.presence != 0.0f || p.frequency != 0.0f) {
+        char b[64];
+        std::snprintf(b, sizeof b, " penalty=%g,%g", (double)p.presence,
+                      (double)p.frequency);
+        samp += b;
+    }
+    if (p.llama_penalties) {
+        char b[64];
+        std::snprintf(b, sizeof b, " repeat=%lld,%g", p.repeat_last_n,
+                      (double)p.repeat_penalty);
+        samp += b;
+    }
+    if (!p.bias.empty()) {
+        char b[32];
+        std::snprintf(b, sizeof b, " bias=%zu", p.bias.size());
+        samp += b;
+    }
+    if (p.logprobs) samp += " logprobs";
     fprintf(stderr, "REQ %lld start %s prompt=%zu max=%d %s\n", req_id, log_tag.c_str(),
-            spec.ids.size(), p.max_tokens, spec.sample ? "sampled" : "greedy");
+            spec.ids.size(), p.max_tokens, samp.c_str());
 
     auto deliver = [&](const std::string& piece) -> bool {
         if (piece.empty()) return true;

@@ -189,7 +189,7 @@ clang++ -std=c++17 -O2 tools/sampler_test.cpp -o build/sampler_test
 build/sampler_test
 ```
 
-HTTP API sampling validation regression covering greedy `logit_bias`, unified `presence_penalty` `REPEAT` wiring, `top_p=0` pass-through, and HTTP 400 rejection of active unsupported `llama.cpp` fields vs acceptance of disabled defaults (requires built API binary and Python 3 stdlib only, no GPU/model; on Windows use `--api build/qwenox-win.exe`; expects `RESULT PASS`, auto-stops fake engine and cleans temporary directory):
+HTTP API sampling validation regression covering greedy `logit_bias`, unified `presence_penalty` `REPEAT` wiring, `top_p=0` pass-through, HTTP 400 rejection of active unsupported `llama.cpp` fields vs acceptance of disabled defaults, and the effective sampling parameters recorded on the stderr `REQ <id> start` line (requires built API binary and Python 3 stdlib only, no GPU/model; on Windows use `--api build/qwenox-win.exe`; expects `RESULT PASS`, auto-stops fake engine and cleans temporary directory):
 
 ```bash
 python3 tools/api/api_sampling_test.py --api build/qwenox-api

@@ -144,4 +144,10 @@ The engine uses a fixed sampling chain matching `llama.cpp`'s default order: `lo
 | `logit_bias` | empty | empty | `{token_id: bias}` (`-100..100`); active in both greedy and sampled modes |
 | `seed` | random | random | Seeds the engine's `splitmix64` RNG (cross-engine token-by-token identity is not guaranteed) |
 
+The effective sampling parameters of every generation request — after defaults and server-side overrides are applied, i.e. the values sent to the engine — are logged on the API's stderr in the `REQ <id> start ...` line:
+
+    REQ 42 start chatcmpl-abc prompt=128 max=1024 sampled temp=1 top_k=20 top_p=0.95 min_p=0 seed=18273645(random)
+
+`(pinned)` after `seed` means the request pinned a seed explicitly (reproducible); `(random)` means the API drew one. `penalty=`, `repeat=`, `bias=` and `logprobs` appear only when the corresponding feature is active. Greedy requests (`temperature: 0`) show `greedy` plus any still-active `repeat=` / `bias=`.
+
 Unsupported `llama.cpp` sampling fields (`typical_p`/`typ_p`, `mirostat`, `dry_multiplier`, `dynatemp_range`, `xtc_probability`, `top_n_sigma`, `adaptive_target`, `min_keep`, and custom-ordered `samplers`) return HTTP `400` when given an active value, while disabled default values are accepted.

@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -236,6 +237,69 @@ def run_tests(api_binary):
                     payload.update(extra)
                     status, _, raw = request(base, "/v1/completions", payload)
                     check(status == 400, f"reject-{label}-400", f"got {status}: {raw[:300]}")
+
+                # 6. The API's stderr REQ start line records the effective
+                # sampling exactly as sent on the wire, so a request that
+                # omitted every parameter is still accountable.
+                status, _, raw = request(base, "/v1/completions", {"prompt": "hi", "max_tokens": 4})
+                check(status == 200, "default-sampling-200", raw[:500])
+
+                def start_lines():
+                    log.flush()
+                    log.seek(0)
+                    return [
+                        line
+                        for line in log.read().splitlines()
+                        if line.startswith("REQ ") and " start " in line
+                    ]
+
+                def find_start_line(pred, name):
+                    found = []
+
+                    def probe():
+                        found.clear()
+                        found.extend(line for line in start_lines() if pred(line))
+                        return bool(found)
+
+                    wait_for(probe, name, timeout=5)
+                    return found[0]
+
+                greedy = find_start_line(lambda line: " greedy" in line, "log-greedy-line")
+                check(
+                    "bias=1" in greedy and "temp=" not in greedy,
+                    "log-greedy-fields",
+                    greedy,
+                )
+
+                presence = find_start_line(lambda line: "penalty=" in line, "log-penalty-line")
+                check(
+                    "sampled temp=1 top_k=20 top_p=0.95 min_p=0" in presence
+                    and "penalty=0.5,0" in presence
+                    and "repeat=64,1" in presence,
+                    "log-penalty-fields",
+                    presence,
+                )
+
+                top_p_zero = find_start_line(lambda line: "temp=0.8" in line, "log-top-p-zero-line")
+                check(
+                    "top_k=0 top_p=0 min_p=0" in top_p_zero,
+                    "log-top-p-zero-fields",
+                    top_p_zero,
+                )
+
+                default = find_start_line(
+                    lambda line: re.search(
+                        r"sampled temp=1 top_k=20 top_p=0\.95 min_p=0 seed=\d+\(random\)\s*$",
+                        line,
+                    )
+                    is not None,
+                    "log-default-sampling-line",
+                )
+                check(
+                    "sampled temp=1 top_k=20 top_p=0.95 min_p=0 seed=" in default,
+                    "log-default-sampling-fields",
+                    default,
+                )
             except Exception:
                 log.flush()
                 log.seek(0)

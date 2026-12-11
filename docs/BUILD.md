@@ -109,7 +109,7 @@ build/toolparse_test                         # 工具调用解析，无需词表
 build/engine_host_test                       # 监听地址解析与实际 bind/connect
 clang++ -std=c++17 -O2 tools/repeat_penalty_test.cpp -o build/repeat_penalty_test && build/repeat_penalty_test  # llama.cpp 风格惩罚滑窗与分块草稿行计划（无需 GPU 或模型；末尾输出 TOTAL: PASS）
 clang++ -std=c++17 -O2 tools/sampler_test.cpp -o build/sampler_test && build/sampler_test  # HostSampler 采样链、top_p/min_p/top_k 边界、稠密/稀疏等价、贪心 logit_bias 与残差采样（无需 GPU 或模型；末尾输出 sampler_test: ALL PASS；产物位于 build/sampler_test）
-python3 tools/api/api_sampling_test.py --api build/qwenox-api  # HTTP API 采样校验回归：验证贪心 logit_bias、presence_penalty 统一 REPEAT 窗口、top_p=0 透传及未实现 llama.cpp 采样字段的 400/放行判定（需先构建 API 与 Python 3 标准库，无需 GPU/模型；Windows 换用 --api build/qwenox-win.exe；末尾输出 RESULT PASS，自动停止假引擎并清理临时目录）
+python3 tools/api/api_sampling_test.py --api build/qwenox-api  # HTTP API 采样校验回归：验证贪心 logit_bias、presence_penalty 统一 REPEAT 窗口、top_p=0 透传、未实现 llama.cpp 采样字段的 400/放行判定，以及 stderr `REQ <id> start` 行记录的生效采样参数（需先构建 API 与 Python 3 标准库，无需 GPU/模型；Windows 换用 --api build/qwenox-win.exe；末尾输出 RESULT PASS，自动停止假引擎并清理临时目录）
 python3 tools/gguf/gguf_i4r_embed_test.py --cxx g++  # 专用 GGUF 嵌入/加载往返
 build/vision_test --decode-only              # PNG/JPEG/WebP 解码，无需模型或词表
 build/inject_test ./models/tokenizer 100     # 注入防护；需要真实 tokenizer.json

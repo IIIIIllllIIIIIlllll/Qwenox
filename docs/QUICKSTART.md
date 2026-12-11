@@ -143,4 +143,10 @@ GGUF 权重将两条命令中的 `start_hgn.sh` 换成 `start_gguf.sh`。
 | `logit_bias` | 空 | 空 | `{token_id: bias}`（`-100..100`）；贪心与采样模式均生效 |
 | `seed` | 随机 | 随机 | 初始化引擎 `splitmix64` 随机流（跨引擎不保证逐 token 一致） |
 
+每个生成请求实际生效的采样参数（默认值补齐与服务端 overrides 改写之后、发往引擎的值）记录在 API 日志（stderr）的 `REQ <id> start ...` 行：
+
+    REQ 42 start chatcmpl-abc prompt=128 max=1024 sampled temp=1 top_k=20 top_p=0.95 min_p=0 seed=18273645(random)
+
+`seed` 后的 `(pinned)` 表示请求显式指定了种子（结果可复现），`(random)` 表示由 API 随机抽取；`penalty=`、`repeat=`、`bias=`、`logprobs` 仅在对应功能生效时追加。贪心请求（`temperature: 0`）显示 `greedy` 及仍然生效的 `repeat=` / `bias=`。
+
 未实现的 `llama.cpp` 采样字段（`typical_p`/`typ_p`、`mirostat`、`dry_multiplier`、`dynatemp_range`、`xtc_probability`、`top_n_sigma`、`adaptive_target`、`min_keep` 以及自定义重排的 `samplers`）：传入生效值时 API 返回 `400`，传入禁用默认值时正常放行。
