@@ -265,22 +265,23 @@ Build and run from the repository root:
 hipcc -O3 -Werror -fopenmp -std=c++17 --offload-arch=gfx1151 \
   -Isrc/engine -Isrc tools/gguf/gguf_ht4_patch.hip -lrocblas -o build/gguf_ht4_patch
 
-# Collect full-K Hessians (64 chunks)
-QWENOX_HESSIAN_OUT=models/<model>-hessian.hgn \
-  build/qwenox-engine models/<shard1>.gguf --kld-base data/kld/bf16_c512.kld --kld-chunks 64
+# Collect multi-domain full-K Hessians (recommend >=256 chunks x 512 mixing EN/CN/code/chat+tool corpora, strictly disjoint from eval sets; use Q8 source with QWENOX_LT_BF16=0 so all 161 matrices are captured)
+QWENOX_HESSIAN_OUT=models/<model>-hessian.hgn QWENOX_LT_BF16=0 \
+  build/qwenox-engine models/<q8-shard1>.gguf --tokens-file <cal_multidomain.ids> --kld-save /dev/null --kld-ctx 512 --kld-chunks 256
 
-# Routed experts patch (--mode experts, default; supports --hessian layer-shared mlp_in full-K LDLQ, --imatrix per-expert down_proj Block-16 LDLQ, and --refine-sv closed-form row-scale refinement)
+# Routed experts patch (--mode experts, default; supports --hessian layer-shared mlp_in full-K LDLQ, --imatrix per-expert down_proj Block-16 LDLQ, and damped --refine-sv closed-form row-scale refinement clamped to [0.80, 1.25])
 build/gguf_ht4_patch \
-  --gguf models/<shard1>.gguf \
+  --gguf models/<bf16-shard1>.gguf \
   --out models/<model>-ht4r-patch.hgn \
   --mode experts --hessian models/<model>-hessian.hgn \
-  --imatrix models/<model>-imatrix.gguf --imatrix-damp 0.01 --refine-sv
+  --imatrix models/<model>-imatrix.gguf --imatrix-damp 0.05 --refine-sv
 
-# Standalone 2D dense + lm_head patch (full-K Block-16 LDLQ with adaptive damping and --refine-sv)
+# Standalone 2D dense + lm_head patch (full-K Block-16 LDLQ with adaptive damping, damped --refine-sv, and --imatrix fallback including attn_qkv_gate.weight.in_sum2 for split GDN tensors)
 build/gguf_ht4_patch \
-  --gguf models/<shard1>.gguf \
+  --gguf models/<bf16-shard1>.gguf \
   --out models/<model>-ht4r-dense.hgn \
-  --mode dense --hessian models/<model>-hessian.hgn --imatrix-damp 0.01 --refine-sv --verify
+  --mode dense --hessian models/<model>-hessian.hgn \
+  --imatrix models/<model>-imatrix.gguf --imatrix-damp 0.05 --refine-sv --verify
 ```
 
 - **Acceptance criteria**: Exit code `0`, final `done: <path> (<bytes>, <GiB>)` line; with `--verify` on uncalibrated Q8/BF16 sources, round-trip SQNR ≥ 22.0 dB for routed experts and GDN/QSA/SharedExp (`lm_head` ≥ 21.5 dB); with Hessian/imatrix LDLQ enabled, weight-domain SQNR is ~19.8–21.5 dB as error shifts to low-energy activation directions, substantially lowering KLD.

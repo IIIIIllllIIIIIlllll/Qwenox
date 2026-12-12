@@ -237,22 +237,23 @@ BF16 来源与量化来源的 rel-L2 几乎相同，但 KLD 差异很大；rel-L
 hipcc -O3 -Werror -fopenmp -std=c++17 --offload-arch=gfx1151 \
   -Isrc/engine -Isrc tools/gguf/gguf_ht4_patch.hip -lrocblas -o build/gguf_ht4_patch
 
-# 收集 Full-K Hessian（64 chunks）
-QWENOX_HESSIAN_OUT=models/<model>-hessian.hgn \
-  build/qwenox-engine models/<shard1>.gguf --kld-base data/kld/bf16_c512.kld --kld-chunks 64
+# 收集多领域 Full-K Hessian（建议 ≥256 chunks × 512 混合中/英/代码/对话与工具调用语料，与评测集严格隔离；使用 Q8 源并设 QWENOX_LT_BF16=0 以完整采集 161 个矩阵）
+QWENOX_HESSIAN_OUT=models/<model>-hessian.hgn QWENOX_LT_BF16=0 \
+  build/qwenox-engine models/<q8-shard1>.gguf --tokens-file <cal_multidomain.ids> --kld-save /dev/null --kld-ctx 512 --kld-chunks 256
 
-# 路由专家补丁（--mode experts，默认；支持 --hessian 层共享 mlp_in Full-K LDLQ、--imatrix 逐专家 down_proj Block-16 LDLQ 与 --refine-sv 闭式行缩放精调）
+# 路由专家补丁（--mode experts，默认；支持 --hessian 层共享 mlp_in Full-K LDLQ、--imatrix 逐专家 down_proj Block-16 LDLQ 与 --refine-sv 带阻尼闭式行缩放精调，缩放限幅 [0.80, 1.25]）
 build/gguf_ht4_patch \
-  --gguf models/<shard1>.gguf \
+  --gguf models/<bf16-shard1>.gguf \
   --out models/<model>-ht4r-patch.hgn \
   --mode experts --hessian models/<model>-hessian.hgn \
-  --imatrix models/<model>-imatrix.gguf --imatrix-damp 0.01 --refine-sv
+  --imatrix models/<model>-imatrix.gguf --imatrix-damp 0.05 --refine-sv
 
-# 2D Dense + lm_head 独立补丁（Full-K Block-16 LDLQ，含自适应阻尼与 --refine-sv）
+# 2D Dense + lm_head 独立补丁（Full-K Block-16 LDLQ，含自适应阻尼、带阻尼 --refine-sv，以及 --imatrix 兜底且兼容拆分 GDN 的 attn_qkv_gate.weight.in_sum2 回退）
 build/gguf_ht4_patch \
-  --gguf models/<shard1>.gguf \
+  --gguf models/<bf16-shard1>.gguf \
   --out models/<model>-ht4r-dense.hgn \
-  --mode dense --hessian models/<model>-hessian.hgn --imatrix-damp 0.01 --refine-sv --verify
+  --mode dense --hessian models/<model>-hessian.hgn \
+  --imatrix models/<model>-imatrix.gguf --imatrix-damp 0.05 --refine-sv --verify
 ```
 
 - **判定标准**：进程退出码为 `0`，末尾打印 `done: <path> (<bytes>, <GiB>)`；启用 `--verify` 时，无校准 Q8/BF16 来源的路由专家与 GDN/QSA/SharedExp 往返 SQNR 应 ≥ 22.0 dB（`lm_head` ≥ 21.5 dB）；开启 Hessian/imatrix LDLQ 校准时权重域 SQNR 约为 19.8–21.5 dB（误差向低能量激活方向转移，KLD 显著降低）。

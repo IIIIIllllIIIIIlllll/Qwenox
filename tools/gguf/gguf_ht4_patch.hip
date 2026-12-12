@@ -416,8 +416,6 @@ static void build_full_k_block16_ldlq(const float* H_in, int K, const float* su,
       H_base[(size_t)j * K + i] = v;
     }
   }
-  if (H_rot_out) *H_rot_out = H_base;
-
   M_out.resize((size_t)K * (size_t)K);
   double cur_damp = damp;
   float max_abs_m = 0.0f;
@@ -490,6 +488,10 @@ static void build_full_k_block16_ldlq(const float* H_in, int K, const float* su,
       if (attempt > 0) {
         fprintf(stderr, "[ht4r] adaptive damp (%s): %.4f -> %.4f (max|M|=%.2f)\n",
                 tag ? tag : "?", damp, cur_damp, max_abs_m);
+      }
+      if (H_rot_out) {
+        *H_rot_out = H_base;
+        for (int i = 0; i < K; i++) (*H_rot_out)[(size_t)i * K + i] += (float)cur_damp;
       }
       return;
     }
@@ -661,7 +663,7 @@ static void refine_sv_optimal(const float* W, int O, int K, const float* su,
       float s_old = sv_f32[r];
       float s_new = (float)(num / den);
       float ratio = (fabsf(s_old) > 1e-12f) ? (s_new / s_old) : 1.0f;
-      if (std::isfinite(s_new) && ratio >= 0.5f && ratio <= 2.0f) {
+      if (std::isfinite(s_new) && ratio >= 0.80f && ratio <= 1.25f) {
         uint16_t hbits = f32_to_f16_bits(s_new);
         sv_f16[r] = hbits;
         sv_f32[r] = f16_bits_to_f32(hbits);
@@ -1600,6 +1602,13 @@ int main(int argc, char** argv) {
       std::vector<float> imp;
       if (imf) {
         const gguf::Tensor* it = imf->find(j.g_name1 + ".in_sum2");
+        if (!it && (j.kind == DenseJob::GDN_QKV || j.kind == DenseJob::GDN_Z)) {
+          const size_t dot = j.g_name1.rfind('.');
+          const size_t prev_dot = (dot != std::string::npos) ? j.g_name1.rfind('.', dot - 1) : std::string::npos;
+          if (prev_dot != std::string::npos) {
+            it = imf->find(j.g_name1.substr(0, prev_dot + 1) + "attn_qkv_gate.weight.in_sum2");
+          }
+        }
         if (it && it->type == gguf::F32 && (int)it->ne[0] == K) {
           imp.resize(K);
           const float* src = (const float*)it->data;
