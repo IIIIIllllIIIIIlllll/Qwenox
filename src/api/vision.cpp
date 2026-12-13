@@ -392,9 +392,7 @@ Image resize_bicubic(const Image& input, int out_w, int out_h) {
     return output;
 }
 
-void patchify(const Image& image, Frame* frame) {
-    constexpr float mean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
-    constexpr float stdev[3] = {0.26862954f, 0.26130258f, 0.27577711f};
+void patchify(const Image& image, const PreprocessConfig& cfg, Frame* frame) {
     const int gh = image.height / kPatch;
     const int gw = image.width / kPatch;
     frame->grid = {1, gh, gw};
@@ -405,6 +403,8 @@ void patchify(const Image& image, Frame* frame) {
             for (int merge_h = 0; merge_h < kMerge; ++merge_h) {
                 for (int merge_w = 0; merge_w < kMerge; ++merge_w) {
                     for (int channel = 0; channel < 3; ++channel) {
+                        const float mean = cfg.mean[static_cast<size_t>(channel)];
+                        const float stdev = cfg.stdev[static_cast<size_t>(channel)];
                         for (int temporal = 0; temporal < 2; ++temporal) {
                             (void)temporal;
                             for (int ph = 0; ph < kPatch; ++ph) {
@@ -415,8 +415,7 @@ void patchify(const Image& image, Frame* frame) {
                                         image.rgb[(static_cast<size_t>(y) * image.width + x) * 3u +
                                                   channel];
                                     const float scaled = static_cast<float>(pixel) / 255.0f;
-                                    frame->patches[out++] =
-                                        (scaled - mean[channel]) / stdev[channel];
+                                    frame->patches[out++] = (scaled - mean) / stdev;
                                 }
                             }
                         }
@@ -545,7 +544,19 @@ bool decode_image_url(const std::string& value, std::vector<uint8_t>* bytes,
     return true;
 }
 
-bool preprocess(const std::vector<uint8_t>& bytes, Frame* frame, std::string* error) {
+bool valid_config(const PreprocessConfig& cfg, std::string* error) {
+    for (size_t c = 0; c < 3; ++c) {
+        if (!std::isfinite(cfg.mean[c]) || !std::isfinite(cfg.stdev[c]) || cfg.stdev[c] <= 0.0f) {
+            if (error) *error = "invalid vision normalization configuration";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool preprocess(const std::vector<uint8_t>& bytes, Frame* frame, std::string* error,
+                const PreprocessConfig& cfg) {
+    if (!valid_config(cfg, error)) return false;
     Image decoded;
     if (!decode_image(bytes, &decoded, error)) return false;
     if (!letterbox_aspect(&decoded, error)) return false;
@@ -554,16 +565,17 @@ bool preprocess(const std::vector<uint8_t>& bytes, Frame* frame, std::string* er
     Image resized = (height == decoded.height && width == decoded.width)
                         ? std::move(decoded)
                         : resize_bicubic(decoded, width, height);
-    patchify(resized, frame);
+    patchify(resized, cfg, frame);
     return true;
 }
 
 bool prepare_messages(const json& messages, std::vector<Frame>* frames,
-                      std::string* error) {
+                      std::string* error, const PreprocessConfig& cfg) {
     static std::mutex preprocess_mutex;
     std::lock_guard<std::mutex> lock(preprocess_mutex);
     frames->clear();
     error->clear();
+    if (!valid_config(cfg, error)) return false;
     if (!messages.is_array()) return true;
     std::vector<std::string> urls;
     for (const auto& message : messages) {
@@ -588,7 +600,7 @@ bool prepare_messages(const json& messages, std::vector<Frame>* frames,
         std::vector<uint8_t> bytes;
         if (!decode_image_url(url, &bytes, error)) return false;
         Frame frame;
-        if (!preprocess(bytes, &frame, error)) return false;
+        if (!preprocess(bytes, &frame, error, cfg)) return false;
         frames->push_back(std::move(frame));
     }
     return true;

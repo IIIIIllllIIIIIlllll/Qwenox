@@ -4944,6 +4944,15 @@ static void conn_main(GpuModel& m, sockfd_t cfd, const kvsnap::Cfg& kvs) {
         } else if (!gg && g_cfg.d == 2048 && g_cfg.layers == 40) {
           meta += ",\"model\":\"Qwen4-35B-A3B\"";
         }
+        if (m.vision_on) {
+          char vnbuf[256];
+          snprintf(vnbuf, sizeof vnbuf,
+                   ",\"vision_mean\":[%.9g,%.9g,%.9g],\"vision_std\":[%.9g,%.9g,%.9g]",
+                   (double)m.vt.image_mean[0], (double)m.vt.image_mean[1],
+                   (double)m.vt.image_mean[2], (double)m.vt.image_std[0],
+                   (double)m.vt.image_std[1], (double)m.vt.image_std[2]);
+          meta += vnbuf;
+        }
         meta += "}\n";
         alive = c.send(meta);
         continue;

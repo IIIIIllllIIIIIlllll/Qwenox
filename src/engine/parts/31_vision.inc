@@ -54,12 +54,8 @@ __global__ void k_vit_layernorm(const float* x, float* y, const float* w,
   const float* xr = x + (uint64_t)row * N;
   float* yr = y + (uint64_t)row * N;
   __shared__ float red[256];
-  float s = 0, ss = 0;
-  for (int i = threadIdx.x; i < N; i += blockDim.x) {
-    float v = xr[i];
-    s += v;
-    ss += v * v;
-  }
+  float s = 0;
+  for (int i = threadIdx.x; i < N; i += blockDim.x) s += xr[i];
   red[threadIdx.x] = s;
   __syncthreads();
   for (int o = 128; o; o >>= 1) {
@@ -68,13 +64,18 @@ __global__ void k_vit_layernorm(const float* x, float* y, const float* w,
   }
   float mean = red[0] / N;
   __syncthreads();
+  float ss = 0;
+  for (int i = threadIdx.x; i < N; i += blockDim.x) {
+    float d = xr[i] - mean;
+    ss += d * d;
+  }
   red[threadIdx.x] = ss;
   __syncthreads();
   for (int o = 128; o; o >>= 1) {
     if (threadIdx.x < o) red[threadIdx.x] += red[threadIdx.x + o];
     __syncthreads();
   }
-  float var = red[0] / N - mean * mean;
+  float var = red[0] / N;
   float rstd = rsqrtf(var + eps);
   for (int i = threadIdx.x; i < N; i += blockDim.x)
     yr[i] = (xr[i] - mean) * rstd * w[i] + b[i];
@@ -343,6 +344,9 @@ k_vit_flash_wmma_db(const uint16_t* __restrict__ qg,
   const int nkt = (P + 63) / 64;
   uint4 kn[3], vn[3];
   stage(0, kn, vn);
+  // Fence the VsT/Ks padding zero-init before storeK/storeV write tile 0
+  // in transposed layout; otherwise fast warps race with slow warps zeroing VsT.
+  __syncthreads();
   storeK(kn);
   storeV(vn);
   __syncthreads();
@@ -722,6 +726,9 @@ struct VisionTower {
   float *mg_ln_w = nullptr, *mg_ln_b = nullptr, *mg_fc1_b = nullptr,
         *mg_fc2_b = nullptr;
   int out_dim = 2560;
+  float image_mean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
+  float image_std[3] = {0.26862954f, 0.26130258f, 0.27577711f};
+  bool image_norm_from_mmproj = false;
   uint16_t *mg_fc1_w = nullptr, *mg_fc2_w = nullptr;  // 4608x4608, out_dim x 4608
 
   struct LtEntry {
@@ -862,7 +869,31 @@ struct VisionTower {
     const bool is_gguf = pl > 5 && strcmp(path + pl - 5, ".gguf") == 0;
     std::unique_ptr<Checkpoint> ckp(is_gguf ? new Checkpoint() : new Checkpoint(path));
     Checkpoint& ck = *ckp;
-    if (is_gguf) gguf_map::build_vision(ck, gguf::File(path));
+    bool has_mmproj_norm = false;
+    if (is_gguf) {
+      gguf::File gf(path);
+      gguf_map::build_vision(ck, gf);
+      const gguf::Value* mv = gf.kv("clip.vision.image_mean");
+      const gguf::Value* sv = gf.kv("clip.vision.image_std");
+      if (mv || sv) {
+        if (!mv || !sv)
+          throw std::runtime_error(
+              "mmproj: clip.vision.image_mean and clip.vision.image_std must both be present");
+        auto read_rgb3 = [](const gguf::Value* v, const char* key, bool positive, float out[3]) {
+          if (!v || !v->is_array || (v->type != 6 && v->type != 12) || v->af.size() != 3)
+            throw std::runtime_error(std::string("mmproj: ") + key + " must be a 3-float array");
+          for (int i = 0; i < 3; i++) {
+            float x = (float)v->af[i];
+            if (!std::isfinite(x) || (positive && x <= 0.0f))
+              throw std::runtime_error(std::string("mmproj: invalid ") + key + " value");
+            out[i] = x;
+          }
+        };
+        read_rgb3(mv, "clip.vision.image_mean", false, image_mean);
+        read_rgb3(sv, "clip.vision.image_std", true, image_std);
+        has_mmproj_norm = true;
+      }
+    }
     // GEMM weights bf16 -> fp16 host-side (exact at normal magnitudes).
     auto bf = [&](const char* name) -> uint16_t* {
       const Tensor& t = ck.at(name);
@@ -913,8 +944,27 @@ struct VisionTower {
     mg_fc2_w = bf("visual.merger.linear_fc2.weight");
     mg_fc2_b = f32("visual.merger.linear_fc2.bias");
     out_dim = (int)ck.at("visual.merger.linear_fc2.bias").numel();
-    fprintf(stderr, "vision: tower loaded from %s (%zu tensors, out_dim=%d)\n", path,
-            ck.tensor_count(), out_dim);
+    if (!has_mmproj_norm) {
+      if (out_dim == 2048) {
+        image_mean[0] = image_mean[1] = image_mean[2] = 0.5f;
+        image_std[0] = image_std[1] = image_std[2] = 0.5f;
+      } else {
+        image_mean[0] = 0.48145466f;
+        image_mean[1] = 0.4578275f;
+        image_mean[2] = 0.40821073f;
+        image_std[0] = 0.26862954f;
+        image_std[1] = 0.26130258f;
+        image_std[2] = 0.27577711f;
+      }
+    }
+    image_norm_from_mmproj = has_mmproj_norm;
+    fprintf(stderr,
+            "vision: tower loaded from %s (%zu tensors, out_dim=%d, "
+            "norm mean=[%.6g,%.6g,%.6g] std=[%.6g,%.6g,%.6g] source=%s)\n",
+            path, ck.tensor_count(), out_dim,
+            image_mean[0], image_mean[1], image_mean[2],
+            image_std[0], image_std[1], image_std[2],
+            image_norm_from_mmproj ? "mmproj" : "model-default");
   }
 
   static uint16_t vit_f2h_host(float f) {

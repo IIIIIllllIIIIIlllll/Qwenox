@@ -219,8 +219,11 @@ bash build_win.sh vision-test  # Build vision-test-win and run --decode-only
 
 `build_win.sh test` runs the CVEC configuration and KV host-side regressions
 before building and running `build/ktest-win.exe`. The latter requires a GPU but
-no model weights. `vision-test` only runs image-decoding cases and loads neither
-a model nor a tokenizer.
+no model weights. `vision-test` builds `build/vision-test-win.exe` and runs
+`--decode-only` (covering PNG/JPEG/WebP decoding, Qwen4 `0.5/0.5` and Qwen3.8
+ImageNet RGB normalization, 2x2 merge-block patch order and temporal slices,
+`smart_resize` / 32-pixel half-even rounding / extreme-aspect boundaries, and
+multi-image preprocessing), loading neither a model nor a tokenizer.
 
 Build a candidate API at a separate output path:
 

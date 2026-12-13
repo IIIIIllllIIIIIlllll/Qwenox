@@ -120,6 +120,56 @@ bool g_chat_template_gguf = false;
 std::string g_chat_template_source;
 std::string g_chat_template_error;
 std::string g_detected_model;  // INFO META 返回的 GGUF general.name，空格已归一为连字符（g_chat_template_mtx 保护）
+vision::PreprocessConfig g_vision_cfg = vision::PreprocessConfig::qwen38();
+bool g_vision_cfg_from_meta = false;
+
+vision::PreprocessConfig active_vision_config() {
+    std::lock_guard<std::mutex> lk(g_chat_template_mtx);
+    return g_vision_cfg;
+}
+
+bool is_qwen4_model_name(const std::string& name) {
+    std::string low = name;
+    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return low.find("qwen4") != std::string::npos || low.find("35b") != std::string::npos;
+}
+
+// Parse optional vision_mean / vision_std from engine INFO META. If absent,
+// select by model identity so legacy engines or text-only handshakes stay safe.
+void apply_vision_norm_metadata(const json* meta, const std::string& model_hint) {
+    vision::PreprocessConfig cfg =
+        is_qwen4_model_name(model_hint) ? vision::PreprocessConfig::qwen4()
+                                        : vision::PreprocessConfig::qwen38();
+    bool from_meta = false;
+    if (meta && (meta->contains("vision_mean") || meta->contains("vision_std"))) {
+        auto read_rgb3 = [&](const char* key, std::array<float, 3>* out) {
+            if (!meta->contains(key) || !(*meta)[key].is_array() || (*meta)[key].size() != 3)
+                throw std::runtime_error(std::string("INFO META ") + key +
+                                         " must be a 3-number array");
+            for (size_t i = 0; i < 3; ++i) {
+                if (!(*meta)[key][i].is_number())
+                    throw std::runtime_error(std::string("INFO META ") + key +
+                                             " entries must be numbers");
+                (*out)[i] = static_cast<float>((*meta)[key][i].get<double>());
+            }
+        };
+        vision::PreprocessConfig parsed;
+        read_rgb3("vision_mean", &parsed.mean);
+        read_rgb3("vision_std", &parsed.stdev);
+        std::string verr;
+        if (!vision::valid_config(parsed, &verr))
+            throw std::runtime_error("INFO META " + verr);
+        cfg = parsed;
+        from_meta = true;
+    }
+    g_vision_cfg = cfg;
+    g_vision_cfg_from_meta = from_meta;
+    fprintf(stderr,
+            "qwenox-api: vision norm: mean=[%.6g,%.6g,%.6g] std=[%.6g,%.6g,%.6g] (%s)\n",
+            cfg.mean[0], cfg.mean[1], cfg.mean[2],
+            cfg.stdev[0], cfg.stdev[1], cfg.stdev[2],
+            from_meta ? "engine-meta" : "model-default");
+}
 
 std::string effective_model() {
     if (g_cfg.model_explicit) return g_cfg.model;
@@ -347,6 +397,7 @@ void apply_chat_template_metadata(const std::string& line) {
     if (line.rfind("I META ", 0) != 0) {
         g_chat_template_ready = true;
         g_chat_template_gguf = false;
+        apply_vision_norm_metadata(nullptr, g_cfg.model);
         fprintf(stderr, "qwenox-api: chat template: internal (legacy engine INFO)\n");
         return;
     }
@@ -361,6 +412,7 @@ void apply_chat_template_metadata(const std::string& line) {
                 g_chat_template_gguf = true;
                 g_chat_template_source = ct;
                 if (!model.empty()) g_detected_model = model;
+                apply_vision_norm_metadata(&meta, model.empty() ? g_cfg.model : model);
                 fprintf(stderr,
                         "qwenox-api: chat template: GGUF PLE embedded (%zu bytes, model=%s)\n",
                         g_chat_template_source.size(), model.c_str());
@@ -371,6 +423,7 @@ void apply_chat_template_metadata(const std::string& line) {
                 g_chat_template_gguf = true;
                 g_chat_template_source = chat_template::qwen4_35b_jinja_template();
                 g_detected_model = model;
+                apply_vision_norm_metadata(&meta, model);
                 fprintf(stderr,
                         "qwenox-api: chat template: internal HGN Qwen4-35B (%zu bytes, model=%s)\n",
                         g_chat_template_source.size(), model.c_str());
@@ -380,6 +433,7 @@ void apply_chat_template_metadata(const std::string& line) {
             g_chat_template_ready = true;
             g_chat_template_gguf = false;
             g_detected_model.clear();
+            apply_vision_norm_metadata(&meta, g_cfg.model);
             fprintf(stderr, "qwenox-api: chat template: internal (HGN weights)\n");
             return;
         }
@@ -391,6 +445,7 @@ void apply_chat_template_metadata(const std::string& line) {
         std::string model = svcconf::trim(meta.value("model", ""));
         std::replace(model.begin(), model.end(), ' ', '-');
         if (!model.empty()) g_detected_model = model;
+        apply_vision_norm_metadata(&meta, model.empty() ? g_cfg.model : model);
         if (g_chat_template_source.empty()) {
             g_chat_template_error =
                 "GGUF tokenizer.chat_template is missing or empty; this weight may be "
@@ -4307,6 +4362,7 @@ void handle_health(const http::Request&, http::Response* r, http::Stream*) {
                        {"tool_choice", json::array({"auto", "none", "required", "named"})},
                        {"parallel_tool_calls", true},
                        {"constrained_decoding", false}};
+    const vision::PreprocessConfig vcfg = active_vision_config();
     j["vision"] = {{"accepted", true},
                    {"chat_content_type", "image_url"},
                    {"responses_content_type", "input_image"},
@@ -4315,6 +4371,8 @@ void handle_health(const http::Request&, http::Response* r, http::Stream*) {
                    {"http_urls", false},
                    {"formats", json::array({"png", "jpeg", "webp"})},
                    {"max_images", vision::max_images()},
+                   {"image_mean", json::array({vcfg.mean[0], vcfg.mean[1], vcfg.mean[2]})},
+                   {"image_std", json::array({vcfg.stdev[0], vcfg.stdev[1], vcfg.stdev[2]})},
                    {"video", false},
                    {"runtime", "native-cpp"}};
     j["supported"] = json::array(
@@ -4994,7 +5052,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
     if (!toolparse::normalize_messages(&messages, &normalize_error, !using_gguf_chat_template()))
         http::fail(400, normalize_error);
     std::vector<vision::Frame> frames;
-    if (!vision::prepare_messages(messages, &frames, &normalize_error))
+    if (!vision::prepare_messages(messages, &frames, &normalize_error, active_vision_config()))
         http::fail(400, normalize_error);
 
     ToolSetup tool_setup = parse_tool_setup(body);
@@ -5256,7 +5314,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
     json messages = normalize_responses_input(body, !using_gguf_chat_template());
     std::vector<vision::Frame> frames;
     std::string vision_error;
-    if (!vision::prepare_messages(messages, &frames, &vision_error))
+    if (!vision::prepare_messages(messages, &frames, &vision_error, active_vision_config()))
         http::fail(400, vision_error);
     const bool stream = bool_field(body, "stream", false) && st != nullptr;
     const bool parallel_tool_calls = bool_field(body, "parallel_tool_calls", true);
@@ -6050,7 +6108,8 @@ void prepare_messages_request(const http::Request& q, http::Response* r, Message
     if (!toolparse::normalize_messages(&p->messages, &error, !using_gguf_chat_template()))
         http::fail(400, error);
     std::vector<vision::Frame> frames;
-    if (!vision::prepare_messages(p->messages, &frames, &error)) http::fail(400, error);
+    if (!vision::prepare_messages(p->messages, &frames, &error, active_vision_config()))
+        http::fail(400, error);
 
     p->tool_setup = parse_tool_setup(body);
     if (p->tool_setup.choice.forced() && !p->prefill.empty())

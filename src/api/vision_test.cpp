@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -200,6 +201,272 @@ void test_corrupt_png_error_ascii() {
           "错位PNG 错误串可打印ASCII", error);
 }
 
+// 最小无压缩 RGB PNG 编码器（stored deflate），用于在无外部文件依赖下构造任意尺寸/像素测试图。
+std::vector<uint8_t> make_rgb_png(int w, int h, const std::vector<uint8_t>& rgb) {
+    auto push_be32 = [](std::vector<uint8_t>& dst, uint32_t v) {
+        dst.push_back(static_cast<uint8_t>((v >> 24) & 0xffu));
+        dst.push_back(static_cast<uint8_t>((v >> 16) & 0xffu));
+        dst.push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
+        dst.push_back(static_cast<uint8_t>(v & 0xffu));
+    };
+    auto crc32 = [](const uint8_t* p, size_t n) {
+        uint32_t c = 0xffffffffu;
+        for (size_t i = 0; i < n; ++i) {
+            c ^= p[i];
+            for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1u)));
+        }
+        return c ^ 0xffffffffu;
+    };
+    auto push_chunk = [&](std::vector<uint8_t>& out, const char type[4],
+                          const std::vector<uint8_t>& data) {
+        push_be32(out, static_cast<uint32_t>(data.size()));
+        const size_t t0 = out.size();
+        out.insert(out.end(), type, type + 4);
+        out.insert(out.end(), data.begin(), data.end());
+        push_be32(out, crc32(out.data() + t0, 4 + data.size()));
+    };
+
+    std::vector<uint8_t> raw;
+    raw.reserve(static_cast<size_t>(h) * (static_cast<size_t>(w) * 3u + 1u));
+    for (int y = 0; y < h; ++y) {
+        raw.push_back(0u);  // filter type None
+        const size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(w) * 3u;
+        raw.insert(raw.end(), rgb.begin() + static_cast<std::ptrdiff_t>(row_off),
+                   rgb.begin() + static_cast<std::ptrdiff_t>(row_off + static_cast<size_t>(w) * 3u));
+    }
+    uint32_t s1 = 1u, s2 = 0u;
+    for (uint8_t b : raw) {
+        s1 = (s1 + b) % 65521u;
+        s2 = (s2 + s1) % 65521u;
+    }
+    std::vector<uint8_t> zlib;
+    zlib.push_back(0x78u);
+    zlib.push_back(0x01u);
+    for (size_t off = 0; off < raw.size();) {
+        const size_t chunk = std::min<size_t>(65535u, raw.size() - off);
+        const bool last = (off + chunk == raw.size());
+        zlib.push_back(last ? 0x01u : 0x00u);
+        const uint16_t len = static_cast<uint16_t>(chunk);
+        const uint16_t nlen = static_cast<uint16_t>(~len);
+        zlib.push_back(static_cast<uint8_t>(len & 0xffu));
+        zlib.push_back(static_cast<uint8_t>((len >> 8) & 0xffu));
+        zlib.push_back(static_cast<uint8_t>(nlen & 0xffu));
+        zlib.push_back(static_cast<uint8_t>((nlen >> 8) & 0xffu));
+        zlib.insert(zlib.end(), raw.begin() + static_cast<std::ptrdiff_t>(off),
+                    raw.begin() + static_cast<std::ptrdiff_t>(off + chunk));
+        off += chunk;
+    }
+    push_be32(zlib, (s2 << 16) | s1);
+
+    std::vector<uint8_t> png = {0x89u, 'P', 'N', 'G', 0x0du, 0x0au, 0x1au, 0x0au};
+    std::vector<uint8_t> ihdr;
+    push_be32(ihdr, static_cast<uint32_t>(w));
+    push_be32(ihdr, static_cast<uint32_t>(h));
+    ihdr.insert(ihdr.end(), {8u, 2u, 0u, 0u, 0u});  // 8-bit RGB
+    push_chunk(png, "IHDR", ihdr);
+    push_chunk(png, "IDAT", zlib);
+    push_chunk(png, "IEND", {});
+    return png;
+}
+
+std::vector<uint8_t> make_solid_png(int w, int h, uint8_t r, uint8_t g, uint8_t b) {
+    std::vector<uint8_t> rgb(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
+    for (size_t i = 0; i < static_cast<size_t>(w) * static_cast<size_t>(h); ++i) {
+        rgb[i * 3u + 0u] = r;
+        rgb[i * 3u + 1u] = g;
+        rgb[i * 3u + 2u] = b;
+    }
+    return make_rgb_png(w, h, rgb);
+}
+
+void test_normalization_profiles() {
+    struct Sample {
+        const char* name;
+        uint8_t rgb[3];
+    };
+    const Sample samples[] = {
+        {"black", {0, 0, 0}},
+        {"white", {255, 255, 255}},
+        {"midgray128", {128, 128, 128}},
+        {"red", {255, 0, 0}},
+        {"green", {0, 255, 0}},
+        {"blue", {0, 0, 255}},
+        {"mixed", {17, 127, 239}},
+    };
+    const auto q4 = vision::PreprocessConfig::qwen4();
+    const auto q38 = vision::PreprocessConfig::qwen38();
+    for (const auto& s : samples) {
+        const std::vector<uint8_t> png = make_solid_png(256, 256, s.rgb[0], s.rgb[1], s.rgb[2]);
+        vision::Frame f4, f38;
+        std::string err;
+        check(vision::preprocess(png, &f4, &err, q4), std::string("qwen4-") + s.name, err);
+        check(vision::preprocess(png, &f38, &err, q38), std::string("qwen38-") + s.name, err);
+        check(f4.grid == std::array<int, 3>{1, 16, 16} && f38.grid == f4.grid,
+              std::string("norm-grid-") + s.name);
+        float max_err4 = 0.0f, max_err38 = 0.0f;
+        const size_t n_patches = 16u * 16u;
+        for (size_t p = 0; p < n_patches; ++p) {
+            for (int c = 0; c < 3; ++c) {
+                const float px = static_cast<float>(s.rgb[c]) / 255.0f;
+                const float exp4 = (px - 0.5f) / 0.5f;
+                const float exp38 = (px - q38.mean[static_cast<size_t>(c)]) /
+                                    q38.stdev[static_cast<size_t>(c)];
+                for (int t = 0; t < 2; ++t) {
+                    const size_t base = p * 1536u + (static_cast<size_t>(c) * 2u + t) * 256u;
+                    for (size_t k = 0; k < 256u; ++k) {
+                        max_err4 = std::max(max_err4, std::abs(f4.patches[base + k] - exp4));
+                        max_err38 = std::max(max_err38, std::abs(f38.patches[base + k] - exp38));
+                    }
+                }
+            }
+        }
+        check(max_err4 <= 1e-6f, std::string("qwen4-norm-") + s.name,
+              "max_err=" + std::to_string(max_err4));
+        check(max_err38 <= 1e-6f, std::string("qwen38-norm-") + s.name,
+              "max_err=" + std::to_string(max_err38));
+    }
+
+    // Invalid configs must be rejected.
+    vision::PreprocessConfig bad = q4;
+    bad.stdev[1] = 0.0f;
+    std::string err;
+    vision::Frame out;
+    const std::vector<uint8_t> one = make_solid_png(256, 256, 128, 128, 128);
+    check(!vision::valid_config(bad, &err) && !vision::preprocess(one, &out, &err, bad),
+          "invalid-std-zero-rejected", err);
+    bad = q4;
+    bad.mean[0] = std::numeric_limits<float>::quiet_NaN();
+    check(!vision::valid_config(bad, &err) && !vision::preprocess(one, &out, &err, bad),
+          "invalid-mean-nan-rejected", err);
+}
+
+void test_merge_block_order_and_temporal() {
+    // 256x256 (16x16 patches, 8x8 merge blocks): each 16x16 patch encodes its (row, col)
+    // uniquely so any transposition or merge-order bug fails immediately.
+    const int W = 256, H = 256;
+    std::vector<uint8_t> rgb(static_cast<size_t>(W) * H * 3u);
+    for (int y = 0; y < H; ++y) {
+        const int pr = y / 16;
+        for (int x = 0; x < W; ++x) {
+            const int pc = x / 16;
+            const size_t idx = (static_cast<size_t>(y) * W + x) * 3u;
+            rgb[idx + 0u] = static_cast<uint8_t>(pr * 16 + (y % 16));
+            rgb[idx + 1u] = static_cast<uint8_t>(pc * 16 + (x % 16));
+            rgb[idx + 2u] = static_cast<uint8_t>((pr * 16 + pc) & 0xff);
+        }
+    }
+    const std::vector<uint8_t> png = make_rgb_png(W, H, rgb);
+    vision::Frame frame;
+    std::string err;
+    check(vision::preprocess(png, &frame, &err, vision::PreprocessConfig::qwen4()),
+          "merge-order-preprocess", err);
+    check(frame.grid == std::array<int, 3>{1, 16, 16}, "merge-order-grid");
+    float max_pixel_err = 0.0f;
+    size_t temporal_mismatches = 0;
+    for (int bh = 0; bh < 8; ++bh) {
+        for (int bw = 0; bw < 8; ++bw) {
+            for (int mh = 0; mh < 2; ++mh) {
+                for (int mw = 0; mw < 2; ++mw) {
+                    const size_t patch =
+                        ((static_cast<size_t>(bh) * 8u + bw) * 2u + mh) * 2u + mw;
+                    const int pr = bh * 2 + mh;
+                    const int pc = bw * 2 + mw;
+                    for (int c = 0; c < 3; ++c) {
+                        const size_t t0 = patch * 1536u + (static_cast<size_t>(c) * 2u + 0u) * 256u;
+                        const size_t t1 = patch * 1536u + (static_cast<size_t>(c) * 2u + 1u) * 256u;
+                        if (std::memcmp(&frame.patches[t0], &frame.patches[t1],
+                                        256u * sizeof(float)) != 0)
+                            ++temporal_mismatches;
+                        for (int py = 0; py < 16; ++py) {
+                            for (int px = 0; px < 16; ++px) {
+                                const uint8_t want =
+                                    c == 0 ? static_cast<uint8_t>(pr * 16 + py)
+                                           : (c == 1 ? static_cast<uint8_t>(pc * 16 + px)
+                                                     : static_cast<uint8_t>((pr * 16 + pc) & 0xff));
+                                const float exp = (static_cast<float>(want) / 255.0f - 0.5f) / 0.5f;
+                                const float got = frame.patches[t0 + static_cast<size_t>(py) * 16u + px];
+                                max_pixel_err = std::max(max_pixel_err, std::abs(got - exp));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    check(temporal_mismatches == 0, "temporal-slices-identical",
+          "mismatches=" + std::to_string(temporal_mismatches));
+    check(max_pixel_err <= 1e-6f, "merge-order-pixels",
+          "max_err=" + std::to_string(max_pixel_err));
+}
+
+void test_resize_and_boundaries() {
+    auto run_dim = [](int w, int h, std::array<int, 3> expect_grid, const char* label) {
+        const std::vector<uint8_t> png = make_solid_png(w, h, 64, 128, 192);
+        vision::Frame f;
+        std::string err;
+        check(vision::preprocess(png, &f, &err, vision::PreprocessConfig::qwen4()),
+              std::string("resize-") + label, err);
+        check(f.grid == expect_grid, std::string("resize-grid-") + label,
+              "got=(" + std::to_string(f.grid[0]) + "," + std::to_string(f.grid[1]) + "," +
+                  std::to_string(f.grid[2]) + ")");
+        check(f.patches.size() ==
+                  static_cast<size_t>(f.grid[1]) * f.grid[2] * 1536u,
+              std::string("resize-size-") + label);
+    };
+    // Tiny image upscaled to kMinPixels (256x256 -> grid 1,16,16)
+    run_dim(4, 4, {1, 16, 16}, "tiny-4x4");
+    // Non-square exact multiple of 32
+    run_dim(640, 320, {1, 20, 40}, "nonsquare-640x320");
+    // 32-pixel half-even rounding boundaries (HF Qwen2VLImageProcessorFast round())
+    // 272/32 = 8.5 -> 8*32 = 256; 304/32 = 9.5 -> 10*32 = 320; 336/32 = 10.5 -> 10*32 = 320
+    run_dim(272, 272, {1, 16, 16}, "round-half-even-272");
+    run_dim(304, 304, {1, 20, 20}, "round-half-even-304");
+    run_dim(336, 336, {1, 20, 20}, "round-half-even-336");
+    // Oversized 4K image downscaled within kMaxPixels = 2560x1440 (3600 merged tokens)
+    run_dim(3840, 2160, {1, 90, 160}, "oversized-4k");
+
+    // Extreme aspect ratio (> 200:1): padded with mid-gray 127 instead of rejected
+    {
+        const std::vector<uint8_t> png = make_solid_png(1200, 4, 200, 100, 50);
+        vision::Frame f;
+        std::string err;
+        check(vision::preprocess(png, &f, &err, vision::PreprocessConfig::qwen4()),
+              "extreme-aspect-1200x4", err);
+        check(f.grid[0] == 1 && f.grid[1] > 0 && f.grid[2] > 0 &&
+                  f.grid[1] % 2 == 0 && f.grid[2] % 2 == 0 &&
+                  f.grid[1] * f.grid[2] <= 14400,
+              "extreme-aspect-grid-valid");
+    }
+
+    // Multi-image prepare_messages ordering and Qwen4 normalization propagation
+    {
+        const std::string u1 = "data:image/png;base64," +
+                               base64_encode(make_solid_png(256, 256, 255, 0, 0));
+        const std::string u2 = "data:image/png;base64," +
+                               base64_encode(make_solid_png(384, 256, 0, 255, 0));
+        vision::json msgs = vision::json::array({vision::json{
+            {"role", "user"},
+            {"content", vision::json::array(
+                            {vision::json{{"type", "image_url"}, {"image_url", {{"url", u1}}}},
+                             vision::json{{"type", "text"}, {"text", "and"}},
+                             vision::json{{"type", "image_url"}, {"image_url", {{"url", u2}}}}})}}});
+        std::vector<vision::Frame> frames;
+        std::string err;
+        check(vision::prepare_messages(msgs, &frames, &err, vision::PreprocessConfig::qwen4()),
+              "multi-image-prepare-qwen4", err);
+        check(frames.size() == 2 && frames[0].grid == std::array<int, 3>{1, 16, 16} &&
+                  frames[1].grid == std::array<int, 3>{1, 16, 24} &&
+                  frames[0].pad_tokens() == 64 && frames[1].pad_tokens() == 96,
+              "multi-image-grids-and-pads");
+        // Image 0 is red (R=+1, G=-1, B=-1); Image 1 is green (R=-1, G=+1, B=-1).
+        check(std::abs(frames[0].patches[0] - 1.0f) <= 1e-6f &&
+                  std::abs(frames[0].patches[512] - (-1.0f)) <= 1e-6f &&
+                  std::abs(frames[1].patches[0] - (-1.0f)) <= 1e-6f &&
+                  std::abs(frames[1].patches[512] - 1.0f) <= 1e-6f,
+              "multi-image-qwen4-norm-order");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -212,6 +479,9 @@ int main(int argc, char** argv) {
     }
     test_decode_images();
     test_corrupt_png_error_ascii();
+    test_normalization_profiles();
+    test_merge_block_order_and_temporal();
+    test_resize_and_boundaries();
     if (decode_only) {
         std::puts("RESULT PASS");
         return 0;
@@ -328,6 +598,47 @@ int main(int argc, char** argv) {
     check(!default_text_ids.empty() &&
               std::count(default_text_ids.begin(), default_text_ids.end(), 248056) == 1,
           "default-encode-keeps-pad");
+
+    // Multi-image placeholder expansion and M-RoPE position schedule verification.
+    {
+        vision::Frame f0, f1;
+        f0.grid = {1, 16, 16};  // 8x8 = 64 tokens, max_hw/2 = 8
+        f1.grid = {1, 16, 24};  // 8x12 = 96 tokens, max_hw/2 = 12
+        const std::vector<vision::Frame> two = {f0, f1};
+        const std::string p2 =
+            "A<|vision_start|><|image_pad|><|vision_end|>B"
+            "<|vision_start|><|image_pad|><|vision_end|>C";
+        std::vector<int> ids2;
+        error.clear();
+        check(vision::encode_prompt(p2, tokenizer, two, &ids2, &error),
+              "multi-image-encode-prompt", error);
+        // Extract contiguous runs of 248056 and verify lengths & M-RoPE advance.
+        std::vector<int> run_lens;
+        for (size_t i = 0; i < ids2.size();) {
+            if (ids2[i] != 248056) { ++i; continue; }
+            size_t j = i;
+            while (j < ids2.size() && ids2[j] == 248056) ++j;
+            run_lens.push_back(static_cast<int>(j - i));
+            i = j;
+        }
+        check(run_lens.size() == 2 && run_lens[0] == 64 && run_lens[1] == 96,
+              "multi-image-pad-runs");
+        // Replicate engine set_mrope position walk to ensure grid order & delta are consistent.
+        int cur = 0;
+        size_t gi = 0;
+        for (size_t i = 0; i < ids2.size();) {
+            if (ids2[i] != 248056) { ++cur; ++i; continue; }
+            size_t j = i;
+            while (j < ids2.size() && ids2[j] == 248056) ++j;
+            const auto& g = two[gi++].grid;
+            const int h = g[1] / 2, w = g[2] / 2;
+            check(static_cast<int>(j - i) == g[0] * h * w, "multi-image-mrope-run-match");
+            cur += std::max(h, w);
+            i = j;
+        }
+        const int text_tokens = static_cast<int>(ids2.size()) - (64 + 96);
+        check(gi == 2 && cur == text_tokens + 8 + 12, "multi-image-mrope-pos-advance");
+    }
 
     std::puts("RESULT PASS");
     return 0;
