@@ -149,11 +149,10 @@ inline uint16_t f2h(float f) {
 // embedding stays q8g32 (gather kernels). Read by 26_kernels_dense_gguf.inc.
 inline bool g_native_dense = false;
 // Native BF16 dense passthrough (keep GGUF BF16 dense weights as dtype 0
-// instead of requantizing to q8g32). Enabled by default only for full-BF16
-// GGUF models (where trunk routed experts are BF16), or explicitly via
-// QWENOX_GGUF_NATIVE=bf16 / 2. Quantized-expert GGUFs (e.g. UD-Q8_K_XL)
-// requantize BF16 dense tensors to q8g32 by default for memory bandwidth,
-// q8g32_g4 WMMA, and 1-launch HC/VHC fusion.
+// instead of requantizing to q8g32) is the default. QWENOX_GGUF_NATIVE=1
+// enables automatic format selection instead, preserving BF16 only for full-BF16
+// models and requantizing it to q8g32 for quantized-expert models (e.g. UD-Q8_K_XL)
+// to reduce memory bandwidth and use q8g32_g4 / 1-launch HC/VHC fusion.
 inline bool g_native_bf16_dense = false;
 inline bool is_bf16_model(const gguf::File& g, int layers) {
   int found = 0;

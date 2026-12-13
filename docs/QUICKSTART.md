@@ -39,7 +39,7 @@ models/
 
 ### 使用 GGUF 权重
 
-引擎按 GGUF 元数据（`qwen4exp.*`）自动识别同架构模型维度，支持 Qwen3.8-Flash-Next（`d=2560`、48 层、512 专家/top-10）和 Qwen4-35B-A3B（`d=2048`、40 层、256 专家/top-8，支持合并张量布局、`BF16`/`Q8_0`/`Q5_0`/`IQ4_NL` 内置 PLE 表、内置/外置同维度 MTP 及 `mmproj` 视觉塔），并支持全精度 BF16 以及常见 Q4/Q8 量化的 GGUF 权重（例如 Unsloth 发布的权重）。原生全精度 BF16 GGUF（主干路由专家均为 BF16）默认（`QWENOX_GGUF_NATIVE=1`）全链路保留 BF16（稠密投影、词嵌入、`lm_head`、路由专家、内置 MTP 与留盘 PLE 表均不经过 `q8g32` 重压缩）；路由专家已量化的混合 GGUF（如 `UD-Q8_K_XL`）默认将稠密 BF16 投影重量化为 `q8g32` 以保持低读取带宽、`q8g32_g4` 融合与单发射 HC/VHC 路径（设 `QWENOX_GGUF_NATIVE=bf16` 或 `2` 可强制直通原生 BF16 稠密层，设 `QWENOX_GGUF_NATIVE=0` 则将全部非 `Q8_0` 稠密层回退为 `q8g32`）。少数特殊量化格式可能无法运行，这是符合当前支持范围的预期行为。
+引擎按 GGUF 元数据（`qwen4exp.*`）自动识别同架构模型维度，支持 Qwen3.8-Flash-Next（`d=2560`、48 层、512 专家/top-10）和 Qwen4-35B-A3B（`d=2048`、40 层、256 专家/top-8，支持合并张量布局、`BF16`/`Q8_0`/`Q5_0`/`IQ4_NL` 内置 PLE 表、内置/外置同维度 MTP 及 `mmproj` 视觉塔），并支持全精度 BF16 以及常见 Q4/Q8 量化的 GGUF 权重（例如 Unsloth 发布的权重）。GGUF 的 BF16 稠密层默认保留原生 BF16，避免重量化精度损失；自动格式转换及显存、读取带宽取舍见下文“GGUF 稠密层格式”设置。少数特殊量化格式可能无法运行，这是符合当前支持范围的预期行为。
 
 选择 GGUF 前需要注意：
 
@@ -54,6 +54,10 @@ GGUF 主模型已包含词表（API、启动脚本与内置 `--bench` 均优先�
 `GGUF_I4R_PATCH=""`；`GGUF_MTP_FILE` 按需指向独立的外置 MTP sidecar（如
 `mtp-*.gguf`，指定后优先于主模型内置 MTP 头），留空时若 `MTP=1` 且主模型内嵌 MTP 头则自动启用内置 MTP，完全关闭 MTP 请设 `MTP=0`。这种文件只能由 Qwenox 的扩展加载器使用，
 不能替代通用 GGUF 分发。
+
+网页启动器在 GGUF 模式的“推理设置 → 推理选项”中提供“GGUF 稠密层格式”选择（`service.conf` 的 `GGUF_NATIVE`）：`bf16`（默认）保留 BF16 稠密层，避免重量化精度损失，但增加权重读取量和显存占用；`1` 自动保留 K/IQ4 与全 BF16 模型的原生格式，混合量化模型的 BF16 稠密层转为 `q8g32`；`0` 将非 `Q8_0` 稠密层统一转为 `q8g32`。脚本启动对应 `QWENOX_GGUF_NATIVE`，改动重启后生效。
+
+“Router Q8 量化”是独立的推理选项，对带 BF16 Router 的 HGN / GGUF 生效。默认 `ROUTER_Q8=0`，保留原始 BF16 Router 权重；设为 `1` 时按行量化为 INT8，减少权重读取量但引入量化误差。脚本启动对应 `QWENOX_ROUTER_Q8`，改动重启后生效。
 
 GGUF 权重可在加载时重压缩稠密层以降低解码带宽占用（不影响词嵌入与 MTP 草稿头）。网页启动器在 GGUF 模式下提供「dense Q6 重压缩」开关（`GGUF_DENSE_Q6`，脚本启动等价于环境变量 `QWENOX_GGUF_DENSE_Q6=1`）：稠密层转为 `q6g64`（约 0.76× 字节），每次启动多花约 10 秒一次性转换；gfx1151 + UD-IQ4_XS-i4r GGUF 实测（32×512 KLD 口径）Mean KLD 0.036、PPL +1.2%、decode 约 +7%。另有仅环境变量的 `QWENOX_GGUF_DENSE_Q4=1` 将稠密层与 `lm_head` 转为 `IQ4_NL`（约 0.53× 字节），`QWENOX_GGUF_DENSE_Q4=2` 仅压缩稠密层、保留 `lm_head` 为 `q8g32`；Q4 的精度代价明显更大（同口径 PPL +19%），未提供启动器开关。对于 4-branch HC 模型（`d=2560`），verify HC fusion（2-launch 融合路径）默认同时支持 `q6g64` 与 GGUF 原生 `q8g32`（`Q8_0`）HC 权重，无需额外环境变量；单槽位小批量验证下 `q8g32`（`P <= 8`）与 `Q6_K`（`P <= 5`）默认走低开销多行 GEMV 路径。
 

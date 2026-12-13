@@ -83,6 +83,8 @@ build/qwenox-engine-win.exe --bench
 | `QWENOX_PURGE_STANDBY` | 关 | 仅 Windows：每次 prefill 采样前清空系统 Standby 页缓存，量真冷态；需要管理员权限，失败打警告后继续 |
 | `PREFILL_CHUNK` | `0` | prefill 分段大小；`0` 使用平台默认值 |
 
+GGUF 基准同时读取 `service.conf` 的 `ROUTER_Q8`、`GGUF_NATIVE` 与 `GGUF_DENSE_Q6` 并传递给引擎；对比稠密层格式时，应保持模型、KV、上下文和并发等其他配置一致。
+
 运行时从当前目录和可执行文件所在目录向上查找 `service.conf` 来定位项目
 根目录，因此在项目根目录或 `build` 目录下启动都可以；`service.conf`
 里的相对路径都相对于该根目录解析。

@@ -44,6 +44,7 @@ if [[ "$WEIGHTS" == gguf ]]; then
   OVERLAY_FILE=
   GGUF_MTP_FILE="${GGUF_MTP_FILE-}"
   VISION_FILE="${GGUF_VISION_FILE-}"
+  GGUF_NATIVE="${GGUF_NATIVE:-bf16}"
   MTP_FILE=
 else
 MODEL_FILE="${MODEL_FILE:-$MODEL_DIR/heretic.hgn}"
@@ -67,6 +68,7 @@ ROPE_BETA_FAST="${ROPE_BETA_FAST:-32}"
 ROPE_BETA_SLOW="${ROPE_BETA_SLOW:-1}"
 ROPE_ATTN_SCALE="${ROPE_ATTN_SCALE:-0}"
 MTP_GAMMA="${MTP_GAMMA:-0}"
+ROUTER_Q8="${ROUTER_Q8:-0}"
 KVSNAP_MAX_GB="${KVSNAP_MAX_GB:-20}"
 RCKPT_MAX="${RCKPT_MAX:-8}"
 # 分页 KV（见 service.conf）：默认开启，页池 = 一条 MAX_CONTEXT 序列。
@@ -117,6 +119,12 @@ fi
 [[ "$KV_POOL_TOKENS" =~ ^(0|[1-9][0-9]*)$ && ${#KV_POOL_TOKENS} -le 8 ]] || fail 'KV_POOL_TOKENS 必须为非负整数'
 [[ "$PARALLEL" =~ ^[1-8]$ ]] || fail 'PARALLEL 范围为 1–8'
 [[ "${MOE_A4:-0}" =~ ^[0-3]$ ]] || fail 'MOE_A4 范围为 0–3'
+[[ "$ROUTER_Q8" =~ ^[01]$ ]] || fail 'ROUTER_Q8 必须为 0 或 1'
+if [[ "$WEIGHTS" == gguf ]]; then
+  [[ "$GGUF_NATIVE" == 0 || "$GGUF_NATIVE" == 1 || "$GGUF_NATIVE" == 2 || \
+     "$GGUF_NATIVE" == bf16 || "$GGUF_NATIVE" == BF16 ]] || \
+    fail 'GGUF_NATIVE 只允许 0、1、2 或 bf16'
+fi
 [[ "$QSA_INDEXER_BUDGET" =~ ^(0|4096)$ ]] || fail 'QSA_INDEXER_BUDGET 只允许 0 或 4096'
 [[ "$MAX_IMAGES" =~ ^[1-9][0-9]*$ && "$MAX_IMAGES" -le 256 ]] || fail 'MAX_IMAGES 范围为 1–256'
 [[ "$ROPE_ORIGINAL_CTX" =~ ^[1-9][0-9]*$ ]] || fail 'ROPE_ORIGINAL_CTX 必须为正整数'
@@ -203,16 +211,18 @@ export QWENOX_PARALLEL="$PARALLEL"
 if (( ${VIZ:-0} )); then export QWENOX_VIZ=1; else unset QWENOX_VIZ; fi
 # MOE_A4=1–3：prefill MoE 4-bit 激活（int4 WMMA，见 service.conf）
 if (( ${MOE_A4:-0} )); then export QWENOX_MOE_A4="$MOE_A4"; else unset QWENOX_MOE_A4; fi
+export QWENOX_ROUTER_Q8="$ROUTER_Q8"
 export QWENOX_API_MAX_IMAGES="$MAX_IMAGES"
 export QWENOX_ROPE_FACTOR="$ROPE_FACTOR"
 export QWENOX_ROPE_ORIGINAL_CTX="$ROPE_ORIGINAL_CTX"
 export QWENOX_ROPE_BETA_FAST="$ROPE_BETA_FAST"
 export QWENOX_ROPE_BETA_SLOW="$ROPE_BETA_SLOW"
 export QWENOX_ROPE_ATTN_SCALE="$ROPE_ATTN_SCALE"
-unset QWENOX_GGUF QWENOX_GGUF_DENSE QWENOX_GGUF_PLE QWENOX_GGUF_EXPERTS QWENOX_GGUF_MTP QWENOX_GGUF_DENSE_Q6
+unset QWENOX_GGUF QWENOX_GGUF_DENSE QWENOX_GGUF_PLE QWENOX_GGUF_EXPERTS QWENOX_GGUF_MTP QWENOX_GGUF_DENSE_Q6 QWENOX_GGUF_NATIVE
 if [[ "$WEIGHTS" == gguf ]]; then
   # MTP sidecar 由环境给出：空 = none（不投机，也不自动找 mtp-*.gguf）
   export QWENOX_GGUF_MTP="${GGUF_MTP_FILE:-none}"
+  export QWENOX_GGUF_NATIVE="$GGUF_NATIVE"
   # GGUF_DENSE_Q6=1：GGUF 加载时 dense 权重重压缩为 q6g64（见 service.conf）
   if (( ${GGUF_DENSE_Q6:-0} )); then export QWENOX_GGUF_DENSE_Q6=1; fi
 fi

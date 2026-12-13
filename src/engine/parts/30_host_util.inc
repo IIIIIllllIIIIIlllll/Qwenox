@@ -1180,18 +1180,16 @@ static void gguf_dense_apply(Checkpoint& ck) {
       return prev_keep ? prev_keep(nm) : true;
     };
   }
-  // QWENOX_GGUF_NATIVE=0: every non-Q8_0 dense matrix is requantized to q8g32
-  // (the earlier layout). Default (1 / unset): K-quant / IQ4 matrices stay
-  // native, and BF16 dense passthrough activates automatically for full-BF16
-  // GGUF models (all trunk routed experts BF16); quantized-expert GGUFs (such
-  // as UD-Q8_K_XL) requantize BF16 dense matrices to q8g32 by default.
-  // QWENOX_GGUF_NATIVE=bf16 (or 2) forces BF16 dense passthrough on quantized
-  // models as well.
+  // QWENOX_GGUF_NATIVE=bf16 (or 2, the default): BF16 dense matrices keep their
+  // native format, including in quantized-expert GGUFs. QWENOX_GGUF_NATIVE=1
+  // preserves K-quant / IQ4 matrices and only auto-preserves BF16 in full-BF16
+  // models, requantizing BF16 dense matrices in quantized-expert models to q8g32.
+  // QWENOX_GGUF_NATIVE=0 requantizes every non-Q8_0 dense matrix to q8g32.
   {
     const char* ne = getenv("QWENOX_GGUF_NATIVE");
     const bool off = ne && ne[0] == '0' && ne[1] == 0;
-    const bool force_bf16 = ne && (!strcmp(ne, "bf16") || !strcmp(ne, "BF16") ||
-                                   (ne[0] == '2' && ne[1] == 0));
+    const bool force_bf16 = !ne || !strcmp(ne, "bf16") || !strcmp(ne, "BF16") ||
+                            (ne[0] == '2' && ne[1] == 0);
     gguf_map::g_native_dense = !off;
     gguf_map::g_native_bf16_dense =
         !off && (force_bf16 || gguf_map::is_bf16_model(*g_gguf, g_cfg.layers));

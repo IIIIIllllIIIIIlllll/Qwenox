@@ -1168,13 +1168,13 @@ struct GpuModel {
   int* d_pipe_out_flag_ = nullptr;
   uint16_t* d_samp_hist = nullptr;   // vocab count array for GPU-side penalties
   std::vector<int> sms_ord_;       // reused sort index scratch for samp_wait_draw
-  // Direction 2A/2B optional decode weight mirrors (Windows default on, Linux opt-in):
+  // Direction 2A/2B optional decode weight mirrors (opt-in):
   struct RouterQ8Entry { int8_t* q = nullptr; float* sc = nullptr; };
   std::vector<RouterQ8Entry> rt_q8_;
   struct HcQ4Entry { uint8_t* data = nullptr; int st4 = 0; };
   std::unordered_map<std::string, HcQ4Entry> hc_q4_cache_;
   static bool router_q8_on() {
-    static const bool v = !env_zero("QWENOX_ROUTER_Q8");
+    static const bool v = getenv("QWENOX_ROUTER_Q8") && !env_zero("QWENOX_ROUTER_Q8");
     return v;
   }
   static bool hc_q4_on() { return false; }

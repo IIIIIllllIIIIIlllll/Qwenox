@@ -93,6 +93,8 @@ always governed by `service.conf`:
 | `QWENOX_PURGE_STANDBY` | off | Windows only: purge the system standby page cache before each prefill sample to measure the true cold state; needs administrator privileges, warns and continues on failure |
 | `PREFILL_CHUNK` | `0` | Prefill chunk size; `0` uses the platform default |
 
+GGUF benchmarks also read `ROUTER_Q8`, `GGUF_NATIVE`, and `GGUF_DENSE_Q6` from `service.conf` and pass them to the engine. When comparing dense-weight formats, keep the model, KV type, context, concurrency, and other settings unchanged.
+
 The benchmark locates the project root by searching upward from the current
 directory and the executable for `service.conf`, so it can be launched from
 the project root or from the `build` directory. Relative paths in

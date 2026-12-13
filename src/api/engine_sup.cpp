@@ -422,6 +422,17 @@ bool start(const std::string& root, const svcconf::Conf& conf, std::string* err)
         *err = "QSA_INDEXER_BUDGET must be 0 or 4096";
         return false;
     }
+    const std::string gguf_native = svcconf::cfg(conf, "GGUF_NATIVE", "bf16");
+    if (gguf && gguf_native != "0" && gguf_native != "1" && gguf_native != "2" &&
+        gguf_native != "bf16" && gguf_native != "BF16") {
+        *err = "GGUF_NATIVE must be 0, 1, 2 or bf16";
+        return false;
+    }
+    const std::string router_q8 = svcconf::cfg(conf, "ROUTER_Q8", "0");
+    if (router_q8 != "0" && router_q8 != "1") {
+        *err = "ROUTER_Q8 must be 0 or 1";
+        return false;
+    }
 
     // 处理器亲和性（AFFINITY，仅 Windows）：spawn 时钉引擎子进程；API 自身
     // 的钉核在 main.cpp。与系统可用逻辑处理器求交，交集为空则放弃并告警。
@@ -530,6 +541,7 @@ bool start(const std::string& root, const svcconf::Conf& conf, std::string* err)
         const bool on = a4 == "1" || a4 == "2" || a4 == "3";
         SetEnvironmentVariableA("QWENOX_MOE_A4", on ? a4.c_str() : nullptr);
     }
+    SetEnvironmentVariableA("QWENOX_ROUTER_Q8", router_q8.c_str());
     // GGUF_DENSE_Q6=1（见 service.conf）：GGUF 加载时 dense 权重重压缩为 q6g64
     SetEnvironmentVariableA("QWENOX_GGUF_DENSE_Q6",
                             svcconf::cfg(conf, "GGUF_DENSE_Q6", "0") == "1" ? "1" : nullptr);
@@ -578,6 +590,7 @@ bool start(const std::string& root, const svcconf::Conf& conf, std::string* err)
                                                : mtp_file.c_str());
     for (const char* k : {"QWENOX_GGUF", "QWENOX_GGUF_DENSE", "QWENOX_GGUF_EXPERTS"})
         SetEnvironmentVariableA(k, nullptr);
+    SetEnvironmentVariableA("QWENOX_GGUF_NATIVE", gguf ? gguf_native.c_str() : nullptr);
     // 外部 PLE 表：空 = 清除残留（引擎用内置 IQ4_NL 表），非空 = 外部 GGUF 路径
     SetEnvironmentVariableA("QWENOX_GGUF_PLE",
                             gguf_ple_file.empty() ? nullptr : gguf_ple_file.c_str());

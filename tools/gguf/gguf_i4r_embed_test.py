@@ -156,9 +156,11 @@ def main():
         assert conflict.returncode != 0 and "already exists" in conflict.stderr
 
         binary = work / "gguf_i4r_loader_test"
-        subprocess.run([args.cxx, "-O2", "-std=c++17", "-Wall", "-Wextra", "-Wpedantic",
-                        "-Werror", "-Isrc", "-Isrc/engine",
-                        "tools/gguf/gguf_i4r_loader_test.cpp", "-o", str(binary)],
+        compile_cmd = [args.cxx, "-O2", "-std=c++17", "-Wall", "-Wextra", "-Wpedantic",
+                       "-Werror", "-Isrc", "-Isrc/engine"]
+        if os.name == "nt":
+            compile_cmd.append("-D_CRT_SECURE_NO_WARNINGS")
+        subprocess.run(compile_cmd + ["tools/gguf/gguf_i4r_loader_test.cpp", "-o", str(binary)],
                        cwd=REPO, check=True)
         subprocess.run([str(binary), str(output)], cwd=REPO, check=True)
     print("GGUF I4R EMBED TEST: PASS")

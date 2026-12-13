@@ -10,6 +10,12 @@ LAUNCHER=start_gguf.sh
 source "$ROOT/tools/pipeline/serve_common.sh"
 serve_init "$@"
 
+GGUF_NATIVE="${GGUF_NATIVE:-bf16}"
+[[ "$GGUF_NATIVE" == 0 || "$GGUF_NATIVE" == 1 || "$GGUF_NATIVE" == 2 || \
+   "$GGUF_NATIVE" == bf16 || "$GGUF_NATIVE" == BF16 ]] || \
+  fail 'GGUF_NATIVE 只允许 0、1、2 或 bf16'
+export QWENOX_GGUF_NATIVE="$GGUF_NATIVE"
+
 [[ -n "$GGUF_FILE" ]] || fail 'GGUF_FILE 不能为空'
 for f in "$GGUF_FILE" "$GGUF_MTP_FILE" "$GGUF_VISION_FILE"; do
   [[ -z "$f" || "$f" == *.gguf ]] || fail "$LAUNCHER 只接受 .gguf 权重：$f（hgn 请用 bash start_hgn.sh）"
