@@ -54,13 +54,16 @@ MTP 层的 KV（独立 1 层按 `QWENOX_MTP_KV_TYPE` 分配）与 indexer keys�
   1–5000）。合批行预算 = `kVSnapRows` = 48 行（并发时；单路 9 行；HGN v2 verify 的
   专家分组去重 `moe_gg`/`moe_gdx`、HT4 trellis `BN=16` 分桶 FP16 WMMA MoE（多槽默认
   `P=2..48`，`QWENOX_HT4R_WMMA_VSEG=0` 或 `QWENOX_HT4R_WMMA_MINP` 可调）、2-kernel
-  `q8g64` verify HC 融合（`d=2048` 单次 `PB<=14` / 14 行分块，`d=2560` 8 行分块）、
+  `q8g64` verify HC 融合（`d=2048` 覆盖单遍多 tile `PB=1..48`，`QWENOX_VHC_MP=0` 退回 14 行分块；`d=2560` 8 行分块）、
+  BF16 多行单遍 GEMV（`P=9..48`，与 `P<=8` 逐位一致，`QWENOX_BF16_MP=0` 退回 8 行分块）、
+  多段合批 BF16 GDN 前端融合（`k_gdnf_bf16_vseg_pre`）、多段合批 QSA 预处理与注意力（`qsa_prep_idx_vseg` / `qsa_attn_vseg`，支持 `bf16`、`q8` 与 `nvfp4` 分页 KV，`QWENOX_VSEG_QSA_PREP=0` / `QWENOX_VSEG_ATTN_BATCH=0` 可退回逐段）、合批 PLE 投影与归一化（`prefill_chunk_vseg` 整批投影后仅逐段执行 conv/ring）、
   并行共享专家流 `se_pv` 与 Q8 路由均覆盖至 48 行 / 512 槽）——某段装不下就退回该
   worker 的串行 verify（记 `fallbacks`）。判分/发射/回滚仍由各 worker
   重新拿到 GPU 后自己完成，取消与中断语义不变。`QWENOX_NO_VR=1` 退回旧的
   单段串行 verify。
 - **会合 draft（DraftPool，D2-S3c）**：同样的会合形状，executor 跑**一次**跨槽
-  合批 MTP draft（`mtp_draft_batch`，与逐槽串行 burst 逐位一致）。窗口 =
+  合批 MTP draft（`mtp_draft_batch`，与逐槽串行 burst 逐位一致）：支持 `kpt=8/10`
+  分组 MoE、整批提升 `index_qk_proj`、合批 `DraftQ2Head` 贪心与紧凑 `[B][2048]` 采样词表头，以及轮首延迟合批的验证后 MTP ingest（`mtp_ingest_vseg`，`QWENOX_MTP_INGEST_BATCH=0` 可退回逐槽即时 ingest）。窗口 =
   `QWENOX_DR_WAIT_MS`（默认 25 ms）。`QWENOX_NO_DR=1` 关闭。
 - 成员计数：整个 decode 循环算成员（任何退出路径都减计数，否则会合永远等
   超时）；采样 chain 在 `occ.eff_b > 1` 时跳过独立串行 `ngram` 轮，避免退池占卡打断

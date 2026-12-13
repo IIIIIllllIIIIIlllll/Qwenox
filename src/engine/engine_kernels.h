@@ -758,6 +758,15 @@ struct QsaVSegs {
   signed char rowseg[64];
   signed char rowbx[64];
 };
+struct IdxVSeg {
+  const int* ptab;
+  float* ring;
+  int base, P, r0, b0, nb;
+};
+struct IdxVSegs {
+  IdxVSeg s[8];
+  int n;
+};
 // QSA KVT 存储类型的运行时选择器（dispatch wrapper 内部分支实例化）
 #define QSA_VFY_NSPLIT 16
 static inline int mrope_slot_row(int i) {
@@ -826,10 +835,13 @@ extern float* g_q8w_part;
 bool ht_gemv_st(const WView& w, const void* x, bool xbf16, uint64_t xs, float* y,
                 uint64_t ys, int P, uint64_t row_off, uint64_t nrows, hipStream_t st_);
 bool ht_gemv_multi_st(const WView* ws, float* const* ys, int nm, const float* x, hipStream_t st_);
+bool ht_gemv_multi_p_st(const WView* ws, float* const* ys, int nm, const float* x, int P,
+                        hipStream_t st_);
 bool ht_wmma_st(const WView& w, const void* x, bool xbf16, uint64_t xs, float* y,
                 uint64_t ys, int P, uint64_t row_off, uint64_t nrows, hipStream_t st_);
 bool ht_wmma_pair_st(const WView& a, const WView& b, const void* x, bool xbf16,
-                     uint64_t xs, float* ya, float* yb, uint64_t ys, int P, hipStream_t st_);
+                     uint64_t xs, float* ya, float* yb, uint64_t ys, int P, hipStream_t st_,
+                     uint64_t ys2 = 0);
 bool q6g64_gemv_st(const WView& w, const void* x, bool xbf16, uint64_t xs, float* y,
                    uint64_t ys, int P, uint64_t row_off, uint64_t nrows, hipStream_t st_);
 bool q6g64_wmma_st(const WView& w, const void* x, bool xbf16, uint64_t xs, float* y,
@@ -878,7 +890,8 @@ void launch_k_vhc_q8g64_d2048_2k(bool do_scat, int P,
                                  float* pout, float eps,
                                  const uint8_t* w_dn, const uint8_t* w_up,
                                  uint16_t* rhat, float* part, float* tout, int* cnt,
-                                 float* xo, uint16_t* xo16, hipStream_t st_);
+                                 float* xo, uint16_t* xo16, hipStream_t st_,
+                                 bool mp_on = true);
 void launch_k_hcf_wn_q8g64(bool norm, const uint8_t* wq, const float* rh_old,
                            float* R, const float* y, const float* nw, float* rh_new,
                            float* w4, float eps, hipStream_t st_,
@@ -1148,6 +1161,12 @@ void q8g32_gemv_small_st(int lpr, bool silu, const int8_t* q, const __half* s,
 void bf16_gemv_mr_st(int P, bool xbf16, const uint16_t* w, const void* x, float* y,
                      uint64_t rows, uint64_t cols, uint64_t xstride, int blocks,
                      int threads, hipStream_t st);
+bool bf16_gemv_mr_mp_st(int P, bool xbf16, const uint16_t* w, const void* x, float* y,
+                        uint64_t rows, uint64_t cols, uint64_t xstride, hipStream_t st);
+bool bf16_gemv_brow_mp_st(int P, bool xbf16, const uint16_t* w, const void* x, float* y,
+                          uint64_t rows, uint64_t cols, uint64_t xstride, hipStream_t st);
+bool bf16_gemv_row_mp_wide_st(int P, bool xbf16, const uint16_t* w, const void* x, float* y,
+                              uint64_t rows, uint64_t cols, uint64_t xstride, hipStream_t st);
 void q8g64_gemv_mr_st(int P, bool xbf16, const uint8_t* w, const void* x, float* y,
                       uint64_t rows, uint64_t cols, uint64_t xstride, int blocks,
                       int threads, hipStream_t st);
@@ -1225,7 +1244,9 @@ void qsa_wmma_zone_st(bool paged, int kvt, const float* q_sparse, const void* kc
                       const uint16_t* vct, float* out_sparse, uint16_t* q16_ws,
                       float2* ml_ws, int hkv, int hq, const int* sel_sparse,
                       int first_abs, int nsparse, int nb_max, int b_zone,
-                      const int* ptab, hipStream_t st);
+                      const int* ptab, hipStream_t st,
+                      const uint16_t* qg_bf16 = nullptr,
+                      uint16_t* out_bf16 = nullptr, bool use_u2 = true);
 void launch_k_convst_snap_vseg(int gx, int gy, int gz, int nb, int lds, const float* qkvb, GdnVSegs sg, int qkv, size_t snaptstride, hipStream_t st_);
 void launch_k_convst_update_v2(int gx, int gy, int gz, int nb, int lds, float* convst, const float* x, int P, int qkv, hipStream_t st_);
 void launch_k_convst_update_v1(int gx, int gy, int gz, int nb, int lds, float* convst, const uint16_t* x, int P, int qkv, hipStream_t st_);
@@ -1253,6 +1274,7 @@ void launch_k_gdnf_q4cp_pre(int nqkv, int hv, float* qkv, const float* cw, float
 void launch_k_gdnf_bf16_verify_pre_b(int P, int nqkv, int hv, const float* qkvb, const float* cw, float* convst, float* convb, float* csnap, size_t csnap_rs, float* grow, size_t grow_rs, float qscale, const uint16_t* aw, const uint16_t* bw, const float* xb, int cols, float* g48b, float* beta48b, const float* A_log, const float* dt_bias, hipStream_t st_);
 void launch_k_gdnf_q4cp_verify_pre_b(int P, int nqkv, int hv, const float* qkvb, const float* cw, float* convst, float* convb, float* csnap, size_t csnap_rs, float* grow, size_t grow_rs, float qscale, const uint8_t* ac, const uint8_t* as_, const float* acb, uint64_t a_ss, const uint8_t* bc, const uint8_t* bs, const float* bcb, uint64_t b_ss, const float* xb, int cols, float* g48b, float* beta48b, const float* A_log, const float* dt_bias, hipStream_t st_);
 void launch_k_gdnf_vseg_pre(int gx, int gy, int gz, int nb, int lds, const float* qkvb, const float* cw, float* convb, GdnVSegs sg, size_t csnap_rs, float* grow, size_t grow_rs, float qscale, const uint8_t* ac, const uint8_t* as_, const float* acb, uint64_t a_ss, const uint8_t* bc, const uint8_t* bs, const float* bcb, uint64_t b_ss, const float* xb, int cols, float* g48b, float* beta48b, const float* A_log, const float* dt_bias, int R, hipStream_t st_);
+void launch_k_gdnf_bf16_vseg_pre(int nqkv, int hv, const float* qkvb, const float* cw, float* convb, GdnVSegs sg, size_t csnap_rs, float* grow, size_t grow_rs, float qscale, const uint16_t* aw, const uint16_t* bw, const float* xb, int cols, float* g48b, float* beta48b, const float* A_log, const float* dt_bias, int R, hipStream_t st_);
 void launch_k_l2norm_qk_b(int gx, int gy, int gz, int nb, int lds, float* qkv, int dk, float qscale, int qkvstride, int hk, hipStream_t st_);
 void launch_k_set_i32(int gx, int gy, int gz, int nb, int lds, I32Set s, hipStream_t st_);
 void launch_k_decode_pf(int gx, int gy, int gz, int nb, int lds, DpfSet s, unsigned* sink, hipStream_t st_);
@@ -1267,6 +1289,7 @@ void launch_k_hcf_upc_q4(int gx, int gy, int gz, int nb, int lds, const uint8_t*
 void launch_k_hcf_upc_q4_d2048(int gx, int gy, int gz, int nb, int lds, const uint8_t* wq, const float* t, const float* rh, float* xo, int st4, hipStream_t st_);
 void launch_k_q8g32_to_q4g64(int gx, int gy, int gz, int nb, int lds, const int8_t* src_q, const __half* src_s, uint8_t* dst, int st4, int R, int C, hipStream_t st_);
 void launch_k_router_q8_topk_p1(const int8_t* rq, const float* rsc, const float* x, int cols, float* logits, int* ids, float* ws, int* cnt, VizTap vt, const float* gu_suh, void* xr, hipStream_t st_, float* moeacc_zero = nullptr, int experts = 256, int topk = 8, bool xr_f16 = false);
+void launch_k_router_topk_group_b(const void* rw, const float* rsc, const float* xb, int cols, int P, float* logits, int* ids, float* ws, int* cnt, VizTap vt, const float* gu_suh, void* xr, int* gexp, int* gn, int* gsl, int* ngrp, hipStream_t st_, int experts = 256, int topk = 8, bool xr_f16 = true, bool is_bf16 = true);
 void launch_k_hcf_q8_d2048_fused(const uint8_t* w_dn, const uint8_t* w_up, const float* rhat, float* tout, uint64_t* bar, float* xo, hipStream_t st_);
 void launch_k_hcf_wn_v2(int gx, int gy, int gz, int nb, int lds, const uint8_t* wq, int C, int st, int gps, int ns, const float* rh_old, float* R, const float* y, const float* nw, float* rh_new, float* w4, int d, float eps, hipStream_t st_);
 void launch_k_hcf_wn_v1(int gx, int gy, int gz, int nb, int lds, const uint8_t* wq, int C, int st, int gps, int ns, const float* rh_old, float* R, const float* y, const float* nw, float* rh_new, float* w4, int d, float eps, hipStream_t st_);
@@ -1278,6 +1301,12 @@ void launch_k_ht4r_deq_bf16(int gx, int gy, int gz, int nb, int lds, const uint8
 void launch_k_ht4r_deq_bf16_h(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K, hipStream_t st_);
 void launch_k_ht4n_deq_bf16(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K, hipStream_t st_);
 void launch_k_ht4n_deq_bf16_h(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K, hipStream_t st_);
+void launch_k_ht_deq_inrot_f16(int ntiles, const uint8_t* codes, const float* svh, __half* out, int K, int hmode, hipStream_t st_);
+void launch_k_f16_chunk_gather_q2(const __half* src_f16, uint64_t r0, uint64_t cr, int K, const int* dv_ids, uint4* dst_words, __half* dst_scales, int n_out, hipStream_t st_);
+void launch_k_draft_q2_gemv_k2048(const uint4* words, const __half* scales, const __half* xh, const int* dv_ids, int n, int n_rows, float* cand_val, int* cand_blk, hipStream_t st_);
+void launch_k_draft_q2_select_top16(const float* cand_val, const int* cand_blk, int n_cand, int n, int* chosen, hipStream_t st_);
+void launch_k_draft_q2_rescore_ht(const uint8_t* codes, const __half* xh, const int* chosen, int K, int n, float* partial, int hmode, hipStream_t st_);
+void launch_k_draft_q2_rescore_out(const float* partial, const int* chosen, const float* svh, int n, float* out_logits, int* out_ids, int* out_amx, float* out_conf, hipStream_t st_);
 void launch_k_ht43_moe_gu_mid_h(const uint8_t* codes, const float* gu_svh, const float* dn_suh, const __half* x_rot, const int* topids, __half* hid, int P, int k, int d, int mid, int id_stride, hipStream_t st_, int mode);
 void launch_k_ht4r_moe_dn_h(const uint8_t* codes, const float* svh, const __half* hid, const int* topids, const float* topw, float* acc_out, int P, int k, int d, int mid, int id_stride, hipStream_t st_, int mode);
 void launch_k_ht43_moe_gu_mid(const uint8_t* codes, const float* gu_svh, const float* dn_suh, const float* x_rot, const int* topids, float* hid, int P, int k, int d, int mid, int id_stride, hipStream_t st_, int mode);
@@ -1391,8 +1420,13 @@ void launch_k_qsa_union_merge8(int gx, int gy, int gz, int nb, int lds, const in
 void launch_k_qsa_wmma6(int gx, int gy, int gz, int nb, int lds, const float* q, const uint16_t* kc, const uint16_t* vc, const uint16_t* vct, float* out, int P, int dh, int hkv, int hq, const int* selected, int first, int kbase, hipStream_t st_);
 void launch_k_qsa_wmma_vseg_v2(int gx, int gy, int gz, int nb, int lds, const float* q, const uint16_t* kc, const uint16_t* vc, const uint16_t* vct, float* out, int dh, int hkv, int hq, QsaVSegs sg, hipStream_t st_);
 void launch_k_qsa_wmma_vseg_v1(int gx, int gy, int gz, int nb, int lds, const float* q, const uint16_t* kc, const uint16_t* vc, const uint16_t* vct, float* out, int dh, int hkv, int hq, QsaVSegs sg, hipStream_t st_);
+void launch_k_qsa_wmma_vseg_nvfp4_v1(int gx, int gy, int gz, int nb, int lds, const float* q, const KvNvfp4Block* kc, const KvNvfp4Block* vc, float* out, int dh, int hkv, int hq, QsaVSegs sg, hipStream_t st_);
+void launch_k_qsa_wmma_vseg_nvfp4_v2(int gx, int gy, int gz, int nb, int lds, const float* q, const KvNvfp4Block* kc, const KvNvfp4Block* vc, float* out, int dh, int hkv, int hq, QsaVSegs sg, hipStream_t st_);
+void launch_k_qsa_wmma_vseg_q8_v1(int gx, int gy, int gz, int nb, int lds, const float* q, const KvQ8Block* kc, const KvQ8Block* vc, float* out, int dh, int hkv, int hq, QsaVSegs sg, hipStream_t st_);
+void launch_k_qsa_wmma_vseg_q8_v2(int gx, int gy, int gz, int nb, int lds, const float* q, const KvQ8Block* kc, const KvQ8Block* vc, float* out, int dh, int hkv, int hq, QsaVSegs sg, hipStream_t st_);
 void launch_k_rmsnorm_zc_grouped_bf16(int gx, int gy, int gz, int nb, int lds, const uint16_t* x, const float* w, uint16_t* out, int gsize, float eps, int ngroups, float* sc, hipStream_t st_);
 void launch_k_rope_cs(int gx, int gy, int gz, int nb, int lds, float2* tab, int base, int P, const int* d_vb, hipStream_t st_);
+void launch_k_rope_cs_vseg(int gx, int gy, int gz, int nb, int lds, float2* tab, QsaVSegs sg, int R, hipStream_t st_);
 void launch_k_rope_dump(int gx, int gy, int gz, int nb, int lds, float2* out, int* rpos, const int* d_pos, const int* d_rdelta, double theta, hipStream_t st_);
 void launch_k_scale_cols_bf16(int gx, int gy, int gz, int nb, int lds, uint16_t* W, const float* hw, int N, int K, hipStream_t st_);
 void launch_k_sigmoid_gate_bf16_v4_v4(int gx, int gy, int gz, int nb, int lds, const float* a, const float* qg, uint16_t* out, uint64_t n4, int P, hipStream_t st_, int qdim = 6144);
@@ -1452,7 +1486,7 @@ void launch_k_q4cp_gemv_gd_topk_5w_gsh(int gsh, int gx, int gy, int gz, int nb, 
 void launch_k_q4cp_gemv_gd_topk_h16_v2(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const uint8_t* scales, const float* cb, const float* xs, float* out, const int* ids, const float* ws, uint64_t rows_per, uint64_t cols, uint64_t scale_stride, uint64_t x_stride, int P, int id_stride, uint64_t out_stride, hipStream_t st_, int kpt = 10);
 void launch_k_q4cp_gemv_gd_topk_h16_v3(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const uint8_t* scales, const float* cb, const float* xs, float* out, const int* ids, const float* ws, uint64_t rows_per, uint64_t cols, uint64_t scale_stride, uint64_t x_stride, int P, int id_stride, uint64_t out_stride, hipStream_t st_, int kpt = 10);
 void launch_k_q4cp_gemv_gdx_4l(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const uint8_t* scales, const float* cb, const float* xs, float* pairs, uint64_t rows_per, uint64_t cols, uint64_t scale_stride, uint64_t x_stride, const int* gexp, const int* gnum, const int* gsl, const int* ngrp, hipStream_t st_, int kpt = 10);
-void launch_k_q4cp_gemv_gdx_h16_v2(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const uint8_t* scales, const float* cb, const float* xs, float* pairs, uint64_t rows_per, uint64_t cols, uint64_t scale_stride, uint64_t x_stride, const int* gexp, const int* gnum, const int* gsl, const int* ngrp, hipStream_t st_);
+void launch_k_q4cp_gemv_gdx_h16_v2(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const uint8_t* scales, const float* cb, const float* xs, float* pairs, uint64_t rows_per, uint64_t cols, uint64_t scale_stride, uint64_t x_stride, const int* gexp, const int* gnum, const int* gsl, const int* ngrp, hipStream_t st_, int kpt = 10);
 void launch_k_q4cp_gemv_gdx_h16_v1(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const uint8_t* scales, const float* cb, const float* xs, float* pairs, uint64_t rows_per, uint64_t cols, uint64_t scale_stride, uint64_t x_stride, const int* gexp, const int* gnum, const int* gsl, const int* ngrp, hipStream_t st_, int kpt = 10);
 void launch_k_q4cp_gemv_gg_v2(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const uint8_t* scales, const float* cb, const float* x, float* y, const int* ids, uint64_t rows_per, uint64_t cols, uint64_t scale_stride, int nslots, uint64_t x_stride, int id_stride, int kpt, const int* slot_order, hipStream_t st_);
 void launch_k_q4cp_gemv_gg_v1(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const uint8_t* scales, const float* cb, const float* x, float* y, const int* ids, uint64_t rows_per, uint64_t cols, uint64_t scale_stride, int nslots, uint64_t x_stride, int id_stride, int kpt, const int* slot_order, hipStream_t st_);
@@ -1493,7 +1527,9 @@ void launch_k_store_kv_bf16(int gx, int gy, int gz, int nb, int lds, const float
 void launch_k_store_kv_fp16(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, __half* kc, __half* vc, int P, int base, const int* ptab, const int* dbase, uint16_t* vct, hipStream_t st_);
 void launch_k_store_kv_q8(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, KvQ8Block* kc, KvQ8Block* vc, int P, int base, const int* ptab, const int* dbase, hipStream_t st_);
 void launch_k_store_kv_nvfp4(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, KvNvfp4Block* kc, KvNvfp4Block* vc, int P, int base, const int* ptab, const int* dbase, hipStream_t st_);
-void launch_k_topk_wsum(int gx, int gy, int gz, int nb, int lds, const float* pairs, const float* ws, float* out, uint64_t rows_per, int id_stride, uint64_t out_stride, int P, hipStream_t st_);
+void launch_k_store_kv_q8_vseg(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, KvQ8Block* kc, KvQ8Block* vc, int R, QsaVSegs sg, hipStream_t st_);
+void launch_k_store_kv_nvfp4_vseg(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, KvNvfp4Block* kc, KvNvfp4Block* vc, int R, QsaVSegs sg, hipStream_t st_);
+void launch_k_topk_wsum(int gx, int gy, int gz, int nb, int lds, const float* pairs, const float* ws, float* out, uint64_t rows_per, int id_stride, uint64_t out_stride, int P, hipStream_t st_, int kpt = 10);
 
 #endif  // QWENOX_SPLIT_TU
 
@@ -1609,6 +1645,8 @@ void launch_k_viz_top5(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const flo
 void launch_k_cut_copy_f32x4(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, float4* dst, const float4* src, size_t n4);
 void launch_k_index_pool(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* proj, const float* norm, float* keys, float eps, double theta, int base = 0, const float* ring = nullptr, const float2* cs_tab = nullptr, const int* ptab = nullptr, const int* d_vb = nullptr, uint16_t* keys16 = nullptr, int P_lim = 0, int8_t* keys8 = nullptr, float* keys_s = nullptr);
 void launch_k_index_ring(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* proj, float* ring, int P, int base = 0, const int* d_vb = nullptr);
+void launch_k_index_pool_vseg(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* proj, const float* norm, float* keys, float eps, double theta, const float2* cs_tab, IdxVSegs sg, uint16_t* keys16 = nullptr, int8_t* keys8 = nullptr, float* keys_s = nullptr);
+void launch_k_index_ring_vseg(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* proj, IdxVSegs sg);
 void launch_k_index_scores_vg_8(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* queries, const float* keys, float* scores, int score_stride, int P, int base, const int* d_vb = nullptr, const int* ptab = nullptr);
 void launch_k_index_scores_vg_16(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* queries, const float* keys, float* scores, int score_stride, int P, int base, const int* d_vb = nullptr, const int* ptab = nullptr);
 void launch_k_index_scores_vg_q8_8(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const int8_t* q8, const float* qs, const int8_t* k8, const float* ks, float* scores, int score_stride, int P, int base, const int* d_vb = nullptr, const int* ptab = nullptr);

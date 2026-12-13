@@ -3069,6 +3069,249 @@ __global__ __launch_bounds__(256) void k_gdnf_bf16_verify_pre_b(
   }
 }
 
+// Multi-segment BF16 in_proj_a/b batched GDN verify front fusion (R = 1..64):
+// replaces 2*ceil(R/8) BF16 in_proj_a/b GEMMs + 5 state launches with 1 launch.
+// Blocks 0..nseg*nb_conv-1 run per-segment conv+silu+l2norm+snap+update+rowsave;
+// blocks nseg*nb_conv..+hv-1 compute aw[h]/bw[h] + gates + grow over all R rows
+// (weight row loaded once into VGPRs when cols == 2048; bit-exact with
+// k_gdnf_bf16_verify_pre_b).
+__global__ __launch_bounds__(256) void k_gdnf_bf16_vseg_pre(
+    int nqkv, int hv, const float* __restrict__ qkvb, const float* __restrict__ cw,
+    float* __restrict__ convb, GdnVSegs sg, size_t csnap_rs,
+    float* __restrict__ grow, size_t grow_rs, float qscale,
+    const uint16_t* __restrict__ aw, const uint16_t* __restrict__ bw,
+    const float* __restrict__ xb, int cols, float* __restrict__ g48b,
+    float* __restrict__ beta48b, const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias, int R) {
+  const int bid = blockIdx.x, t = threadIdx.x;
+  const int nb_conv = (nqkv + 1023) / 1024;
+  const int conv_blks = sg.n * nb_conv;
+  if (bid < conv_blks) {
+    const int s = bid / nb_conv;
+    const int cb = bid % nb_conv;
+    const GdnVSeg& g = sg.s[s];
+    const int lane = t & 31;
+    const int slice = cb * 8 + (t >> 5);
+    if (slice * 128 >= nqkv) return;
+    const int ch = slice * 128 + lane * 4;
+    float4 st0 = *reinterpret_cast<const float4*>(g.convst + ch);
+    float4 st1 = *reinterpret_cast<const float4*>(g.convst + nqkv + ch);
+    float4 st2 = *reinterpret_cast<const float4*>(g.convst + 2 * nqkv + ch);
+    const float c0x = cw[(ch + 0) * 4 + 0], c1x = cw[(ch + 0) * 4 + 1], c2x = cw[(ch + 0) * 4 + 2], c3x = cw[(ch + 0) * 4 + 3];
+    const float c0y = cw[(ch + 1) * 4 + 0], c1y = cw[(ch + 1) * 4 + 1], c2y = cw[(ch + 1) * 4 + 2], c3y = cw[(ch + 1) * 4 + 3];
+    const float c0z = cw[(ch + 2) * 4 + 0], c1z = cw[(ch + 2) * 4 + 1], c2z = cw[(ch + 2) * 4 + 2], c3z = cw[(ch + 2) * 4 + 3];
+    const float c0w = cw[(ch + 3) * 4 + 0], c1w = cw[(ch + 3) * 4 + 1], c2w = cw[(ch + 3) * 4 + 2], c3w = cw[(ch + 3) * 4 + 3];
+    for (int p = 0; p < g.P; p++) {
+      const int row = g.r0 + p;
+      const float4 xv = *reinterpret_cast<const float4*>(qkvb + (size_t)row * nqkv + ch);
+      float4 a;
+      a.x = c3x * xv.x;
+      a.y = c3y * xv.y;
+      a.z = c3z * xv.z;
+      a.w = c3w * xv.w;
+      asm volatile("" : "+v"(a.x), "+v"(a.y), "+v"(a.z), "+v"(a.w));
+      a.x = fmaf(c2x, st2.x, fmaf(c1x, st1.x, fmaf(c0x, st0.x, a.x)));
+      a.y = fmaf(c2y, st2.y, fmaf(c1y, st1.y, fmaf(c0y, st0.y, a.y)));
+      a.z = fmaf(c2z, st2.z, fmaf(c1z, st1.z, fmaf(c0z, st0.z, a.z)));
+      a.w = fmaf(c2w, st2.w, fmaf(c1w, st1.w, fmaf(c0w, st0.w, a.w)));
+      float4 o;
+      o.x = a.x / (1.f + expf(-a.x));
+      o.y = a.y / (1.f + expf(-a.y));
+      o.z = a.z / (1.f + expf(-a.z));
+      o.w = a.w / (1.f + expf(-a.w));
+      if (slice < 32) {
+#pragma clang fp contract(off)
+        float s0 = o.x * o.x, s1 = o.y * o.y;
+        float s2 = o.z * o.z, s3 = o.w * o.w;
+#pragma unroll
+        for (int d = 16; d >= 1; d >>= 1) {
+          s0 = s0 + __shfl_down(s0, d, 32);
+          s1 = s1 + __shfl_down(s1, d, 32);
+          s2 = s2 + __shfl_down(s2, d, 32);
+          s3 = s3 + __shfl_down(s3, d, 32);
+        }
+        float tot = (s0 + s2) + (s1 + s3);
+        tot = __shfl(tot, 0, 32);
+        const float inv = rsqrtf(tot + 1e-6f);
+        if (slice < 16) {
+          o.x = o.x * inv * qscale;
+          o.y = o.y * inv * qscale;
+          o.z = o.z * inv * qscale;
+          o.w = o.w * inv * qscale;
+        } else {
+          o.x = o.x * inv;
+          o.y = o.y * inv;
+          o.z = o.z * inv;
+          o.w = o.w * inv;
+        }
+      }
+      *reinterpret_cast<float4*>(convb + (size_t)row * nqkv + ch) = o;
+      if (grow && slice >= 16)
+        *reinterpret_cast<float4*>(grow + (size_t)row * grow_rs + (ch - 2048)) = o;
+      st0 = st1;
+      st1 = st2;
+      st2 = xv;
+      if (g.csnap) {
+        float* cs = g.csnap + (size_t)p * csnap_rs;
+        *reinterpret_cast<float4*>(cs + ch) = st0;
+        *reinterpret_cast<float4*>(cs + nqkv + ch) = st1;
+        *reinterpret_cast<float4*>(cs + 2 * nqkv + ch) = st2;
+      }
+    }
+    *reinterpret_cast<float4*>(g.convst + ch) = st0;
+    *reinterpret_cast<float4*>(g.convst + nqkv + ch) = st1;
+    *reinterpret_cast<float4*>(g.convst + 2 * nqkv + ch) = st2;
+    return;
+  }
+  const int h = bid - conv_blks;
+  if (h >= hv) return;
+  const uint16_t* rwa = aw + (uint64_t)h * cols;
+  const uint16_t* rwb = bw + (uint64_t)h * cols;
+  __shared__ float reda[8][8], redb[8][8];
+  const int lane = t & 31, wid = t >> 5;
+  const float alog_h = -expf(A_log[h]);
+  const float dtb_h = dt_bias[h];
+  const int off_g = nqkv - 2048;
+  if (cols == 2048) {
+    const uint4 pka = *(const uint4*)(rwa + (uint64_t)t * 8);
+    const uint4 pkb = *(const uint4*)(rwb + (uint64_t)t * 8);
+    const float wva[8] = {
+        __uint_as_float(pka.x << 16), __uint_as_float(pka.x & 0xFFFF0000u),
+        __uint_as_float(pka.y << 16), __uint_as_float(pka.y & 0xFFFF0000u),
+        __uint_as_float(pka.z << 16), __uint_as_float(pka.z & 0xFFFF0000u),
+        __uint_as_float(pka.w << 16), __uint_as_float(pka.w & 0xFFFF0000u)};
+    const float wvb[8] = {
+        __uint_as_float(pkb.x << 16), __uint_as_float(pkb.x & 0xFFFF0000u),
+        __uint_as_float(pkb.y << 16), __uint_as_float(pkb.y & 0xFFFF0000u),
+        __uint_as_float(pkb.z << 16), __uint_as_float(pkb.z & 0xFFFF0000u),
+        __uint_as_float(pkb.w << 16), __uint_as_float(pkb.w & 0xFFFF0000u)};
+    for (int r0 = 0; r0 < R; r0 += 8) {
+      const int pn = min(8, R - r0);
+      float acc_a[8], acc_b[8];
+#pragma unroll
+      for (int p = 0; p < 8; p++) {
+        if (p < pn) {
+          const float* xp = xb + (uint64_t)(r0 + p) * 2048 + (uint64_t)t * 8;
+          const float4 xa = *(const float4*)xp, xbb = *(const float4*)(xp + 4);
+          const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xbb.x, xbb.y, xbb.z, xbb.w};
+          float aa = 0.f, ab = 0.f;
+#pragma unroll
+          for (int j = 0; j < 8; j++) {
+            aa += wva[j] * xv[j];
+            ab += wvb[j] * xv[j];
+          }
+          acc_a[p] = aa;
+          acc_b[p] = ab;
+        }
+      }
+#pragma unroll
+      for (int p = 0; p < 8; p++) {
+        if (p < pn) {
+          float aa = acc_a[p], ab = acc_b[p];
+          for (int off = 16; off > 0; off >>= 1) {
+            aa += __shfl_down_sync(~0ull, aa, off);
+            ab += __shfl_down_sync(~0ull, ab, off);
+          }
+          if (lane == 0) {
+            reda[p][wid] = aa;
+            redb[p][wid] = ab;
+          }
+        }
+      }
+      __syncthreads();
+      if (t < pn) {
+        float av = 0.f, bv = 0.f;
+        for (int i = 0; i < 8; i++) {
+          av += reda[t][i];
+          bv += redb[t][i];
+        }
+        float sp = av + dtb_h;
+        sp = sp > 20.f ? sp : log1pf(expf(sp));
+        const float gv = alog_h * sp;
+        const float bval = 1.f / (1.f + expf(-bv));
+        const int row = r0 + t;
+        g48b[(size_t)row * hv + h] = gv;
+        beta48b[(size_t)row * hv + h] = bval;
+        if (grow) {
+          float* gr = grow + (size_t)row * grow_rs;
+          gr[off_g + h] = gv;
+          gr[off_g + hv + h] = bval;
+        }
+      }
+      __syncthreads();
+    }
+    return;
+  }
+  for (int r0 = 0; r0 < R; r0 += 8) {
+    const int pn = min(8, R - r0);
+    float acc_a[8], acc_b[8];
+#pragma unroll
+    for (int p = 0; p < 8; p++) { acc_a[p] = 0.f; acc_b[p] = 0.f; }
+    for (uint64_t c = (uint64_t)t * 8; c < (uint64_t)cols; c += 256 * 8) {
+      const uint4 pka = *(const uint4*)(rwa + c);
+      const uint4 pkb = *(const uint4*)(rwb + c);
+      const float wva[8] = {
+          __uint_as_float(pka.x << 16), __uint_as_float(pka.x & 0xFFFF0000u),
+          __uint_as_float(pka.y << 16), __uint_as_float(pka.y & 0xFFFF0000u),
+          __uint_as_float(pka.z << 16), __uint_as_float(pka.z & 0xFFFF0000u),
+          __uint_as_float(pka.w << 16), __uint_as_float(pka.w & 0xFFFF0000u)};
+      const float wvb[8] = {
+          __uint_as_float(pkb.x << 16), __uint_as_float(pkb.x & 0xFFFF0000u),
+          __uint_as_float(pkb.y << 16), __uint_as_float(pkb.y & 0xFFFF0000u),
+          __uint_as_float(pkb.z << 16), __uint_as_float(pkb.z & 0xFFFF0000u),
+          __uint_as_float(pkb.w << 16), __uint_as_float(pkb.w & 0xFFFF0000u)};
+#pragma unroll
+      for (int p = 0; p < 8; p++) {
+        if (p < pn) {
+          const float* xp = xb + (uint64_t)(r0 + p) * cols + c;
+          const float4 xa = *(const float4*)xp, xbb = *(const float4*)(xp + 4);
+          const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xbb.x, xbb.y, xbb.z, xbb.w};
+#pragma unroll
+          for (int j = 0; j < 8; j++) {
+            acc_a[p] += wva[j] * xv[j];
+            acc_b[p] += wvb[j] * xv[j];
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int p = 0; p < 8; p++) {
+      if (p < pn) {
+        float aa = acc_a[p], ab = acc_b[p];
+        for (int off = 16; off > 0; off >>= 1) {
+          aa += __shfl_down_sync(~0ull, aa, off);
+          ab += __shfl_down_sync(~0ull, ab, off);
+        }
+        if (lane == 0) {
+          reda[p][wid] = aa;
+          redb[p][wid] = ab;
+        }
+      }
+    }
+    __syncthreads();
+    if (t < pn) {
+      float av = 0.f, bv = 0.f;
+      for (int i = 0; i < 8; i++) {
+        av += reda[t][i];
+        bv += redb[t][i];
+      }
+      float sp = av + dtb_h;
+      sp = sp > 20.f ? sp : log1pf(expf(sp));
+      const float gv = alog_h * sp;
+      const float bval = 1.f / (1.f + expf(-bv));
+      const int row = r0 + t;
+      g48b[(size_t)row * hv + h] = gv;
+      beta48b[(size_t)row * hv + h] = bval;
+      if (grow) {
+        float* gr = grow + (size_t)row * grow_rs;
+        gr[off_g + h] = gv;
+        gr[off_g + hv + h] = bval;
+      }
+    }
+    __syncthreads();
+  }
+}
+
 // Generalized Q4C-P in_proj_a/b batched GDN verify front fusion (P = 1..8):
 // blocks 0..nb_conv-1 run wave32 float4 conv+silu+l2norm+snap+update+rowsave
 // (same conv body as k_gdnf_bf16_verify_pre_b); blocks nb_conv..nb_conv+hv-1
@@ -3321,6 +3564,11 @@ QWENOX_TU_API void launch_k_gdnf_q4cp_verify_pre_b(
 QWENOX_TU_API void launch_k_gdnf_vseg_pre(int gx, int gy, int gz, int nb, int lds, const float* qkvb, const float* cw, float* convb, GdnVSegs sg, size_t csnap_rs, float* grow, size_t grow_rs, float qscale, const uint8_t* ac, const uint8_t* as_, const float* acb, uint64_t a_ss, const uint8_t* bc, const uint8_t* bs, const float* bcb, uint64_t b_ss, const float* xb, int cols, float* g48b, float* beta48b, const float* A_log, const float* dt_bias, int R,
                                hipStream_t st_) {
   k_gdnf_vseg_pre<<<dim3(gx, gy, gz), nb, lds, st_>>>(qkvb, cw, convb, sg, csnap_rs, grow, grow_rs, qscale, ac, as_, acb, a_ss, bc, bs, bcb, b_ss, xb, cols, g48b, beta48b, A_log, dt_bias, R);
+}
+QWENOX_TU_API void launch_k_gdnf_bf16_vseg_pre(int nqkv, int hv, const float* qkvb, const float* cw, float* convb, GdnVSegs sg, size_t csnap_rs, float* grow, size_t grow_rs, float qscale, const uint16_t* aw, const uint16_t* bw, const float* xb, int cols, float* g48b, float* beta48b, const float* A_log, const float* dt_bias, int R,
+                               hipStream_t st_) {
+  const unsigned gx = (unsigned)(sg.n * ((nqkv + 1023) / 1024) + hv);
+  k_gdnf_bf16_vseg_pre<<<gx, 256, 0, st_>>>(nqkv, hv, qkvb, cw, convb, sg, csnap_rs, grow, grow_rs, qscale, aw, bw, xb, cols, g48b, beta48b, A_log, dt_bias, R);
 }
 QWENOX_TU_API void launch_k_l2norm_qk_b(int gx, int gy, int gz, int nb, int lds, float* qkv, int dk, float qscale, int qkvstride, int hk,
                                hipStream_t st_) {

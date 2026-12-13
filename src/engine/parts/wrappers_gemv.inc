@@ -44,6 +44,73 @@ QWENOX_TU_API void bf16_gemv_mr_st(int P, bool xbf16, const uint16_t* w, const v
   }
 }
 
+QWENOX_TU_API bool bf16_gemv_mr_mp_st(int P, bool xbf16, const uint16_t* w, const void* x, float* y,
+                                      uint64_t rows, uint64_t cols, uint64_t xstride,
+                                      hipStream_t st) {
+  if (P < 9 || P > 48) return false;
+  const unsigned blocks = (unsigned)((rows + 7) / 8);
+  if (xbf16) {
+    if (P <= 16)
+      k_bf16_gemv_mr_mp<16, true><<<blocks, 256, 0, st>>>(w, x, y, rows, cols, xstride, P);
+    else if (P <= 32)
+      k_bf16_gemv_mr_mp<32, true><<<blocks, 256, 0, st>>>(w, x, y, rows, cols, xstride, P);
+    else
+      k_bf16_gemv_mr_mp<48, true><<<blocks, 256, 0, st>>>(w, x, y, rows, cols, xstride, P);
+  } else {
+    if (P <= 16)
+      k_bf16_gemv_mr_mp<16, false><<<blocks, 256, 0, st>>>(w, x, y, rows, cols, xstride, P);
+    else if (P <= 32)
+      k_bf16_gemv_mr_mp<32, false><<<blocks, 256, 0, st>>>(w, x, y, rows, cols, xstride, P);
+    else
+      k_bf16_gemv_mr_mp<48, false><<<blocks, 256, 0, st>>>(w, x, y, rows, cols, xstride, P);
+  }
+  return true;
+}
+
+QWENOX_TU_API bool bf16_gemv_brow_mp_st(int P, bool xbf16, const uint16_t* w, const void* x,
+                                        float* y, uint64_t rows, uint64_t cols, uint64_t xstride,
+                                        hipStream_t st) {
+  if (P < 9 || P > 48) return false;
+  if (xbf16) {
+    if (P <= 16)
+      k_bf16_gemv_brow_mp<16, true, 128><<<(unsigned)rows, 128, 0, st>>>(w, x, y, rows, cols, xstride, P);
+    else if (P <= 32)
+      k_bf16_gemv_brow_mp<32, true, 128><<<(unsigned)rows, 128, 0, st>>>(w, x, y, rows, cols, xstride, P);
+    else
+      k_bf16_gemv_brow_mp<48, true, 128><<<(unsigned)rows, 128, 0, st>>>(w, x, y, rows, cols, xstride, P);
+  } else {
+    if (P <= 16)
+      k_bf16_gemv_brow_mp<16, false, 128><<<(unsigned)rows, 128, 0, st>>>(w, x, y, rows, cols, xstride, P);
+    else if (P <= 32)
+      k_bf16_gemv_brow_mp<32, false, 128><<<(unsigned)rows, 128, 0, st>>>(w, x, y, rows, cols, xstride, P);
+    else
+      k_bf16_gemv_brow_mp<48, false, 128><<<(unsigned)rows, 128, 0, st>>>(w, x, y, rows, cols, xstride, P);
+  }
+  return true;
+}
+
+QWENOX_TU_API bool bf16_gemv_row_mp_wide_st(int P, bool xbf16, const uint16_t* w, const void* x,
+                                            float* y, uint64_t rows, uint64_t cols,
+                                            uint64_t xstride, hipStream_t st) {
+  if (P < 9 || P > 48) return false;
+  if (xbf16) {
+    if (P <= 16)
+      k_bf16_gemv_row_mp_wide<16, true><<<(unsigned)rows, 256, 0, st>>>(w, x, y, rows, cols, xstride, P);
+    else if (P <= 32)
+      k_bf16_gemv_row_mp_wide<32, true><<<(unsigned)rows, 256, 0, st>>>(w, x, y, rows, cols, xstride, P);
+    else
+      k_bf16_gemv_row_mp_wide<48, true><<<(unsigned)rows, 256, 0, st>>>(w, x, y, rows, cols, xstride, P);
+  } else {
+    if (P <= 16)
+      k_bf16_gemv_row_mp_wide<16, false><<<(unsigned)rows, 256, 0, st>>>(w, x, y, rows, cols, xstride, P);
+    else if (P <= 32)
+      k_bf16_gemv_row_mp_wide<32, false><<<(unsigned)rows, 256, 0, st>>>(w, x, y, rows, cols, xstride, P);
+    else
+      k_bf16_gemv_row_mp_wide<48, false><<<(unsigned)rows, 256, 0, st>>>(w, x, y, rows, cols, xstride, P);
+  }
+  return true;
+}
+
 QWENOX_TU_API bool bf16_gemv_brow_st(int P, bool xbf16, const uint16_t* w, const void* x,
                                      float* y, uint64_t rows, uint64_t cols, uint64_t xstride,
                                      hipStream_t st) {

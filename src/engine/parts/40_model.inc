@@ -435,6 +435,22 @@ struct GpuModel {
   int* d_dv_ids = nullptr;  // 子表下标 -> 全局 token id（设备）
   std::vector<int> h_dv_ids;
   int n_dv = 0;
+  // Draft Q2 coarse + Top-16 128-row block exact HT4 rescore (QWENOX_DRAFT_Q2=0 disables).
+  bool q2_dv_on = false;
+  int q2_hmode = 2;  // 0=ht(16), 1=ht4r(26), 2=ht4(27)
+  WView q2_lm{};
+  uint4* d_q2_words = nullptr;
+  __half* d_q2_scales = nullptr;
+  __half* d_q2_xh = nullptr;    // [8][K] input-rotated fp16 x
+  float* d_q2_cval = nullptr;   // [8][n_cand]
+  int* d_q2_cblk = nullptr;     // [8][n_cand]
+  int* d_q2_chosen = nullptr;   // [8][16]
+  float* d_q2_part = nullptr;   // [8][16][4][128]
+  int* d_q2_amx = nullptr;      // [8] exact argmax global token id over rescored 2048 tokens
+  float* d_q2_conf = nullptr;   // [8] exact top-1 softmax prob over rescored 2048 tokens
+  int* p_q2_out_ids = nullptr;  // host-mapped zero-copy [8][2048] global ids of rescored logits
+  int* d_q2_out_ids = nullptr;
+  int q2_ncand = 0;
   // Paged QSA KV (memory model Phase A1). The trunk FP32 KV cache (d_kc/d_vc)
   // and indexer keys (d_ik) are addressed through a logical->physical page
   // table (KV_PAGE = 256 tokens = 64 indexer blocks; one table shared by all
@@ -1101,6 +1117,10 @@ struct GpuModel {
   float* d_ckpt = nullptr;
   size_t ckpt_S = 0, ckpt_convst = 0, ckpt_ring = 0, ckpt_iraw = 0;
   float* d_mring_ckpt = nullptr;  // 512 floats
+  float* d_mtap_pend = nullptr;   // per-slot deferred MTP ingest taps [8][rb]
+  int mtp_ing_p_ = 0;             // deferred MTP ingest token count (0 = none)
+  int mtp_ing_base_ = 0;          // deferred MTP ingest base position
+  std::array<int, 8> mtp_ing_toks_{};
   int* d_argmax_arr = nullptr;    // per-row verify argmax (<= 65 rows)
   int* d_tokmat = nullptr;  // D2-S3c: [8 step][8 row] batched draft argmax
   unsigned long long* d_amx_cand = nullptr;  // two-stage argmax scratch
@@ -1531,7 +1551,7 @@ struct GpuModel {
   X(last_ng_accepted) X(live_spec_rounds) X(live_spec_commits)                \
   X(live_spec_proposed) X(g1_exec) X(g2_exec) X(gall_exec) X(gall_samp_exec)   \
   X(gall_pipe_exec) X(gall_pipe_exec2) X(vg_) X(vg_warm_) X(vgd_) X(vgd_warm_) X(mg_exec_) X(mg_state_) X(mg_samp_exec_) X(mg_samp_state_) X(d_S) X(d_S_bf16) X(s_bf16_valid) X(d_convst) X(d_ring) X(d_iraw) X(d_R) X(d_pos) X(d_ringpos) \
-  X(d_miraw) X(d_mpos) X(d_ckpt) X(d_mring_ckpt)
+  X(d_miraw) X(d_mpos) X(d_ckpt) X(d_mring_ckpt) X(d_mtap_pend) X(mtp_ing_p_) X(mtp_ing_base_) X(mtp_ing_toks_)
   struct SeqState {
 #define QWENOX_SLOT_DECL(f) decltype(GpuModel::f) f{};
     QWENOX_SLOT_FIELDS(QWENOX_SLOT_DECL)
@@ -2301,6 +2321,7 @@ struct GpuModel {
         {
           int ngdn = g_cfg.layers - g_cfg.layers / 4;
           DALLOC(&d_mring_ckpt, 512 * 4);
+          DALLOC(&d_mtap_pend, (size_t)8 * rb * 4);
           // Rollback snapshots: per-row GDN S / convst / indexer-proj state
           // captured during a spec verify chunk, indexed by accepted depth.
           // Spec chunks are gamma+1 <= 9 rows (gamma <= 8), not maxbatch;
@@ -3158,6 +3179,56 @@ struct GpuModel {
         tname = "q8g32";
       }
     } else if ((lm.dtype == 26 || lm.dtype == 27) && (K % 128) == 0 && (wlm.rows % 128) == 0) {
+      if (!env_zero("QWENOX_DRAFT_Q2") && K == 2048 && n >= 2048 && n <= 262144) {
+        const int hmode = (lm.dtype == 27) ? 2 : 1;
+        const size_t n_pad = ((size_t)n + 127u) & ~127u;
+        const size_t L = (size_t)K / 64;
+        const size_t w_bytes = n_pad * L * sizeof(uint4);
+        const size_t s_bytes = n_pad * L * sizeof(__half);
+        DALLOC(&d_q2_words, w_bytes);
+        DALLOC(&d_q2_scales, s_bytes);
+        if (n_pad > (size_t)n) {
+          CK(hipMemsetAsync(d_q2_words + (size_t)n * L, 0, (n_pad - (size_t)n) * L * sizeof(uint4),
+                            g_str));
+          CK(hipMemsetAsync(d_q2_scales + (size_t)n * L, 0,
+                            (n_pad - (size_t)n) * L * sizeof(__half), g_str));
+        }
+        const uint64_t chunk = 16384;
+        __half* d_tmp = nullptr;
+        CK(hipMalloc(&d_tmp, (size_t)chunk * K * sizeof(__half)));
+        const uint64_t ntx = K / 128;
+        for (uint64_t r0 = 0; r0 < wlm.rows; r0 += chunk) {
+          const uint64_t cr = std::min(chunk, wlm.rows - r0);
+          const int nty = (int)(cr / 128);
+          launch_k_ht_deq_inrot_f16(nty * (int)ntx, wlm.data + (r0 / 128) * ntx * 8192,
+                                    wlm.svh + r0, d_tmp, (int)K, hmode, g_str);
+          launch_k_f16_chunk_gather_q2(d_tmp, r0, cr, (int)K, d_dv_ids, d_q2_words, d_q2_scales,
+                                       n, g_str);
+        }
+        CK(hipStreamSynchronize(g_str));
+        CK(hipFree(d_tmp));
+        q2_ncand = (int)(n_pad / 128) * 2;
+        DALLOC(&d_q2_xh, (size_t)8 * K * sizeof(__half));
+        DALLOC(&d_q2_cval, (size_t)8 * q2_ncand * sizeof(float));
+        DALLOC(&d_q2_cblk, (size_t)8 * q2_ncand * sizeof(int));
+        DALLOC(&d_q2_chosen, 8 * 16 * sizeof(int));
+        DALLOC(&d_q2_part, 8 * 16 * 4 * 128 * sizeof(float));
+        DALLOC(&d_q2_amx, 8 * sizeof(int));
+        DALLOC(&d_q2_conf, 8 * sizeof(float));
+        const unsigned zc_flags = hipHostMallocMapped | hipHostMallocCoherent;
+        CK(hipHostMalloc((void**)&p_q2_out_ids, (size_t)8 * 2048 * sizeof(int), zc_flags));
+        CK(hipHostGetDevicePointer((void**)&d_q2_out_ids, p_q2_out_ids, 0));
+        q2_lm = wlm;
+        q2_hmode = hmode;
+        q2_dv_on = true;
+        n_dv = n;
+        CK(hipGetLastError());
+        fprintf(stderr,
+                "draft vocab: %d ids (%.1f%% of vocab), q2+top16-rescore(%s) table %.0f MiB\n",
+                n_dv, 100.0 * n / g_cfg.vocab, lm.dtype == 27 ? "ht4" : "ht4r",
+                (w_bytes + s_bytes) / 1048576.0);
+        return;
+      }
       const uint64_t rb = K / 32 * 18;
       tbl = (size_t)n * rb;
       DALLOC(&p, tbl);
@@ -4992,10 +5063,11 @@ struct GpuModel {
     if (vhc_dtype_ == 7 && g_cfg.d == 2048 && dn.rows == 256 && dn.cols == 8192 &&
         up.rows == 8192 && up.cols == 256) {
       static const bool vhc_2k_on = !env_zero("QWENOX_VHC_2K");
+      static const bool vhc_mp_on = !env_zero("QWENOX_VHC_MP");
       if (vhc_2k_on && P <= 48) {
         launch_k_vhc_q8g64_d2048_2k(false, P, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                                     nullptr, 0.f, dn.data, up.data, d_Rhatbf16, vhc_part_, d_t320b,
-                                    vhc_cnt_, d_xb, d_xbf16, g_str);
+                                    vhc_cnt_, d_xb, d_xbf16, g_str, vhc_mp_on);
         xf16_src = d_xb;
         xf16_xs = xf16_K = g_cfg.d;
         xf16_P = P;
@@ -5629,7 +5701,16 @@ struct GpuModel {
     return (lt_bf16_mask() & (1 << bit)) != 0;
   }
   void gemm_lt_bf16_run(const uint16_t* wp, const uint16_t* xp, uint16_t* y_bf16,
-                        uint64_t N, uint64_t K, int P) {
+                        uint64_t N, uint64_t K, int P, uint64_t ldC = 0) {
+    static const bool split_n8k = !env_zero("QWENOX_LT_SPLITN");
+    if (split_n8k && ldC == 0 && N == 8192 && K == 2048 && P >= 1024) {
+      // On gfx1151, N=4096 K=2048 with ldC=8192 hits ~42 TFLOPS (hres[52]/[53])
+      // vs ~35.6 TFLOPS for monolithic N=8192 K=2048 (~15-18% faster, bit-exact).
+      gemm_lt_bf16_run(wp, xp, y_bf16, 4096, K, P, 8192);
+      gemm_lt_bf16_run(wp + (size_t)4096 * K, xp, y_bf16 + 4096, 4096, K, P, 8192);
+      return;
+    }
+    const uint64_t ldc = ldC ? ldC : N;
     static const bool lt_bucket = [] {
       const char* s = getenv("QWENOX_LT_BUCKET");
       return !s || strcmp(s, "0") != 0;
@@ -5637,7 +5718,8 @@ struct GpuModel {
     const int Pb = !lt_bucket ? P
                    : P < 1024  ? ((P + 63) / 64) * 64
                                : ((P + 255) / 256) * 256;
-    uint64_t key = (N << 40) ^ (K << 20) ^ (uint64_t)P;
+    const uint64_t ldc_mix = (ldc == N) ? 0ULL : ((ldc << 48) ^ (ldc << 13) ^ 0x9e3779b97f4a7c15ULL);
+    uint64_t key = ((N << 40) ^ (K << 20) ^ (uint64_t)P) ^ ldc_mix;
     float one = 1.f, zero = 0.f;
     auto it = lt_algos_bf16.find(key);
     if (it == lt_algos_bf16.end()) {
@@ -5648,17 +5730,17 @@ struct GpuModel {
       hipblasLtMatmulDescSetAttribute(e.opd, HIPBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
       hipblasLtMatrixLayoutCreate(&e.Al, HIP_R_16BF, K, N, K);
       hipblasLtMatrixLayoutCreate(&e.Bl, HIP_R_16BF, K, P, K);
-      hipblasLtMatrixLayoutCreate(&e.Cl, HIP_R_16BF, N, P, N);
-      hipblasLtMatrixLayoutCreate(&e.Dl, HIP_R_16BF, N, P, N);
-      const uint64_t bkey = (N << 40) ^ (K << 20) ^ (uint64_t)Pb;
+      hipblasLtMatrixLayoutCreate(&e.Cl, HIP_R_16BF, N, P, ldc);
+      hipblasLtMatrixLayoutCreate(&e.Dl, HIP_R_16BF, N, P, ldc);
+      const uint64_t bkey = ((N << 40) ^ (K << 20) ^ (uint64_t)Pb) ^ ldc_mix;
       auto bt = lt_buckets_bf16.find(bkey);
       if (bt != lt_buckets_bf16.end()) {
         e.algo = bt->second;
       } else {
         hipblasLtMatrixLayout_t bBl, bCl, bDl;
         hipblasLtMatrixLayoutCreate(&bBl, HIP_R_16BF, K, Pb, K);
-        hipblasLtMatrixLayoutCreate(&bCl, HIP_R_16BF, N, Pb, N);
-        hipblasLtMatrixLayoutCreate(&bDl, HIP_R_16BF, N, Pb, N);
+        hipblasLtMatrixLayoutCreate(&bCl, HIP_R_16BF, N, Pb, ldc);
+        hipblasLtMatrixLayoutCreate(&bDl, HIP_R_16BF, N, Pb, ldc);
         hipblasLtMatmulPreference_t pref;
         hipblasLtMatmulPreferenceCreate(&pref);
         hipblasLtMatmulPreferenceSetAttribute(
@@ -5723,18 +5805,26 @@ struct GpuModel {
                    hres[14].state == HIPBLAS_STATUS_SUCCESS &&
                    hres[14].workspaceSize <= lt_ws_bytes && try_run(14)) {
           bi = 14;
-        } else if (N == 4096 && K == 2048 && Pb >= 8192 && nres > 52 &&
+        } else if (N == 4096 && K == 2048 && Pb >= 4096 && nres > 52 &&
                    hres[52].state == HIPBLAS_STATUS_SUCCESS &&
                    hres[52].workspaceSize <= lt_ws_bytes && try_run(52)) {
           bi = 52;
-        } else if (N == 4096 && K == 2048 && Pb >= 4096 && nres > 0 &&
-                   hres[0].state == HIPBLAS_STATUS_SUCCESS &&
-                   hres[0].workspaceSize <= lt_ws_bytes && try_run(0)) {
-          bi = 0;
         } else if (N == 4096 && K == 2048 && Pb < 4096 && nres > 3 &&
                    hres[3].state == HIPBLAS_STATUS_SUCCESS &&
                    hres[3].workspaceSize <= lt_ws_bytes && try_run(3)) {
           bi = 3;
+        } else if (N == 640 && K == 2048 && Pb >= 4096 && nres > 15 &&
+                   hres[15].state == HIPBLAS_STATUS_SUCCESS &&
+                   hres[15].workspaceSize <= lt_ws_bytes && try_run(15)) {
+          bi = 15;
+        } else if (N == 512 && K == 2048 && Pb >= 8192 && nres > 15 &&
+                   hres[15].state == HIPBLAS_STATUS_SUCCESS &&
+                   hres[15].workspaceSize <= lt_ws_bytes && try_run(15)) {
+          bi = 15;
+        } else if (N == 64 && K == 2048 && Pb >= 8192 && nres > 58 &&
+                   hres[58].state == HIPBLAS_STATUS_SUCCESS &&
+                   hres[58].workspaceSize <= lt_ws_bytes && try_run(58)) {
+          bi = 58;
         } else if (N == 2048 && K == 4096 && Pb >= 8192 && nres > 57 &&
                    hres[57].state == HIPBLAS_STATUS_SUCCESS &&
                    hres[57].workspaceSize <= lt_ws_bytes && try_run(57)) {
@@ -6152,6 +6242,10 @@ struct GpuModel {
             hres[6].state == HIPBLAS_STATUS_SUCCESS &&
             hres[6].workspaceSize <= lt_ws_bytes && try_run(6))
           bi = 6;
+        else if (N == 64 && K == 2048 && Pb <= 4096 && nres > 8 &&
+                 hres[8].state == HIPBLAS_STATUS_SUCCESS &&
+                 hres[8].workspaceSize <= lt_ws_bytes && try_run(8))
+          bi = 8;
         else if (nres > 4 && hres[4].state == HIPBLAS_STATUS_SUCCESS &&
                  hres[4].workspaceSize <= lt_ws_bytes && try_run(4))
           bi = 4;
@@ -6450,12 +6544,17 @@ struct GpuModel {
           !getenv("QWENOX_GEMM_RB") && !env_zero("QWENOX_HC_FUSE") &&
           ((wdn.rows == 256 && wdn.cols == 8192 && gr == 256) ||
            (wdn.rows == 320 && wdn.cols == 10240 && gr == 320 && P <= 4096))) {
+        KP_SUB("hc:dn");
         gemm(wdn, d_Rhatb, d_t320b, P, 0, d_Rhatbf16, d_xbf16b);
         const int n2 = (P * gr) >> 1;
         launch_k_silu_scale_bf16((n2 + 255) / 256, 1, 1, 256, 0, d_xbf16b, 0.25f, n2, g_str);
+        KP_SUB_END();
         snprintf(buf, sizeof buf, "%s.input_mix_weight_up.weight", prefix.c_str());
         const WView wup = wview(ckpt.at(buf));
-        if (hc_up_fused(wup, P, nullptr, nullptr, /*x_ready=*/true)) {
+        KP_SUB("hc:up");
+        const bool up_ok = hc_up_fused(wup, P, nullptr, nullptr, /*x_ready=*/true);
+        KP_SUB_END();
+        if (up_ok) {
           xf16_src = d_xb;
           xf16_xs = xf16_K = g_cfg.d;
           xf16_P = P;
@@ -6697,11 +6796,12 @@ struct GpuModel {
                          (P <= 8 && ((td->dtype == 24 && tu->dtype == 24) ||
                                      (td->dtype == 8 && tu->dtype == 8))))) {
           const WView dn = wview(*td), up = wview(*tu);
+          static const bool vhc_mp_on = !env_zero("QWENOX_VHC_MP");
           if (td->dtype == 7 && g_cfg.d == 2048 && dn.rows == 256 && dn.cols == 8192 &&
-              up.rows == 8192 && up.cols == 256) {
+              up.rows == 8192 && up.cols == 256 && (!vhc_mp_on || P <= 14)) {
             launch_k_vhc_q8g64_d2048_2k(true, P, pfull, pin, (uint16_t*)d_Rb, y, hw, wn,
                                         d_injp[nxt], g_cfg.norm_eps, dn.data, up.data, d_Rhatbf16,
-                                        vhc_part_, d_t320b, vhc_cnt_, d_xb, d_xbf16, g_str);
+                                        vhc_part_, d_t320b, vhc_cnt_, d_xb, d_xbf16, g_str, vhc_mp_on);
             injp_cur = nxt;
             injp_for = read_prefix;
             xf16_src = d_xb;
@@ -6748,7 +6848,7 @@ struct GpuModel {
       const bool cvec_t1 = cvec_p && scat_t1 && !write_done && P <= 48;
       if (cvec_t1)
         launch_k_gr_scatter_norm_inj_bf16_v1(4 * P, 1, 1, 256, 0, pfull, pin, (uint16_t*)d_Rb, y, hw, rh, wn, d_injp[nxt], g_cfg.d, P, g_cfg.norm_eps, sc, cdir, csc, g_str);
-      else if (scat_t1 && P <= 8 && !write_done)
+      else if (scat_t1 && P <= 48 && !write_done && !y16)
         launch_k_gr_scatter_norm_inj_bf16_v2(4 * P, 1, 1, 256, 0, pfull, pin, (uint16_t*)d_Rb, y, hw, rh, wn, d_injp[nxt], g_cfg.d, P, g_cfg.norm_eps, sc, nullptr, 0.f, g_str);
       else if (write_done && cvec_p)
         launch_k_gr_scatter_norm_inj_bf16_v3(4 * ((P + 3) / 4), 1, 1, 256, 0, nullptr, nullptr, (uint16_t*)d_Rb, (const float*)nullptr, hw, rh, wn, d_injp[nxt], g_cfg.d, P, g_cfg.norm_eps, sc, cdir, csc, g_str);
@@ -6761,6 +6861,7 @@ struct GpuModel {
           launch_k_gr_scatter_norm_inj_bf16_v6(4 * ((P + 3) / 4), 1, 1, 256, 0, pfull, pin, (uint16_t*)d_Rb, y, hw, rh, wn, d_injp[nxt], g_cfg.d, P, g_cfg.norm_eps, sc, cdir, csc, g_str);
       } else {
         static const bool scat_vec = !env_zero("QWENOX_SCAT_VEC");
+        KP_SUB("hc:scat");
         if (scat_vec && (g_cfg.d == 2560 || g_cfg.d == 2048) && P >= 1024) {
           if (g_cfg.d == 2560) {
             if (y16)
@@ -6777,6 +6878,7 @@ struct GpuModel {
           launch_k_gr_scatter_norm_inj_bf16_v7(4 * ((P + 3) / 4), 1, 1, 256, 0, pfull, pin, (uint16_t*)d_Rb, (const uint16_t*)y, hw, rh, wn, d_injp[nxt], g_cfg.d, P, g_cfg.norm_eps, sc, nullptr, 0.f, g_str);
         else
           launch_k_gr_scatter_norm_inj_bf16_v8(4 * ((P + 3) / 4), 1, 1, 256, 0, pfull, pin, (uint16_t*)d_Rb, y, hw, rh, wn, d_injp[nxt], g_cfg.d, P, g_cfg.norm_eps, sc, nullptr, 0.f, g_str);
+        KP_SUB_END();
       }
       injp_cur = nxt;
       injp_for = read_prefix;
@@ -6906,7 +7008,23 @@ struct GpuModel {
         return false;
       }
     }
-    gemm(wqkv, xb, qkvb, P, 0, nullptr, bf16_io ? (uint16_t*)qkvb : nullptr);
+    static const bool ht_proj_fuse = !env_zero("QWENOX_HT_PROJ_FUSE");
+    bool qkv_z_fused = false;
+    if (ht_proj_fuse && !bf16_io && npu_z_nr == 0 && !getenv("QWENOX_NO_GEMVMR") &&
+        P >= 2 && P <= gemvmr_maxp() && is_ht_dtype(wqkv.dtype) && wz.dtype == wqkv.dtype &&
+        wqkv.cols == (uint64_t)g_cfg.d && wz.cols == (uint64_t)g_cfg.d) {
+      const int minp = (wqkv.dtype == 26 || wqkv.dtype == 27) ? ht4_wmma_minp() : 1;
+      if (P <= 4 && (!dense_wmma_on() || P < minp)) {
+        const WView ws[2] = {wqkv, wz};
+        float* const ys[2] = {qkvb, zb};
+        qkv_z_fused = ht_gemv_multi_p(ws, ys, 2, xb, P);
+      } else if (dense_wmma_on() && P >= minp && P <= kHtWmmaMaxP) {
+        qkv_z_fused = ht_wmma_pair(wqkv, wz, xb, false, (uint64_t)g_cfg.d, qkvb, zb, wqkv.rows, P,
+                                   wz.rows);
+      }
+    }
+    if (!qkv_z_fused)
+      gemm(wqkv, xb, qkvb, P, 0, nullptr, bf16_io ? (uint16_t*)qkvb : nullptr);
     bool ab_is_merged = false;
     if (!skip_ab) {
       snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_a.weight", l);
@@ -6915,12 +7033,16 @@ struct GpuModel {
       const WView wb = wview(ckpt.at(buf));
       static const bool ab_merge_on = !env_zero("QWENOX_GDN_AB_MERGE");
       if (ab_merge_on && ab_merged && P >= 1024 && !getenv("QWENOX_GEMM_RB") &&
-          wa.rows == wb.rows && wa.cols == wb.cols && wa.dtype != 0 &&
+          wa.rows == wb.rows && wa.cols == wb.cols && wa.dtype == wb.dtype &&
           wa.rows * wa.cols * 4 <= ((size_t)64 << 20)) {
         const size_t half = (size_t)wa.rows * wa.cols;
-        const uint16_t* ap = dpf_lookup(wa);
+        const uint16_t* ap = (wa.dtype == 0) ? nullptr : dpf_lookup(wa);
         if (ap && dpf_lookup(wb) == ap + half) {
           wpre_override_ = ap;
+        } else if (wa.dtype == 0) {
+          CK(hipMemcpyAsync(d_wbf16, wa.data, half * 2, hipMemcpyDeviceToDevice, g_str));
+          CK(hipMemcpyAsync(d_wbf16 + half, wb.data, half * 2, hipMemcpyDeviceToDevice, g_str));
+          wpre_override_ = d_wbf16;
         } else {
           KP_SUB("ht_deq");
           dpf_deq(wa, d_wbf16, g_str);
@@ -6948,7 +7070,8 @@ struct GpuModel {
       npu_pend_z_P_ = P;
     } else
 #endif
-    gemm(wview(ckpt.at(buf)), xb, zb, P, 0, nullptr, bf16_io ? (uint16_t*)zb : nullptr);
+    if (!qkv_z_fused)
+      gemm(wview(ckpt.at(buf)), xb, zb, P, 0, nullptr, bf16_io ? (uint16_t*)zb : nullptr);
     KP_SUB_END();
     return ab_is_merged;
   }
@@ -6982,6 +7105,7 @@ struct GpuModel {
     if (!ta || !tb) return false;
     const WView aw = wview(*ta), bw = wview(*tb);
     if (gdnf_ok(aw, bw) && aw.cols == 2560) return true;
+    if (vseg && gdnf_bf16_ok(aw, bw)) return true;
     return !vseg && !vseg_multi() && P <= 8 && (gdnf_bf16_ok(aw, bw) || gdnf_q4cp_ok(aw, bw));
   }
   bool gdn_state_vseg(int l, int gi, const int* Ps, const int* sl,
@@ -7023,7 +7147,14 @@ struct GpuModel {
       snprintf(ba, sizeof ba, "layers.%d.linear_attn.in_proj_a.weight", l);
       snprintf(bb, sizeof bb, "layers.%d.linear_attn.in_proj_b.weight", l);
       const WView aw = wview(ckpt.at(ba)), bw = wview(ckpt.at(bb));
-      launch_k_gdnf_vseg_pre((unsigned)(nseg * 40 + R * 3), 1, 1, 256, 0, d_qkvb, cw, d_convb, sg, (size_t)ngdn * 3 * nqkv, d_grow + (size_t)gi * grow_f, (size_t)ngdn * grow_f, qscale, aw.data + 64, aw.data + 64 + aw.rows * aw.cols / 2, (const float*)aw.data, aw.scale_stride, bw.data + 64, bw.data + 64 + bw.rows * bw.cols / 2, (const float*)bw.data, bw.scale_stride, d_xb, (int)aw.cols, d_g48b, d_beta48b, Alog, dtb, R, g_str);
+      if (aw.dtype == 0) {
+        launch_k_gdnf_bf16_vseg_pre(nqkv, hv, d_qkvb, cw, d_convb, sg, (size_t)ngdn * 3 * nqkv,
+                                    d_grow + (size_t)gi * grow_f, (size_t)ngdn * grow_f, qscale,
+                                    (const uint16_t*)aw.data, (const uint16_t*)bw.data, d_xb,
+                                    (int)aw.cols, d_g48b, d_beta48b, Alog, dtb, R, g_str);
+      } else {
+        launch_k_gdnf_vseg_pre((unsigned)(nseg * 40 + R * 3), 1, 1, 256, 0, d_qkvb, cw, d_convb, sg, (size_t)ngdn * 3 * nqkv, d_grow + (size_t)gi * grow_f, (size_t)ngdn * grow_f, qscale, aw.data + 64, aw.data + 64 + aw.rows * aw.cols / 2, (const float*)aw.data, aw.scale_stride, bw.data + 64, bw.data + 64 + bw.rows * bw.cols / 2, (const float*)bw.data, bw.scale_stride, d_xb, (int)aw.cols, d_g48b, d_beta48b, Alog, dtb, R, g_str);
+      }
       KP_SUB_END();
     } else {
       launch_k_gdn_conv_l2n_vseg(nqkv_blk, (unsigned)R, 1, 256, 0, d_qkvb, cw, d_convb, sg, nqkv, 16, qscale, g_str);
@@ -7436,7 +7567,7 @@ struct GpuModel {
     const bool fuse_gate = (sizeof(KVT) == 2) && qg_bf16 != nullptr &&
                            out_bf16 != nullptr && qsa_wmma && !qsa_dense &&
                            !qsa_global_v &&
-                           (nsparse <= 0 || (!use_zone && !use_wmma6 && !use_vfy_split));
+                           (nsparse <= 0 || (!use_wmma6 && !use_vfy_split));
     const uint16_t* const f_qg = fuse_gate ? qg_bf16 : nullptr;
     uint16_t* const f_out = fuse_gate ? out_bf16 : nullptr;
     if (dense_P > 0) {
@@ -7475,14 +7606,24 @@ struct GpuModel {
               qsa_wmma_st(true, false, false, qsa_kvt_id<KVT>(), qsb, kc, vc, vc_transposed, attnb, P, 256, hkv, hq, es, f, base, nullptr, nullptr, 0, n, hkv, g_str, f_qg, f_out);
           };
           if (use_zone) {
+            static const bool zone_u2 = !env_zero("QWENOX_QSA_ZONE_U2");
             const size_t sp_off = (size_t)(first_abs - base);
-            uint16_t* const q16_ws = d_xbf16b + (size_t)row0 * qq;
+            // When fusing qsa:gate into the final zone pass, out_bf16 aliases
+            // d_xbf16b, so stage q16_ws in d_gsb (unused when gate_bf16 is on).
+            uint16_t* const q16_ws =
+                fuse_gate ? reinterpret_cast<uint16_t*>(d_gsb + (size_t)row0 * qq)
+                          : (d_xbf16b + (size_t)row0 * qq);
             float2* const ml_ws =
                 reinterpret_cast<float2*>(d_kbb + (size_t)row0 * 512);
+            const uint16_t* const z_qg =
+                f_qg ? (f_qg + sp_off * (size_t)(2 * qq)) : nullptr;
+            uint16_t* const z_out =
+                f_out ? (f_out + sp_off * (size_t)qq) : nullptr;
             qsa_wmma_zone_st(ptab != nullptr, qsa_kvt_id<KVT>(),
                              qsb + sp_off * qq, kc, vc_transposed,
                              attnb + sp_off * qq, q16_ws, ml_ws, hkv, hq, sel,
-                             first_abs, nsparse, nb_max, b_zone, ptab, g_str);
+                             first_abs, nsparse, nb_max, b_zone, ptab, g_str,
+                             z_qg, z_out, zone_u2);
           } else if (qsa_union8 > 0 && hq / hkv == 8 && !dvb &&
                      (qsa_union8 >= 2 || base + P > 65536)) {
             const int ga = (first_abs + 7) & ~7;
@@ -8077,9 +8218,10 @@ struct GpuModel {
       if (index_q8()) {
         int8_t* keys8 = d_ik8 + (size_t)qi * ik_layer_blocks * 128;
         float* keys_s = d_iks + (size_t)qi * ik_layer_blocks;
-        launch_k_index_q(dim3(P, 4), 128, 0, g_str, iproj, d_inorm + qi * 256, nullptr,
-                         P, g_cfg.norm_eps, g_cfg.rope_theta, nullptr, base, ropecs,
-                         nullptr, vb, nullptr, iq8, iqs);
+        if (vg_capturing_ || base + P > g_index_first)
+          launch_k_index_q(dim3(P, 4), 128, 0, g_str, iproj, d_inorm + qi * 256, nullptr,
+                           P, g_cfg.norm_eps, g_cfg.rope_theta, nullptr, base, ropecs,
+                           nullptr, vb, nullptr, iq8, iqs);
         int nb = (base + P) / 4, b0 = base / 4;
         if (vg_capturing_ && !vseg && vb != nullptr && P <= kVGMaxP) {
           launch_k_index_pool((P + 3) / 4, 128, 0, g_str, iproj, d_inorm + qi * 256 + 128,
@@ -8146,10 +8288,11 @@ struct GpuModel {
       float* keys = d_ik + (size_t)qi * ik_layer_blocks * 128;
       uint16_t* keys16 =
           d_ikh ? d_ikh + (size_t)qi * ik_layer_blocks * 128 : nullptr;
-      launch_k_index_q(dim3(P, 4), 128, 0, g_str, iproj, d_inorm + qi * 256, iq,
-                                              P, g_cfg.norm_eps, g_cfg.rope_theta,
-                                              nullptr, base, ropecs, nullptr,
-                                              vb, iqh);
+      if (vg_capturing_ || base + P > g_index_first)
+        launch_k_index_q(dim3(P, 4), 128, 0, g_str, iproj, d_inorm + qi * 256, iq,
+                                                P, g_cfg.norm_eps, g_cfg.rope_theta,
+                                                nullptr, base, ropecs, nullptr,
+                                                vb, iqh);
       // absolute 4-token blocks [base/4, (base+P)/4); a left-straddling block
       // (base%4 != 0) is completed with history rows from the raw ring
       int nb = (base + P) / 4, b0 = base / 4;
@@ -8284,8 +8427,10 @@ struct GpuModel {
   // transposed V, WMMA, per-token sparse kernel because spec_snap is on).
   bool qsa_attn_vseg_ok(int qi, const int* sl, int nseg) {
     static const bool off = env_zero("QWENOX_VSEG_ATTN_BATCH");
-    if (off || nseg < 2 || qsa_loop || qsa_kv_fp16 || qsa_kv_fp32 || qsa_dense || !qsa_wmma ||
-        !qsa_wmma_btv || qsa_wmma6 || qsa_global_v || !kv_paged || !vct_layer(qi))
+    if (off || nseg < 2 || qsa_loop || qsa_kv_fp16 || qsa_kv_fp32 || qsa_dense || !kv_paged)
+      return false;
+    const bool native_q = (qsa_kv_nvfp4 && d_kcn && d_vcn) || (qsa_kv_q8 && d_kcq && d_vcq);
+    if (!native_q && (!qsa_wmma || !qsa_wmma_btv || qsa_wmma6 || qsa_global_v || !vct_layer(qi)))
       return false;
     for (int s = 0; s < nseg; s++)
       if (!slot_spec_snap(sl[s])) return false;  // union path would differ
@@ -8298,9 +8443,6 @@ struct GpuModel {
   void qsa_attn_vseg(int qi, const int* Ps, const int* bases, const int* sl,
                      const int* voffs, int nseg, int R) {
     const size_t qsa_off = (size_t)qi * kv_layer_rows * 512;
-    const uint16_t* kc = d_kcb + qsa_off;
-    const uint16_t* vc = d_vcb + qsa_off;
-    const uint16_t* vct = vct_layer(qi);
     QsaVSegs dn{}, sp{};
     int nd = 0, ns = 0;
     for (int s = 0; s < nseg; s++) {
@@ -8323,14 +8465,179 @@ struct GpuModel {
     }
     KP_SUB("qsa:flash");
     const int hq = g_cfg.qsa_hq, hkv = g_cfg.qsa_hkv, qq = g_cfg.qsa_q();
-    if (nd)
-      launch_k_qsa_wmma_vseg_v1((unsigned)nd, hkv, 1, 256, 0, d_qsb, kc, vc, vct, d_attnb, 256, hkv, hq, dn, g_str);
-    if (ns)
-      launch_k_qsa_wmma_vseg_v2((unsigned)ns, hkv, 1, 256, 0, d_qsb, kc, vc, vct, d_attnb, 256, hkv, hq, sp, g_str);
+    if (qsa_kv_nvfp4) {
+      const KvNvfp4Block* kc = d_kcn + qsa_off / 16;
+      const KvNvfp4Block* vc = d_vcn + qsa_off / 16;
+      if (nd)
+        launch_k_qsa_wmma_vseg_nvfp4_v1((unsigned)nd, hkv, 1, 256, 0, d_qsb, kc, vc, d_attnb, 256, hkv, hq, dn, g_str);
+      if (ns)
+        launch_k_qsa_wmma_vseg_nvfp4_v2((unsigned)ns, hkv, 1, 256, 0, d_qsb, kc, vc, d_attnb, 256, hkv, hq, sp, g_str);
+    } else if (qsa_kv_q8) {
+      const KvQ8Block* kc = d_kcq + qsa_off / 32;
+      const KvQ8Block* vc = d_vcq + qsa_off / 32;
+      if (nd)
+        launch_k_qsa_wmma_vseg_q8_v1((unsigned)nd, hkv, 1, 256, 0, d_qsb, kc, vc, d_attnb, 256, hkv, hq, dn, g_str);
+      if (ns)
+        launch_k_qsa_wmma_vseg_q8_v2((unsigned)ns, hkv, 1, 256, 0, d_qsb, kc, vc, d_attnb, 256, hkv, hq, sp, g_str);
+    } else {
+      const uint16_t* kc = d_kcb + qsa_off;
+      const uint16_t* vc = d_vcb + qsa_off;
+      const uint16_t* vct = vct_layer(qi);
+      if (nd)
+        launch_k_qsa_wmma_vseg_v1((unsigned)nd, hkv, 1, 256, 0, d_qsb, kc, vc, vct, d_attnb, 256, hkv, hq, dn, g_str);
+      if (ns)
+        launch_k_qsa_wmma_vseg_v2((unsigned)ns, hkv, 1, 256, 0, d_qsb, kc, vc, vct, d_attnb, 256, hkv, hq, sp, g_str);
+    }
     KP_SUB_END();
     KP_SUB("qsa:gate");
     launch_k_sigmoid_gate((R * qq + 255) / 256, 1, 1, 256, 0, d_attnb, d_gsb, d_attnb, R * qq, g_str);
     KP_SUB_END();
+  }
+  // Batched-verify QSA indexer + prep across all nseg segments (NVFP4/Q8 paged
+  // KV): 1 k_rope_cs_vseg + 1 k_index_pool_vseg + 1 k_index_ring_vseg +
+  // 1 k_iproj_snap + 1 k_qsa_qsplit_v3 + 1 k_qsa_kprep_v1 + 1 k_store_kv_*_vseg
+  // (plus per-segment sparse indexer scoring only when base + P > g_index_first).
+  bool qsa_prep_idx_vseg(int l, int qi, const int* Ps, const int* bases,
+                         const int* sl, const int* voffs, int nseg, int R) {
+    static const bool on = !env_zero("QWENOX_VSEG_QSA_PREP");
+    if (!on || nseg < 2 || R > 64 || qsa_loop || qsa_dense || index_f32 || !kv_paged)
+      return false;
+    if (!(qsa_kv_nvfp4 && d_kcn && d_vcn) && !(qsa_kv_q8 && d_kcq && d_vcq))
+      return false;
+    QsaVSegs kvsg{};
+    IdxVSegs isg{};
+    isg.n = nseg;
+    int max_nblk = 0;
+    for (int s = 0; s < nseg; s++) {
+      const int t = sl[s];
+      if (!slot_spec_snap(t) || slot_cut_r_(t) || slot_vsnap_row0_(t) != voffs[s])
+        return false;
+      const int P = Ps[s], base = bases[s];
+      const int* ptab = slot_ptab_eff(t, P);
+      kvsg.s[s] = QsaVSeg{ptab, nullptr, base, base, P, voffs[s]};
+      for (int r = 0; r < P; r++) kvsg.rowseg[voffs[s] + r] = (signed char)s;
+      const int b0 = base / 4, nb = (base + P) / 4;
+      isg.s[s] = IdxVSeg{ptab, slot_d_iraw(t) + (size_t)qi * 512, base, P, voffs[s], b0, nb};
+      if (nb - b0 > max_nblk) max_nblk = nb - b0;
+    }
+    rope_tab_ensure_all(g_cfg.rope_theta, 64);
+    KP_SUB("qsa:idx");
+    launch_k_rope_cs_vseg((R * 32 + 255) / 256, 1, 1, 256, 0, d_ropecs, kvsg, R, g_str);
+    if (index_q8()) {
+      int8_t* keys8 = d_ik8 + (size_t)qi * ik_layer_blocks * 128;
+      float* keys_s = d_iks + (size_t)qi * ik_layer_blocks;
+      if (max_nblk > 0)
+        launch_k_index_pool_vseg(dim3(max_nblk, nseg), 128, 0, g_str, d_iproj,
+                                 d_inorm + qi * 256 + 128, nullptr, g_cfg.norm_eps,
+                                 g_cfg.rope_theta, d_ropecs, isg, nullptr, keys8, keys_s);
+      launch_k_index_ring_vseg(dim3(4, nseg), 128, 0, g_str, d_iproj, isg);
+      launch_k_iproj_snap(R, 1, 1, 128, 0, d_iproj,
+                          d_iproj_snap + (size_t)qi * kVSnapRows * 128, R, g_str);
+      for (int s = 0; s < nseg; s++) {
+        const int P = Ps[s], base = bases[s], r0 = voffs[s];
+        const int a0 = std::max(g_index_first, base);
+        const int total_count = base + P - a0;
+        const int nb = (base + P) / 4;
+        if (total_count > 0 && nb > 0) {
+          float* const iproj = d_iproj + (size_t)r0 * 640;
+          int8_t* const iq8 = d_iq8 + (size_t)r0 * 512;
+          float* const iqs = d_iqs + (size_t)r0 * 4;
+          int* const iselb = d_iselected + (size_t)r0 * g_index_budget;
+          float2* const ropecs = d_ropecs + (size_t)r0 * 32;
+          launch_k_index_q(dim3(P, 4), 128, 0, g_str, iproj, d_inorm + qi * 256, nullptr,
+                           P, g_cfg.norm_eps, g_cfg.rope_theta, nullptr, base, ropecs,
+                           nullptr, nullptr, nullptr, iq8, iqs);
+          run_index_vg_q8_chunked(iq8 + (size_t)(a0 - base) * 512,
+                                  iqs + (size_t)(a0 - base) * 4, keys8, keys_s,
+                                  iselb + (size_t)(a0 - base) * g_index_budget, nb, a0,
+                                  total_count, isg.s[s].ptab);
+        }
+      }
+    } else {
+      float* keys = d_ik + (size_t)qi * ik_layer_blocks * 128;
+      uint16_t* keys16 = d_ikh ? d_ikh + (size_t)qi * ik_layer_blocks * 128 : nullptr;
+      if (max_nblk > 0)
+        launch_k_index_pool_vseg(dim3(max_nblk, nseg), 128, 0, g_str, d_iproj,
+                                 d_inorm + qi * 256 + 128, keys, g_cfg.norm_eps,
+                                 g_cfg.rope_theta, d_ropecs, isg, keys16);
+      launch_k_index_ring_vseg(dim3(4, nseg), 128, 0, g_str, d_iproj, isg);
+      launch_k_iproj_snap(R, 1, 1, 128, 0, d_iproj,
+                          d_iproj_snap + (size_t)qi * kVSnapRows * 128, R, g_str);
+      for (int s = 0; s < nseg; s++) {
+        const int P = Ps[s], base = bases[s], r0 = voffs[s];
+        const int a0 = std::max(g_index_first, base);
+        const int nb = (base + P) / 4;
+        if (a0 < base + P && nb > 0) {
+          float* const iproj = d_iproj + (size_t)r0 * 640;
+          float* const iq = d_iq + (size_t)r0 * 512;
+          uint16_t* const iqh = d_iqh ? d_iqh + (size_t)r0 * 512 : nullptr;
+          int* const iselb = d_iselected + (size_t)r0 * g_index_budget;
+          float2* const ropecs = d_ropecs + (size_t)r0 * 32;
+          launch_k_index_q(dim3(P, 4), 128, 0, g_str, iproj, d_inorm + qi * 256, iq,
+                           P, g_cfg.norm_eps, g_cfg.rope_theta, nullptr, base, ropecs,
+                           nullptr, nullptr, iqh);
+          const float* skeys = keys;
+          if (isg.s[s].ptab) {
+            launch_k_ik_gather(nb, 128, 0, g_str, keys, isg.s[s].ptab, d_ikg, nb);
+            skeys = d_ikg;
+          }
+          const int grid = g_index_first +
+                           (a0 - g_index_first + INDEX_BATCH - 1) / INDEX_BATCH * INDEX_BATCH;
+          for (int first = a0; first < base + P;) {
+            int nxt = first < grid ? min(grid, base + P) : min(first + INDEX_BATCH, base + P);
+            int count = nxt - first;
+            int* const selrow = iselb + (size_t)(first - base) * g_index_budget;
+            if (getenv("QWENOX_INDEX_OLDSEL") == nullptr) {
+              if (index_score64)
+                launch_k_index_scores_t64(index_t64_grid(nb, count), 256, 0, g_str,
+                                          iq + (size_t)(first - base) * 512, skeys, d_iscores, nb,
+                                          count, first);
+              else
+                launch_k_index_scores_tiled(dim3((nb + 31) / 32, (count + 15) / 16), 256, 0, g_str,
+                                            iq + (size_t)(first - base) * 512, skeys, d_iscores, nb,
+                                            count, first);
+              if ((first + count) / 4 <= 8192)
+                launch_k_index_select_rs_true(count, 256, 0, g_str, d_iscores, nb, selrow, first);
+              else if (index_sel2p)
+                launch_k_index_select_2p(count, 256, 0, g_str, d_iscores, nb, selrow, first);
+              else if (index_stream_select)
+                launch_k_index_select_stream_true(count, 256, 0, g_str, d_iscores, nb, selrow,
+                                                  first);
+              else
+                index_select_rocprim<true>(d_iscores, nb, selrow, first, count);
+            } else {
+              const float one = 1.f, zero = 0.f;
+              rocblas_sgemm(rbh, rocblas_operation_transpose, rocblas_operation_none, nb, count * 4,
+                            128, &one, skeys, 128, iq + (size_t)(first - base) * 512, 128, &zero,
+                            d_iscores, nb);
+              index_select(d_iscores, nb, selrow, first, count);
+            }
+            first = nxt;
+          }
+        }
+      }
+    }
+    KP_SUB_END();
+    char buf[128];
+    snprintf(buf, sizeof buf, "layers.%d.self_attn.q_norm.weight", l);
+    float* qnw = ensure_norm256(buf);
+    snprintf(buf, sizeof buf, "layers.%d.self_attn.k_norm.weight", l);
+    float* knw = ensure_norm256(buf);
+    const size_t qsa_off = (size_t)qi * kv_layer_rows * 512;
+    const int hq = g_cfg.qsa_hq;
+    KP_SUB("qsa:prep");
+    launch_k_qsa_qsplit_v3(hq, R, 1, 256, 0, d_qgb, qnw, d_qsb, d_gsb, 256, g_cfg.norm_eps, 0,
+                           d_ropecs, g_str);
+    launch_k_qsa_kprep_v1(2, R, 1, 256, 0, d_kbb, knw, d_kbb, nullptr, g_cfg.norm_eps, 0, d_ropecs,
+                          nullptr, g_str);
+    if (qsa_kv_nvfp4)
+      launch_k_store_kv_nvfp4_vseg(R * 4, 1, 1, 128, 0, d_kbb, d_vbb, d_kcn + qsa_off / 16,
+                                   d_vcn + qsa_off / 16, R, kvsg, g_str);
+    else
+      launch_k_store_kv_q8_vseg(R * 4, 1, 1, 128, 0, d_kbb, d_vbb, d_kcq + qsa_off / 32,
+                                d_vcq + qsa_off / 32, R, kvsg, g_str);
+    KP_SUB_END();
+    return true;
   }
   // QSA q/k/v + indexer projections / o_proj over P batch rows (row-invariant
   // gemv: one R-row call == per-segment calls bit for bit). Batched verify
@@ -8346,11 +8653,38 @@ struct GpuModel {
       gemm(wview(ckpt.at(buf)), d_xb, d_iproj, P);
     }
     snprintf(buf, sizeof buf, "layers.%d.self_attn.q_proj.weight", l);
-    gemm(wview(ckpt.at(buf)), d_xb, d_qgb, P);
+    const WView wq = wview(ckpt.at(buf));
     snprintf(buf, sizeof buf, "layers.%d.self_attn.k_proj.weight", l);
-    gemm(wview(ckpt.at(buf)), d_xb, d_kbb, P);
+    const WView wk = wview(ckpt.at(buf));
     snprintf(buf, sizeof buf, "layers.%d.self_attn.v_proj.weight", l);
-    gemm(wview(ckpt.at(buf)), d_xb, d_vbb, P);
+    const WView wv = wview(ckpt.at(buf));
+    static const bool ht_proj_fuse_qsa_in = !env_zero("QWENOX_HT_PROJ_FUSE");
+    bool qsa_ht_fused = false;
+    if (ht_proj_fuse_qsa_in && !getenv("QWENOX_NO_GEMVMR") && P >= 2 && P <= gemvmr_maxp() &&
+        is_ht_dtype(wq.dtype) && wk.dtype == wq.dtype && wv.dtype == wq.dtype &&
+        wq.cols == (uint64_t)g_cfg.d && wk.cols == (uint64_t)g_cfg.d &&
+        wv.cols == (uint64_t)g_cfg.d) {
+      const int minp = (wq.dtype == 26 || wq.dtype == 27) ? ht4_wmma_minp() : 1;
+      if (P <= 4 && (!dense_wmma_on() || P < minp)) {
+        const WView ws[3] = {wq, wk, wv};
+        float* const ys[3] = {d_qgb, d_kbb, d_vbb};
+        qsa_ht_fused = ht_gemv_multi_p(ws, ys, 3, d_xb, P);
+      } else if (dense_wmma_on() && P >= minp && P <= kHtWmmaMaxP) {
+        gemm(wq, d_xb, d_qgb, P);
+        qsa_ht_fused = ht_wmma_pair(wk, wv, d_xb, false, (uint64_t)g_cfg.d, d_kbb, d_vbb, wk.rows,
+                                    P, wv.rows);
+        if (!qsa_ht_fused) {
+          gemm(wk, d_xb, d_kbb, P);
+          gemm(wv, d_xb, d_vbb, P);
+          qsa_ht_fused = true;
+        }
+      }
+    }
+    if (!qsa_ht_fused) {
+      gemm(wq, d_xb, d_qgb, P);
+      gemm(wk, d_xb, d_kbb, P);
+      gemm(wv, d_xb, d_vbb, P);
+    }
     KP_SUB_END();
   }
   void qsa_proj_out_b(int l, int P) {
@@ -8471,17 +8805,45 @@ struct GpuModel {
       }
     }
     if (!qsa_fused) {
+      static const bool ht_proj_fuse_qsa = !env_zero("QWENOX_HT_PROJ_FUSE");
 #ifdef QWENOX_NPU
-    const int nqg = npu_qg_pend_rows(l);  // M4：NPU 已覆盖的行数
-    if (nqg > 0) {
-      if (P > nqg)  // 尾部行 GPU 补（GEMM 行独立），与 NPU 并行
-        gemm(wq, xb + (size_t)nqg * 2560,
-             qgb + (size_t)nqg * 12288, P - nqg);
-    } else
+      const int nqg = npu_qg_pend_rows(l);  // M4：NPU 已覆盖的行数
+#else
+      const int nqg = 0;
 #endif
-    gemm(wq, xb, qgb, P, 0, nullptr, qsa_q_bf16 ? (uint16_t*)qgb : nullptr);
-    gemm(wk, xb, kbb, P);
-    gemm(wv, xb, vbb, P);
+      bool qsa_ht_fused = false;
+      if (ht_proj_fuse_qsa && !qsa_q_bf16 && nqg == 0 && !getenv("QWENOX_NO_GEMVMR") &&
+          P >= 2 && P <= gemvmr_maxp() && is_ht_dtype(wq.dtype) && wk.dtype == wq.dtype &&
+          wv.dtype == wq.dtype && wq.cols == (uint64_t)gd && wk.cols == (uint64_t)gd &&
+          wv.cols == (uint64_t)gd) {
+        const int minp = (wq.dtype == 26 || wq.dtype == 27) ? ht4_wmma_minp() : 1;
+        if (P <= 4 && (!dense_wmma_on() || P < minp)) {
+          const WView ws[3] = {wq, wk, wv};
+          float* const ys[3] = {qgb, kbb, vbb};
+          qsa_ht_fused = ht_gemv_multi_p(ws, ys, 3, xb, P);
+        } else if (dense_wmma_on() && P >= minp && P <= kHtWmmaMaxP) {
+          gemm(wq, xb, qgb, P);
+          qsa_ht_fused = ht_wmma_pair(wk, wv, xb, false, (uint64_t)gd, kbb, vbb, wk.rows, P,
+                                      wv.rows);
+          if (!qsa_ht_fused) {
+            gemm(wk, xb, kbb, P);
+            gemm(wv, xb, vbb, P);
+            qsa_ht_fused = true;
+          }
+        }
+      }
+      if (!qsa_ht_fused) {
+#ifdef QWENOX_NPU
+        if (nqg > 0) {
+          if (P > nqg)  // 尾部行 GPU 补（GEMM 行独立），与 NPU 并行
+            gemm(wq, xb + (size_t)nqg * 2560,
+                 qgb + (size_t)nqg * 12288, P - nqg);
+        } else
+#endif
+        gemm(wq, xb, qgb, P, 0, nullptr, qsa_q_bf16 ? (uint16_t*)qgb : nullptr);
+        gemm(wk, xb, kbb, P);
+        gemm(wv, xb, vbb, P);
+      }
     }
     KP_SUB_END();
     }
@@ -8554,6 +8916,7 @@ struct GpuModel {
         else if (!defer_attn)
           qsa_flash_b(kc, vc, P, dense_P, base, nullptr, ptabc, dvb, r0, sovr);
         KP_SUB_END();
+        if (defer_attn) return;
       } else if (qsa_kv_nvfp4) {
         auto* kc = d_kcn + qsa_off / 16;
         auto* vc = d_vcn + qsa_off / 16;
@@ -8576,6 +8939,7 @@ struct GpuModel {
         else if (!defer_attn)
           qsa_flash_b(kc, vc, P, dense_P, base, nullptr, ptabc, dvb, r0, sovr);
         KP_SUB_END();
+        if (defer_attn) return;
       } else if (qsa_kv_fp16) {
         auto* kc = fp16_kc(qsa_off);
         auto* vc = fp16_vc(qsa_off);
@@ -8893,6 +9257,14 @@ struct GpuModel {
     else
       launch_k_router_topk(P, 1, 1, 512, 0, d_routerb, d_topidsb, d_topwb, g_cfg.experts, k, vt, g_str);
   }
+  int ht4r_wmma_minp() const {
+    static const int v = [] {
+      const char* e = getenv("QWENOX_HT4R_WMMA_MINP");
+      if (e && *e) return std::max(2, atoi(e));
+      return vseg_multi() ? 2 : 17;
+    }();
+    return v;
+  }
   bool moe_b(int l, int P, bool try_hcw = false, bool vseg = false) {
     char buf[128];
     // D2-S1c: vseg = one segment of a multi-segment verify batch. Force the
@@ -8902,25 +9274,79 @@ struct GpuModel {
     float* const acc = direct_output ? d_yb : d_moeaccb;
     snprintf(buf, sizeof buf, "layers.%d.mlp.gate.weight", l);
     const WView rtw = wview(ckpt.at(buf));
-    if (router_q8_on() && P <= 48 && rtw.dtype == 0 &&
-        (rtw.rows == 512 || rtw.rows == 256) && (rtw.cols & 15) == 0) {
-      const auto rq = ensure_router_q8(l, rtw);
-      const int rblk = (int)(rtw.rows / 4);
-      for (int r0 = 0; r0 < P; r0 += 16) {
-        const int pr = std::min(16, P - r0);
-        const float* x_in = d_xb + (size_t)r0 * rtw.cols;
-        float* r_out = d_routerb + (size_t)r0 * rtw.rows;
-        if (pr <= 8)
-          launch_k_router_q8_gemm_b_v1(rblk, 1, 1, 128, 0, rq.q, rq.sc, x_in, r_out, (int)rtw.cols, pr, g_str);
-        else
-          launch_k_router_q8_gemm_b_v2(rblk, 1, 1, 128, 0, rq.q, rq.sc, x_in, r_out, (int)rtw.cols, pr, g_str);
+    const int k = g_cfg.topk;
+    const int E = g_cfg.experts;
+    static const bool router_fuse_v = !env_zero("QWENOX_ROUTER_FUSE_V");
+    static const bool ht4r_wmma_vseg = !env_zero("QWENOX_HT4R_WMMA_VSEG");
+    static const bool g2_f16 = !env_zero("QWENOX_HT4R_G2_F16");
+    bool ht4r_pre_done = false;
+    WView gu_pre{}, dn_pre{};
+    bool have_gudn = false;
+    if (router_fuse_v && P >= 2 && P <= 8 && rtw.dtype == 0 &&
+        ((rtw.rows == 256 && k == 8) || (rtw.rows == 512 && k == 10)) &&
+        (rtw.cols % 128) == 0 && moepp_cnt_ != nullptr) {
+      const bool use_q8 = router_q8_on();
+      const void* rw_ptr = rtw.data;
+      const float* rsc_ptr = nullptr;
+      if (use_q8) {
+        const auto rq = ensure_router_q8(l, rtw);
+        rw_ptr = rq.q;
+        rsc_ptr = rq.sc;
       }
+      const float* gu_suh = nullptr;
+      void* xr = nullptr;
+      int *gexp = nullptr, *gn = nullptr, *gsl = nullptr, *ngrp = nullptr;
+      if (!gg_on()) {
+        snprintf(buf, sizeof buf, "layers.%d.mlp.experts.gate_up_proj.weight", l);
+        gu_pre = wview(ckpt.at(buf));
+        snprintf(buf, sizeof buf, "layers.%d.mlp.experts.down_proj.weight", l);
+        dn_pre = wview(ckpt.at(buf));
+        have_gudn = true;
+        if (is_ht_dtype(gu_pre.dtype)) {
+          const int gu_m = ht_moe_mode(gu_pre);
+          const bool use_wmma = (!vseg || ht4r_wmma_vseg) && !moe_naive &&
+                                P >= ht4r_wmma_minp() && P <= maxbatch_cap &&
+                                !moe_host_route && !moe_ordered && d_moetiles && d_moentiles;
+          const bool use_grp = !use_wmma && P <= maxbatch_cap && !moe_host_route &&
+                               !moe_ordered && d_moetiles && d_moentiles &&
+                               !env_zero("QWENOX_HT4R_GRP");
+          const bool use_g2 = use_grp && (gu_m >= 1 && gu_m <= 4) && d_gx_exp != nullptr &&
+                              P * k <= 512 && !env_zero("QWENOX_HT4R_G2");
+          if (use_g2) {
+            gu_suh = gu_pre.suh;
+            xr = d_eyb;
+            gexp = d_gx_exp;
+            gn = d_gx_n;
+            gsl = d_gx_sl;
+            ngrp = d_gx_ng;
+            ht4r_pre_done = true;
+          }
+        }
+      }
+      launch_k_router_topk_group_b(rw_ptr, rsc_ptr, d_xb, (int)rtw.cols, P, d_routerb,
+                                   d_topidsb, d_topwb, moepp_cnt_, vz_tap(l, true, false, P),
+                                   gu_suh, xr, gexp, gn, gsl, ngrp, g_str, E, k, g2_f16, !use_q8);
+      if (l == g_cfg.layers - 1) vz_publish(P, true);
     } else {
-      gemm(rtw, d_xb, d_routerb, P);
+      if (router_q8_on() && P <= 48 && rtw.dtype == 0 &&
+          (rtw.rows == 512 || rtw.rows == 256) && (rtw.cols & 15) == 0) {
+        const auto rq = ensure_router_q8(l, rtw);
+        const int rblk = (int)(rtw.rows / 4);
+        for (int r0 = 0; r0 < P; r0 += 16) {
+          const int pr = std::min(16, P - r0);
+          const float* x_in = d_xb + (size_t)r0 * rtw.cols;
+          float* r_out = d_routerb + (size_t)r0 * rtw.rows;
+          if (pr <= 8)
+            launch_k_router_q8_gemm_b_v1(rblk, 1, 1, 128, 0, rq.q, rq.sc, x_in, r_out, (int)rtw.cols, pr, g_str);
+          else
+            launch_k_router_q8_gemm_b_v2(rblk, 1, 1, 128, 0, rq.q, rq.sc, x_in, r_out, (int)rtw.cols, pr, g_str);
+        }
+      } else {
+        gemm(rtw, d_xb, d_routerb, P);
+      }
+      router_topk_b(P, k, vz_tap(l, true, false, P));  // vseg rows: per-row table
+      if (l == g_cfg.layers - 1) vz_publish(P, true);
     }
-    int k = g_cfg.topk;
-    router_topk_b(P, k, vz_tap(l, true, false, P));  // vseg rows: per-row table
-    if (l == g_cfg.layers - 1) vz_publish(P, true);
     if (gg_on()) {
       // P1: shared expert first (its d_guvb/d_hidb/d_xbf16b scratch is dead
       // after it returns), then fold its add directly into k_moe_gg_pairs_sum /
@@ -8965,17 +9391,23 @@ struct GpuModel {
       }
       return false;
     }
-    snprintf(buf, sizeof buf, "layers.%d.mlp.experts.gate_up_proj.weight", l);
-    WView gu = wview(ckpt.at(buf));
-    snprintf(buf, sizeof buf, "layers.%d.mlp.experts.down_proj.weight", l);
-    WView dn = wview(ckpt.at(buf));
+    WView gu, dn;
+    if (have_gudn) {
+      gu = gu_pre;
+      dn = dn_pre;
+    } else {
+      snprintf(buf, sizeof buf, "layers.%d.mlp.experts.gate_up_proj.weight", l);
+      gu = wview(ckpt.at(buf));
+      snprintf(buf, sizeof buf, "layers.%d.mlp.experts.down_proj.weight", l);
+      dn = wview(ckpt.at(buf));
+    }
     if (gu.dtype == 23) {  // hgn v2 i4r: own paths (q4cp fast paths do not apply)
       return moe_b_v2(l, gu, dn, acc, P, direct_output, try_hcw ? d_w4b : nullptr,
                       try_hcw ? (uint16_t*)d_Rb : nullptr, vseg);
     }
     if (is_ht_dtype(gu.dtype)) {  // Trellis (ht4r dtype=26 / Halogen ht4,ht3 dtype=16,27) 3D routed experts
       return moe_b_ht4r(l, gu, dn, acc, P, direct_output, try_hcw ? d_w4b : nullptr,
-                        try_hcw ? (uint16_t*)d_Rb : nullptr, vseg);
+                        try_hcw ? (uint16_t*)d_Rb : nullptr, vseg, ht4r_pre_done);
     }
     // Shared expert first (its scratch d_guvb/d_hidb/d_xbf16b is dead before
     // the routed experts reuse it), so its add folds into the routed reduce.
@@ -9419,20 +9851,17 @@ struct GpuModel {
   // w4hc/Rhc: fuse the HC write-back into k_v2_reduce_rot_hc (B2-1) and
   // return true; only on the LUT sg_fuse path.
   bool moe_b_ht4r(int l, const WView& gu, const WView& dn, float* acc, int P, bool direct_output,
-                  const float* w4hc = nullptr, uint16_t* Rhc = nullptr, bool vseg = false) {
+                  const float* w4hc = nullptr, uint16_t* Rhc = nullptr, bool vseg = false,
+                  bool pre_done = false) {
     const int k = g_cfg.topk, E = g_cfg.experts, d = g_cfg.d, mid = g_cfg.moe_mid;
     if (gu.cols != (uint64_t)d || gu.rows != (uint64_t)E * 2 * mid ||
         !is_ht_dtype(dn.dtype) ||
         dn.cols != (uint64_t)mid || dn.rows != (uint64_t)E * d || mid % 128 || d % 128)
       throw std::runtime_error("moe_b_ht4r: unexpected trellis expert shapes");
     const int gu_m = ht_moe_mode(gu), dn_m = ht_moe_mode(dn);
-    static const int ht4r_wmma_minp = [] {
-      const char* e = getenv("QWENOX_HT4R_WMMA_MINP");
-      if (e && *e) return std::max(2, atoi(e));
-      return vseg_multi() ? 2 : 17;
-    }();
+    const int minp = ht4r_wmma_minp();
     static const bool ht4r_wmma_vseg = !env_zero("QWENOX_HT4R_WMMA_VSEG");
-    const bool use_wmma = (!vseg || ht4r_wmma_vseg) && !moe_naive && P >= ht4r_wmma_minp &&
+    const bool use_wmma = (!vseg || ht4r_wmma_vseg) && !moe_naive && P >= minp &&
                           P <= maxbatch_cap && !moe_host_route && !moe_ordered &&
                           d_moetiles && d_moentiles;
     const bool use_grp = !use_wmma && P >= 2 && P <= 48 && P <= maxbatch_cap &&
@@ -9444,7 +9873,7 @@ struct GpuModel {
       if (!logged) {
         logged = true;
         fprintf(stderr, "moe prefill: trellis (%s) bucketed FP16 WMMA (minP=%d)\n",
-                gu.dtype == 26 ? "ht4r" : (gu.dtype == 27 ? "ht4" : "ht4/ht3"), ht4r_wmma_minp);
+                gu.dtype == 26 ? "ht4r" : (gu.dtype == 27 ? "ht4" : "ht4/ht3"), minp);
       }
       const bool use_bn16 = (P <= 48);
       const bool se_pv = use_bn16 && se_par_v_on() && !(Rhc && w4hc);
@@ -9549,18 +9978,22 @@ struct GpuModel {
                           !env_zero("QWENOX_HT4R_G2");
       if (use_g2) {
         static const bool g2_f16 = !env_zero("QWENOX_HT4R_G2_F16");
-        KP("moe:route");
-        if (E == 512)
-          launch_k_moe_group2(1, 1, 1, 256, 0, d_topidsb, P, k, 16, d_gx_exp, d_gx_n, d_gx_sl,
-                              d_gx_ng, g_str);
-        else
-          launch_k_moe_group(1, 1, 1, 128, 0, d_topidsb, P, k, 16, d_gx_exp, d_gx_n, d_gx_sl,
-                             d_gx_ng, g_str);
+        if (!pre_done) {
+          KP("moe:route");
+          if (E == 512)
+            launch_k_moe_group2(1, 1, 1, 256, 0, d_topidsb, P, k, 16, d_gx_exp, d_gx_n, d_gx_sl,
+                                d_gx_ng, g_str);
+          else
+            launch_k_moe_group(1, 1, 1, 128, 0, d_topidsb, P, k, 16, d_gx_exp, d_gx_n, d_gx_sl,
+                               d_gx_ng, g_str);
+        }
         if (g2_f16) {
           __half* x16 = (__half*)d_eyb;
           __half* hid16 = (__half*)d_hidb;
-          KP("moe:rot_in");
-          v2_rot(d_xb, d, x16, d, gu.suh, nullptr, d, P, true);  // d_eyb free until reduce
+          if (!pre_done) {
+            KP("moe:rot_in");
+            v2_rot(d_xb, d, x16, d, gu.suh, nullptr, d, P, true);  // d_eyb free until reduce
+          }
           KP("moe:up");
           launch_k_ht43_moe_gu_mid_g2_h(P * k, gu.data, gu.svh, dn.suh, x16, d_gx_exp, d_gx_n,
                                         d_gx_sl, d_gx_ng, hid16, d, mid, k, g_str, gu_m);
@@ -9568,8 +10001,10 @@ struct GpuModel {
           launch_k_ht4r_moe_dn_g2_h(P * k, dn.data, dn.svh, hid16, d_topwb, d_gx_exp, d_gx_n,
                                     d_gx_sl, d_gx_ng, (float*)d_guvb, d, mid, k, 16, g_str, dn_m);
         } else {
-          KP("moe:rot_in");
-          v2_rot(d_xb, d, d_eyb, d, gu.suh, nullptr, d, P);  // d_eyb free until reduce
+          if (!pre_done) {
+            KP("moe:rot_in");
+            v2_rot(d_xb, d, d_eyb, d, gu.suh, nullptr, d, P);  // d_eyb free until reduce
+          }
           KP("moe:up");
           launch_k_ht43_moe_gu_mid_g2(P * k, gu.data, gu.svh, dn.suh, d_eyb, d_gx_exp, d_gx_n,
                                       d_gx_sl, d_gx_ng, d_hidb, d, mid, k, g_str, gu_m);
@@ -10719,9 +11154,11 @@ struct GpuModel {
       if (hoist && !qsa_loop) {
         qsa_proj_in_b(l, l / 4, R);
         const bool batt = qsa_attn_vseg_ok(l / 4, sl, nseg);
-        for (int s = 0; s < nseg; s++)
-          qsa_b(l, l / 4, Ps[s], bases[s], nullptr, sl[s], voffs[s],
-                /*state_only=*/true, /*defer_attn=*/batt);
+        if (!(batt && qsa_prep_idx_vseg(l, l / 4, Ps, bases, sl, voffs, nseg, R))) {
+          for (int s = 0; s < nseg; s++)
+            qsa_b(l, l / 4, Ps[s], bases[s], nullptr, sl[s], voffs[s],
+                  /*state_only=*/true, /*defer_attn=*/batt);
+        }
         if (batt) qsa_attn_vseg(l / 4, Ps, bases, sl, voffs, nseg, R);
         qsa_proj_out_b(l, R);
       } else {
@@ -11613,6 +12050,7 @@ struct GpuModel {
     enq_embed_body(all, R);
     enq_layer_vseg(0, Ps, bases, sl, voffs, nseg, R, false, true);
     if (ple_on) {
+      KP("ple_wait");
       const auto ple_t0 = std::chrono::steady_clock::now();
       ple_join(ple_cur());
       g_vseg_ple_ms += std::chrono::duration<double, std::milli>(
@@ -11621,6 +12059,7 @@ struct GpuModel {
           std::chrono::duration<double, std::milli>(ple_cur().done - ple_cur().start).count();
       ple_cur().valid = false;
       ple_cur().nseg = 0;  // later single-window flights must not see segments
+      KP("ple_dev");
       uint8_t* stg_dev = ple_stgdev(ple_buf);
       const int gd = g_cfg.d;
       if (ple_iq4) {
@@ -11643,16 +12082,30 @@ struct GpuModel {
       CK(hipEventRecord(ple_stg_ev[ple_buf], g_str));
       ple_stg_ev_ok[ple_buf] = true;
     }
-    if (ple_on) {  // device phase, same shape as enq_ple_device_b over R rows
-      const int rb = g_cfg.rb();
+    if (ple_on) {  // device phase: hoist row-independent projections/norms/gate/add over all R rows
+      const int gd = g_cfg.d, rb = g_cfg.rb(), br = g_cfg.branches;
       float* hc_storage = d_Rb;
       if (gr_bf16) {
         uint64_t n = (uint64_t)R * rb;
         launch_k_bf16_to_f32((unsigned)((n + 255) / 256), 1, 1, 256, 0, (const uint16_t*)hc_storage, d_Rhatb, n, g_str);
         d_Rb = d_Rhatb;
       }
-      for (int s = 0; s < nseg; s++)
-        ple_gpu_b_vseg(Ps[s], bases[s], voffs[s], slot_d_ring(sl[s]));
+      gemm(wview(ckpt.at("layers.1.ple.key_proj.weight")), d_eb, d_keysb, R);
+      gemm(wview(ckpt.at("layers.1.ple.value_proj.weight")), d_eb, d_plevb, R);
+      launch_k_rmsnorm_zc_grouped_v1(br * R, 1, 1, 1024, 0, d_keysb, d_ple_nk, d_keysb, gd, g_cfg.norm_eps, br, nullptr, g_str);
+      launch_k_rmsnorm_zc_grouped_v1(br * R, 1, 1, 1024, 0, d_Rb, d_ple_nk + rb, d_qnb, gd, g_cfg.norm_eps, br, nullptr, g_str);
+      launch_k_ple_gate_b(dim3(br, R), 1024, 0, g_str, d_keysb, d_qnb, d_plevb, d_Ub, gd, br);
+      launch_k_rmsnorm_zc_grouped_v1(br * R, 1, 1, 1024, 0, d_Ub, d_ple_nk + 2 * rb, d_Unb, gd, g_cfg.norm_eps, br, nullptr, g_str);
+      for (int s = 0; s < nseg; s++) {
+        const int64_t tot_s = (int64_t)Ps[s] * rb;
+        float* const Unb_s = d_Unb + (size_t)voffs[s] * rb;
+        float* const convout_s = d_convoutb + (size_t)voffs[s] * rb;
+        float* const ring_s = slot_d_ring(sl[s]);
+        launch_k_ple_conv_b((unsigned)((tot_s + 255) / 256), 256, 0, g_str, Unb_s, d_ple_convw, convout_s, Ps[s], rb, bases[s], ring_s, nullptr);
+        launch_k_ple_ring_wr(9, 256, 0, g_str, Unb_s, ring_s, Ps[s], rb, bases[s], nullptr);
+      }
+      const int64_t tot_r = (int64_t)R * rb;
+      launch_k_add2((unsigned)((tot_r + 255) / 256), 1, 1, 256, 0, d_Rb, d_Ub, d_convoutb, (int)tot_r, g_str);
       if (gr_bf16) {
         uint64_t n = (uint64_t)R * rb;
         launch_k_f32_to_bf16_v4((unsigned)((n / 4 + 255) / 256), 1, 1, 256, 0, d_Rb, (uint16_t*)hc_storage, rb, R, rb, nullptr, g_str);
@@ -11906,7 +12359,7 @@ struct GpuModel {
     qsa_flash_st(true, false, true, qsa_kvt_id<KVT>(), q, kc, vc, out, 1, 256, hkv, hq, qsa_dense ? nullptr : d_iselected, 0, mp, d_pacc, d_pml, 0, pt, nullptr, QSA_DEC_NSPLIT, hkv, g_str);
     launch_k_qsa_flash_combine_v1(gqa, hkv, 1, 64, 0, d_pml, d_pacc, out, gqa, 256, mp, gs, 0, 0, nullptr, g_str);
   }
-  void mtp_index_slot(int s, const float* x) {
+  void mtp_index_slot(int s, const float* x, const float* pre_iproj = nullptr) {
     const char* pfx = "mtp.layers.0.self_attn";
     char buf[128];
     auto* const mp = slot_d_mpos(s);
@@ -11915,10 +12368,14 @@ struct GpuModel {
     auto* const ir = slot_d_miraw(s);
     rope_tab_ensure_all(g_cfg.rope_theta, g_cfg.rotary_dim);
     if (!qsa_dense) {
-      snprintf(buf, sizeof buf, "%s.indexer.index_qk_proj.weight", pfx);
-      gemv(wview(ckpt.at(buf)), x, d_iproj);
+      const float* ipr = pre_iproj;
+      if (!ipr) {
+        snprintf(buf, sizeof buf, "%s.indexer.index_qk_proj.weight", pfx);
+        gemv(wview(ckpt.at(buf)), x, d_iproj);
+        ipr = d_iproj;
+      }
       if (index_q8()) {
-        launch_k_index_qa_p1(5, 128, 0, g_str, d_iproj, d_minorm, nullptr, ir,
+        launch_k_index_qa_p1(5, 128, 0, g_str, ipr, d_minorm, nullptr, ir,
                              nullptr, mp, g_cfg.norm_eps, g_cfg.rope_theta, rd, pt,
                              nullptr, d_iq8, d_iqs, d_mik8, d_miks);
         launch_k_index_scores_p1_q8(80, 256, 0, g_str, d_iq8, d_iqs, d_mik8, d_miks,
@@ -11931,7 +12388,7 @@ struct GpuModel {
                   : nullptr;
         static const bool idx_fast = !env_zero("QWENOX_INDEX_DEC_FAST");
         if (idx_fast) {
-          launch_k_index_qa_p1(5, 128, 0, g_str, d_iproj, d_minorm, d_iq, ir,
+          launch_k_index_qa_p1(5, 128, 0, g_str, ipr, d_minorm, d_iq, ir,
                                               d_mik, mp, g_cfg.norm_eps,
                                               g_cfg.rope_theta, rd, pt,
                                               keys16);
@@ -11939,10 +12396,10 @@ struct GpuModel {
                                                    pt);
           launch_k_index_select_p1(1, 256, 0, g_str, d_iscores, d_iselected, mp);
         } else {
-          launch_k_index_q(dim3(1, 4), 128, 0, g_str, d_iproj, d_minorm, d_iq, 1,
+          launch_k_index_q(dim3(1, 4), 128, 0, g_str, ipr, d_minorm, d_iq, 1,
                                                    g_cfg.norm_eps, g_cfg.rope_theta,
                                                    mp, 0, nullptr, rd);
-          launch_k_index_append(1, 128, 0, g_str, d_iproj, d_minorm + 128, ir,
+          launch_k_index_append(1, 128, 0, g_str, ipr, d_minorm + 128, ir,
                                                d_mik, mp, g_cfg.norm_eps,
                                                g_cfg.rope_theta, rd, pt,
                                                keys16);
@@ -12036,9 +12493,9 @@ struct GpuModel {
     gemv(wview(ckpt.at(buf)), d_attn, y);
   }
 
-  void mtp_qsa_core_slot(int s, int r) {
+  void mtp_qsa_core_slot(int s, int r, const float* pre_iproj = nullptr) {
     const int qq = g_cfg.qsa_q(), qqg = g_cfg.qsa_qg();
-    mtp_index_slot(s, d_xb + (size_t)r * g_cfg.d);
+    mtp_index_slot(s, d_xb + (size_t)r * g_cfg.d, pre_iproj);
     mtp_qsa_row(s, d_qgb + (size_t)r * qqg, d_kbb + (size_t)r * 512,
                 d_vbb + (size_t)r * 512, d_qsb + (size_t)r * qq,
                 d_gsb + (size_t)r * qq, d_attnb + (size_t)r * qq);
@@ -12056,7 +12513,7 @@ struct GpuModel {
         return true;
       }
     }
-    if (B < 2 || B > 8 || gg_mtp_on() || g_cfg.topk != 10 || g_cfg.d != 2560 ||
+    if (B < 2 || B > 8 || gg_mtp_on() || (g_cfg.topk != 10 && g_cfg.topk != 8) ||
         !d_gx_exp || !moe_gg_on())
       return false;
     const char* pfx = "mtp.layers.0.mlp";
@@ -12066,7 +12523,7 @@ struct GpuModel {
     snprintf(buf, sizeof buf, "%s.experts.down_proj.weight", pfx);
     WView dn = wview(ckpt.at(buf));
     if (gu.dtype == 23 || dn.dtype == 23 || !moe_down_direct(g_cfg.topk, dn)) return false;
-    const int k = g_cfg.topk, d = g_cfg.d, mid = g_cfg.moe_mid;
+    const int k = g_cfg.topk, d = g_cfg.d, mid = g_cfg.moe_mid, smid = g_cfg.shexp_mid;
     snprintf(buf, sizeof buf, "%s.gate.weight", pfx);
     gemm(wview(ckpt.at(buf)), d_xb, d_routerb, B);
     router_topk_b(B, k);
@@ -12077,18 +12534,18 @@ struct GpuModel {
     launch_k_q4cp_gemv_ggx_v2((unsigned)((mid + 15) / 16), (unsigned)(B * k), 1, 512, 0, gu.data + 64, gu.data + 64 + gu.rows * gu.cols / 2, (const float*)gu.data, d_xb, d_guvb, (uint64_t)2 * mid, gu.cols, gu.scale_stride, (uint64_t)d, k, d_gx_exp, d_gx_n, d_gx_sl, d_gx_ng, g_str);
     launch_k_silu_mul_g_v1((B * k * mid + 255) / 256, 1, 1, 256, 0, d_guvb, d_hidb, mid, B * k, g_str);
     const uint64_t row_pairs = (d + 1) / 2;
-    launch_k_q4cp_gemv_gdx_h16_v2((unsigned)((row_pairs + 15) / 16), (unsigned)(B * k), 1, 512, 0, dn.data + 64, dn.data + 64 + dn.rows * dn.cols / 2, (const float*)dn.data, d_hidb, d_guvb, (uint64_t)d, dn.cols, dn.scale_stride, (uint64_t)mid, d_gx_exp, d_gx_n, d_gx_sl, d_gx_ng, g_str);
+    launch_k_q4cp_gemv_gdx_h16_v2((unsigned)((row_pairs + 15) / 16), (unsigned)(B * k), 1, 512, 0, dn.data + 64, dn.data + 64 + dn.rows * dn.cols / 2, (const float*)dn.data, d_hidb, d_guvb, (uint64_t)d, dn.cols, dn.scale_stride, (uint64_t)mid, d_gx_exp, d_gx_n, d_gx_sl, d_gx_ng, g_str, k);
     const uint64_t n2 = (uint64_t)B * d;
-    launch_k_topk_wsum((unsigned)((n2 + 255) / 256), 1, 1, 256, 0, d_guvb, d_topwb, d_moeaccb, (uint64_t)d, 16, (uint64_t)d, B, g_str);
+    launch_k_topk_wsum((unsigned)((n2 + 255) / 256), 1, 1, 256, 0, d_guvb, d_topwb, d_moeaccb, (uint64_t)d, 16, (uint64_t)d, B, g_str, k);
     snprintf(buf, sizeof buf, "%s.shared_expert.gate_proj.weight", pfx);
     snprintf(ub, sizeof ub, "%s.shared_expert.up_proj.weight", pfx);
-    se_gate_up(buf, ub, d_xb, d_guvb, d_guvb + (size_t)B * 640, B, false);
-    launch_k_silu_mul((B * 640 + 255) / 256, 1, 1, 256, 0, d_guvb, d_guvb + (size_t)B * 640, d_hidb, B * 640, g_str);
+    se_gate_up(buf, ub, d_xb, d_guvb, d_guvb + (size_t)B * smid, B, false);
+    launch_k_silu_mul((B * smid + 255) / 256, 1, 1, 256, 0, d_guvb, d_guvb + (size_t)B * smid, d_hidb, B * smid, g_str);
     snprintf(buf, sizeof buf, "%s.shared_expert.down_proj.weight", pfx);
     gemm(wview(ckpt.at(buf)), d_hidb, d_eyb, B);
     snprintf(buf, sizeof buf, "%s.shared_expert_gate.weight", pfx);
     gemm(wview(ckpt.at(buf)), d_xb, d_sgb, B);
-    launch_k_axpy_sg_out((B * 2560 + 255) / 256, 1, 1, 256, 0, d_moeaccb, d_eyb, d_sgb, d_yb, d, B * d, g_str);
+    launch_k_axpy_sg_out((B * d + 255) / 256, 1, 1, 256, 0, d_moeaccb, d_eyb, d_sgb, d_yb, d, B * d, g_str);
     return true;
   }
 
@@ -12139,6 +12596,21 @@ struct GpuModel {
     }
   }
 
+  // Score n (1..8) draft rows with Q2 coarse GEMV + Top-16 128-row block exact HT4 rescore.
+  // Writes compact exact [n][2048] logits into dst_logits, their global token ids into
+  // d_q2_out_ids, exact argmax global token id into d_q2_amx, and top-1 prob into d_q2_conf.
+  void draft_q2_logits(const float* x_in, float* dst_logits, int n) {
+    const int K = g_cfg.d;
+    v2_rot(x_in, K, d_q2_xh, K, q2_lm.suh, nullptr, K, n, true);
+    launch_k_draft_q2_gemv_k2048(d_q2_words, d_q2_scales, d_q2_xh, d_dv_ids, n, n_dv,
+                                 d_q2_cval, d_q2_cblk, g_str);
+    launch_k_draft_q2_select_top16(d_q2_cval, d_q2_cblk, q2_ncand, n, d_q2_chosen, g_str);
+    launch_k_draft_q2_rescore_ht(q2_lm.data, d_q2_xh, d_q2_chosen, K, n, d_q2_part,
+                                 q2_hmode, g_str);
+    launch_k_draft_q2_rescore_out(d_q2_part, d_q2_chosen, q2_lm.svh, n, dst_logits,
+                                  d_q2_out_ids, d_q2_amx, d_q2_conf, g_str);
+  }
+
   // MTP draft body (capturable into per-slot mg_exec_[0/1] / mg_samp_exec_[0/1]:
   // every kernel reads d_mpos/d_mtok/d_ptab on device and uses static grids).
   void mtp_step_body(const float* tap, bool capturing, bool use_dv = false) {
@@ -12152,7 +12624,10 @@ struct GpuModel {
     mtp_gr_write("mtp.layers.0.mlp_hyper_connection", d_y);
     mtp_gr_read("mtp.hyper_connection_mixer", d_x);
     if (use_dv) {
-      gemv(w_dv, d_x, d_logits, 0, (uint64_t)n_dv);
+      if (q2_dv_on)
+        draft_q2_logits(d_x, d_logits, 1);
+      else
+        gemv(w_dv, d_x, d_logits, 0, (uint64_t)n_dv);
     } else {
       WView lm = dlm_on ? w_dlm : wview(ckpt.at("lm_head.weight"));
       gemv(lm, d_x, d_logits);
@@ -12253,9 +12728,12 @@ struct GpuModel {
       mtp_moe(d_x, d_y);
       mtp_gr_write("mtp.layers.0.mlp_hyper_connection", d_y);
       mtp_gr_read("mtp.hyper_connection_mixer", d_x);
-      if (dvl)
-        gemv(w_dv, d_x, d_logits, 0, (uint64_t)n_dv);
-      else if (dvn)  // q4cp scales sit behind a codes region sized by lm.rows; nrows
+      if (dvl) {
+        if (q2_dv_on)
+          draft_q2_logits(d_x, d_logits, 1);
+        else
+          gemv(w_dv, d_x, d_logits, 0, (uint64_t)n_dv);
+      } else if (dvn)  // q4cp scales sit behind a codes region sized by lm.rows; nrows
         gemv(lm, d_x, d_logits, 0, (uint64_t)dvn);  // keeps that base intact
       else
         gemv(lm, d_x, d_logits);
@@ -12267,14 +12745,21 @@ struct GpuModel {
                    hipMemcpyDeviceToHost));
     } else if (argmax_out) {
       int* dst = d_amx_out ? d_amx_out : d_argmax;
-      if (dvl) {
-        argmax_rows(d_logits, n_dv, 1, d_amx_cand, dst, g_str);
-        launch_k_dv_map(1, 1, 0, g_str, d_dv_ids, dst);  // 子表下标 -> 全局 id
+      if (dvl && q2_dv_on) {
+        if (d_amx_out)
+          CK(hipMemcpyAsync(d_amx_out, d_q2_amx, 4, hipMemcpyDeviceToDevice, g_str));
+        else
+          CK(hipMemcpy(&id, d_q2_amx, 4, hipMemcpyDeviceToHost));
       } else {
-        argmax_rows(d_logits, dvn ? dvn : g_cfg.vocab, 1, d_amx_cand, dst,
-                    g_str);
+        if (dvl) {
+          argmax_rows(d_logits, n_dv, 1, d_amx_cand, dst, g_str);
+          launch_k_dv_map(1, 1, 0, g_str, d_dv_ids, dst);  // 子表下标 -> 全局 id
+        } else {
+          argmax_rows(d_logits, dvn ? dvn : g_cfg.vocab, 1, d_amx_cand, dst,
+                      g_str);
+        }
+        if (!d_amx_out) CK(hipMemcpy(&id, d_argmax, 4, hipMemcpyDeviceToHost));
       }
-      if (!d_amx_out) CK(hipMemcpy(&id, d_argmax, 4, hipMemcpyDeviceToHost));
     }
     mtp_pos++;
     return id;
@@ -12300,7 +12785,7 @@ struct GpuModel {
     if (mg_samp_state_[gk] < 0) return -1;
     if (!d_sm_scratch)
       DALLOC(&d_sm_scratch, (size_t)SMS_ROWS * g_cfg.vocab * 4);
-    const int vocab = use_dv ? n_dv : g_cfg.vocab;
+    const int vocab = (use_dv && q2_dv_on) ? 2048 : (use_dv ? n_dv : g_cfg.vocab);
     auto enq_samp_tail = [&](hipStream_t st) {
       launch_k_f32_copy_vec4_hdr(std::min<unsigned>(256u, (unsigned)((vocab / 4 + 255) / 256)), 256, 0, st, d_sm_scratch, d_logits, vocab, d_zc_sm_hdr);
       launch_k_corr_apply_hdr(dim3(1, 1), 256, 0, st, d_sm_scratch, vocab, d_sm_ci_zc,
@@ -12393,7 +12878,7 @@ struct GpuModel {
     });
     for (int j = 0; j < k; j++) {
       const int rid = ids[sms_ord_[j]];
-      out_ids[j] = use_dv ? h_dv_ids[rid] : rid;
+      out_ids[j] = (use_dv && q2_dv_on) ? p_q2_out_ids[rid] : (use_dv ? h_dv_ids[rid] : rid);
       out_vals[j] = vals[sms_ord_[j]];
     }
     return 1;
@@ -12537,6 +13022,155 @@ struct GpuModel {
   // drafts -- and therefore the accept stats -- match the serial burst bit
   // for bit. Guards run before any GPU work; a refusal (false) leaves every
   // slot untouched and the callers fall back to their serial bursts.
+  // Defer post-verify MTP ingest into this slot's private staging buffer so the
+  // next mtp_draft_batch executes one cross-slot batched ingest (1x weight read
+  // of fc_embedding/fc_hidden/attn_hc/index_qk/k_proj/v_proj instead of B serial
+  // passes). Opt-out: QWENOX_MTP_INGEST_BATCH=0.
+  void defer_or_mtp_ingest(const float* taps, const int* toks, int d, int base, bool can_defer) {
+    static const bool batch_ing = !env_zero("QWENOX_MTP_INGEST_BATCH");
+    static const bool kvo_ok = !getenv("QWENOX_MTP_INGEST_FULL") &&
+                               !env_zero("QWENOX_MTP_KVO_QSA") &&
+                               !env_zero("QWENOX_MTP_KVO_REST");
+    if (can_defer && batch_ing && kvo_ok && d > 0 && d <= 8 && d_mtap_pend && kv_paged &&
+        !mtp_kv_fp32 && chunk_cuts_.empty() && dr_worker_ok() && !ws_lent_ &&
+        (vseg_active_fn ? vseg_active_fn() > 1 : false)) {
+      CK(hipMemcpyAsync(d_mtap_pend, taps, (size_t)d * g_cfg.rb() * 4,
+                        hipMemcpyDeviceToDevice, g_str));
+      mtp_ing_p_ = d;
+      mtp_ing_base_ = base;
+      for (int i = 0; i < d; i++) mtp_ing_toks_[(size_t)i] = toks[i];
+      return;
+    }
+    std::vector<int> mtoks(toks, toks + d);
+    mtp_ingest_b(taps, mtoks, d, base);
+  }
+  void flush_pending_mtp_ingest() {
+    if (mtp_ing_p_ <= 0) return;
+    const int d = mtp_ing_p_, base = mtp_ing_base_;
+    mtp_ing_p_ = 0;
+    std::vector<int> mtoks(mtp_ing_toks_.begin(), mtp_ing_toks_.begin() + d);
+    mtp_ingest_b(d_mtap_pend, mtoks, d, base);
+  }
+  // Batched KV-only MTP ingest for all slots with pending post-verify commits
+  // right before step 0 of mtp_draft_batch. Every projection runs once over all
+  // R = sum(P_i) rows (row-invariant gemm); per-slot indexer/KV writes advance
+  // each slot's own pool pages and mtp_pos.
+  void mtp_ingest_vseg(const DrSeg* segs, int n) {
+    int isl[8], ip[8], ib[8], ir0[8], ni = 0, R = 0;
+    for (int i = 0; i < n; i++) {
+      const int s = segs[i].slot;
+      const int p = slot_mtp_ing_p_(s);
+      if (p > 0) {
+        isl[ni] = s;
+        ip[ni] = p;
+        ib[ni] = slot_mtp_ing_base_(s);
+        ir0[ni] = R;
+        R += p;
+        ni++;
+      }
+    }
+    if (ni == 0) return;
+    if (R > maxbatch || R > 48 || !kv_paged || mtp_kv_fp32) {
+      const int sv = bound_;
+      for (int m = 0; m < ni; m++) {
+        bind(isl[m]);
+        flush_pending_mtp_ingest();
+      }
+      bind(sv);
+      return;
+    }
+    const int rb = g_cfg.rb();
+    int htoks[64];
+    for (int m = 0; m < ni; m++) {
+      const int s = isl[m], P_s = ip[m], base_s = ib[m], r0 = ir0[m];
+      kv_prepare_seq(slot_kv_seq(s), slot_d_ptab(s), base_s, base_s + P_s);
+      CK(hipMemcpyAsync(d_mtap + (size_t)r0 * rb, slot_d_mtap_pend(s),
+                        (size_t)P_s * rb * 4, hipMemcpyDeviceToDevice, g_str));
+      const auto& tk = slot_mtp_ing_toks_(s);
+      for (int j = 0; j < P_s; j++) htoks[r0 + j] = tk[(size_t)j];
+    }
+    CK(hipMemcpyAsync(d_tokarr, htoks, (size_t)R * 4, hipMemcpyHostToDevice, g_str));
+    mtp_input_b(d_mtap, R);
+    win_kick();
+    xf16_src = nullptr;
+    mtp_gr_read_b("mtp.layers.0.attn_hyper_connection", R);
+    const char* pfx = "mtp.layers.0.self_attn";
+    char buf[128];
+    rope_tab_ensure_all(g_cfg.rope_theta, 64);
+    if (!qsa_dense) {
+      if (index_f32) {
+        iproj_sgemm(d_miw, d_xb, d_iproj, R);
+      } else {
+        snprintf(buf, sizeof buf, "%s.indexer.index_qk_proj.weight", pfx);
+        gemm(wview(ckpt.at(buf)), d_xb, d_iproj, R);
+      }
+    }
+    snprintf(buf, sizeof buf, "%s.k_proj.weight", pfx);
+    gemm(wview(ckpt.at(buf)), d_xb, d_kbb, R);
+    snprintf(buf, sizeof buf, "%s.v_proj.weight", pfx);
+    gemm(wview(ckpt.at(buf)), d_xb, d_vbb, R);
+    snprintf(buf, sizeof buf, "%s.k_norm.weight", pfx);
+    float* knw = ensure_norm256(buf);
+    uint16_t* const mikh =
+        d_ikh ? d_ikh + (size_t)(g_cfg.layers / 4) * ik_layer_blocks * 128 : nullptr;
+    I32Set iset{};
+    for (int m = 0; m < ni; m++) {
+      const int s = isl[m], P_s = ip[m], base_s = ib[m], r0 = ir0[m];
+      const int* pt = slot_d_ptab(s);
+      ensure_rope_cs(base_s, P_s);
+      if (!qsa_dense) {
+        float* const ipr = d_iproj + (size_t)r0 * 512;
+        float* const ir = slot_d_miraw(s);
+        const int nb = (base_s + P_s) / 4, b0 = base_s / 4;
+        if (index_q8()) {
+          if (nb > b0)
+            launch_k_index_pool(nb - b0, 128, 0, g_str, ipr, d_minorm + 128, nullptr,
+                                g_cfg.norm_eps, g_cfg.rope_theta, base_s, ir, d_ropecs, pt,
+                                nullptr, nullptr, 0, d_mik8, d_miks);
+          launch_k_index_ring(min(P_s, 4), 128, 0, g_str, ipr, ir, P_s, base_s);
+        } else {
+          if (nb > b0)
+            launch_k_index_pool(nb - b0, 128, 0, g_str, ipr, d_minorm + 128, d_mik,
+                                g_cfg.norm_eps, g_cfg.rope_theta, base_s, ir, d_ropecs, pt,
+                                nullptr, mikh);
+          launch_k_index_ring(min(P_s, 4), 128, 0, g_str, ipr, ir, P_s, base_s);
+        }
+      }
+      float* const kbs = d_kbb + (size_t)r0 * 512;
+      const float* const vbs = d_vbb + (size_t)r0 * 512;
+      launch_k_qsa_kprep_v1(2, P_s, 1, 256, 0, kbs, knw, kbs, nullptr, g_cfg.norm_eps, base_s,
+                            d_ropecs, nullptr, g_str);
+      if (mtp_kv_q8) {
+        launch_k_store_kv_q8(P_s * 4, 1, 1, 128, 0, kbs, vbs, d_mkcq, d_mvcq, P_s, base_s, pt,
+                             nullptr, g_str);
+      } else if (mtp_kv_nvfp4) {
+        launch_k_store_kv_nvfp4(P_s * 4, 1, 1, 128, 0, kbs, vbs, d_mkcn, d_mvcn, P_s, base_s, pt,
+                                nullptr, g_str);
+      } else if (mtp_kv_fp16) {
+        auto* kc = reinterpret_cast<__half*>(d_mkcb);
+        auto* vc = reinterpret_cast<__half*>(d_mvcb);
+        launch_k_store_kv_fp16(P_s * 2, 1, 1, 256, 0, kbs, vbs, kc, vc, P_s, base_s, pt, nullptr,
+                               nullptr, g_str);
+      } else {
+        kv_runs_seq(slot_kv_seq(s), base_s, base_s + P_s, KV_PAGE,
+                    [&](int lr, size_t pr, int cnt) {
+                      const size_t so = (size_t)(lr - base_s) * 512;
+                      const unsigned g = (unsigned)(((size_t)cnt * 128 + 255) / 256);
+                      launch_k_f32_to_bf16_v4(g, 1, 1, 256, 0, kbs + so, d_mkcb + pr * 512, 512,
+                                              cnt, 512, nullptr, g_str);
+                      launch_k_f32_to_bf16_v4(g, 1, 1, 256, 0, vbs + so, d_mvcb + pr * 512, 512,
+                                              cnt, 512, nullptr, g_str);
+                    });
+      }
+      slot_mtp_pos(s) = base_s + P_s;
+      iset.p[iset.n] = slot_d_mpos(s);
+      iset.v[iset.n++] = base_s + P_s;
+      slot_mtp_ing_p_(s) = 0;
+    }
+    launch_k_set_i32(1, 1, 1, 32, 0, iset, g_str);
+    xf16_src = nullptr;
+  }
+
   bool mtp_draft_batch(const DrSeg* segs, int n) {
     if (!segs || n < 1 || n > 8 || n > maxbatch || ws_lent_) return false;
     if (!mtp_draft_batch_ok()) return false;
@@ -12553,6 +13187,7 @@ struct GpuModel {
       need_greedy_ids |= !segs[i].step;
       gmax = std::max(gmax, segs[i].g);
     }
+    mtp_ingest_vseg(segs, n);
     if (!d_tokmat) DALLOC(&d_tokmat, 64 * sizeof(int));
     const int rb = g_cfg.branches * g_cfg.d;
     int lists[8][8];  // step j's member seg indices (submission order)
@@ -12614,8 +13249,17 @@ struct GpuModel {
         gemm(wview(ckpt.at(buf)), d_xb, d_kbb, B);
         snprintf(buf, sizeof buf, "%s.v_proj.weight", pfx);
         gemm(wview(ckpt.at(buf)), d_xb, d_vbb, B);
+        if (!qsa_dense) {
+          if (index_f32)
+            iproj_sgemm(d_miw, d_xb, d_iproj, B);
+          else {
+            snprintf(buf, sizeof buf, "%s.indexer.index_qk_proj.weight", pfx);
+            gemm(wview(ckpt.at(buf)), d_xb, d_iproj, B);
+          }
+        }
         for (int r = 0; r < B; r++)
-          mtp_qsa_core_slot(segs[cur[r]].slot, r);
+          mtp_qsa_core_slot(segs[cur[r]].slot, r,
+                            qsa_dense ? nullptr : (d_iproj + (size_t)r * 512));
         snprintf(buf, sizeof buf, "%s.o_proj.weight", pfx);
         gemm(wview(ckpt.at(buf)), d_attnb, d_yb, B);
       }
@@ -12627,11 +13271,29 @@ struct GpuModel {
       }
       mtp_gr_write_d("mtp.layers.0.mlp_hyper_connection", B);
       mtp_gr_read_d("mtp.hyper_connection_mixer", B);
-      WView lm = dlm_on ? w_dlm : wview(ckpt.at("lm_head.weight"));
-      gemm(lm, d_xb, d_logits_b, B);
-      if (need_greedy_ids)
-        argmax_rows(d_logits_b, g_cfg.vocab, B, d_amx_cand, d_tokmat + j * 8,
-                    g_str);
+      const int tk0 = segs[cur[0]].sms_topk;
+      bool all_sp = tk0 > 0 && segs[cur[0]].step_sparse != nullptr;
+      for (int r = 1; all_sp && r < B; r++)
+        if (segs[cur[r]].sms_topk != tk0 || !segs[cur[r]].step_sparse) all_sp = false;
+      bool any_dense_step = false;
+      if (!all_sp) {
+        for (int r = 0; r < B; r++)
+          if (segs[cur[r]].step != nullptr) any_dense_step = true;
+      }
+      const bool use_q2 = q2_dv_on && n_dv > 0 && B <= 8 && !any_dense_step &&
+                          (!all_sp || tk0 <= 2048);
+      if (use_q2) {
+        draft_q2_logits(d_xb, d_logits_b, B);
+        if (need_greedy_ids)
+          CK(hipMemcpyAsync(d_tokmat + j * 8, d_q2_amx, (size_t)B * 4,
+                            hipMemcpyDeviceToDevice, g_str));
+      } else {
+        WView lm = dlm_on ? w_dlm : wview(ckpt.at("lm_head.weight"));
+        gemm(lm, d_xb, d_logits_b, B);
+        if (need_greedy_ids)
+          argmax_rows(d_logits_b, g_cfg.vocab, B, d_amx_cand, d_tokmat + j * 8,
+                      g_str);
+      }
       for (int r = 0; r < B; r++) {
         const int s = segs[cur[r]].slot;
         CK(hipMemcpyAsync(slot_d_mR(s), d_mRb + (size_t)r * rb, (size_t)rb * 4,
@@ -12649,29 +13311,35 @@ struct GpuModel {
       // have no bias/penalties, run ONE sms_topk_rows(..., rows=B) + 1 sync +
       // 1 H2D instead of B serial syncs (100% bit-identical).
       bool did_batch_samp = false;
-      if (B >= 2) {
-        const int tk0 = segs[cur[0]].sms_topk;
-        bool all_sp = tk0 > 0 && segs[cur[0]].step_sparse != nullptr;
-        for (int r = 1; all_sp && r < B; r++)
-          if (segs[cur[r]].sms_topk != tk0 || !segs[cur[r]].step_sparse) all_sp = false;
-        if (all_sp) {
-          if ((int)sms_out_ids.size() < B * tk0) {
-            sms_out_ids.resize((size_t)B * tk0);
-            sms_out_vals.resize((size_t)B * tk0);
-          }
-          sm_nb = 0;
-          sm_nh = 0;
-          sm_repeat = 1.0f;
-          if (sms_topk_rows(d_logits_b, g_cfg.vocab, B, tk0, false,
-                            sms_out_ids.data(), sms_out_vals.data())) {
+      if (all_sp) {
+        if ((int)sms_out_ids.size() < B * tk0) {
+          sms_out_ids.resize((size_t)B * tk0);
+          sms_out_vals.resize((size_t)B * tk0);
+        }
+        sm_nb = 0;
+        sm_nh = 0;
+        sm_repeat = 1.0f;
+        const int sp_stride = use_q2 ? 2048 : g_cfg.vocab;
+        if (sms_topk_rows(d_logits_b, sp_stride, B, tk0, false,
+                          sms_out_ids.data(), sms_out_vals.data())) {
+          if (use_q2) {
             for (int r = 0; r < B; r++) {
-              if (!(*segs[cur[r]].step_sparse)(j, r, stok[j][r]))
-                gcur[cur[r]] = j + 1;
+              const int* mrow = p_q2_out_ids + (size_t)r * 2048;
+              int* irow = sms_out_ids.data() + (size_t)r * tk0;
+              for (int ii = 0; ii < tk0; ii++) irow[ii] = mrow[irow[ii]];
             }
-            CK(hipMemcpyAsync(d_tokmat + j * 8, stok[j], (size_t)B * 4,
-                              hipMemcpyHostToDevice, g_str));
-            did_batch_samp = true;
           }
+          for (int r = 0; r < B; r++) {
+            if (!(*segs[cur[r]].step_sparse)(j, r, stok[j][r]))
+              gcur[cur[r]] = j + 1;
+          }
+          CK(hipMemcpyAsync(d_tokmat + j * 8, stok[j], (size_t)B * 4,
+                            hipMemcpyHostToDevice, g_str));
+          did_batch_samp = true;
+        } else if (use_q2) {
+          // Rare candidate overflow on compact Q2 logits: materialize full lm_head for dense fallback.
+          WView lm = dlm_on ? w_dlm : wview(ckpt.at("lm_head.weight"));
+          gemm(lm, d_xb, d_logits_b, B);
         }
       }
       if (!did_batch_samp) {
@@ -13992,21 +14660,28 @@ struct GpuModel {
       const bool dr_done =
           is_pld || (dr_join && dr_pool_fn(*this, DrSeg{bound_, gd, cur, drafts.data()}));
       if (!dr_done) {
+      flush_pending_mtp_ingest();
       // draft 1 used the committed (h_q, cur): its indexer ring rows are
       // truth. Later drafts pollute the ring; save/restore around them.
       // 置信度/成本门控：每步草稿后把草稿分布的 top-1 概率流式写入 conf_arr，
       // 按 spec_cost 或固定阈值决定是否继续起草（只截 verify 行数，输出不变）。
       const float gth = greedy_conf();
       float* d_conf = (gth > 0.f || spec_cost_.on) ? conf_arr() : nullptr;
-      // 置信度门控的口径跟随草稿实际打分范围：QDV1 子表只写了 n_dv 项。
-      const int dvn_conf = n_dv > 0 ? n_dv
-                                    : draft_vocab > 0
-                                          ? std::min(draft_vocab, g_cfg.vocab)
-                                          : g_cfg.vocab;
+      // 置信度门控的口径跟随草稿实际打分范围：QDV1 子表只写了 n_dv 项（Q2 重算为 2048 项）。
+      const int dvn_conf = (n_dv > 0 && q2_dv_on) ? 2048
+                           : n_dv > 0             ? n_dv
+                           : draft_vocab > 0      ? std::min(draft_vocab, g_cfg.vocab)
+                                                  : g_cfg.vocab;
+      auto enq_draft_conf = [&](float* dst_c) {
+        if (n_dv > 0 && q2_dv_on)
+          CK(hipMemcpyAsync(dst_c, d_q2_conf, sizeof(float), hipMemcpyDeviceToDevice, g_str));
+        else
+          top1_prob_enq(d_logits, dvn_conf, dst_c, g_str);
+      };
       static const bool conf_early = !env_zero("QWENOX_CONF_EARLY_STOP");
       if (draft_desync) {
         mtp_step(d_R, cur, nullptr, true, nullptr, d_argmax_arr);
-        if (d_conf) top1_prob_enq(d_logits, dvn_conf, d_conf, g_str);
+        if (d_conf) enq_draft_conf(d_conf);
         CK(hipMemcpyAsync(d_mring_ckpt, d_miraw, 512 * 4, hipMemcpyDeviceToDevice,
                           g_str));
         int produced = 1;
@@ -14023,7 +14698,7 @@ struct GpuModel {
               mtp_step(d_mR, 0, nullptr, true, d_argmax_arr + j - 1,
                        d_argmax_arr + j);
               if (j + 1 < gd || spec_cost_.on) {
-                top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
+                enq_draft_conf(d_conf + j);
                 float pj = 1.f;
                 CK(hipMemcpy(&pj, d_conf + j, sizeof(float), hipMemcpyDeviceToHost));
                 const int decj = spec_cost_.on
@@ -14042,7 +14717,7 @@ struct GpuModel {
           for (int j = 1; j < gd; j++) {
             mtp_step(d_mR, 0, nullptr, true, d_argmax_arr + j - 1,
                      d_argmax_arr + j);
-            if (d_conf) top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
+            if (d_conf) enq_draft_conf(d_conf + j);
           }
           CK(hipMemcpy(drafts.data(), d_argmax_arr, (size_t)gd * sizeof(int),
                        hipMemcpyDeviceToHost));
@@ -14050,7 +14725,7 @@ struct GpuModel {
         }
       } else {
         drafts[0] = mtp_step(d_R, cur);
-        if (d_conf) top1_prob_enq(d_logits, dvn_conf, d_conf, g_str);
+        if (d_conf) enq_draft_conf(d_conf);
         CK(hipMemcpyAsync(d_mring_ckpt, d_miraw, 512 * 4, hipMemcpyDeviceToDevice,
                           g_str));
         int produced = 1;
@@ -14067,7 +14742,7 @@ struct GpuModel {
               drafts[j] = mtp_step(d_mR, drafts[j - 1]);
               if (eos && eos->count(drafts[j])) { ++produced; break; }
               if (j + 1 < gd || spec_cost_.on) {
-                top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
+                enq_draft_conf(d_conf + j);
                 float pj = 1.f;
                 CK(hipMemcpy(&pj, d_conf + j, sizeof(float), hipMemcpyDeviceToHost));
                 const int decj = spec_cost_.on
@@ -14084,7 +14759,7 @@ struct GpuModel {
           for (; produced < gd && !(eos && eos->count(drafts[produced - 1])); ++produced) {
             const int j = produced;
             drafts[j] = mtp_step(d_mR, drafts[j - 1]);
-            if (d_conf) top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
+            if (d_conf) enq_draft_conf(d_conf + j);
           }
           g = std::min(g, produced);
           if (d_conf) g = conf_truncate(g, produced, gth, d_conf);
@@ -14197,6 +14872,7 @@ struct GpuModel {
       auto t4 = std::chrono::steady_clock::now();
       // Rebuild MTP KV over committed positions with trunk taps and committed tokens.
       if (is_pld) {
+        flush_pending_mtp_ingest();
         if (d > 0)
           CK(hipMemcpyAsync(d_mtap + g_cfg.rb(), spec_taps(d, vsnap_row0_),
                             (size_t)d * g_cfg.rb() * 4, hipMemcpyDeviceToDevice, g_str));
@@ -14209,8 +14885,7 @@ struct GpuModel {
         CK(hipMemcpyAsync(d_miraw, d_mring_ckpt, 512 * 4, hipMemcpyDeviceToDevice,
                           g_str));
         if (d > 0) {
-          std::vector<int> mtoks(drafts.begin(), drafts.begin() + d);
-          mtp_ingest_b(spec_taps(d, vsnap_row0_), mtoks, d, q + 1);
+          defer_or_mtp_ingest(spec_taps(d, vsnap_row0_), drafts.data(), d, q + 1, !stop);
         } else {
           mtp_pos = q + 1;
           CK(hipMemcpyAsync(d_mpos, &mtp_pos, 4, hipMemcpyHostToDevice, g_str));
@@ -14223,6 +14898,7 @@ struct GpuModel {
       t_roll += ms(t3, t4);
       t_ingest += ms(t4, t5);
     }
+    flush_pending_mtp_ingest();
     double sec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - T0)
             .count();
@@ -14346,6 +15022,7 @@ struct GpuModel {
               ? ngram.draft(chist, cur, want)
               : std::vector<int>{};
       bool stop = false;
+      if (!draft.empty()) flush_pending_mtp_ingest();
       if (!draft.empty() && ng_legacy) {
         // ---- ngram round: long draft, whole-state checkpoint + replay ----
         // Never submits to the rendezvous: excuse this worker for the round.
@@ -14537,6 +15214,7 @@ struct GpuModel {
         const bool dr_done =
             dr_on && dr_pool_fn(*this, DrSeg{bound_, gd, cur, drafts.data()});
         if (!dr_done) {
+        flush_pending_mtp_ingest();
         // draft 1's indexer ring rows are truth; later drafts pollute them.
         // 置信度门控：同 spec_loop，逐步写 top-1 概率，突发结束一次读回。
         // 口径跟随草稿实际打分范围：QDV1 子表只写了 n_dv 项。
@@ -14734,8 +15412,7 @@ struct GpuModel {
         CK(hipMemcpyAsync(d_miraw, d_mring_ckpt, 512 * 4,
                           hipMemcpyDeviceToDevice, g_str));
         if (d > 0) {
-          std::vector<int> mtoks(drafts.begin(), drafts.begin() + d);
-          mtp_ingest_b(spec_taps(d, vsnap_row0_), mtoks, d, q + 1);
+          defer_or_mtp_ingest(spec_taps(d, vsnap_row0_), drafts.data(), d, q + 1, !stop);
         } else {
           mtp_pos = q + 1;
           CK(hipMemcpyAsync(d_mpos, &mtp_pos, 4, hipMemcpyHostToDevice, g_str));
@@ -14748,6 +15425,7 @@ struct GpuModel {
       live_spec_proposed = last_spec_proposed;
       if (stop) break;
     }
+    flush_pending_mtp_ingest();
     double sec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - T0)
             .count();
@@ -14883,6 +15561,7 @@ struct GpuModel {
       if (smg) sms_round_shared(sampler);
     }
     if (dr_done) return;
+    flush_pending_mtp_ingest();
     for (int j = 0; j < gd; j++) {
       bool more = true;
       if (smg) {
@@ -15264,6 +15943,7 @@ struct GpuModel {
       chist.insert(chist.end(), vt.begin(), vt.begin() + d + 1);
       auto t4 = std::chrono::steady_clock::now();
       if (is_pld) {
+        flush_pending_mtp_ingest();
         if (d > 0)
           CK(hipMemcpyAsync(d_mtap + g_cfg.rb(), spec_taps(d, vsnap_row0_),
                             (size_t)d * g_cfg.rb() * 4, hipMemcpyDeviceToDevice, g_str));
@@ -15276,8 +15956,7 @@ struct GpuModel {
         CK(hipMemcpyAsync(d_miraw, d_mring_ckpt, 512 * 4,
                           hipMemcpyDeviceToDevice, g_str));
         if (d > 0) {
-          std::vector<int> mtoks(drafts.begin(), drafts.begin() + d);
-          mtp_ingest_b(spec_taps(d, vsnap_row0_), mtoks, d, q + 1);
+          defer_or_mtp_ingest(spec_taps(d, vsnap_row0_), drafts.data(), d, q + 1, !stop);
         } else {
           mtp_pos = q + 1;
           CK(hipMemcpyAsync(d_mpos, &mtp_pos, 4, hipMemcpyHostToDevice, g_str));
@@ -15307,6 +15986,7 @@ struct GpuModel {
         if (sa_cnt == sa.W && sa_prop > 0 &&
             (float)sa_acc / (float)sa_prop < sa.floor &&
             (float)(sa_acc + sa.W) / (float)sa.W < 1.55f) {
+          flush_pending_mtp_ingest();
           sa_cnt = sa_pos = sa_prop = sa_acc = 0;
           sa_cools++;
           const int cool_max = std::min({sa.R, maxbatch_cap, gen - (int)out.size()});
@@ -15361,6 +16041,7 @@ struct GpuModel {
         }
       }
     }
+    flush_pending_mtp_ingest();
     double sec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - T0)
             .count();
@@ -16905,6 +17586,7 @@ struct GpuModel {
           CK(hipMemset(t.d_miraw, 0, 4 * 128 * 4));
         }
         if (d_mring_ckpt) DALLOC(&t.d_mring_ckpt, 512 * 4);
+        if (d_mtap_pend) DALLOC(&t.d_mtap_pend, (size_t)8 * rb * 4);
       }
       t.prog_req = -1;
       t.cut_abs = -1;  // SeqState{} value-init loses the member's -1 default

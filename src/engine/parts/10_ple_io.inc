@@ -1128,6 +1128,43 @@ __global__ void k_index_ring(const float* proj, float* ring, int P, int base = 0
     ring[((base + t) % 4) * 128 + threadIdx.x] = proj[(size_t)t * 640 + 512 + threadIdx.x];
 }
 
+// Batched-verify multi-segment indexer pool and ring update (bit-exact with
+// per-segment k_index_pool + k_index_ring).
+__global__ void k_index_pool_vseg(const float* proj, const float* norm, float* keys,
+                                  float eps, double theta, const float2* cs_tab,
+                                  IdxVSegs sg, uint16_t* keys16 = nullptr,
+                                  int8_t* keys8 = nullptr, float* keys_s = nullptr) {
+  const int s = (int)blockIdx.y;
+  if (s >= sg.n) return;
+  const IdxVSeg& g = sg.s[s];
+  const int b = (int)blockIdx.x + g.b0;
+  if (b >= g.nb) return;
+  const int d = threadIdx.x;
+  const float* pseg = proj + (size_t)g.r0 * 640;
+  float v = 0.f;
+  for (int j = 0; j < 4; j++) {
+    int lt = b * 4 + j - g.base;
+    v += lt >= 0 ? pseg[(size_t)lt * 640 + 512 + d]
+                 : g.ring[(size_t)((b * 4 + j) % 4) * 128 + d];
+  }
+  const size_t pb = (size_t)ik_blk(g.ptab, b);
+  const size_t blk = pb * 128;
+  index_norm_rope(v * 0.25f, norm, keys ? keys + blk : nullptr, b * 4,
+                  eps, theta, cs_tab ? cs_tab + (size_t)g.r0 * 32 : nullptr, g.base,
+                  keys16 ? keys16 + blk : nullptr,
+                  keys8 ? keys8 + blk : nullptr, keys_s ? keys_s + pb : nullptr);
+}
+
+__global__ void k_index_ring_vseg(const float* proj, IdxVSegs sg) {
+  const int s = (int)blockIdx.y;
+  if (s >= sg.n) return;
+  const IdxVSeg& g = sg.s[s];
+  const int t = max(0, g.P - 4) + (int)blockIdx.x;
+  if (t < g.P)
+    g.ring[((g.base + t) % 4) * 128 + threadIdx.x] =
+        proj[(size_t)(g.r0 + t) * 640 + 512 + threadIdx.x];
+}
+
 __global__ void k_index_append(const float* proj, const float* norm, float* ring,
                                 float* keys, const int* pos, float eps, double theta,
                                 const int* __restrict__ d_rdelta = nullptr,

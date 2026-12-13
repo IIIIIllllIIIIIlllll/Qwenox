@@ -75,6 +75,14 @@ QWENOX_TU_API void launch_k_index_ring(dim3 g_, dim3 b_, size_t lds_, hipStream_
   k_index_ring<<<g_, b_, lds_, st_>>>(proj, ring, P, base, d_vb);
 }
 
+QWENOX_TU_API void launch_k_index_pool_vseg(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* proj, const float* norm, float* keys, float eps, double theta, const float2* cs_tab, IdxVSegs sg, uint16_t* keys16 QWENOX_DEF_ARG(nullptr), int8_t* keys8 QWENOX_DEF_ARG(nullptr), float* keys_s QWENOX_DEF_ARG(nullptr)) {
+  k_index_pool_vseg<<<g_, b_, lds_, st_>>>(proj, norm, keys, eps, theta, cs_tab, sg, keys16, keys8, keys_s);
+}
+
+QWENOX_TU_API void launch_k_index_ring_vseg(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* proj, IdxVSegs sg) {
+  k_index_ring_vseg<<<g_, b_, lds_, st_>>>(proj, sg);
+}
+
 QWENOX_TU_API void launch_k_index_scores_vg_8(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* queries, const float* keys, float* scores, int score_stride, int P, int base, const int* d_vb QWENOX_DEF_ARG(nullptr), const int* ptab QWENOX_DEF_ARG(nullptr)) {
   k_index_scores_vg<8><<<g_, b_, lds_, st_>>>(queries, keys, scores, score_stride, P, base, d_vb, ptab);
 }

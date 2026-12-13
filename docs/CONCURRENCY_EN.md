@@ -75,8 +75,15 @@ rounds and plain serial decode do not participate in batching.
   single-stream; HGN v2 verify expert-grouped `moe_gg`/`moe_gdx`, bucketed
   `BN=16` FP16 WMMA MoE on HT4 trellis weights (`P=2..48` under multi-slot,
   tunable via `QWENOX_HT4R_WMMA_VSEG=0` / `QWENOX_HT4R_WMMA_MINP`), 2-kernel
-  `q8g64` verify HC fusion (`PB<=14` single pass / 14-row chunks on `d=2048`,
-  8-row chunks on `d=2560`), parallel shared-expert stream `se_pv`, and Q8
+  `q8g64` verify HC fusion (single-pass multi-tile `PB=1..48` on `d=2048`,
+  `QWENOX_VHC_MP=0` falls back to 14-row chunks; 8-row chunks on `d=2560`),
+  single-pass multi-row BF16 GEMV (`P=9..48`, bit-exact with `P<=8`,
+  `QWENOX_BF16_MP=0` falls back to 8-row chunks), multi-segment fused BF16 GDN
+  front-end (`k_gdnf_bf16_vseg_pre`), multi-segment batched QSA prep/indexer and
+  attention (`qsa_prep_idx_vseg` / `qsa_attn_vseg`, supporting `bf16`, `q8`, and
+  `nvfp4` paged KV; `QWENOX_VSEG_QSA_PREP=0` / `QWENOX_VSEG_ATTN_BATCH=0` fall
+  back per segment), hoisted batch-wide PLE projections/norms in
+  `prefill_chunk_vseg`, parallel shared-expert stream `se_pv`, and Q8
   router all cover up to 48 rows / 512 slots) — a segment that does not fit
   falls back to that worker's serial verify (counted in `fallbacks`).
   Scoring/emission/rollback are still completed by each worker itself after
@@ -84,8 +91,12 @@ rounds and plain serial decode do not participate in batching.
   `QWENOX_NO_VR=1` reverts to single-segment serial verify.
 - **Rendezvous draft (DraftPool, D2-S3c)**: same rendezvous shape; the
   executor runs **one** cross-slot batched MTP draft (`mtp_draft_batch`,
-  bit-identical to per-slot serial bursts). Window = `QWENOX_DR_WAIT_MS`
-  (default 25 ms). `QWENOX_NO_DR=1` disables it.
+  bit-identical to per-slot serial bursts) covering `kpt=8/10` grouped MoE,
+  hoisted batch-wide `index_qk_proj`, batched `DraftQ2Head` greedy and compact
+  `[B][2048]` sampled shortlist scoring, and deferred batched post-verify MTP
+  ingest (`mtp_ingest_vseg`, `QWENOX_MTP_INGEST_BATCH=0` reverts to immediate
+  per-slot ingest). Window = `QWENOX_DR_WAIT_MS` (default 25 ms).
+  `QWENOX_NO_DR=1` disables it.
 - Membership counting: the whole decode loop counts as a member (every exit
   path decrements, or the rendezvous would wait out the timeout forever);
   sampled chain decoding skips standalone serial `ngram` rounds while peers

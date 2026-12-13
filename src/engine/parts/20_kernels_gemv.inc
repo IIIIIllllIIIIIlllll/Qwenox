@@ -165,6 +165,72 @@ __global__ void k_q4cp_gemv_mr(const uint8_t* __restrict__ codes,
   }
 }
 
+// Single-pass multi-row BF16 GEMV for P = 9..48 (1 row/warp, bit-exact with
+// k_bf16_gemv_mr): reads weight W once across all P rows instead of ceil(P/8)
+// chunked launches (router 256x2048, shared_expert_gate 1x2048, in_proj_a/b).
+template <int NPT, bool XBF16 = false>
+__launch_bounds__(256) __global__
+void k_bf16_gemv_mr_mp(const uint16_t* __restrict__ w,
+                       const void* __restrict__ x,
+                       float* __restrict__ y, uint64_t rows,
+                       uint64_t cols, uint64_t xstride, int P) {
+  const uint64_t row = (uint64_t)blockIdx.x * (blockDim.x / warpSize) + (threadIdx.x / warpSize);
+  if (row >= rows) return;
+  const int lane = threadIdx.x % warpSize;
+  const uint16_t* rw = w + row * cols;
+  float acc[NPT];
+#pragma unroll
+  for (int p = 0; p < NPT; p++) acc[p] = 0.f;
+  for (uint64_t c = (uint64_t)lane * 8; c < cols; c += (uint64_t)warpSize * 8) {
+    const uint4 pk = *(const uint4*)(rw + c);
+    const float w0[8] = {
+        __uint_as_float(pk.x << 16), __uint_as_float(pk.x & 0xFFFF0000u),
+        __uint_as_float(pk.y << 16), __uint_as_float(pk.y & 0xFFFF0000u),
+        __uint_as_float(pk.z << 16), __uint_as_float(pk.z & 0xFFFF0000u),
+        __uint_as_float(pk.w << 16), __uint_as_float(pk.w & 0xFFFF0000u)};
+#pragma unroll
+    for (int p = 0; p < NPT; p++) {
+      if (p < P) {
+        float a = acc[p];
+        if constexpr (XBF16) {
+          const uint4 xpk = *(const uint4*)((const uint16_t*)x + (size_t)p * xstride + c);
+          a = fmaf(w0[0], __uint_as_float(xpk.x << 16), a);
+          a = fmaf(w0[1], __uint_as_float(xpk.x & 0xFFFF0000u), a);
+          a = fmaf(w0[2], __uint_as_float(xpk.y << 16), a);
+          a = fmaf(w0[3], __uint_as_float(xpk.y & 0xFFFF0000u), a);
+          a = fmaf(w0[4], __uint_as_float(xpk.z << 16), a);
+          a = fmaf(w0[5], __uint_as_float(xpk.z & 0xFFFF0000u), a);
+          a = fmaf(w0[6], __uint_as_float(xpk.w << 16), a);
+          a = fmaf(w0[7], __uint_as_float(xpk.w & 0xFFFF0000u), a);
+        } else {
+          const float* xg = (const float*)x + (size_t)p * xstride + c;
+          const float4 xa = *(const float4*)xg;
+          const float4 xb = *(const float4*)(xg + 4);
+          a = fmaf(w0[0], xa.x, a);
+          a = fmaf(w0[1], xa.y, a);
+          a = fmaf(w0[2], xa.z, a);
+          a = fmaf(w0[3], xa.w, a);
+          a = fmaf(w0[4], xb.x, a);
+          a = fmaf(w0[5], xb.y, a);
+          a = fmaf(w0[6], xb.z, a);
+          a = fmaf(w0[7], xb.w, a);
+        }
+        acc[p] = a;
+      }
+    }
+  }
+#pragma unroll
+  for (int p = 0; p < NPT; p++) {
+    if (p < P) {
+      float a = acc[p];
+#pragma unroll
+      for (int off = warpSize / 2; off > 0; off >>= 1)
+        a += __shfl_down_sync(~0ull, a, off);
+      if (lane == 0) y[(size_t)p * rows + row] = a;
+    }
+  }
+}
+
 // --- bf16-weight multi-row GEMV: y[P,N] = x[P,K] . W[N,K]^T (bf16 weights) ---
 template <int P, bool XBF16 = false>
 __launch_bounds__(512) __global__
@@ -1759,6 +1825,67 @@ void k_bf16_gemv_row_mp(const uint16_t* __restrict__ w, const void* __restrict__
   }
 }
 
+// Single-pass P = 9..48 twin of k_bf16_gemv_row_mp (TPB=256, 1 block/row,
+// 0-ULP bit-exact with k_bf16_gemv_row_mp<1..8>).
+template <int NPT, bool XBF16>
+__launch_bounds__(256) __global__
+void k_bf16_gemv_row_mp_wide(const uint16_t* __restrict__ w, const void* __restrict__ x,
+                             float* __restrict__ y, uint64_t rows, uint64_t cols,
+                             uint64_t xstride, int P) {
+  const uint16_t* rw = w + (uint64_t)blockIdx.x * cols;
+  float acc[NPT];
+#pragma unroll
+  for (int p = 0; p < NPT; p++) acc[p] = 0.f;
+  for (uint64_t c = threadIdx.x * 8; c < cols; c += 256 * 8) {
+    const uint4 pk = *(const uint4*)(rw + c);
+    const uint32_t pw[4] = {pk.x, pk.y, pk.z, pk.w};
+    float wv[8];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      wv[2 * j] = __uint_as_float(pw[j] << 16);
+      wv[2 * j + 1] = __uint_as_float(pw[j] & 0xFFFF0000u);
+    }
+#pragma unroll
+    for (int p = 0; p < NPT; p++) {
+      if (p < P) {
+        float xv[8];
+        if constexpr (XBF16) {
+          const uint4 t = *(const uint4*)((const uint16_t*)x + (uint64_t)p * xstride + c);
+          const uint32_t tv[4] = {t.x, t.y, t.z, t.w};
+#pragma unroll
+          for (int j = 0; j < 4; j++) {
+            xv[2 * j] = __uint_as_float(tv[j] << 16);
+            xv[2 * j + 1] = __uint_as_float(tv[j] & 0xFFFF0000u);
+          }
+        } else {
+          const float* xp = (const float*)x + (uint64_t)p * xstride + c;
+          const float4 xa = *(const float4*)xp, xb = *(const float4*)(xp + 4);
+          xv[0] = xa.x; xv[1] = xa.y; xv[2] = xa.z; xv[3] = xa.w;
+          xv[4] = xb.x; xv[5] = xb.y; xv[6] = xb.z; xv[7] = xb.w;
+        }
+#pragma unroll
+        for (int j = 0; j < 8; j++) acc[p] += wv[j] * xv[j];
+      }
+    }
+  }
+  __shared__ float red[NPT][256 / 32];
+  const int lane = threadIdx.x % warpSize, wid = threadIdx.x / warpSize;
+#pragma unroll
+  for (int p = 0; p < NPT; p++) {
+    if (p < P) {
+      float a = acc[p];
+      for (int off = warpSize / 2; off > 0; off >>= 1) a += __shfl_down_sync(~0ull, a, off);
+      if (lane == 0) red[p][wid] = a;
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x < (unsigned)P) {
+    float t = 0.f;
+    for (int i = 0; i < (int)(blockDim.x / warpSize); i++) t += red[threadIdx.x][i];
+    y[(uint64_t)threadIdx.x * rows + blockIdx.x] = t;
+  }
+}
+
 // --- BF16 1-block-per-row GEMV (TPB=128) for few/medium long rows -----------
 // Covers hc_down (256x8192 -> 256 blocks instead of 8), PLE proj (256x2048),
 // k/v & shexp gate/up (512x2048 -> 512 blocks instead of 16), and out_proj /
@@ -1825,6 +1952,75 @@ void k_bf16_gemv_brow(const uint16_t* __restrict__ w, const void* __restrict__ x
       const float z = t * 0.25f;
       t = z / (1.f + expf(-z));
     }
+    y[(size_t)threadIdx.x * rows + row] = t;
+  }
+}
+
+// Single-pass P = 9..48 twin of k_bf16_gemv_brow (TPB=128, 1 block/row,
+// 0-ULP bit-exact with k_bf16_gemv_brow<1..8, XBF16, 128, false>).
+template <int NPT, bool XBF16, int TPB = 128>
+__launch_bounds__(TPB) __global__
+void k_bf16_gemv_brow_mp(const uint16_t* __restrict__ w, const void* __restrict__ x,
+                         float* __restrict__ y, uint64_t rows, uint64_t cols,
+                         uint64_t xstride, int P) {
+  const uint64_t row = (uint64_t)blockIdx.x;
+  const uint16_t* rw = w + row * cols;
+  float acc[NPT];
+#pragma unroll
+  for (int p = 0; p < NPT; p++) acc[p] = 0.f;
+  for (uint64_t c = (uint64_t)threadIdx.x * 8; c < cols; c += (uint64_t)TPB * 8) {
+    const uint4 pk = *(const uint4*)(rw + c);
+    const float wv[8] = {
+        __uint_as_float(pk.x << 16), __uint_as_float(pk.x & 0xFFFF0000u),
+        __uint_as_float(pk.y << 16), __uint_as_float(pk.y & 0xFFFF0000u),
+        __uint_as_float(pk.z << 16), __uint_as_float(pk.z & 0xFFFF0000u),
+        __uint_as_float(pk.w << 16), __uint_as_float(pk.w & 0xFFFF0000u)};
+#pragma unroll
+    for (int p = 0; p < NPT; p++) {
+      if (p < P) {
+        float a = acc[p];
+        if constexpr (XBF16) {
+          const uint4 xpk = *(const uint4*)((const uint16_t*)x + (size_t)p * xstride + c);
+          a = fmaf(wv[0], __uint_as_float(xpk.x << 16), a);
+          a = fmaf(wv[1], __uint_as_float(xpk.x & 0xFFFF0000u), a);
+          a = fmaf(wv[2], __uint_as_float(xpk.y << 16), a);
+          a = fmaf(wv[3], __uint_as_float(xpk.y & 0xFFFF0000u), a);
+          a = fmaf(wv[4], __uint_as_float(xpk.z << 16), a);
+          a = fmaf(wv[5], __uint_as_float(xpk.z & 0xFFFF0000u), a);
+          a = fmaf(wv[6], __uint_as_float(xpk.w << 16), a);
+          a = fmaf(wv[7], __uint_as_float(xpk.w & 0xFFFF0000u), a);
+        } else {
+          const float* xp = (const float*)x + (size_t)p * xstride + c;
+          const float4 xa = *(const float4*)xp;
+          const float4 xb = *(const float4*)(xp + 4);
+          a = fmaf(wv[0], xa.x, a);
+          a = fmaf(wv[1], xa.y, a);
+          a = fmaf(wv[2], xa.z, a);
+          a = fmaf(wv[3], xa.w, a);
+          a = fmaf(wv[4], xb.x, a);
+          a = fmaf(wv[5], xb.y, a);
+          a = fmaf(wv[6], xb.z, a);
+          a = fmaf(wv[7], xb.w, a);
+        }
+        acc[p] = a;
+      }
+    }
+  }
+  __shared__ float red[NPT][TPB / 32];
+  const int lane = threadIdx.x % warpSize, wid = threadIdx.x / warpSize;
+#pragma unroll
+  for (int p = 0; p < NPT; p++) {
+    if (p < P) {
+      float a = acc[p];
+      for (int off = warpSize / 2; off > 0; off >>= 1) a += __shfl_down_sync(~0ull, a, off);
+      if (lane == 0) red[p][wid] = a;
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x < (unsigned)P) {
+    float t = 0.f;
+#pragma unroll
+    for (int i = 0; i < TPB / 32; i++) t += red[threadIdx.x][i];
     y[(size_t)threadIdx.x * rows + row] = t;
   }
 }
@@ -4415,6 +4611,71 @@ __global__ void k_store_kv_nvfp4(const float* __restrict__ k,
   if (l16 == 0) { kc[dst].scale = sk; vc[dst].scale = sv; }
 }
 
+// Batched-verify multi-segment Q8 KV store (bit-exact with per-segment k_store_kv_q8).
+__global__ void k_store_kv_q8_vseg(const float* __restrict__ k,
+                                   const float* __restrict__ v,
+                                   KvQ8Block* __restrict__ kc,
+                                   KvQ8Block* __restrict__ vc, int R,
+                                   QsaVSegs sg) {
+  const int g = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  if (g >= R * 16) return;
+  const int lane = threadIdx.x & 31, row = g / 16, group = g % 16;
+  const size_t i = (size_t)row * 512 + group * 32 + lane;
+  const float a = k[i], b = v[i];
+  float ak = fabsf(a), av = fabsf(b);
+#pragma unroll
+  for (int d = 16; d; d >>= 1) {
+    ak = fmaxf(ak, __shfl_xor_sync(~0ull, ak, d));
+    av = fmaxf(av, __shfl_xor_sync(~0ull, av, d));
+  }
+  const __half sk = __float2half_rn(ak == 0 ? 0.f : fmaxf(ak / 127.f, 0x1p-24f));
+  const __half sv = __float2half_rn(av == 0 ? 0.f : fmaxf(av / 127.f, 0x1p-24f));
+  const float dk = __half2float(sk), dv = __half2float(sv);
+  const int qk = dk == 0 ? 0 : max(-127, min(127, __float2int_rn(a / dk)));
+  const int qv = dv == 0 ? 0 : max(-127, min(127, __float2int_rn(b / dv)));
+  const QsaVSeg& seg = sg.s[(int)sg.rowseg[row]];
+  const int pos = seg.kbase + (row - seg.r0);
+  const size_t dst = (size_t)kv_row(seg.ptab, pos) * 16 + group;
+  kc[dst].q[lane] = (int8_t)qk;
+  vc[dst].q[lane] = (int8_t)qv;
+  if (lane == 0) { kc[dst].scale = sk; vc[dst].scale = sv; }
+}
+
+// Batched-verify multi-segment NVFP4 KV store (bit-exact with per-segment k_store_kv_nvfp4).
+__global__ void k_store_kv_nvfp4_vseg(const float* __restrict__ k,
+                                      const float* __restrict__ v,
+                                      KvNvfp4Block* __restrict__ kc,
+                                      KvNvfp4Block* __restrict__ vc, int R,
+                                      QsaVSegs sg) {
+  const int g32 = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  if (g32 >= R * 16) return;
+  const int lane = threadIdx.x & 31, sub = lane >> 4, l16 = lane & 15;
+  const int row = g32 / 16, group = (g32 % 16) * 2 + sub;
+  const size_t i = (size_t)row * 512 + group * 16 + l16;
+  const float a = k[i], b = v[i];
+  float ak = fabsf(a), av = fabsf(b);
+#pragma unroll
+  for (int d = 8; d; d >>= 1) {
+    ak = fmaxf(ak, __shfl_xor_sync(~0ull, ak, d));
+    av = fmaxf(av, __shfl_xor_sync(~0ull, av, d));
+  }
+  const __half sk = __float2half_rn(ak == 0 ? 0.f : fminf(fmaxf(ak / 6.f, 0x1p-24f), 65504.f));
+  const __half sv = __float2half_rn(av == 0 ? 0.f : fminf(fmaxf(av / 6.f, 0x1p-24f), 65504.f));
+  const float dk = __half2float(sk), dv = __half2float(sv);
+  const uint8_t qk = f32_to_e2m1_rn(a, dk);
+  const uint8_t qv = f32_to_e2m1_rn(b, dv);
+  const uint8_t qk_hi = (uint8_t)__shfl_xor_sync(~0ull, (int)qk, 1);
+  const uint8_t qv_hi = (uint8_t)__shfl_xor_sync(~0ull, (int)qv, 1);
+  const QsaVSeg& seg = sg.s[(int)sg.rowseg[row]];
+  const int pos = seg.kbase + (row - seg.r0);
+  const size_t dst = (size_t)kv_row(seg.ptab, pos) * 32 + group;
+  if ((l16 & 1) == 0) {
+    kc[dst].q[l16 >> 1] = (uint8_t)(qk | (qk_hi << 4));
+    vc[dst].q[l16 >> 1] = (uint8_t)(qv | (qv_hi << 4));
+  }
+  if (l16 == 0) { kc[dst].scale = sk; vc[dst].scale = sv; }
+}
+
 // --- end-of-step: pos++, ringpos = (ringpos+1)%9 ----------------------------
 __global__ void k_step_incr(int* __restrict__ d_pos, int* __restrict__ d_ringpos) {
   *d_pos += 1;
@@ -4958,8 +5219,11 @@ QWENOX_TU_API void launch_k_q4cp_gemv_gdx_4l(int gx, int gy, int gz, int nb, int
     k_q4cp_gemv_gdx_4l<10, 2, 4><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, scales, cb, xs, pairs, rows_per, cols, scale_stride, x_stride, gexp, gnum, gsl, ngrp);
 }
 QWENOX_TU_API void launch_k_q4cp_gemv_gdx_h16_v2(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const uint8_t* scales, const float* cb, const float* xs, float* pairs, uint64_t rows_per, uint64_t cols, uint64_t scale_stride, uint64_t x_stride, const int* gexp, const int* gnum, const int* gsl, const int* ngrp,
-                               hipStream_t st_) {
-  k_q4cp_gemv_gdx_h16<10, 0, 4><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, scales, cb, xs, pairs, rows_per, cols, scale_stride, x_stride, gexp, gnum, gsl, ngrp);
+                               hipStream_t st_, int kpt QWENOX_DEF_ARG(10)) {
+  if (kpt == 8)
+    k_q4cp_gemv_gdx_h16<8, 0, 4><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, scales, cb, xs, pairs, rows_per, cols, scale_stride, x_stride, gexp, gnum, gsl, ngrp);
+  else
+    k_q4cp_gemv_gdx_h16<10, 0, 4><<<dim3(gx, gy, gz), nb, lds, st_>>>(codes, scales, cb, xs, pairs, rows_per, cols, scale_stride, x_stride, gexp, gnum, gsl, ngrp);
 }
 QWENOX_TU_API void launch_k_q4cp_gemv_gdx_h16_v1(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const uint8_t* scales, const float* cb, const float* xs, float* pairs, uint64_t rows_per, uint64_t cols, uint64_t scale_stride, uint64_t x_stride, const int* gexp, const int* gnum, const int* gsl, const int* ngrp,
                                hipStream_t st_, int kpt QWENOX_DEF_ARG(10)) {
@@ -5131,7 +5395,18 @@ QWENOX_TU_API void launch_k_store_kv_nvfp4(int gx, int gy, int gz, int nb, int l
                                hipStream_t st_) {
   k_store_kv_nvfp4<<<dim3(gx, gy, gz), nb, lds, st_>>>(k, v, kc, vc, P, base, ptab, dbase);
 }
-QWENOX_TU_API void launch_k_topk_wsum(int gx, int gy, int gz, int nb, int lds, const float* pairs, const float* ws, float* out, uint64_t rows_per, int id_stride, uint64_t out_stride, int P,
+QWENOX_TU_API void launch_k_store_kv_q8_vseg(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, KvQ8Block* kc, KvQ8Block* vc, int R, QsaVSegs sg,
                                hipStream_t st_) {
-  k_topk_wsum<10><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, ws, out, rows_per, id_stride, out_stride, P);
+  k_store_kv_q8_vseg<<<dim3(gx, gy, gz), nb, lds, st_>>>(k, v, kc, vc, R, sg);
+}
+QWENOX_TU_API void launch_k_store_kv_nvfp4_vseg(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, KvNvfp4Block* kc, KvNvfp4Block* vc, int R, QsaVSegs sg,
+                               hipStream_t st_) {
+  k_store_kv_nvfp4_vseg<<<dim3(gx, gy, gz), nb, lds, st_>>>(k, v, kc, vc, R, sg);
+}
+QWENOX_TU_API void launch_k_topk_wsum(int gx, int gy, int gz, int nb, int lds, const float* pairs, const float* ws, float* out, uint64_t rows_per, int id_stride, uint64_t out_stride, int P,
+                               hipStream_t st_, int kpt QWENOX_DEF_ARG(10)) {
+  if (kpt == 8)
+    k_topk_wsum<8><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, ws, out, rows_per, id_stride, out_stride, P);
+  else
+    k_topk_wsum<10><<<dim3(gx, gy, gz), nb, lds, st_>>>(pairs, ws, out, rows_per, id_stride, out_stride, P);
 }

@@ -24,10 +24,12 @@ static void ht_gemv_p(const WView& w, const void* x, bool xbf16, uint64_t xs, fl
   while (ks > 1 && (size_t)ks * P * nty * 128 > kHtZs) ks = (ks + 1) / 2;
   const int tpb = (ntx + ks - 1) / ks;
   ks = (ntx + tpb - 1) / tpb;
-  const int tpc = std::min(tpb, std::max(1, 24 / P));
+  const bool fdot = (P >= 2 && (w.dtype == 26 || w.dtype == 27));
+  const int tpc = std::min(tpb, std::max(1, (fdot ? 48 : 24) / P));
   if (ks > 1 && ((size_t)ks * P * nty * 128 > kHtZs || nty > 4096))
     throw std::runtime_error("ht gemv: split-K scratch too small");
-  const size_t lds = (size_t)std::max(P * tpc, 8 * P) * 128 * 4;
+  const size_t lds =
+      std::max((size_t)P * tpc * 128 * (fdot ? 2 : 4), (size_t)8 * P * 128 * 4);
   const dim3 grid((unsigned)nty, (unsigned)ks);
 #define QWENOX_RUN_HTG(HM)                                                                        \
   do {                                                                                            \
@@ -120,6 +122,83 @@ bool ht_gemv_multi_st(const WView* ws, float* const* ys, int nm, const float* x,
     k_ht_gemv_multi<0><<<(unsigned)total_blocks, 256, lds, st>>>(x, B);
   return true;
 }
+bool ht_gemv_multi_p_st(const WView* ws, float* const* ys, int nm, const float* x, int P,
+                        hipStream_t st) {
+  if (P == 1) return ht_gemv_multi_st(ws, ys, nm, x, st);
+  if (P < 2 || P > 4 || nm < 2 || nm > 4 || (((uintptr_t)x) & 15)) return false;
+  const int dt = ws[0].dtype;
+  if (dt != 16 && dt != 26 && dt != 27) return false;
+  const uint64_t K64 = ws[0].cols;
+  if (K64 == 0 || (K64 & 127)) return false;
+  const int K = (int)K64, ntx = K / 128;
+  static const int ks_cap =
+      getenv("QWENOX_HT_KS_CAP") ? atoi(getenv("QWENOX_HT_KS_CAP")) : 0;
+  int sum_nty = 0;
+  for (int i = 0; i < nm; i++) {
+    const WView& w = ws[i];
+    if (w.dtype != dt || w.cols != K64 || w.rows == 0 || (((uintptr_t)ys[i]) & 15)) return false;
+    sum_nty += (int)((w.rows + 127) / 128);
+  }
+  const bool fdot = (dt == 26 || dt == 27);
+  const int max_ks = std::max(1, ntx / 4);
+  int batch_ks = std::max(1, std::min(80 / sum_nty, max_ks));
+  if (ks_cap > 0 && batch_ks > ks_cap) batch_ks = ks_cap;
+  HtGemvBatch B{};
+  B.nm = nm;
+  B.K = K;
+  size_t zs_off = 0, cnt_off = 0;
+  int total_blocks = 0, max_tpc = 1;
+  for (int i = 0; i < nm; i++) {
+    const WView& w = ws[i];
+    const int nty = (int)((w.rows + 127) / 128);
+    int ks = batch_ks;
+    while (ks > 1 &&
+           (zs_off + (size_t)ks * P * nty * 128 > kHtZs || cnt_off + nty > 4096))
+      ks = (ks + 1) / 2;
+    const int tpb = (ntx + ks - 1) / ks;
+    ks = (ntx + tpb - 1) / tpb;
+    if (ks > 1 &&
+        (zs_off + (size_t)ks * P * nty * 128 > kHtZs || cnt_off + nty > 4096))
+      return false;
+    const int tpc = std::min(tpb, std::max(1, (fdot ? 48 : 24) / P));
+    HtGemvDesc& d = B.m[i];
+    d.codes = w.data;
+    d.suh = w.suh;
+    d.svh = w.svh;
+    d.y = ys[i];
+    d.zs = (ks > 1) ? (g_ht_zs + zs_off) : nullptr;
+    d.cnt = (ks > 1) ? (g_ht_cnt + cnt_off) : nullptr;
+    d.nty = nty;
+    d.ks = ks;
+    d.O = nty * 128;
+    d.nrows = (int)w.rows;
+    d.tpb = tpb;
+    d.tpc = tpc;
+    d.b0 = total_blocks;
+    if (ks > 1) {
+      zs_off += (size_t)ks * P * nty * 128;
+      cnt_off += nty;
+    }
+    total_blocks += nty * ks;
+    if (tpc > max_tpc) max_tpc = tpc;
+  }
+  const size_t lds =
+      std::max((size_t)P * max_tpc * 128 * (fdot ? 2 : 4), (size_t)8 * P * 128 * 4);
+#define QWENOX_RUN_HTMP(PP)                                                      \
+  do {                                                                           \
+    if (dt == 26)                                                                \
+      k_ht_gemv_multi_p<PP, 1><<<(unsigned)total_blocks, 256, lds, st>>>(x, B); \
+    else if (dt == 27)                                                           \
+      k_ht_gemv_multi_p<PP, 2><<<(unsigned)total_blocks, 256, lds, st>>>(x, B); \
+    else                                                                         \
+      k_ht_gemv_multi_p<PP, 0><<<(unsigned)total_blocks, 256, lds, st>>>(x, B); \
+  } while (0)
+  if (P == 2) QWENOX_RUN_HTMP(2);
+  else if (P == 3) QWENOX_RUN_HTMP(3);
+  else QWENOX_RUN_HTMP(4);
+#undef QWENOX_RUN_HTMP
+  return true;
+}
 
 // --- dense WMMA ht GEMV (k_ht_wmma), row-invariant for P = 1..48 ------------
 template <int NPT>
@@ -158,7 +237,7 @@ static void ht_wmma_p(const WView& w, const void* x, bool xbf16, uint64_t xs, fl
 #undef QWENOX_RUN_HTW
 }
 bool ht_wmma_pair_st(const WView& a, const WView& b, const void* x, bool xbf16, uint64_t xs,
-                     float* ya, float* yb, uint64_t ys, int P, hipStream_t st) {
+                     float* ya, float* yb, uint64_t ys, int P, hipStream_t st, uint64_t ys2) {
   const bool ok_dt = a.dtype == b.dtype && (a.dtype == 16 || a.dtype == 26 || a.dtype == 27);
   if (P < 1 || P > kHtWmmaMaxP || !ok_dt || a.cols != b.cols)
     return false;
@@ -181,11 +260,11 @@ bool ht_wmma_pair_st(const WView& a, const WView& b, const void* x, bool xbf16, 
     if (xbf16)                                                                                \
       k_ht_wmma<NPT, uint16_t, HM><<<grid, 256, lds, st>>>(                                   \
           a.data, a.suh, a.svh, (const uint16_t*)x, xs, ya, ys, nty * 128, K, (int)a.rows,    \
-          tpb, tpc, P, g_ht_zs, g_ht_cnt, na, b.data, b.suh, b.svh, yb, (int)b.rows);         \
+          tpb, tpc, P, g_ht_zs, g_ht_cnt, na, b.data, b.suh, b.svh, yb, (int)b.rows, ys2);    \
     else                                                                                      \
       k_ht_wmma<NPT, float, HM><<<grid, 256, lds, st>>>(                                      \
           a.data, a.suh, a.svh, (const float*)x, xs, ya, ys, nty * 128, K, (int)a.rows,       \
-          tpb, tpc, P, g_ht_zs, g_ht_cnt, na, b.data, b.suh, b.svh, yb, (int)b.rows);         \
+          tpb, tpc, P, g_ht_zs, g_ht_cnt, na, b.data, b.suh, b.svh, yb, (int)b.rows, ys2);    \
   } while (0)
 #define QWENOX_HTP(NPT)                         \
   do {                                          \

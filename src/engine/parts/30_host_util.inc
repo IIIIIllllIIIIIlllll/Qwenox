@@ -1141,9 +1141,10 @@ static bool g_dense_rowfast = false;
 static void gguf_dense_apply(Checkpoint& ck) {
   if (!g_dense_rowfast)
     for (auto& kv : ck.tensors())
-      if (kv.second.dtype == 8 && kv.first.find(".mlp.experts.") == std::string::npos) {
+      if ((kv.second.dtype == 8 || kv.second.dtype == 26 || kv.second.dtype == 27) &&
+          kv.first.find(".mlp.experts.") == std::string::npos) {
         g_dense_rowfast = true;
-        fprintf(stderr, "dense: 8-bit (q8g32) weights present, few-row bf16 gemv on\n");
+        fprintf(stderr, "dense: q8g32/ht4 weights present, few-row bf16 gemv on\n");
         break;
       }
   const char* on = getenv("QWENOX_GGUF_DENSE");
@@ -1862,10 +1863,12 @@ static void ht_gemv_p(const WView& w, const void* x, bool xbf16, uint64_t xs, fl
   while (ks > 1 && (size_t)ks * P * nty * 128 > kHtZs) ks = (ks + 1) / 2;
   const int tpb = (ntx + ks - 1) / ks;
   ks = (ntx + tpb - 1) / tpb;
-  const int tpc = std::min(tpb, std::max(1, 24 / P));
+  const bool fdot = (P >= 2 && (w.dtype == 26 || w.dtype == 27));
+  const int tpc = std::min(tpb, std::max(1, (fdot ? 48 : 24) / P));
   if (ks > 1 && ((size_t)ks * P * nty * 128 > kHtZs || nty > 4096))
     throw std::runtime_error("ht gemv: split-K scratch too small");
-  const size_t lds = (size_t)std::max(P * tpc, 8 * P) * 128 * 4;
+  const size_t lds =
+      std::max((size_t)P * tpc * 128 * (fdot ? 2 : 4), (size_t)8 * P * 128 * 4);
   const dim3 grid((unsigned)nty, (unsigned)ks);
 #define QWENOX_RUN_HTG_ST(HM)                                                                        \
   do {                                                                                               \
@@ -1964,6 +1967,86 @@ static bool ht_gemv_multi(const WView* ws, float* const* ys, int nm, const float
     k_ht_gemv_multi<2><<<(unsigned)total_blocks, 256, lds, g_str>>>(x, B);
   else
     k_ht_gemv_multi<0><<<(unsigned)total_blocks, 256, lds, g_str>>>(x, B);
+  return true;
+#endif
+}
+static bool ht_gemv_multi_p(const WView* ws, float* const* ys, int nm, const float* x, int P) {
+#ifdef QWENOX_SPLIT_TU
+  return ht_gemv_multi_p_st(ws, ys, nm, x, P, g_str);
+#else
+  if (P == 1) return ht_gemv_multi(ws, ys, nm, x);
+  if (P < 2 || P > 4 || nm < 2 || nm > 4 || (((uintptr_t)x) & 15)) return false;
+  const int dt = ws[0].dtype;
+  if (!is_ht_dtype(dt)) return false;
+  const uint64_t K64 = ws[0].cols;
+  if (K64 == 0 || (K64 & 127)) return false;
+  const int K = (int)K64, ntx = K / 128;
+  static const int ks_cap =
+      getenv("QWENOX_HT_KS_CAP") ? atoi(getenv("QWENOX_HT_KS_CAP")) : 0;
+  int sum_nty = 0;
+  for (int i = 0; i < nm; i++) {
+    const WView& w = ws[i];
+    if (w.dtype != dt || w.cols != K64 || w.rows == 0 || (((uintptr_t)ys[i]) & 15)) return false;
+    sum_nty += (int)((w.rows + 127) / 128);
+  }
+  const bool fdot = (dt == 26 || dt == 27);
+  const int max_ks = std::max(1, ntx / 4);
+  int batch_ks = std::max(1, std::min(80 / sum_nty, max_ks));
+  if (ks_cap > 0 && batch_ks > ks_cap) batch_ks = ks_cap;
+  HtGemvBatch B{};
+  B.nm = nm;
+  B.K = K;
+  size_t zs_off = 0, cnt_off = 0;
+  int total_blocks = 0, max_tpc = 1;
+  for (int i = 0; i < nm; i++) {
+    const WView& w = ws[i];
+    const int nty = (int)((w.rows + 127) / 128);
+    int ks = batch_ks;
+    while (ks > 1 &&
+           (zs_off + (size_t)ks * P * nty * 128 > kHtZs || cnt_off + nty > 4096))
+      ks = (ks + 1) / 2;
+    const int tpb = (ntx + ks - 1) / ks;
+    ks = (ntx + tpb - 1) / tpb;
+    if (ks > 1 &&
+        (zs_off + (size_t)ks * P * nty * 128 > kHtZs || cnt_off + nty > 4096))
+      return false;
+    const int tpc = std::min(tpb, std::max(1, (fdot ? 48 : 24) / P));
+    HtGemvDesc& d = B.m[i];
+    d.codes = w.data;
+    d.suh = w.suh;
+    d.svh = w.svh;
+    d.y = ys[i];
+    d.zs = (ks > 1) ? (g_ht_zs + zs_off) : nullptr;
+    d.cnt = (ks > 1) ? (g_ht_cnt + cnt_off) : nullptr;
+    d.nty = nty;
+    d.ks = ks;
+    d.O = nty * 128;
+    d.nrows = (int)w.rows;
+    d.tpb = tpb;
+    d.tpc = tpc;
+    d.b0 = total_blocks;
+    if (ks > 1) {
+      zs_off += (size_t)ks * P * nty * 128;
+      cnt_off += nty;
+    }
+    total_blocks += nty * ks;
+    if (tpc > max_tpc) max_tpc = tpc;
+  }
+  const size_t lds =
+      std::max((size_t)P * max_tpc * 128 * (fdot ? 2 : 4), (size_t)8 * P * 128 * 4);
+#define QWENOX_RUN_HTMP_ST(PP)                                                      \
+  do {                                                                              \
+    if (dt == 26)                                                                   \
+      k_ht_gemv_multi_p<PP, 1><<<(unsigned)total_blocks, 256, lds, g_str>>>(x, B); \
+    else if (dt == 27)                                                              \
+      k_ht_gemv_multi_p<PP, 2><<<(unsigned)total_blocks, 256, lds, g_str>>>(x, B); \
+    else                                                                            \
+      k_ht_gemv_multi_p<PP, 0><<<(unsigned)total_blocks, 256, lds, g_str>>>(x, B); \
+  } while (0)
+  if (P == 2) QWENOX_RUN_HTMP_ST(2);
+  else if (P == 3) QWENOX_RUN_HTMP_ST(3);
+  else QWENOX_RUN_HTMP_ST(4);
+#undef QWENOX_RUN_HTMP_ST
   return true;
 #endif
 }
@@ -2071,9 +2154,9 @@ static bool dense_wmma_p1_on() {
 // Row-invariant like ht_wmma (shape-only config), but NOT bit-identical to two
 // separate ht_wmma launches (ks differs) -- callers use it for every P.
 static bool ht_wmma_pair(const WView& a, const WView& b, const void* x, bool xbf16, uint64_t xs,
-                         float* ya, float* yb, uint64_t ys, int P) {
+                         float* ya, float* yb, uint64_t ys, int P, uint64_t ys2 = 0) {
 #ifdef QWENOX_SPLIT_TU
-  return ht_wmma_pair_st(a, b, x, xbf16, xs, ya, yb, ys, P, g_str);
+  return ht_wmma_pair_st(a, b, x, xbf16, xs, ya, yb, ys, P, g_str, ys2);
 #else
   const bool ok_dt = a.dtype == b.dtype && is_ht_dtype(a.dtype);
   if (P < 1 || P > kHtWmmaMaxP || !ok_dt || a.cols != b.cols)
@@ -2097,11 +2180,11 @@ static bool ht_wmma_pair(const WView& a, const WView& b, const void* x, bool xbf
     if (xbf16)                                                                                \
       k_ht_wmma<NPT, uint16_t, HM><<<grid, 256, lds, g_str>>>(                                \
           a.data, a.suh, a.svh, (const uint16_t*)x, xs, ya, ys, nty * 128, K, (int)a.rows,    \
-          tpb, tpc, P, g_ht_zs, g_ht_cnt, na, b.data, b.suh, b.svh, yb, (int)b.rows);         \
+          tpb, tpc, P, g_ht_zs, g_ht_cnt, na, b.data, b.suh, b.svh, yb, (int)b.rows, ys2);    \
     else                                                                                      \
       k_ht_wmma<NPT, float, HM><<<grid, 256, lds, g_str>>>(                                   \
           a.data, a.suh, a.svh, (const float*)x, xs, ya, ys, nty * 128, K, (int)a.rows,       \
-          tpb, tpc, P, g_ht_zs, g_ht_cnt, na, b.data, b.suh, b.svh, yb, (int)b.rows);         \
+          tpb, tpc, P, g_ht_zs, g_ht_cnt, na, b.data, b.suh, b.svh, yb, (int)b.rows, ys2);    \
   } while (0)
 #define QWENOX_HTP(NPT)                           \
   do {                                            \
@@ -3133,6 +3216,14 @@ static bool gemv_multi_q4cp_le8(const WView& w, const void* x, float* y, int P,
                            threads, g_str);
 }
 
+static int ht4_wmma_minp() {
+  static const int v = [] {
+    const char* e = getenv("QWENOX_HT_WMMA_MINP");
+    if (e && *e) return std::max(1, atoi(e));
+    return vseg_multi() ? 1 : 3;
+  }();
+  return v;
+}
 static bool gemv_multi_q4cp(const WView& w, const void* x, float* y, int P,
                             uint64_t xstride, bool xbf16 = false) {
   if (getenv("QWENOX_NO_GEMVMR")) return false;
@@ -3143,14 +3234,9 @@ static bool gemv_multi_q4cp(const WView& w, const void* x, float* y, int P,
   } else if (xstride % 4 || (((uintptr_t)x | (uintptr_t)y) & 15))
     return false;
   if (is_ht_dtype(w.dtype) && dense_wmma_on()) {
-    static const int ht4_wmma_minp = [] {
-      const char* e = getenv("QWENOX_HT_WMMA_MINP");
-      if (e && *e) return std::max(1, atoi(e));
-      return vseg_multi() ? 1 : 3;
-    }();
     // dtype 16 (ht) keeps WMMA for P >= 1 to preserve full P=1..48 row invariance;
     // dtype 26/27 (ht4r/ht4n) uses k_ht_gemv for P <= 2 in single-stream and WMMA for P >= 3.
-    const int minp = (w.dtype == 26 || w.dtype == 27) ? ht4_wmma_minp : 1;
+    const int minp = (w.dtype == 26 || w.dtype == 27) ? ht4_wmma_minp() : 1;
     if (P >= minp)
       return ht_wmma(w, x, xbf16, xstride, y, w.rows, P, 0, w.rows);
   }
@@ -3178,6 +3264,20 @@ static bool gemv_multi_q4cp(const WView& w, const void* x, float* y, int P,
     return ggd_gemv(w, x, xbf16, xstride, y, w.rows, P, 0, w.rows);
   }
   if (P <= 8) return gemv_multi_q4cp_le8(w, x, y, P, xstride, xbf16);
+  static const bool bf16_mp = [] {
+    const char* e = getenv("QWENOX_BF16_MP");
+    return !e || e[0] != '0';
+  }();
+  if (bf16_mp && w.dtype == 0 && w.cols % 8 == 0 && P <= 48) {
+    if (g_dense_rowfast && w.rows < 64 && w.cols >= 2048 && xstride % 8 == 0)
+      return bf16_gemv_row_mp_wide_st(P, xbf16, (const uint16_t*)w.data, x, y, w.rows, w.cols,
+                                      xstride, g_str);
+    if (w.cols >= 2048 && w.rows >= 64 && (xbf16 ? (xstride % 8 == 0) : (xstride % 4 == 0)))
+      return bf16_gemv_brow_mp_st(P, xbf16, (const uint16_t*)w.data, x, y, w.rows, w.cols, xstride,
+                                  g_str);
+    return bf16_gemv_mr_mp_st(P, xbf16, (const uint16_t*)w.data, x, y, w.rows, w.cols, xstride,
+                              g_str);
+  }
   // P > 8: chunked passes of ≤ 8 rows re-read the weight per pass
   // (0.5-0.75 B/elem/pass vs ~4.5 B/elem for deq+WMMA, so the crossover is
   // empirical; v2 A/B in logs/gemvmr_sweep_*.log: P=16 −21~−24% wall,
