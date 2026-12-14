@@ -1766,13 +1766,13 @@ function fillSample(state) {
   ovrDirty = false;
 }
 
-let ovrUserPick = 0;  // 用户点选方案标签的次数，判断加载期间用户是否换过选中项
+let ovrUserPick = 0;  // 用户改选方案的次数，判断加载期间用户是否换过选中项
 async function loadSample() {
   const pick0 = ovrUserPick;
   try {
     fillSample(await getJSON("/admin/overrides"));
-    // 表单此刻是生效表。与方案列表并行加载，谁先回来都要和标签一致：
-    // 加载期间用户没点过 → 选中项同步回生效项；点过 → 保留其选择，表单恢复成该方案的预览
+    // 表单此刻是生效表。与方案列表并行加载，谁先回来都要和选中项一致：
+    // 加载期间用户没改选过 → 选中项同步回生效项；改选过 → 保留其选择，表单恢复成该方案的预览
     const sel = ovrEl("ovr-preset");
     if (sel.options.length) {
       if (ovrUserPick === pick0) renderPresetBar(ovrLiveSel());
@@ -1884,11 +1884,12 @@ function presetDisplayName(n) {
   return n === OVR_DEFAULT_PRESET ? t("ovr.preset_default_name") : n;
 }
 
-// 选中项（隐藏 select 的值）："" = 手动设置（生效表不属于任何方案时才出现），其余 = 方案名。
+// 选中项（方案下拉选单的值）："" = 手动设置（生效表不属于任何方案时才出现），其余 = 方案名。
 // 生效中的那一项 = active 方案；没有 active 时是"手动设置"。
 const ovrLiveSel = () => ovrPresets.active || "";
 
-// 标签条 + 状态徽标 + 主按钮文案，全部按当前选中项重画。
+// 下拉项文案 + 状态徽标 + 主按钮文案，全部按当前选中项重画。
+// 生效项在选单里带 ● 前缀（与状态徽标的 ● 对应），选中态由 select 原生表达。
 function syncPresetButtons() {
   const sel = ovrEl("ovr-preset");
   const v = sel.value, live = v === ovrLiveSel();
@@ -1898,28 +1899,9 @@ function syncPresetButtons() {
   const st = ovrEl("ovr-preset-meta");
   st.textContent = live ? t("ovr.st_live") : t("ovr.st_preview");
   st.className = "ovr-state " + (live ? "live" : "preview");
-  const host = ovrEl("ovr-chips");
-  host.textContent = "";
   for (const o of sel.options) {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "btn ovr-chip" + (o.value === v ? " on" : "") + (o.value === "" ? " manual" : "");
-    b.setAttribute("role", "tab");
-    b.setAttribute("aria-selected", String(o.value === v));
-    b.title = o.textContent;
-    if (o.value === ovrLiveSel()) {
-      const dot = document.createElement("span");
-      dot.className = "ovr-live-dot";
-      b.appendChild(dot);
-    }
-    b.appendChild(document.createTextNode(o.textContent));
-    b.addEventListener("click", () => {
-      if (sel.value === o.value) return;
-      ovrUserPick++;
-      sel.value = o.value;
-      sel.dispatchEvent(new Event("change"));
-    });
-    host.appendChild(b);
+    const base = o.value ? presetDisplayName(o.value) : t("ovr.preset_manual");
+    o.textContent = (o.value === ovrLiveSel() ? "● " : "") + base;
   }
 }
 
@@ -1943,7 +1925,7 @@ function renderPresetBar(forceSel) {
   syncPresetButtons();
 }
 
-// selLive：刷新后把选中项切到生效项（表单刚载入的是生效表时用，保证标签与表单内容一致）
+// selLive：刷新后把选中项切到生效项（表单刚载入的是生效表时用，保证选单与表单内容一致）
 async function loadPresets(quiet, selLive) {
   try {
     const j = await getJSON("/admin/presets");
@@ -1996,6 +1978,7 @@ function presetDone(j, statusKey, name) {
 ovrEl("ovr-preset").addEventListener("change", () => {
   const sel = ovrEl("ovr-preset");
   const name = sel.value;
+  ovrUserPick++;
   if (name === ovrPresetPrevSel) { syncPresetButtons(); return; }
   if (ovrDirty && !confirm(t("ovr.confirm_reload"))) {
     sel.value = ovrPresetPrevSel;

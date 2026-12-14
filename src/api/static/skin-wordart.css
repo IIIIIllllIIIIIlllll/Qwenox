@@ -444,7 +444,6 @@
 [data-style="wordart"] .pager-ctl { display: flex; align-items: center; gap: 12px; margin-left: auto; white-space: nowrap; }
 
 [data-style="wordart"] .ovr-hint, [data-style="wordart"] .cfg-hint { margin: 0 0 12px; line-height: 1.65; }
-[data-style="wordart"] .ovr-chip.on { border-color: #00ff66; background: linear-gradient(180deg, #ffff00, #ff00aa); color: #fff; text-shadow: 1px 1px 0 #000; }
 [data-style="wordart"] .ovr-actions .ovr-state { border: 2px solid #000; background: #00ff66; color: #000; font-weight: 900; }
 [data-style="wordart"] .ovr-actions .ovr-state.preview { background: #ffee00; }
 [data-style="wordart"] #ovr-table td { vertical-align: middle; }

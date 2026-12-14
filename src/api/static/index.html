@@ -23,17 +23,11 @@
 .ovr-help > summary:hover { opacity: 1; }
 .ovr-help[open] > summary { margin-bottom: 6px; }
 .ovr-help .ovr-hint { margin: 0 0 6px; }
-/* 方案区：第一行 = "方案" 标签名 + 另存/删除；第二行 = 方案标签条独占整宽（多了就折行，不和按钮抢位置） */
-.ovr-presets { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "label tools" "chips chips";
-  align-items: center; gap: 8px 12px; padding: 10px 0 10px; }
-.ovr-presets-label { grid-area: label; font-size: 12px; letter-spacing: .06em; }
-.ovr-chips { grid-area: chips; min-width: 0; display: flex; flex-wrap: wrap; gap: 6px 8px; }
-.ovr-chip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ovr-chip.on { outline: 2px solid currentColor; outline-offset: 2px; font-weight: 700; }
-.ovr-chip.manual { font-style: italic; }
-.ovr-chip .ovr-live-dot { display: inline-block; width: .5em; height: .5em; margin-right: .45em;
-  border-radius: 50%; background: currentColor; vertical-align: .12em; }
-.ovr-preset-tools { grid-area: tools; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+/* 方案区：标签 + 下拉选单 + 另存/删除同一行，选单占满剩余宽度（有上限）；窄屏自然折行 */
+.ovr-presets { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 10px 0 10px; }
+.ovr-presets-label { font-size: 12px; letter-spacing: .06em; }
+#ovr-preset { flex: 1 1 220px; min-width: 0; max-width: 420px; }
+.ovr-preset-tools { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
 .ovr-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 10px 0 12px;
   border-top: 1px dashed color-mix(in srgb, currentColor 28%, transparent); margin-top: 0; }
 .ovr-actions .ovr-state { flex: none; font-size: 12px; font-weight: 700; padding: 2px 8px;
@@ -397,9 +391,9 @@ html[data-theme="dark"] .ov-alert-title { color: #ff6b5e; }
       <h1 data-i18n="nav.sample">采样</h1>
       <span class="muted small" id="ovr-meta"></span>
     </header>
-    <!-- 结构：方案标签条（选哪个方案）→ 操作栏（对选中方案做什么）→ 参数表（方案内容）。
+    <!-- 结构：方案下拉选单（选哪个方案）→ 操作栏（对选中方案做什么）→ 参数表（方案内容）。
          表格随卡片宽度切换为逐行卡片（容器查询，见 head 里的共用排版）。
-         #ovr-preset 隐藏 select 仍是选中状态的唯一来源，标签条由 app.js 按它渲染。 -->
+         选单 change 处理在 app.js：切方案 = 预览其内容到表单，不生效。 -->
     <div class="card ovr-card" data-seq="SMPL0010">
       <h2 data-i18n="ovr.title">采样 / 思考参数（服务端覆盖）</h2>
       <details class="ovr-help">
@@ -407,13 +401,12 @@ html[data-theme="dark"] .ov-alert-title { color: #ff6b5e; }
         <p class="note muted ovr-hint" data-i18n="ovr.hint"></p>
       </details>
       <div class="ovr-presets">
-        <span class="ovr-presets-label muted" data-i18n="ovr.preset_label">方案</span>
-        <div class="ovr-chips" id="ovr-chips" role="tablist"></div>
+        <label class="ovr-presets-label muted" for="ovr-preset" data-i18n="ovr.preset_label">方案</label>
+        <select id="ovr-preset"></select>
         <div class="ovr-preset-tools">
           <button class="btn" id="ovr-preset-save" data-i18n="ovr.preset_save">另存为方案…</button>
           <button class="btn" id="ovr-preset-del" data-i18n="ovr.preset_del">删除方案</button>
         </div>
-        <select id="ovr-preset" class="hidden" aria-hidden="true" tabindex="-1"></select>
       </div>
       <div class="ovr-actions">
         <span class="ovr-state" id="ovr-preset-meta"></span>
