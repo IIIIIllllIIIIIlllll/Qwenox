@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Verify HTTP API sampling parameter validation, greedy logit_bias, and REPEAT wiring."""
+"""Verify HTTP API sampling parameter validation, greedy logit_bias, REPEAT wiring,
+and preset-pinned model ids ("<base>-<preset>" in /v1/models and requests)."""
 
 import argparse
 import json
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.request
 
 from api_disconnect_test import CONSOLE_FLAG, free_port, make_tokenizer, wait_for
 from api_regression_test import check, get, request
@@ -122,6 +124,8 @@ def run_tests(api_binary):
                         str(api_port),
                         "--overrides",
                         "",
+                        "--model",
+                        "test-suffix-model",
                     ],
                     cwd=root,
                     env=env,
@@ -300,6 +304,113 @@ def run_tests(api_binary):
                     "log-default-sampling-fields",
                     default,
                 )
+
+                # 7. Preset-pinned model ids: /v1/models lists "<base>-<preset>"
+                # for every preset; such an id applies that preset's table to
+                # just this request, while the bare id keeps the live table.
+                MODEL = "test-suffix-model"
+                for name, table in [
+                    (
+                        "A",
+                        {
+                            "temperature": {"mode": "force", "value": 0.1},
+                            "top_k": {"mode": "force", "value": 7},
+                        },
+                    ),
+                    ("B", {"temperature": {"mode": "force", "value": 0.9}}),
+                ]:
+                    status, _, raw = request(base, "/admin/presets", {"name": name, "table": table})
+                    check(status == 200, f"preset-{name}-created", f"got {status}: {raw[:300]}")
+
+                status, _, raw = get(base, "/v1/models")
+                check(status == 200, "models-200", f"got {status}")
+                ids = [m["id"] for m in json.loads(raw)["data"]]
+                check(
+                    ids == [MODEL, f"{MODEL}-默认", f"{MODEL}-A", f"{MODEL}-B"],
+                    "models-preset-ids",
+                    repr(ids),
+                )
+
+                def check_sample(name, want_temp, want_topk):
+                    gline = engine.last_gen()
+                    parts = gline.split()
+                    si = parts.index("SAMPLE") if "SAMPLE" in parts else -1
+                    check(
+                        si >= 0
+                        and abs(float(parts[si + 1]) - want_temp) < 1e-5
+                        and int(parts[si + 2]) == want_topk,
+                        name,
+                        gline,
+                    )
+
+                status, _, raw = request(
+                    base,
+                    "/v1/completions",
+                    {"model": f"{MODEL}-A", "prompt": "hi", "max_tokens": 4},
+                )
+                check(status == 200, "pin-a-200", raw[:500])
+                check_sample("pin-a-wire", 0.1, 7)
+                check(json.loads(raw)["model"] == f"{MODEL}-A", "pin-a-echo", raw[:300])
+
+                status, _, raw = request(
+                    base,
+                    "/v1/completions",
+                    {"model": f"{MODEL}-B", "prompt": "hi", "max_tokens": 4},
+                )
+                check(status == 200, "pin-b-200", raw[:500])
+                check_sample("pin-b-wire", 0.9, 20)
+                check(json.loads(raw)["model"] == f"{MODEL}-B", "pin-b-echo", raw[:300])
+
+                # The rewritten fields are reported in the response header.
+                header_req = urllib.request.Request(
+                    base + "/v1/completions",
+                    data=json.dumps(
+                        {"model": f"{MODEL}-A", "prompt": "hi", "max_tokens": 4}
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(header_req, timeout=20) as resp:
+                    ovr_header = resp.headers.get("x-qwenox-overrides", "")
+                check(
+                    "temperature" in ovr_header and "top_k" in ovr_header,
+                    "pin-a-header",
+                    ovr_header,
+                )
+
+                # The bare id follows the live override table; pinned ids keep
+                # using their preset instead.
+                status, _, raw = request(
+                    base,
+                    "/admin/overrides",
+                    {"temperature": {"mode": "force", "value": 0.33}},
+                )
+                check(status == 200, "live-override-200", f"got {status}: {raw[:300]}")
+                status, _, raw = request(
+                    base,
+                    "/v1/completions",
+                    {"model": MODEL, "prompt": "hi", "max_tokens": 4},
+                )
+                check(status == 200, "bare-live-200", raw[:500])
+                check_sample("bare-live-wire", 0.33, 20)
+                check(json.loads(raw)["model"] == MODEL, "bare-live-echo", raw[:300])
+                status, _, raw = request(
+                    base,
+                    "/v1/completions",
+                    {"model": f"{MODEL}-A", "prompt": "hi", "max_tokens": 4},
+                )
+                check(status == 200, "pin-a-over-live-200", raw[:500])
+                check_sample("pin-a-beats-live", 0.1, 7)
+
+                # Unknown suffixes are not errors: they behave like any unknown
+                # model id — live table applies, response reports the served id.
+                status, _, raw = request(
+                    base,
+                    "/v1/completions",
+                    {"model": f"{MODEL}-nope", "prompt": "hi", "max_tokens": 4},
+                )
+                check(status == 200, "unknown-suffix-200", raw[:500])
+                check_sample("unknown-suffix-wire", 0.33, 20)
+                check(json.loads(raw)["model"] == MODEL, "unknown-suffix-echo", raw[:300])
             except Exception:
                 log.flush()
                 log.seek(0)

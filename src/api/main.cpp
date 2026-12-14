@@ -1858,11 +1858,38 @@ void load_overrides() {
 
 enum class Api { Completions, Chat, Responses };
 
+// Per-request preset pinning through the model id: "<model>-<preset name>"
+// makes this request alone use that preset's override table instead of the
+// live one. Unknown suffixes are not errors: like any unknown model id they
+// fall back to the live override table.
+bool preset_for_model(const json& body, json* table) {
+    if (!body.contains("model") || !body["model"].is_string()) return false;
+    const std::string m = body["model"].get<std::string>();
+    const std::string base = effective_model();
+    if (m.size() <= base.size() + 1 || m.compare(0, base.size(), base) != 0 ||
+        m[base.size()] != '-')
+        return false;
+    std::lock_guard<std::mutex> lk(g_preset_mtx);
+    auto it = g_presets.find(m.substr(base.size() + 1));
+    if (it == g_presets.end()) return false;
+    *table = it.value();
+    return true;
+}
+
+// Model id reported in responses: the client's own id when it pins a preset,
+// so clients can tell which override table served the request; anything else
+// reports effective_model() as before.
+std::string response_model(const json& body) {
+    json ignored;
+    return preset_for_model(body, &ignored) ? body["model"].get<std::string>()
+                                            : effective_model();
+}
+
 // Rewrites `body` per the override table and reports the fields it changed in
 // the X-Qwenox-Overrides response header.
 void apply_overrides(json* body, Api api, http::Response* r) {
     json table;
-    {
+    if (!preset_for_model(*body, &table)) {
         std::lock_guard<std::mutex> lk(g_ovr_mtx);
         table = g_overrides;
     }
@@ -2993,10 +3020,31 @@ void handle_models(const http::Request&, http::Response* r, http::Stream*) {
     }
     json j;
     j["object"] = "list";
-    j["data"] = json::array({json{{"id", effective_model()},
-                                  {"object", "model"},
-                                  {"owned_by", "local"},
-                                  {"created", 0}}});
+    // The base id followed by one "<base>-<preset>" id per sampling preset
+    // (default preset first), so clients can pin an override table by
+    // choosing the model id.
+    const std::string base = effective_model();
+    std::vector<std::string> names;
+    {
+        std::lock_guard<std::mutex> lk(g_preset_mtx);
+        for (auto it = g_presets.begin(); it != g_presets.end(); ++it)
+            names.push_back(it.key());
+    }
+    std::sort(names.begin(), names.end());
+    const auto def = std::find(names.begin(), names.end(), kDefaultPreset);
+    if (def != names.end()) {
+        names.erase(def);
+        names.insert(names.begin(), kDefaultPreset);
+    }
+    j["data"] = json::array();
+    auto add = [&j](const std::string& id) {
+        j["data"].push_back(json{{"id", id},
+                                 {"object", "model"},
+                                 {"owned_by", "local"},
+                                 {"created", 0}});
+    };
+    add(base);
+    for (const auto& n : names) add(base + "-" + n);
     r->body = json_py::dumps(j, /*spaced=*/false);
 }
 
@@ -4442,11 +4490,12 @@ void handle_completions(const http::Request& q, http::Response* r, http::Stream*
         http::fail(400, "logprobs with stream=true is not supported in this build");
     const std::string id = make_id("cmpl-");
     const long long created = now_unix();
+    const std::string resp_model = response_model(body);
     auto frame_base = [&]() {
         json j;
         j["id"] = id;
         j["created"] = created;
-        j["model"] = effective_model();
+        j["model"] = resp_model;
         j["object"] = "text_completion";
         return j;
     };
@@ -5138,11 +5187,12 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
         http::fail(400, "logprobs with stream=true is not supported in this build");
     const std::string id = make_id("chatcmpl-");
     const long long created = now_unix();
+    const std::string resp_model = response_model(body);
     auto chunk = [&](json delta, const char* finish) {
         json j;
         j["id"] = id;
         j["created"] = created;
-        j["model"] = effective_model();
+        j["model"] = resp_model;
         j["object"] = "chat.completion.chunk";
         j["choices"] = json::array(
             {json{{"index", 0},
@@ -5190,7 +5240,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
         json j;
         j["id"] = id;
         j["created"] = created;
-        j["model"] = effective_model();
+        j["model"] = resp_model;
         j["object"] = "chat.completion";
         // finish_reason says why generation stopped, nothing else: a partial
         // tool call on a natural stop stays "stop" (never upgraded to
@@ -5290,7 +5340,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
         json u;
         u["id"] = id;
         u["created"] = created;
-        u["model"] = effective_model();
+        u["model"] = resp_model;
         u["object"] = "chat.completion.chunk";
         u["choices"] = json::array();
         u["usage"] = usage_json(o, spec.ids);
@@ -5390,6 +5440,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
 
     const std::string id = make_id("resp_");
     const long long created = now_unix();
+    const std::string resp_model = response_model(body);
     // Tokenized once the reasoning text is final; reported under
     // usage.output_tokens_details.reasoning_tokens.
     long long reasoning_tokens = 0;
@@ -5434,7 +5485,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
         response["object"] = "response";
         response["created_at"] = created;
         response["status"] = status;
-        response["model"] = effective_model();
+        response["model"] = resp_model;
         response["output"] = output;
         response["parallel_tool_calls"] = parallel_tool_calls;
         response["max_output_tokens"] =
@@ -6009,10 +6060,11 @@ json anthropic_to_chat(const json& in, std::string* prefill) {
     }
 
     // Anthropic sampling fields share the chat names; the rest are this
-    // server's chat extensions, accepted here too.
-    for (const char* k : {"max_tokens", "temperature", "top_p", "top_k", "stream", "seed",
-                          "min_p", "presence_penalty", "frequency_penalty", "repeat_last_n",
-                          "repeat_penalty", "logit_bias",
+    // server's chat extensions, accepted here too. "model" rides along so a
+    // "<base>-<preset>" id pins this request's override table.
+    for (const char* k : {"model", "max_tokens", "temperature", "top_p", "top_k", "stream",
+                          "seed", "min_p", "presence_penalty", "frequency_penalty",
+                          "repeat_last_n", "repeat_penalty", "logit_bias",
                           "enable_thinking", "preserve_thinking", "preserve_reasoning",
                           "auto_disable_thinking_with_tools", "reasoning_effort",
                           "tool_call_format", "max_tool_arg_chars", "max_tool_response_chars",
@@ -6205,6 +6257,7 @@ void messages_impl(const http::Request& q, http::Response* r, http::Stream* st) 
     const ToolSetup& tool_setup = p.tool_setup;
     const bool stream = bool_field(p.body, "stream", false) && st != nullptr;
     const std::string id = make_id("msg_");
+    const std::string resp_model = response_model(p.body);
 
     // Anthropic counts cache reads apart from input_tokens.
     auto usage = [&](const GenOutcome* o) {
@@ -6236,7 +6289,7 @@ void messages_impl(const http::Request& q, http::Response* r, http::Stream* st) 
         m["id"] = id;
         m["type"] = "message";
         m["role"] = "assistant";
-        m["model"] = effective_model();
+        m["model"] = resp_model;
         m["content"] = std::move(content);
         m["stop_reason"] = std::move(reason);
         m["stop_sequence"] = std::move(sequence);
