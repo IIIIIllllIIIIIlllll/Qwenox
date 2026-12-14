@@ -480,6 +480,11 @@ struct GpuModel {
   // Concurrent serve: called once no checkpoint is left to evict. Frees pages
   // held by other sequence slots (true -> retry) or throws KvOverflow.
   bool (*kv_starve_fn)(GpuModel&) = nullptr;
+  // Concurrent serve: notify kvstat snapshot after page table or refcount changes.
+  void (*kv_stat_fn)(const GpuModel&) = nullptr;
+  void notify_kv_stat() const {
+    if (kv_stat_fn) kv_stat_fn(*this);
+  }
   // Concurrent serve: GPU hand-off point between sequence slots (nullptr =
   // single sequence). Called only where no round-local state is live: spec
   // round tops, between prompt prefill chunks, between serial decode steps.
@@ -7791,6 +7796,7 @@ struct GpuModel {
     }
     CK(hipMemcpy(ptab + m0, seq.tab.data() + m0,
                  (size_t)(seq.mapped - m0) * 4, hipMemcpyHostToDevice));
+    notify_kv_stat();
     if (kv_mode == 2 && m0 == 0)
       fprintf(stderr, "[kvpage] seq map: logical 0 -> phys %d (free %d/%d)\n",
               seq.tab[0], kv_pool.nfree(), kv_pool_pages);
@@ -7828,6 +7834,7 @@ struct GpuModel {
     seq.replace(kv_pool, lp, p);
     CK(hipMemcpy(ptab + lp, &p, 4, hipMemcpyHostToDevice));
     kv_cow_count++;
+    notify_kv_stat();
     if (kv_mode == 2)
       fprintf(stderr, "[kvpage] cow logical %d: phys %d -> %d (free %d/%d)\n", lp,
               old, p, kv_pool.nfree(), kv_pool_pages);
@@ -7838,6 +7845,7 @@ struct GpuModel {
     if (!kv_paged) return {};
     if ((pos + KV_PAGE - 1) / KV_PAGE > kv_seq.mapped) kv_fatal("pin beyond mapped", pos);
     std::vector<int> v = kv_seq.pin(kv_pool, pos);
+    notify_kv_stat();
     if (kv_mode == 2)
       fprintf(stderr, "[kvpage] pin %zu pages for %d tokens (free %d/%d)\n", v.size(),
               pos, kv_pool.nfree(), kv_pool_pages);
@@ -7846,6 +7854,7 @@ struct GpuModel {
   void kv_unpin(const std::vector<int>& pages) {
     if (!kv_paged || pages.empty()) return;
     KvSeqTable::unpin(kv_pool, pages);
+    notify_kv_stat();
     if (kv_mode == 2)
       fprintf(stderr, "[kvpage] unpin %zu pages (free %d/%d)\n", pages.size(),
               kv_pool.nfree(), kv_pool_pages);
@@ -7858,6 +7867,7 @@ struct GpuModel {
     const int n = std::max(m1, kv_seq.mapped);
     if (n > 0)
       CK(hipMemcpy(d_ptab, kv_seq.tab.data(), (size_t)n * 4, hipMemcpyHostToDevice));
+    notify_kv_stat();
     if (kv_mode == 2) {
       fprintf(stderr, "[kvpage] adopt %d pages (was %d mapped, free %d/%d)\n",
               kv_seq.mapped, m1, kv_pool.nfree(), kv_pool_pages);
@@ -7877,6 +7887,7 @@ struct GpuModel {
     CK(hipDeviceSynchronize());
     CK(hipMemcpy(d_ptab + m0, kv_seq.tab.data() + m0, (size_t)(m1 - m0) * 4,
                  hipMemcpyHostToDevice));
+    notify_kv_stat();
     if (kv_mode == 2) {
       fprintf(stderr, "[kvpage] released %d pages (mapped %d, free %d/%d)\n",
               m1 - m0, m0, kv_pool.nfree(), kv_pool_pages);
@@ -11236,6 +11247,7 @@ struct GpuModel {
       const int64_t delta = est > prog_snap_last_est ? (est - prog_snap_last_est) : 0;
       perfsnap::write_prefill(bound_, (uint64_t)prog_req, (double)delta / siv,
                               (uint64_t)est, (uint64_t)prog_total);
+      kvstat::update_slot_progress(bound_, (int)est, "prefill");
       prog_snap_last = now;
       prog_snap_last_est = est;
     }

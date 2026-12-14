@@ -93,6 +93,26 @@ html[data-theme="dark"] .ov-alert-title { color: #ff6b5e; }
 .log-msg { margin: 0; white-space: pre-wrap; word-break: break-word;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.45; opacity: .92; }
 .log-meta { margin-left: auto; font-size: 12px; }
+/* KV 池监控卡（六套皮肤共用结构，边框/背景/文字全部继承皮肤） */
+html:not([data-style="faded"]) .kv-pool-card { margin-top: 16px; }
+.kv-seg-track { display: flex; align-items: stretch; overflow: hidden; }
+.kv-seg { height: 100%; min-width: 0; transition: width .25s ease; }
+.kv-seg-active { background: #2ea043; }
+.kv-seg-idle   { background: #d29922; }
+.kv-seg-rckpt  { background: #388bfd; }
+html[data-theme="dark"] .kv-seg-active { background: #3fb950; }
+html[data-theme="dark"] .kv-seg-idle   { background: #e3b341; }
+html[data-theme="dark"] .kv-seg-rckpt  { background: #58a6ff; }
+.kv-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 6px 0 10px;
+  font-size: 12px; font-variant-numeric: tabular-nums; }
+.kv-legend-item { display: inline-flex; align-items: center; gap: 6px; }
+.kv-dot { display: inline-block; width: 9px; height: 9px; border-radius: 2px; flex: none; }
+.kv-dot-free { border: 1px solid color-mix(in srgb, currentColor 40%, transparent); background: transparent; }
+#kv-slots-wrap { margin-top: 10px; }
+#kv-slots-table td { font-variant-numeric: tabular-nums; }
+.kv-mini-bar { display: inline-block; width: 48px; height: 6px; margin-left: 6px; vertical-align: 1px;
+  border: 1px solid color-mix(in srgb, currentColor 28%, transparent); border-radius: 2px; overflow: hidden; }
+.kv-mini-fill { display: block; height: 100%; background: currentColor; opacity: .72; }
 </style>
 <script>
   // 首帧前定好风格与明暗，避免先按默认皮肤画一帧再跳；按钮状态由 app.js initStyle/initTheme 同步
@@ -214,6 +234,25 @@ html[data-theme="dark"] .ov-alert-title { color: #ff6b5e; }
         <h2 data-i18n="ov.temp">温度</h2>
         <div id="temp-bars" class="bars"><span class="muted" data-i18n="common.loading">加载中…</span></div>
         <p class="note muted" id="temp-note"></p>
+      </div>
+    </div>
+    <div class="card kv-pool-card" data-seq="OVKV0060">
+      <h2 data-i18n="ov.kv">KV 池</h2>
+      <div id="kv-pool-bar" class="bars"><span class="muted" data-i18n="common.loading">加载中…</span></div>
+      <div id="kv-pool-legend" class="kv-legend hidden"></div>
+      <dl class="kv" id="ov-kv-meta"></dl>
+      <div class="table-wrap hidden" id="kv-slots-wrap">
+        <table class="table" id="kv-slots-table">
+          <thead><tr>
+            <th data-i18n="kv.th_slot">槽位</th>
+            <th data-i18n="kv.th_state">状态</th>
+            <th class="r" data-i18n="kv.th_ctx">上下文</th>
+            <th class="r" data-i18n="kv.th_mapped">池占用</th>
+            <th class="r" data-i18n="kv.th_share">共享 / 独占</th>
+            <th class="r" data-i18n="kv.th_req">请求 / 预留</th>
+          </tr></thead>
+          <tbody id="kv-slots-body"></tbody>
+        </table>
       </div>
     </div>
   </section>

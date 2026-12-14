@@ -2334,6 +2334,9 @@ struct Slot {
   uint64_t last_use = 0;  // LRU among idle slots
   uint64_t owner = 0;     // connection id of the last request (N=1 affinity)
   int reserved = 0;
+  int64_t req_id = 0;      // active (or last) request id on this slot
+  int prompt_tokens = 0;   // active (or last) request prompt token count
+  uint8_t stage = 0;       // 0=idle 1=prefill 2=decode 3=admitted
   // Set at admission: longest common prefix of the prompt with any idle
   // slot's live tokens when none continues it (0 for a live continuation).
   // Feeds the fork checkpoint (see fork_cut).
@@ -2584,6 +2587,9 @@ static int slot_admit(GpuModel& m, const std::vector<int>& ids, int max_tokens,
         sl.busy = true;
         sl.abort = false;
         sl.seq = ++g_seq;
+        sl.req_id = req;
+        sl.prompt_tokens = (int)ids.size();
+        sl.stage = 3;
         g_scv.notify_all();
         return s;
       }
@@ -2600,6 +2606,7 @@ static void slot_leave(int s) {
     std::lock_guard<std::mutex> lk(g_sm);
     g_slots[(size_t)s].busy = false;
     g_slots[(size_t)s].reserved = 0;
+    g_slots[(size_t)s].stage = 0;
     g_slots[(size_t)s].last_use = ++g_use;
   }
   g_scv.notify_all();
@@ -3080,11 +3087,97 @@ static bool dr_pool(GpuModel& m, const GpuModel::DrSeg& self) {
   return !req.dropped;
 }
 
+static thread_local bool tl_in_sm = false;
+
+static void publish_kvstat_locked(const GpuModel& m) {
+  KvPoolSnap snap;
+  snap.nslots = m.nslots;
+  snap.slot_ctx = m.maxctx;
+  snap.page_tokens = KV_PAGE;
+  snap.cow_count = m.kv_cow_count;
+  snap.kv_type = m.qsa_kv_nvfp4 ? "nvfp4"
+               : m.qsa_kv_q8    ? "q8"
+               : m.qsa_kv_fp16  ? "fp16"
+               : m.qsa_kv_fp32  ? "fp32"
+                                : "bf16";
+  if (m.mtp_avail) {
+    snap.mtp_kv_type = m.mtp_kv_nvfp4 ? "nvfp4"
+                     : m.mtp_kv_q8    ? "q8"
+                     : m.mtp_kv_fp16  ? "fp16"
+                     : m.mtp_kv_fp32  ? "fp32"
+                                      : "bf16";
+  }
+  rckpt::stats(&snap.rckpt_enabled, &snap.rckpt_states, &snap.rckpt_cap, &snap.rckpt_nodes);
+
+  const int n = std::min(m.nslots, (int)g_slots.size());
+  snap.slots.resize((size_t)n);
+  std::vector<kvstat::SlotPagesView> views((size_t)n);
+  for (int i = 0; i < n; i++) {
+    const Slot& sl = g_slots[(size_t)i];
+    KvSlotSnap& dst = snap.slots[(size_t)i];
+    dst.slot = i;
+    dst.busy = sl.busy;
+    dst.req_id = sl.req_id;
+    dst.prompt_tokens = sl.prompt_tokens;
+    dst.max_tokens = m.maxctx;
+    dst.mtp_live = sl.mtp_live;
+    const int pos = m.slot_pos(i);
+    dst.tokens = sl.busy ? std::max(0, pos) : (int)sl.hist.size();
+    if (sl.busy) {
+      dst.stage = sl.stage == 1 ? "prefill" : (sl.stage == 2 ? "decode" : "busy");
+    } else {
+      const int mp = m.kv_paged ? m.slot_pages(i) : 0;
+      dst.stage = (mp > 0 || dst.tokens > 0) ? "cached" : "empty";
+    }
+    if (m.kv_paged) {
+      const KvSeqTable& kt = m.slot_kv_seq(i);
+      views[(size_t)i] = {sl.busy, sl.reserved, kt.tab.data(), kt.mapped};
+    }
+  }
+
+  if (m.kv_paged) {
+    kvstat::compute_paged_breakdown(
+        m.kv_pool_pages, KV_PAGE,
+        m.kv_pool.ref.empty() ? nullptr : m.kv_pool.ref.data(),
+        views, &snap);
+  } else {
+    snap.paged = false;
+    snap.pool_pages = 0;
+    snap.pool_tokens = m.nslots * m.maxctx;
+    int used = 0;
+    for (int i = 0; i < n; i++) {
+      snap.slots[(size_t)i].mapped_tokens = snap.slots[(size_t)i].tokens;
+      used += snap.slots[(size_t)i].tokens;
+    }
+    snap.used_tokens = std::min(snap.pool_tokens, used);
+    snap.free_tokens = std::max(0, snap.pool_tokens - snap.used_tokens);
+  }
+  kvstat::publish(std::move(snap));
+}
+
+static void publish_kvstat(const GpuModel& m) {
+  if (tl_in_sm) {
+    publish_kvstat_locked(m);
+    return;
+  }
+  std::lock_guard<std::mutex> lk(g_sm);
+  publish_kvstat_locked(m);
+}
+
+static void kv_stat_hook(const GpuModel& m) {
+  publish_kvstat(m);
+}
+
 // GpuModel::kv_starve_fn (pool dry after rckpt eviction), GPU owner only.
 static bool starve(GpuModel& m) {
   const int cur = tl_slot;
   if (cur < 0) return false;
   std::lock_guard<std::mutex> lk(g_sm);
+  struct SmScope {
+    bool prev;
+    SmScope() : prev(tl_in_sm) { tl_in_sm = true; }
+    ~SmScope() { tl_in_sm = prev; }
+  } sm_scope;
   const int n = (int)g_slots.size();
   int v = -1;
   for (int i = 0; i < n; i++) {
@@ -3099,6 +3192,7 @@ static bool starve(GpuModel& m) {
     m.slot_reset(v, cur);
     g_slots[(size_t)v].hist.clear();
     g_slots[(size_t)v].mtp_live = false;
+    publish_kvstat_locked(m);
     return true;
   }
   const uint64_t mine = g_slots[(size_t)cur].seq;
@@ -3113,6 +3207,7 @@ static bool starve(GpuModel& m) {
             "(%d pages) for slot %d\n", log_ts(), v, m.slot_pages(v), cur);
     m.slot_reset(v, cur);
     g_slots[(size_t)v].abort = true;
+    publish_kvstat_locked(m);
     return true;
   }
   throw KvOverflow("KV pool exhausted: concurrent contexts exceed the shared pool");
@@ -3216,16 +3311,19 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
   tl_slot = s;
   m.bind(s);
   m.pf_end = 0;  // not ingesting a prompt yet (a thrown earlier request may have left it)
+  publish_kvstat(m);
   // Leaving: the slot turns idle while this worker still owns the GPU, so a
   // starving peer never sees a finished request as busy.
   struct Lease {
+    GpuModel& m;
     int s;
     ~Lease() {
       tl_slot = -1;
       slot_leave(s);
+      publish_kvstat(m);
       g_turn.release();
     }
-  } lease{s};
+  } lease{m, s};
   Slot& sl = g_slots[(size_t)s];
   std::vector<int>& hist = sl.hist;
   bool& mtp_live = sl.mtp_live;
@@ -3659,6 +3757,11 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
         rec.s_buf.put();
       };
     }
+    {
+      std::lock_guard<std::mutex> lk(g_sm);
+      sl.stage = 1;
+      publish_kvstat_locked(m);
+    }
     for (size_t cc : cuts) {
       std::vector<int> seg(g.ids.begin() + done_upto, g.ids.begin() + cc);
       cur = m.prefill_batch(seg, (int)done_upto, true, false, &cancel);
@@ -3721,6 +3824,11 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     // stall while the full asynchronous capture path is being designed.
     // prompt-end RAM checkpoint (cheap, deduped)
     rckpt::save(m, hist, use_spec || chain_mtp);
+    {
+      std::lock_guard<std::mutex> lk(g_sm);
+      sl.stage = 2;
+      publish_kvstat_locked(m);
+    }
     auto d0 = std::chrono::steady_clock::now();
     int ngen = 0;
     bool dead = false;
@@ -3749,6 +3857,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
                                m.live_spec_rounds > 0 && m.live_spec_proposed
                                    ? 100.0 * snap_acc / (double)m.live_spec_proposed
                                    : -1.0);
+        kvstat::update_slot_progress(s, m.pos, "decode");
         dl_snap_last = now;
         dl_snap_last_ngen = ngen;
       }
@@ -4997,6 +5106,8 @@ static void conn_main(GpuModel& m, sockfd_t cfd, const kvsnap::Cfg& kvs) {
       alive = c.send(mb);
     } else if (verb == "WEIGHTS") {
       alive = c.send("W " + build_weights_json(m, kvs) + "\n");
+    } else if (verb == "KVSTAT") {
+      alive = c.send("KV " + kvstat::to_json(kvstat::snapshot()) + "\n");
     } else if (verb == "KVSYNC") {
       // wait until every in-flight turn committed and the SSD writer is
       // idle (tests/ops); replies "K <ckpts> <pages> <mtp> <bytes>"
@@ -5372,6 +5483,8 @@ static int run(GpuModel& m, const std::string& host, int port) {
   }
   rckpt::scale_for_slots(m.nslots,
                          m.kv_paged && m.kv_lpages > 0 ? m.kv_pool_pages / m.kv_lpages : 1);
+  m.kv_stat_fn = &kv_stat_hook;
+  publish_kvstat(m);
   rckpt::prewarm(m.kv_nl > g_cfg.layers / 4);  // pinned checkpoint pool, background
   fprintf(stderr, "serve: listening on %s:%d (maxctx %d, %d slot%s)\n", host.c_str(), port,
           m.maxctx, m.nslots, m.nslots > 1 ? "s" : "");

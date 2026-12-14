@@ -286,6 +286,11 @@ bool EngineClient::send_ping_pong_c(const char* verb, std::string* line, std::st
             *line = l;
             return true;
         }
+        if (verb[0] == 'K' && !l.empty() &&
+            ((l.size() >= 3 && l[0] == 'K' && l[1] == 'V' && l[2] == ' ') || l[0] == 'E')) {
+            *line = l;
+            return true;
+        }
     }
 }
 
@@ -305,6 +310,10 @@ bool EngineClient::memory(std::string* line, std::string* err) {
 
 bool EngineClient::weights(std::string* line, std::string* err) {
     return send_ping_pong_c("WEIGHTS", line, err);
+}
+
+bool EngineClient::kv_stat(std::string* line, std::string* err) {
+    return send_ping_pong_c("KVSTAT", line, err);
 }
 
 bool EngineClient::viz(const std::string& args, std::string* line, std::string* err) {

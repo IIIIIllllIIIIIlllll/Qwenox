@@ -1,4 +1,5 @@
 #include "../../src/kv_admission.h"
+#include "../../src/kvstat.h"
 #include "../../src/vision_memory.h"
 
 #include <array>
@@ -477,6 +478,78 @@ static void test_churn() {
   std::puts("PASS four-thread admission/reset churn (400 requests)");
 }
 
+static void test_kvstat_breakdown() {
+  // Pool of 10 pages (2560 tokens):
+  //   p0, p1: shared by active slot 0, idle slot 1, and rckpt (ref = 3) -> active_pages
+  //   p2: exclusive to active slot 0 (ref = 1) -> active_pages
+  //   p3: idle slot 1 + rckpt (ref = 2) -> idle_slot_pages
+  //   p4: exclusive to idle slot 1 (ref = 1) -> idle_slot_pages
+  //   p5, p6: pinned only by rckpt (ref = 1 each) -> rckpt_only_pages
+  //   p7..p9: free (ref = 0) -> free_pages
+  std::vector<uint16_t> ref = {3, 3, 1, 2, 1, 1, 1, 0, 0, 0};
+  const int tab0[] = {0, 1, 2};
+  const int tab1[] = {0, 1, 3, 4};
+  KvPoolSnap snap;
+  snap.nslots = 3;
+  snap.slot_ctx = 4096;
+  snap.slots.resize(3);
+  snap.slots[0].slot = 0;
+  snap.slots[0].busy = true;
+  snap.slots[0].stage = "decode";
+  snap.slots[0].tokens = 600;
+  snap.slots[1].slot = 1;
+  snap.slots[1].busy = false;
+  snap.slots[1].stage = "cached";
+  snap.slots[1].tokens = 900;
+  snap.slots[2].slot = 2;
+  snap.slots[2].busy = false;
+  snap.slots[2].stage = "empty";
+  snap.slots[2].tokens = 0;
+
+  std::vector<kvstat::SlotPagesView> views = {
+      {true, 5, tab0, 3},
+      {false, 0, tab1, 4},
+      {false, 0, nullptr, 0},
+  };
+  kvstat::compute_paged_breakdown(10, 256, ref.data(), views, &snap);
+  require(snap.paged && snap.pool_pages == 10 && snap.pool_tokens == 2560, "kvstat pool size");
+  require(snap.used_pages == 7 && snap.free_pages == 3, "kvstat used/free");
+  require(snap.active_pages == 3, "kvstat active pages");
+  require(snap.idle_slot_pages == 2, "kvstat idle slot pages");
+  require(snap.rckpt_only_pages == 2, "kvstat rckpt-only pages");
+  require(snap.active_pages + snap.idle_slot_pages + snap.rckpt_only_pages == snap.used_pages,
+          "kvstat additive invariant");
+  require(snap.shared_pages == 3, "kvstat shared pages (p0,p1,p3)");
+  require(snap.rckpt_pinned_pages == 5, "kvstat rckpt pinned pages (p0,p1,p3,p5,p6)");
+  require(snap.reserved_pages == 5, "kvstat reserved pages");
+  require(snap.slots[0].mapped_pages == 3 && snap.slots[0].shared_pages == 2 &&
+              snap.slots[0].exclusive_pages == 1 && snap.slots[0].reserved_pages == 5,
+          "kvstat slot 0 counts");
+  require(snap.slots[1].mapped_pages == 4 && snap.slots[1].shared_pages == 3 &&
+              snap.slots[1].exclusive_pages == 1 && snap.slots[1].reserved_pages == 0,
+          "kvstat slot 1 counts");
+  require(snap.slots[2].mapped_pages == 0 && snap.slots[2].shared_pages == 0 &&
+              snap.slots[2].exclusive_pages == 0,
+          "kvstat slot 2 empty");
+
+  kvstat::publish(snap);
+  kvstat::update_slot_progress(0, 712, "decode");
+  kvstat::update_slot_progress(1, 999, "decode");  // idle slot must ignore progress update
+  KvPoolSnap got = kvstat::snapshot();
+  require(got.slots[0].tokens == 712 && got.slots[0].stage == "decode",
+          "kvstat progress updates busy slot");
+  require(got.slots[1].tokens == 900 && got.slots[1].stage == "cached",
+          "kvstat progress ignores idle slot");
+  const std::string js = kvstat::to_json(got);
+  require(js.find("\"pool_pages\":10") != std::string::npos &&
+              js.find("\"active_pages\":3") != std::string::npos &&
+              js.find("\"idle_slot_pages\":2") != std::string::npos &&
+              js.find("\"rckpt_only_pages\":2") != std::string::npos &&
+              js.find("\"tokens\":712") != std::string::npos,
+          "kvstat json serialization");
+  std::puts("PASS kvstat paged breakdown, progress update, and JSON");
+}
+
 int main() {
   try {
     test_arithmetic();
@@ -488,6 +561,7 @@ int main() {
     test_vision_arena_split();
     test_continuation_and_single_slot();
     test_churn();
+    test_kvstat_breakdown();
     std::puts("ALL PASS (KV admission host regression)");
     return 0;
   } catch (const std::exception& error) {

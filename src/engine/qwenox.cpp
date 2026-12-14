@@ -153,6 +153,7 @@
 #include "../kv_admission.h"
 #include "../vision_memory.h"
 #include "../perfsnap.h"
+#include "../kvstat.h"
 #include "../version.h"
 #include "../crashdiag.h"  // 崩溃报告 / 飞行记录（CK 记录调用点，见 00_platform.inc）
 #include "../api/tokenizer.h"

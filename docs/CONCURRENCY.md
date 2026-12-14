@@ -243,6 +243,20 @@ prefill/decode/TTFT 的计时口径一致。字段写入前产生的旧记录没
   汇总峰值并发 >1 的请求占比与最高并发路数。
 - API  stderr 的 `REQ <id> end ...` 行带 `conc=<峰值>`。
 
+## 观测：KV 页池与槽位实时占用
+
+引擎维护一份独立的轻量 KV 页池快照（`src/kvstat.h`），在页表分配、写时复制、检查点钉住/释放、槽位准入/离开时同步更新，并随 prefill/decode 50 ms 节拍刷新活跃槽位实时上下文 token 数；查询只读该快照，不抢 GPU 锁、不阻塞推理。
+
+- **引擎控制命令**：`KVSTAT`（走控制连接，返回 `KV <json>`）。
+- **API 端点**：`GET /kv`（`Cache-Control: no-store`），返回全局与逐槽 JSON 快照：
+  - 全局：`paged`、`page_tokens`（256）、`pool_pages`/`pool_tokens`、`used_pages`/`used_tokens`、`free_pages`/`free_tokens`、`shared_pages`（`ref > 1` 共享页数）、`reserved_pages`（活跃槽位准入预留总页数）、`cow_count`、`kv_type`、`mtp_kv_type`、`rckpt`（`enabled`/`states`/`cap`/`nodes`/`pinned_pages`）。
+  - 互斥物理页拆解（满足 `active_pages + idle_slot_pages + rckpt_only_pages == used_pages`）：
+    - `active_pages`：至少被 1 个活跃槽位映射的物理页；
+    - `idle_slot_pages`：未被活跃槽位映射、但仍被空闲热槽缓存的物理页；
+    - `rckpt_only_pages`：未被任何槽位映射、仅被 RAM 检查点钉住的物理页。
+  - 逐槽 `slots[]`：`slot`、`busy`、`stage`（`prefill`/`decode`/`busy`/`cached`/`empty`）、`req`、`tokens`（实时上下文长度）、`prompt_tokens`、`mapped_pages`/`mapped_tokens`、`shared_pages`/`exclusive_pages`、`reserved_pages`、`max_tokens`、`mtp_live`。
+- **控制台界面**：网页控制台「总览」页内置「KV 池」卡片，每 2 秒轮询 `/kv`，以分段进度条展示活跃会话、空闲热槽、仅检查点与空闲容量，并按槽位列出每路上下文长度、池占用、共享/独占页数与预留状态。
+
 ## 验证
 
 吞吐行为用 `tools/bench/conc_bench.py`（OpenAI 接口，1/2/4/8 并发档，报聚合 tok/s、
@@ -250,8 +264,8 @@ prefill/decode/TTFT 的计时口径一致。字段写入前产生的旧记录没
 
     python tools/bench/conc_bench.py --levels 1,2,4 --rpw 2
 
-KV 准入与视觉显存恢复测试不需要主模型：`python tools/kv/kv_admission_test.py`
-覆盖分配前排队、恢复、取消和持续不足；`python tools/vision_oom_test.py --engine
+KV 准入、KV 池快照统计与视觉显存恢复测试不需要主模型：`python tools/kv/kv_admission_test.py`
+覆盖分配前排队、恢复、取消、持续不足以及分页物理页归属拆解与 JSON 序列化；`python tools/vision_oom_test.py --engine
 build/qwenox-engine-win.exe` 用真实视觉塔逐一注入 ViT 分配失败，检查正常基线
 与请求级错误。测试注入变量 `QWENOX_VISION_OOM_AT=1..16`（工作区第 N 次分配）和
 `QWENOX_VISION_EMBED_OOM=1`（图像 embedding）默认关闭，且每进程最多触发一次；

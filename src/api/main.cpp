@@ -3124,6 +3124,36 @@ void handle_weights(const http::Request&, http::Response* r, http::Stream*) {
     r->body = json_py::dumps(j, /*spaced=*/false);
 }
 
+// GET /kv — 共享 KV 页池与各序列槽位实时上下文占用快照。
+void handle_kv(const http::Request&, http::Response* r, http::Stream*) {
+    r->set("Cache-Control", "no-store");
+    std::string line, err;
+    {
+        std::lock_guard<std::mutex> lk(g_conn_mtx);
+        if (!g_ctl.connected()) g_ctl.connect(g_cfg.engine_addr, &err);
+    }
+    if (!g_ctl.kv_stat(&line, &err)) {
+        r->status = 502;
+        r->body = http::error_json("engine kv query failed: " + err,
+                                   "server_error", "server_error");
+        return;
+    }
+    if (line.size() < 3 || line[0] != 'K' || line[1] != 'V' || line[2] != ' ') {
+        r->status = 501;
+        r->body = http::error_json("engine does not support KVSTAT query",
+                                   "not_implemented", "unsupported_engine");
+        return;
+    }
+    json j = json::parse(line.substr(3), nullptr, false);
+    if (j.is_discarded() || !j.is_object()) {
+        r->status = 500;
+        r->body = http::error_json("invalid engine kv reply",
+                                   "server_error", "server_error");
+        return;
+    }
+    r->body = json_py::dumps(j, /*spaced=*/false);
+}
+
 // Fast single-pass enrichment for engine VIZ JSON without DOM-parsing large
 // routing arrays ("e"/"w"/"c"/"h") or base64 blobs ("r"). Scans only inside
 // "items":[...] for "t":<id> and "k":[...] outside string literals, inserting
@@ -7207,6 +7237,7 @@ int main(int argc, char** argv) {
     srv.on("GET", "/v1/models", handle_models);
     srv.on("GET", "/health", handle_health);
     srv.on("GET", "/memory", handle_memory);
+    srv.on("GET", "/kv", handle_kv);
     srv.on("GET", "/weights", handle_weights);
     srv.on("GET", "/power", handle_power);
     srv.on("GET", "/viz", handle_viz);

@@ -26,7 +26,7 @@ const I18N = {
     "common.requests": "请求数",
     "stamp.updated": "更新", "stamp.failed": "请求失败",
     "ov.status": "服务状态", "ov.perf": "实时性能", "ov.model": "模型配置",
-    "ov.mem": "显存与内存", "ov.power": "功耗",
+    "ov.mem": "显存与内存", "ov.power": "功耗", "ov.kv": "KV 池",
     "perf.state": "当前阶段", "perf.decode": "解码速率", "perf.prefill": "填充速率",
     "perf.accept": "投机接受率", "perf.pp_prog": "填充进度",
     "perf.offline": "未连接", "perf.idle": "空闲",
@@ -79,6 +79,18 @@ const I18N = {
     "mem.vram_peak": "引擎显存峰值", "mem.rss": "常驻主机内存 RSS",
     "mem.pinned": "锁页内存", "mem.accessible": "可访问已提交",
     "mem.offline": "引擎未连接（/memory 不可用）",
+    "kv.pool": "页池占用", "kv.active": "活跃会话", "kv.idle_cache": "空闲热槽",
+    "kv.rckpt_only": "仅检查点", "kv.free": "空闲可用",
+    "kv.type": "KV 精度", "kv.shared": "共享页 / COW", "kv.reserved": "准入预留",
+    "kv.rckpt": "RAM 检查点", "kv.rckpt_off": "未启用",
+    "kv.rckpt_pinned": "钉住 {p} 页", "kv.pages": "{n} 页",
+    "kv.cow": "COW {n} 次", "kv.unpaged": "非分页模式（单槽独占）",
+    "kv.offline": "引擎未连接（/kv 不可用）", "kv.unsupported": "引擎版本不支持 KV 池监控",
+    "kv.th_slot": "槽位", "kv.th_state": "状态", "kv.th_ctx": "上下文",
+    "kv.th_mapped": "池占用", "kv.th_share": "共享 / 独占", "kv.th_req": "请求 / 预留",
+    "kv.st_prefill": "填充中", "kv.st_decode": "解码中", "kv.st_busy": "运行中",
+    "kv.st_cached": "热缓存", "kv.st_empty": "空闲",
+    "kv.resv_tag": "预留 {n} 页",
     "ovr.on": "开", "ovr.off": "关",
     "usage.range": "范围", "usage.d7": "近 7 天", "usage.d14": "近 14 天",
     "usage.d30": "近 30 天",
@@ -216,7 +228,7 @@ const I18N = {
     "common.requests": "Requests",
     "stamp.updated": "Updated", "stamp.failed": "request failed",
     "ov.status": "Service status", "ov.perf": "Live performance", "ov.model": "Model config",
-    "ov.mem": "VRAM & memory", "ov.power": "Power",
+    "ov.mem": "VRAM & memory", "ov.power": "Power", "ov.kv": "KV pool",
     "perf.state": "Stage", "perf.decode": "Decode", "perf.prefill": "Prefill",
     "perf.accept": "Draft accept", "perf.pp_prog": "Prefill",
     "perf.offline": "offline", "perf.idle": "idle",
@@ -269,6 +281,18 @@ const I18N = {
     "mem.vram_peak": "Engine VRAM peak", "mem.rss": "RSS (host)",
     "mem.pinned": "Pinned memory", "mem.accessible": "Accessible committed",
     "mem.offline": "engine offline (/memory unavailable)",
+    "kv.pool": "Pool usage", "kv.active": "Active", "kv.idle_cache": "Idle slots",
+    "kv.rckpt_only": "Ckpt-only", "kv.free": "Free",
+    "kv.type": "KV type", "kv.shared": "Shared / COW", "kv.reserved": "Admitted resv.",
+    "kv.rckpt": "RAM checkpoints", "kv.rckpt_off": "disabled",
+    "kv.rckpt_pinned": "{p} pinned pages", "kv.pages": "{n} pages",
+    "kv.cow": "{n} COW", "kv.unpaged": "unpaged mode (single slot)",
+    "kv.offline": "engine offline (/kv unavailable)", "kv.unsupported": "engine does not support KV pool monitoring",
+    "kv.th_slot": "Slot", "kv.th_state": "Stage", "kv.th_ctx": "Context",
+    "kv.th_mapped": "Pool mapped", "kv.th_share": "Shared / Excl.", "kv.th_req": "Req / Resv.",
+    "kv.st_prefill": "prefill", "kv.st_decode": "decode", "kv.st_busy": "busy",
+    "kv.st_cached": "cached", "kv.st_empty": "empty",
+    "kv.resv_tag": "resv {n}p",
     "ovr.on": "on", "ovr.off": "off",
     "usage.range": "Range", "usage.d7": "7 days", "usage.d14": "14 days",
     "usage.d30": "30 days",
@@ -437,7 +461,7 @@ document.getElementById("lang-btn").addEventListener("click", () => {
   try { localStorage.setItem("qwenox-lang", LANG); } catch (e) { /* 同上 */ }
   applyLang();
   // 动态文案（徽章/表格外新增文本/时间戳）随当前页面重渲染，不重新发请求
-  if (currentPage === "overview") { refreshHealth(); refreshMemory(); refreshPower(); renderPerf(lastPerf); }
+  if (currentPage === "overview") { refreshHealth(); refreshMemory(); refreshPower(); renderPerf(lastPerf); renderKv(lastKv); }
   else if (currentPage === "weights") { if (weightsCache) renderWeights(weightsCache); }
   else if (currentPage === "usage") { if (usageCache.buckets.length) renderUsage(); }
   else if (currentPage === "requests") renderRequests();
@@ -815,6 +839,7 @@ function enterOverview() {
   refreshHealth();
   refreshMemory();
   refreshPower();
+  refreshKv();
   openPerfStream();
   if (ovTimer) clearInterval(ovTimer);
   let tick = 0;
@@ -822,6 +847,7 @@ function enterOverview() {
     if (currentPage !== "overview" || document.hidden) return;
     refreshHealth();
     refreshPower();
+    refreshKv();
     if (++tick % 5 === 0) refreshMemory();
   }, 2000);
   // 离开页面时停掉轮询与实时流
@@ -1261,6 +1287,202 @@ async function refreshMemory() {
   } catch (e) {
     bars.textContent = t("mem.offline");
     bars.classList.add("muted");
+  }
+}
+
+let lastKv = null;
+let lastKvErr = null;
+
+function fmtTokShort(n) {
+  if (n == null || !isFinite(n)) return "—";
+  if (n >= 1048576 && n % 1024 === 0) return (n / 1048576).toFixed(n % 1048576 === 0 ? 0 : 2) + "M";
+  return fmtInt(n);
+}
+
+function renderKv(k) {
+  const barBox = document.getElementById("kv-pool-bar");
+  const legBox = document.getElementById("kv-pool-legend");
+  const metaEl = document.getElementById("ov-kv-meta");
+  const wrap = document.getElementById("kv-slots-wrap");
+  const tbody = document.getElementById("kv-slots-body");
+  if (!barBox || !metaEl) return;
+  if (!k) {
+    barBox.textContent = lastKvErr === 501 ? t("kv.unsupported") : t("kv.offline");
+    barBox.classList.add("muted");
+    legBox.classList.add("hidden");
+    metaEl.textContent = "";
+    wrap.classList.add("hidden");
+    return;
+  }
+  barBox.classList.remove("muted");
+  barBox.textContent = "";
+
+  const totalTok = k.pool_tokens || 0;
+  const usedTok = k.used_tokens || 0;
+  const pct = totalTok > 0 ? (usedTok / totalTok * 100) : 0;
+
+  const row = document.createElement("div");
+  row.className = "bar-row";
+  const lbl = document.createElement("span");
+  lbl.className = "bar-label";
+  lbl.textContent = t("kv.pool");
+  const tr = document.createElement("div");
+  tr.className = "bar-track kv-seg-track";
+  if (k.paged && k.pool_pages > 0) {
+    const segs = [
+      ["kv-seg-active", k.active_pages || 0],
+      ["kv-seg-idle", k.idle_slot_pages || 0],
+      ["kv-seg-rckpt", k.rckpt_only_pages || 0],
+    ];
+    for (const [cls, pg] of segs) {
+      if (pg <= 0) continue;
+      const s = document.createElement("div");
+      s.className = "kv-seg " + cls;
+      s.style.width = (pg / k.pool_pages * 100).toFixed(2) + "%";
+      tr.appendChild(s);
+    }
+  } else {
+    const fl = document.createElement("div");
+    fl.className = "bar-fill";
+    fl.style.width = Math.min(100, pct).toFixed(1) + "%";
+    tr.appendChild(fl);
+  }
+  const val = document.createElement("span");
+  val.className = "bar-value";
+  val.textContent = fmtInt(usedTok) + " / " + fmtInt(totalTok) + " tok (" + pct.toFixed(1) + "%)" +
+    (k.paged ? " · " + fmtInt(k.used_pages) + "/" + fmtInt(k.pool_pages) + (LANG === "zh" ? " 页" : "p") : "");
+  row.append(lbl, tr, val);
+  barBox.appendChild(row);
+
+  if (k.paged && k.pool_pages > 0) {
+    legBox.classList.remove("hidden");
+    legBox.textContent = "";
+    const items = [
+      ["kv-seg-active", t("kv.active"), k.active_tokens || 0, k.active_pages || 0],
+      ["kv-seg-idle", t("kv.idle_cache"), k.idle_slot_tokens || 0, k.idle_slot_pages || 0],
+      ["kv-seg-rckpt", t("kv.rckpt_only"), k.rckpt_only_tokens || 0, k.rckpt_only_pages || 0],
+      ["kv-dot-free", t("kv.free"), k.free_tokens || 0, k.free_pages || 0],
+    ];
+    for (const [dotCls, name, toks, pgs] of items) {
+      const it = document.createElement("span");
+      it.className = "kv-legend-item";
+      const d = document.createElement("span");
+      d.className = "kv-dot " + dotCls;
+      const tx = document.createElement("span");
+      tx.textContent = name + ": " + fmtInt(toks) + " tok (" + fmtMsg("kv.pages", { n: fmtInt(pgs) }) + ")";
+      it.append(d, tx);
+      legBox.appendChild(it);
+    }
+  } else {
+    legBox.classList.add("hidden");
+  }
+
+  const metaRows = [];
+  const kvTypeText = (k.kv_type || "—") +
+    (k.mtp_kv_type ? " · MTP " + k.mtp_kv_type : "") +
+    (!k.paged ? " · " + t("kv.unpaged") : "");
+  metaRows.push([t("kv.type"), kvTypeText]);
+  if (k.paged) {
+    metaRows.push([t("kv.shared"),
+      fmtMsg("kv.pages", { n: fmtInt(k.shared_pages || 0) }) +
+      " (" + fmtInt(k.shared_tokens || 0) + " tok) · " +
+      fmtMsg("kv.cow", { n: fmtInt(k.cow_count || 0) })]);
+    if ((k.reserved_pages || 0) > 0 || (k.nslots || 1) > 1) {
+      metaRows.push([t("kv.reserved"),
+        fmtInt(k.reserved_tokens || 0) + " tok (" +
+        fmtMsg("kv.pages", { n: fmtInt(k.reserved_pages || 0) }) + ")"]);
+    }
+  }
+  const rc = k.rckpt;
+  if (rc) {
+    metaRows.push([t("kv.rckpt"),
+      rc.enabled
+        ? fmtInt(rc.states || 0) + " / " + fmtInt(rc.cap || 0) +
+          (rc.nodes ? " (" + fmtInt(rc.nodes) + (LANG === "zh" ? " 节点" : " nodes") + ")" : "") +
+          (k.paged ? " · " + fmtMsg("kv.rckpt_pinned", { p: fmtInt(rc.pinned_pages || 0) }) : "")
+        : t("kv.rckpt_off")]);
+  }
+  fillKv(metaEl, metaRows);
+
+  const slots = Array.isArray(k.slots) ? k.slots : [];
+  if (slots.length === 0) {
+    wrap.classList.add("hidden");
+    return;
+  }
+  wrap.classList.remove("hidden");
+  tbody.textContent = "";
+  for (const s of slots) {
+    const trEl = document.createElement("tr");
+    const tdSlot = document.createElement("td");
+    tdSlot.textContent = "#" + s.slot;
+
+    const tdState = document.createElement("td");
+    const stKey = "kv.st_" + (s.stage || (s.busy ? "busy" : "empty"));
+    const pCls = s.busy ? "busy" : (s.stage === "cached" ? "ok" : "");
+    tdState.appendChild(pill(t(stKey), pCls));
+
+    const tdCtx = document.createElement("td");
+    tdCtx.className = "r";
+    const maxT = s.max_tokens || k.slot_ctx || 0;
+    const ctxPct = maxT > 0 ? (s.tokens / maxT * 100) : 0;
+    tdCtx.textContent = fmtInt(s.tokens || 0) + " / " + fmtTokShort(maxT) +
+      (s.tokens > 0 ? " (" + ctxPct.toFixed(1) + "%)" : "");
+
+    const tdMap = document.createElement("td");
+    tdMap.className = "r";
+    const mapTok = s.mapped_tokens || 0;
+    const poolShare = totalTok > 0 ? (mapTok / totalTok * 100) : 0;
+    tdMap.appendChild(document.createTextNode(
+      k.paged
+        ? fmtInt(mapTok) + " tok (" + fmtInt(s.mapped_pages || 0) + (LANG === "zh" ? " 页" : "p") + ")"
+        : fmtInt(mapTok) + " tok"
+    ));
+    if (totalTok > 0 && mapTok > 0) {
+      const mb = document.createElement("span");
+      mb.className = "kv-mini-bar";
+      mb.title = poolShare.toFixed(1) + "%";
+      const mf = document.createElement("span");
+      mf.className = "kv-mini-fill";
+      mf.style.width = Math.min(100, poolShare).toFixed(1) + "%";
+      mb.appendChild(mf);
+      tdMap.appendChild(mb);
+    }
+
+    const tdSh = document.createElement("td");
+    tdSh.className = "r";
+    tdSh.textContent = k.paged
+      ? fmtInt(s.shared_pages || 0) + " / " + fmtInt(s.exclusive_pages || 0) + (LANG === "zh" ? " 页" : "p")
+      : "—";
+
+    const tdReq = document.createElement("td");
+    tdReq.className = "r";
+    const parts = [];
+    if (s.req > 0) parts.push("#" + s.req);
+    if (s.busy && s.reserved_pages > 0) parts.push(fmtMsg("kv.resv_tag", { n: fmtInt(s.reserved_pages) }));
+    if (s.mtp_live) parts.push("MTP");
+    tdReq.textContent = parts.length ? parts.join(" · ") : "—";
+
+    trEl.append(tdSlot, tdState, tdCtx, tdMap, tdSh, tdReq);
+    tbody.appendChild(trEl);
+  }
+}
+
+async function refreshKv() {
+  try {
+    const r = await fetch("/kv", { cache: "no-store" });
+    if (!r.ok) {
+      lastKv = null;
+      lastKvErr = r.status;
+      renderKv(null);
+      return;
+    }
+    lastKv = await r.json();
+    lastKvErr = null;
+    renderKv(lastKv);
+  } catch (e) {
+    lastKv = null;
+    lastKvErr = 0;
+    renderKv(null);
   }
 }
 

@@ -111,6 +111,8 @@ class EngineClient {
     bool memory(std::string* line, std::string* err);
     // Send WEIGHTS and return the raw `W {json}` model-weights & accelerations line.
     bool weights(std::string* line, std::string* err);
+    // Send KVSTAT and return the raw `KV {json}` KV-pool & per-slot snapshot line.
+    bool kv_stat(std::string* line, std::string* err);
     // Send `VIZ[ args]` and return the raw `V {json}` line (QWENOX_VIZ taps).
     bool viz(const std::string& args, std::string* line, std::string* err);
     // Dedicated subscription connection: sends `SUB VIZ` and invokes `on_msg`

@@ -774,4 +774,11 @@ bool restore(GpuModel& m, int id, std::vector<int>* toks_out,
   return true;
 }
 
+static void stats(bool* out_enabled, int* out_states, int* out_cap, int* out_nodes) {
+  if (out_enabled) *out_enabled = g_on;
+  if (out_states) *out_states = (int)g_state_count;
+  if (out_cap) *out_cap = (int)g_cap;
+  if (out_nodes) *out_nodes = (int)g_node_count;
+}
+
 }  // namespace rckpt

@@ -347,6 +347,20 @@ Where to read it:
   with peak concurrency >1 and the highest peak.
 - The API stderr `REQ <id> end ...` line carries `conc=<peak>`.
 
+## Observing live KV page-pool and slot usage
+
+The engine maintains an independent, lightweight KV pool snapshot (`src/kvstat.h`) published on page-table, copy-on-write, checkpoint pin/unpin, and slot admission/release transitions, with active-slot live token progress updated on the 50 ms prefill/decode cadence. Queries read only this snapshot without acquiring the GPU turnstile or blocking inference.
+
+- **Engine control command**: `KVSTAT` (over the control connection, returning `KV <json>`).
+- **API endpoint**: `GET /kv` (`Cache-Control: no-store`), returning global and per-slot JSON:
+  - Pool summary: `paged`, `page_tokens` (256), `pool_pages`/`pool_tokens`, `used_pages`/`used_tokens`, `free_pages`/`free_tokens`, `shared_pages` (`ref > 1`), `reserved_pages` (total admission reservation across busy slots), `cow_count`, `kv_type`, `mtp_kv_type`, and `rckpt` (`enabled`/`states`/`cap`/`nodes`/`pinned_pages`).
+  - Mutually exclusive physical page breakdown (`active_pages + idle_slot_pages + rckpt_only_pages == used_pages`):
+    - `active_pages`: physical pages mapped by at least one busy slot;
+    - `idle_slot_pages`: physical pages not mapped by any busy slot, but cached by an idle warm slot;
+    - `rckpt_only_pages`: physical pages not mapped by any slot, pinned solely by RAM checkpoints.
+  - Per-slot `slots[]`: `slot`, `busy`, `stage` (`prefill`/`decode`/`busy`/`cached`/`empty`), `req`, `tokens` (live context length), `prompt_tokens`, `mapped_pages`/`mapped_tokens`, `shared_pages`/`exclusive_pages`, `reserved_pages`, `max_tokens`, `mtp_live`.
+- **Console UI**: the Overview page includes a "KV pool" card polling `/kv` every 2 seconds, displaying a segmented usage bar (active sessions, idle warm slots, checkpoint-only, free) and a per-slot table of context length, mapped pool pages, shared/exclusive split, and reservation state.
+
 ## Validation
 
 Throughput behavior is measured with `tools/bench/conc_bench.py` (OpenAI
@@ -356,9 +370,9 @@ requires the engine started with `PARALLEL=8`):
 
     python tools/bench/conc_bench.py --levels 1,2,4 --rpw 2
 
-The KV admission and vision VRAM-recovery tests need no main model:
+The KV admission, KV pool snapshot, and vision VRAM-recovery tests need no main model:
 `python tools/kv/kv_admission_test.py` covers queue-before-allocation,
-recovery, cancellation, and persistent shortage;
+recovery, cancellation, persistent shortage, and paged KV breakdown/JSON serialization;
 `python tools/vision_oom_test.py --engine build/qwenox-engine-win.exe` uses
 the real vision tower to inject ViT allocation failures one by one, checking
 the normal baseline and request-level errors. The injection variables
