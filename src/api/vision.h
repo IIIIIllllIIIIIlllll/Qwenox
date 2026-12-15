@@ -59,6 +59,15 @@ bool prepare_messages(const json& messages, std::vector<Frame>* frames,
                       std::string* error,
                       const PreprocessConfig& cfg = PreprocessConfig::qwen38());
 
+struct CacheStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    size_t entries = 0;
+    size_t bytes = 0;
+};
+CacheStats preprocess_cache_stats();
+void clear_preprocess_cache();
+
 // Expand only image-pad tokens inside complete vision placeholder spans.
 // `starts` (optional) receives each id's byte offset in `prompt` (the copies
 // of an expanded pad share the pad's offset). Only frames[i].pad_tokens() is

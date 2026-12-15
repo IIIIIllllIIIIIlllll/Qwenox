@@ -167,6 +167,14 @@ KV 复用的语义：`hist` 记录该槽实际 ingest 过的 token，只有它�
   （对齐到 64，距起点 ≥ 512 token 才值得）多存一个检查点，之后在同一处 fork 的序
   列都能从那里续跑。分叉切点不会落进图像占位段内部：整图命中时吸附到
   `<|vision_end|>` 之后，部分重叠时回退到 `<|vision_start|>` 之前。
+- **独立视觉编码与预处理缓存（跨前缀/跨槽共享，主机 RAM，0 显存占用）**：
+  - **引擎 ViT embedding LRU 缓存**（`QWENOX_VIT_CACHE_MB`，默认 256 MiB，`0` 关闭）：
+    按 `(grid, 128 位 patch 摘要, float 数)` 索引已投影的 BF16 图像 embedding，在所有槽位
+    间共享。即使图片前的文本或 system prompt 变化导致 LLM KV 前缀未命中，同一张图仍直接
+    从主机内存 H2D 拷贝 embedding，跳过 ViT 前向且输出与重算逐位一致。
+  - **API 图像预处理 LRU 缓存**（`QWENOX_API_IMG_CACHE_MB`，默认 256 MiB，`0` 关闭）：
+    在 `prepare_messages` 中按 `(图片 URL 128 位摘要, 长度, 归一化配置位模式)` 缓存解码、
+    缩放与 patchify 后的帧，避免多轮或重复图片请求反复执行 CPU 图像解码与双三次缩放。
 
 ### 池不够时
 

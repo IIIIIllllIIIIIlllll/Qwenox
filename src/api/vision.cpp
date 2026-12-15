@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <list>
 #include <mutex>
 #include <unordered_set>
 
@@ -544,6 +545,129 @@ bool decode_image_url(const std::string& value, std::vector<uint8_t>* bytes,
     return true;
 }
 
+namespace {
+
+struct ImgCacheKey {
+    uint64_t h1 = 0, h2 = 0;
+    size_t url_len = 0;
+    std::array<uint32_t, 6> cfg_bits{};
+    bool operator==(const ImgCacheKey& o) const {
+        return h1 == o.h1 && h2 == o.h2 && url_len == o.url_len && cfg_bits == o.cfg_bits;
+    }
+};
+
+ImgCacheKey make_img_cache_key(const std::string& url, const PreprocessConfig& cfg) {
+    ImgCacheKey k;
+    k.url_len = url.size();
+    uint64_t h1 = 14695981039346656037ULL;
+    const auto* p = reinterpret_cast<const uint8_t*>(url.data());
+    const size_t n = url.size();
+    for (size_t i = 0; i < n; ++i) {
+        h1 ^= p[i];
+        h1 *= 1099511628211ULL;
+    }
+    uint64_t h2 = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(n);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        h2 ^= w;
+        h2 *= 0xbf58476d1ce4e5b9ULL;
+        h2 ^= h2 >> 31;
+    }
+    if (i < n) {
+        uint64_t tail = 0;
+        std::memcpy(&tail, p + i, n - i);
+        h2 ^= tail;
+        h2 *= 0x94d049bb133111ebULL;
+    }
+    h2 ^= h2 >> 30;
+    h2 *= 0xbf58476d1ce4e5b9ULL;
+    h2 ^= h2 >> 27;
+    h2 *= 0x94d049bb133111ebULL;
+    k.h1 = h1;
+    k.h2 = h2 ^ (h2 >> 31);
+    for (size_t c = 0; c < 3; ++c) {
+        std::memcpy(&k.cfg_bits[c], &cfg.mean[c], sizeof(uint32_t));
+        std::memcpy(&k.cfg_bits[3 + c], &cfg.stdev[c], sizeof(uint32_t));
+    }
+    return k;
+}
+
+// Host-RAM LRU cache of decoded+resized+patchified frames in prepare_messages.
+// Cap: QWENOX_API_IMG_CACHE_MB (default 256 MiB, 0 = disabled).
+struct PreprocessCache {
+    struct Entry {
+        ImgCacheKey key;
+        Frame frame;
+    };
+    std::list<Entry> lru;
+    size_t total_bytes = 0;
+    size_t cap_bytes = [] {
+        const char* v = std::getenv("QWENOX_API_IMG_CACHE_MB");
+        const long mb = v ? std::max(0L, std::atol(v)) : 256L;
+        return static_cast<size_t>(mb) << 20;
+    }();
+    uint64_t hits = 0, misses = 0;
+
+    bool enabled() const { return cap_bytes > 0; }
+    static size_t frame_bytes(const Frame& f) { return f.patches.size() * sizeof(float); }
+
+    const Frame* get(const ImgCacheKey& key) {
+        if (!enabled()) return nullptr;
+        for (auto it = lru.begin(); it != lru.end(); ++it) {
+            if (it->key == key) {
+                if (it != lru.begin()) lru.splice(lru.begin(), lru, it);
+                ++hits;
+                return &it->frame;
+            }
+        }
+        ++misses;
+        return nullptr;
+    }
+
+    void put(const ImgCacheKey& key, const Frame& frame) {
+        const size_t bytes = frame_bytes(frame);
+        if (!enabled() || bytes == 0 || bytes > cap_bytes) return;
+        for (auto it = lru.begin(); it != lru.end(); ++it) {
+            if (it->key == key) {
+                total_bytes -= frame_bytes(it->frame);
+                lru.erase(it);
+                break;
+            }
+        }
+        while (total_bytes + bytes > cap_bytes && !lru.empty()) {
+            total_bytes -= frame_bytes(lru.back().frame);
+            lru.pop_back();
+        }
+        total_bytes += bytes;
+        lru.push_front(Entry{key, frame});
+    }
+
+    void clear() {
+        lru.clear();
+        total_bytes = 0;
+        hits = 0;
+        misses = 0;
+    }
+};
+
+std::mutex g_preprocess_mutex;
+PreprocessCache g_preprocess_cache;
+
+}  // namespace
+
+CacheStats preprocess_cache_stats() {
+    std::lock_guard<std::mutex> lock(g_preprocess_mutex);
+    return {g_preprocess_cache.hits, g_preprocess_cache.misses,
+            g_preprocess_cache.lru.size(), g_preprocess_cache.total_bytes};
+}
+
+void clear_preprocess_cache() {
+    std::lock_guard<std::mutex> lock(g_preprocess_mutex);
+    g_preprocess_cache.clear();
+}
+
 bool valid_config(const PreprocessConfig& cfg, std::string* error) {
     for (size_t c = 0; c < 3; ++c) {
         if (!std::isfinite(cfg.mean[c]) || !std::isfinite(cfg.stdev[c]) || cfg.stdev[c] <= 0.0f) {
@@ -571,8 +695,7 @@ bool preprocess(const std::vector<uint8_t>& bytes, Frame* frame, std::string* er
 
 bool prepare_messages(const json& messages, std::vector<Frame>* frames,
                       std::string* error, const PreprocessConfig& cfg) {
-    static std::mutex preprocess_mutex;
-    std::lock_guard<std::mutex> lock(preprocess_mutex);
+    std::lock_guard<std::mutex> lock(g_preprocess_mutex);
     frames->clear();
     error->clear();
     if (!valid_config(cfg, error)) return false;
@@ -597,10 +720,16 @@ bool prepare_messages(const json& messages, std::vector<Frame>* frames,
     }
     frames->reserve(urls.size());
     for (const std::string& url : urls) {
+        const ImgCacheKey key = make_img_cache_key(url, cfg);
+        if (const Frame* cached = g_preprocess_cache.get(key)) {
+            frames->push_back(*cached);
+            continue;
+        }
         std::vector<uint8_t> bytes;
         if (!decode_image_url(url, &bytes, error)) return false;
         Frame frame;
         if (!preprocess(bytes, &frame, error, cfg)) return false;
+        g_preprocess_cache.put(key, frame);
         frames->push_back(std::move(frame));
     }
     return true;

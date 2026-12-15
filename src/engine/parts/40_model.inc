@@ -680,6 +680,7 @@ struct GpuModel {
   // stitched bf16 embeds and the (src row, prompt pos) injection map.
   VisionTower vt;
   bool vision_on = false;
+  VitEmbedCache vit_cache_;  // shared across slots (host RAM, 0 VRAM)
   uint16_t* d_img_emb = nullptr;   // [img_emb_rows, 2560] bf16
   size_t img_emb_rows = 0, img_emb_cap = 0;
   std::vector<int2> img_inj;       // per image token: (embed row, prompt pos)
@@ -3383,6 +3384,7 @@ struct GpuModel {
       throw std::runtime_error("vision: projection_dim " + std::to_string(vt.out_dim) +
                                " != model d " + std::to_string(g_cfg.d));
     }
+    vit_cache_.clear();
     vision_on = true;
   }
 
@@ -3480,18 +3482,45 @@ struct GpuModel {
         img_emb_cap = ncap;
       }
       auto t0 = std::chrono::steady_clock::now();
-      int Mr = vt.forward(px.data(), P, gh, gw);
-      if (Mr != M) return false;
-      // forward only enqueues; the stitch copy must observe the finished
-      // embeds (and the log line should report real forward time).
-      CK(hipStreamSynchronize(g_str));
-      CK(hipMemcpy(d_img_emb + emb_off * (size_t)g_cfg.d, vt.d_emb_bf16,
-                   (size_t)M * (size_t)g_cfg.d * 2, hipMemcpyDeviceToDevice));
-      double ms = std::chrono::duration<double, std::milli>(
-                      std::chrono::steady_clock::now() - t0)
-                      .count();
-      fprintf(stderr, "vision: image %zu grid=(%d,%d,%d) P=%d M=%d "
-              "forward %.0f ms\n", gi, g[0], gh, gw, P, M, ms);
+      const uint64_t h1 = (pre_single && (gi - 1) < pre_single->size())
+                              ? (*pre_single)[gi - 1]
+                              : fnv1a_patches({px});
+      const VitCacheKey vkey{g[0], gh, gw, h1,
+                             vit_cache_.enabled() ? vit_word_hash64(px.data(), px.size()) : 0,
+                             px.size()};
+      const size_t emb_elems = (size_t)M * (size_t)g_cfg.d;
+      const std::vector<uint16_t>* vhit = vit_cache_.get(vkey);
+      if (vhit && vhit->size() == emb_elems) {
+        CK(hipMemcpy(d_img_emb + emb_off * (size_t)g_cfg.d, vhit->data(),
+                     emb_elems * 2, hipMemcpyHostToDevice));
+        double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+        fprintf(stderr, "vision: image %zu grid=(%d,%d,%d) P=%d M=%d "
+                "vit-cache hit (%.1f ms)\n", gi, g[0], gh, gw, P, M, ms);
+      } else {
+        int Mr = vt.forward(px.data(), P, gh, gw);
+        if (Mr != M) return false;
+        // forward only enqueues; the stitch copy must observe the finished
+        // embeds (and the log line should report real forward time).
+        CK(hipStreamSynchronize(g_str));
+        CK(hipMemcpy(d_img_emb + emb_off * (size_t)g_cfg.d, vt.d_emb_bf16,
+                     emb_elems * 2, hipMemcpyDeviceToDevice));
+        if (vit_cache_.can_store(emb_elems * 2)) {
+          std::vector<uint16_t> host_emb(emb_elems);
+          if (hipMemcpy(host_emb.data(), vt.d_emb_bf16, emb_elems * 2,
+                        hipMemcpyDeviceToHost) == hipSuccess) {
+            vit_cache_.put(vkey, std::move(host_emb));
+          } else {
+            (void)hipGetLastError();
+          }
+        }
+        double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+        fprintf(stderr, "vision: image %zu grid=(%d,%d,%d) P=%d M=%d "
+                "forward %.0f ms\n", gi, g[0], gh, gw, P, M, ms);
+      }
       for (int k = 0; k < M; k++)
         img_inj.push_back(make_int2((int)emb_off + k, i + k));
       emb_off += M;

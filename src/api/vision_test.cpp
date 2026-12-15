@@ -482,6 +482,45 @@ int main(int argc, char** argv) {
     test_normalization_profiles();
     test_merge_block_order_and_temporal();
     test_resize_and_boundaries();
+    // API preprocess LRU cache: hit/miss, bit-exact replay, config isolation, and distinct images.
+    {
+        vision::clear_preprocess_cache();
+        const std::string red_url =
+            "data:image/png;base64," + base64_encode(make_solid_png(64, 64, 220, 20, 20));
+        const std::string blue_url =
+            "data:image/png;base64," + base64_encode(make_solid_png(64, 64, 20, 20, 220));
+        auto make_msg = [](const std::string& url) {
+            return vision::json::array({vision::json{
+                {"role", "user"},
+                {"content", vision::json::array({vision::json{
+                                {"type", "image_url"}, {"image_url", {{"url", url}}}}})}}});
+        };
+        std::vector<vision::Frame> f1, f2, f3, f4;
+        std::string err;
+        check(vision::prepare_messages(make_msg(red_url), &f1, &err, vision::PreprocessConfig::qwen4()),
+              "img-cache-miss-1", err);
+        auto st = vision::preprocess_cache_stats();
+        check(st.misses == 1 && st.hits == 0 && st.entries == 1, "img-cache-stats-after-miss");
+        check(vision::prepare_messages(make_msg(red_url), &f2, &err, vision::PreprocessConfig::qwen4()),
+              "img-cache-hit-1", err);
+        st = vision::preprocess_cache_stats();
+        check(st.misses == 1 && st.hits == 1 && f1.size() == 1 && f2.size() == 1 &&
+                  f1[0].grid == f2[0].grid && f1[0].patches == f2[0].patches,
+              "img-cache-hit-bit-exact");
+        // Same URL with different normalization config must miss and produce different values.
+        check(vision::prepare_messages(make_msg(red_url), &f3, &err, vision::PreprocessConfig::qwen38()),
+              "img-cache-cfg-isolation", err);
+        st = vision::preprocess_cache_stats();
+        check(st.misses == 2 && st.entries == 2 && f3[0].patches != f1[0].patches,
+              "img-cache-cfg-distinct");
+        // Same resolution different image must miss and produce different patches.
+        check(vision::prepare_messages(make_msg(blue_url), &f4, &err, vision::PreprocessConfig::qwen4()),
+              "img-cache-distinct-img", err);
+        st = vision::preprocess_cache_stats();
+        check(st.misses == 3 && st.entries == 3 && f4[0].patches != f1[0].patches,
+              "img-cache-distinct-img-patches");
+        vision::clear_preprocess_cache();
+    }
     if (decode_only) {
         std::puts("RESULT PASS");
         return 0;

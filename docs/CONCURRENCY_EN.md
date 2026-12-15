@@ -248,6 +248,19 @@ prefixes remain text KV, shared across text and vision requests.
   continue from there. Fork cuts never split an image/video placeholder run
   (snapping to right after `<|vision_end|>` when the full image matched, or
   retreating before `<|vision_start|>` on partial overlap).
+- **Standalone vision encoding & preprocess caches (cross-prefix / cross-slot,
+  host RAM, 0 VRAM)**:
+  - **Engine ViT embedding LRU cache** (`QWENOX_VIT_CACHE_MB`, default
+    256 MiB, `0` disables): indexes projected BF16 image embeddings by
+    `(grid, 128-bit patch digest, float count)` and is shared across all
+    slots. Even when text or a system prompt before the image changes and
+    the LLM KV prefix misses, the same image copies its cached BF16
+    embeddings H2D directly—skipping ViT forward bit-identically.
+  - **API image preprocess LRU cache** (`QWENOX_API_IMG_CACHE_MB`, default
+    256 MiB, `0` disables): caches decoded, resized, and patchified frames in
+    `prepare_messages` keyed by `(128-bit URL digest, length, normalization
+    config bit pattern)`, avoiding repeated CPU decoding and bicubic resizing
+    across multi-turn or repeated image requests.
 
 ### When the pool runs short
 

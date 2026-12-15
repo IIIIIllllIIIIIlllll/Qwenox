@@ -624,6 +624,102 @@ static void fnv1a_patch_hashes(const std::vector<std::vector<float>>& vp,
     if (prefix_out) (*prefix_out)[k + 1] = hp;
   }
 }
+
+// Secondary 64-bit word-folded hash over float32 patch data so VitEmbedCache
+// keys combine a 128-bit content digest (FNV-1a + splitmix64) with exact
+// (t, h, w) grid and element count.
+static uint64_t vit_word_hash64(const float* data, size_t nfloats) {
+  const uint8_t* p = (const uint8_t*)data;
+  const size_t nbytes = nfloats * sizeof(float);
+  uint64_t h = 0x9e3779b97f4a7c15ULL ^ (uint64_t)nbytes;
+  size_t i = 0;
+  for (; i + 8 <= nbytes; i += 8) {
+    uint64_t w;
+    memcpy(&w, p + i, 8);
+    h ^= w;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 31;
+  }
+  if (i < nbytes) {
+    uint64_t tail = 0;
+    memcpy(&tail, p + i, nbytes - i);
+    h ^= tail;
+    h *= 0x94d049bb133111ebULL;
+  }
+  h ^= h >> 30;
+  h *= 0xbf58476d1ce4e5b9ULL;
+  h ^= h >> 27;
+  h *= 0x94d049bb133111ebULL;
+  return h ^ (h >> 31);
+}
+
+struct VitCacheKey {
+  int t = 0, h = 0, w = 0;
+  uint64_t h1 = 0, h2 = 0;
+  size_t nfloats = 0;
+  bool operator==(const VitCacheKey& o) const {
+    return t == o.t && h == o.h && w == o.w &&
+           h1 == o.h1 && h2 == o.h2 && nfloats == o.nfloats;
+  }
+};
+
+// Host-RAM LRU cache of projected BF16 ViT embeddings, shared across all slots.
+// Avoids re-running the vision tower when the same image appears behind a
+// different text prefix (LLM KV prefix miss). Costs 0 bytes of GPU VRAM.
+// Cap: QWENOX_VIT_CACHE_MB (default 256 MiB, 0 = disabled).
+struct VitEmbedCache {
+  struct Entry {
+    VitCacheKey key;
+    std::vector<uint16_t> bf16;
+  };
+  std::list<Entry> lru;
+  size_t total_bytes = 0;
+  size_t cap_bytes = [] {
+    const char* v = getenv("QWENOX_VIT_CACHE_MB");
+    const long mb = v ? std::max(0L, atol(v)) : 256L;
+    return (size_t)mb << 20;
+  }();
+  uint64_t hits = 0, misses = 0;
+
+  bool enabled() const { return cap_bytes > 0; }
+  bool can_store(size_t bytes) const { return bytes > 0 && bytes <= cap_bytes; }
+
+  void clear() {
+    lru.clear();
+    total_bytes = 0;
+  }
+
+  const std::vector<uint16_t>* get(const VitCacheKey& key) {
+    if (!enabled()) return nullptr;
+    for (auto it = lru.begin(); it != lru.end(); ++it) {
+      if (it->key == key) {
+        if (it != lru.begin()) lru.splice(lru.begin(), lru, it);
+        hits++;
+        return &it->bf16;
+      }
+    }
+    misses++;
+    return nullptr;
+  }
+
+  void put(const VitCacheKey& key, std::vector<uint16_t>&& bf16) {
+    const size_t bytes = bf16.size() * sizeof(uint16_t);
+    if (!can_store(bytes)) return;
+    for (auto it = lru.begin(); it != lru.end(); ++it) {
+      if (it->key == key) {
+        total_bytes -= it->bf16.size() * sizeof(uint16_t);
+        lru.erase(it);
+        break;
+      }
+    }
+    while (total_bytes + bytes > cap_bytes && !lru.empty()) {
+      total_bytes -= lru.back().bf16.size() * sizeof(uint16_t);
+      lru.pop_back();
+    }
+    total_bytes += bytes;
+    lru.push_front(Entry{key, std::move(bf16)});
+  }
+};
 struct VitNpy {
   std::vector<uint64_t> shape;
   char descr[8] = {0};
