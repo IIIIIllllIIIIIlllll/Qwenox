@@ -124,6 +124,16 @@ static bool has_image_tok(const T* t, size_t n) {
     if (t[i] == 248056 || t[i] == 248057) return true;
   return false;
 }
+template <class T>
+static size_t count_image_runs(const T* t, size_t n) {
+  size_t runs = 0;
+  for (size_t i = 0; i < n; i++) {
+    const bool cur = (t[i] == 248056 || t[i] == 248057);
+    const bool prev = (i > 0) && (t[i - 1] == 248056 || t[i - 1] == 248057);
+    if (cur && !prev) runs++;
+  }
+  return runs;
+}
 
 static const int MAXCTX = 4096;
 struct GpuModel {
@@ -137,6 +147,8 @@ struct GpuModel {
   void gdn_s_to_f32() { s_bf16_valid = false; }
   bool mrope_active_ = false;
   uint64_t img_hash_ = 0;
+  std::vector<uint64_t> img_single_hashes_;
+  std::vector<uint64_t> img_prefix_hashes_;
   std::vector<std::array<int, 3>> mrope_grids_;
   int kv_nl = 2, kv_layer_rows = MAXCTX, index_blocks = MAXCTX / 4,
       ik_layer_blocks = MAXCTX / 4, maxctx = MAXCTX;
@@ -182,6 +194,7 @@ struct GpuModel {
     const char* v = getenv(k);
     return v && v[0] == '0' && !v[1];
   }
+  static bool router_q8_on() { return false; }
 };
 
 // rckpt (49_rckpt.inc) as kvsnap::capture_ram sees it: host copies of one
@@ -201,7 +214,9 @@ struct Ck {
   Buf mR, miraw;
 };
 static std::vector<Ck> g_list;
-static const Ck* find(const std::vector<int>& hist, size_t n) {
+static const Ck* find(const std::vector<int>& hist, size_t n,
+                      const std::vector<std::array<int, 3>>* = nullptr,
+                      const std::vector<uint64_t>* = nullptr) {
   for (const Ck& ck : g_list)
     if (ck.toks.size() == n && n <= hist.size() &&
         std::equal(ck.toks.begin(), ck.toks.end(), hist.begin()))
@@ -672,6 +687,42 @@ int main(int argc, char** argv) {
     check(disk_ok(dir, &info) && exists(dir, ckA), "再存 A、B、C：索引 == 磁盘", info);
     test_two_segment(m, dir);
     test_publish_and_exceptions(m, dir);
+    // Multi-image prefix seed test: Turn 1 saves 1-image checkpoint; Turn 2
+    // adds a 2nd image and must still match Turn 1 via prefix seeds_for().
+    {
+      std::vector<int> vis1(700, 11);
+      vis1[40] = 248053;
+      for (int i = 41; i < 641; i++) vis1[i] = 248056;
+      vis1[641] = 248054;
+      std::vector<int> vis2 = vis1;
+      vis2.push_back(99);
+      vis2.push_back(248053);
+      for (int i = 0; i < 64; i++) vis2.push_back(248056);
+      vis2.push_back(248054);
+      vis2.push_back(100);
+      const std::vector<std::array<int, 3>> g1 = {{1, 48, 50}};
+      const std::vector<std::array<int, 3>> g2 = {{1, 48, 50}, {1, 16, 16}};
+      const std::vector<uint64_t> ph1 = {0, 0xAAAA1111ULL};
+      const std::vector<uint64_t> ph2 = {0, 0xAAAA1111ULL, 0xBBBB2222ULL};
+      const std::vector<uint64_t> ph_other = {0, 0xCCCC3333ULL, 0xBBBB2222ULL};
+      m.mrope_active_ = true;
+      m.mrope_grids_ = g1;
+      m.img_prefix_hashes_ = ph1;
+      m.img_hash_ = ph1.back();
+      save(m, vis1);
+      (void)kvsnap::sync_line();
+      auto hit = kvsnap::match(vis2, kvsnap::seeds_for(true, ph2, g2));
+      check(hit && hit->n == (int)vis1.size(),
+            "多图前缀匹配：加图2后仍命中图1的 SSD 检查点");
+      kvsnap::release(hit);
+      auto miss = kvsnap::match(vis2, kvsnap::seeds_for(true, ph_other, g2));
+      check(!miss, "同尺寸不同图1的 SSD 前缀不会误命中");
+      kvsnap::release(miss);
+      m.mrope_active_ = false;
+      m.mrope_grids_.clear();
+      m.img_prefix_hashes_.clear();
+      m.img_hash_ = 0;
+    }
     // B: one restore above, kept across the restart (kvsnap_hits.txt)
     FILE* f = fopen((dir + ".index").c_str(), "w");
     fputs(kvsnap::sync_line().c_str(), f);

@@ -600,6 +600,30 @@ static uint64_t fnv1a_patches(const std::vector<std::vector<float>>& vp,
   }
   return h;
 }
+// Single-pass per-image and cumulative-prefix FNV-1a hashes of `vp`.
+// `prefix_out[0] == 0` and `prefix_out[k] == fnv1a_patches(vp, k)` for k=1..vp.size().
+static void fnv1a_patch_hashes(const std::vector<std::vector<float>>& vp,
+                               std::vector<uint64_t>* single_out,
+                               std::vector<uint64_t>* prefix_out) {
+  if (single_out) single_out->assign(vp.size(), 0);
+  if (prefix_out) prefix_out->assign(vp.size() + 1, 0);
+  uint64_t hp = 14695981039346656037ull;
+  for (size_t k = 0; k < vp.size(); k++) {
+    const auto& v = vp[k];
+    const uint8_t* p = (const uint8_t*)v.data();
+    const size_t n = v.size() * sizeof(float);
+    uint64_t hs = 14695981039346656037ull;
+    for (size_t i = 0; i < n; i++) {
+      const uint8_t b = p[i];
+      hs ^= b;
+      hs *= 1099511628211ull;
+      hp ^= b;
+      hp *= 1099511628211ull;
+    }
+    if (single_out) (*single_out)[k] = hs;
+    if (prefix_out) (*prefix_out)[k + 1] = hp;
+  }
+}
 struct VitNpy {
   std::vector<uint64_t> shape;
   char descr[8] = {0};

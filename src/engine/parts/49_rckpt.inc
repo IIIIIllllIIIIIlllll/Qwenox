@@ -23,11 +23,32 @@
 // set_mrope gives the text before the first image positions {p,p,p}, which
 // ensure_rope_cs turns into exactly the plain-RoPE table, so such a prefix
 // is reusable by text and vision requests alike, whatever the images.
+static inline bool is_image_pad_tok(int64_t id) {
+  return id == 248056 || id == 248057;
+}
+
 template <class T>
 static bool has_image_tok(const T* t, size_t n) {
   for (size_t i = 0; i < n; i++)
-    if (t[i] == 248056 || t[i] == 248057) return true;
+    if (is_image_pad_tok(t[i])) return true;
   return false;
+}
+
+template <class T>
+static size_t count_image_runs(const T* t, size_t n) {
+  size_t runs = 0;
+  for (size_t i = 0; i < n; i++) {
+    const bool cur = is_image_pad_tok(t[i]);
+    const bool prev = (i > 0) && is_image_pad_tok(t[i - 1]);
+    if (cur && !prev) runs++;
+  }
+  return runs;
+}
+
+// True when cutting at `pos` splits an image/video placeholder run in two.
+template <class T>
+static bool is_inside_image_run(const T* t, size_t n, size_t pos) {
+  return pos > 0 && pos < n && is_image_pad_tok(t[pos - 1]) && is_image_pad_tok(t[pos]);
 }
 
 namespace rckpt {
@@ -161,14 +182,66 @@ struct Ck {
 struct RadixNode {
   int id = 0;
   RadixNode* parent = nullptr;
-  std::vector<int> key;  // edge token slice from parent to this node
+  // Edge key slice from parent to this node: non-negative values are real token
+  // IDs; negative values tag image/video pad runs with a 62-bit mix of the
+  // image's grid and patch hash (bit 62 = video pad), so same-resolution
+  // different images branch cleanly instead of colliding on 248056.
+  std::vector<int64_t> key;
   size_t depth = 0;      // total tokens from root to end of this node
-  std::unordered_map<int, std::unique_ptr<RadixNode>> children;
+  std::unordered_map<int64_t, std::unique_ptr<RadixNode>> children;
   std::unique_ptr<Ck> state;  // non-null iff this node holds a restorable GDN+KV checkpoint
   uint64_t last_access = 0;
   uint32_t hit_count = 0;
   bool pinned_hint = false;  // system-prompt / fork-point protection hint
 };
+
+static int64_t encode_pad_key(int tok, const std::array<int, 3>* grid, uint64_t img_h) {
+  uint64_t h = img_h ^ 0x9e3779b97f4a7c15ULL;
+  if (grid) {
+    h ^= (uint64_t)(uint32_t)(*grid)[0] * 0xbf58476d1ce4e5b9ULL;
+    h ^= (uint64_t)(uint32_t)(*grid)[1] * 0x94d049bb133111ebULL;
+    h ^= (uint64_t)(uint32_t)(*grid)[2] * 0xd6e8feb86659fd93ULL;
+  }
+  h ^= h >> 30;
+  h *= 0xbf58476d1ce4e5b9ULL;
+  h ^= h >> 27;
+  h *= 0x94d049bb133111ebULL;
+  h ^= h >> 31;
+  const uint64_t vid_bit = (tok == 248057) ? (1ULL << 62) : 0ULL;
+  return (int64_t)((1ULL << 63) | vid_bit | (h & 0x3fffffffffffffffULL));
+}
+
+static inline int decode_key_tok(int64_t k) {
+  if (k >= 0) return (int)k;
+  return ((uint64_t)k & (1ULL << 62)) ? 248057 : 248056;
+}
+
+static std::vector<int64_t> build_keys(
+    const int* toks, size_t n,
+    const std::vector<std::array<int, 3>>* grids,
+    const std::vector<uint64_t>* single_hashes) {
+  std::vector<int64_t> out(n);
+  size_t gi = 0;
+  int64_t cur_tag = 0;
+  for (size_t i = 0; i < n; i++) {
+    const int t = toks[i];
+    if (!is_image_pad_tok(t)) {
+      out[i] = (int64_t)t;
+      continue;
+    }
+    const bool start = (i == 0) || !is_image_pad_tok(toks[i - 1]);
+    if (start) {
+      const std::array<int, 3>* gp =
+          (grids && gi < grids->size()) ? &(*grids)[gi] : nullptr;
+      const uint64_t sh =
+          (single_hashes && gi < single_hashes->size()) ? (*single_hashes)[gi] : 0;
+      cur_tag = encode_pad_key(t, gp, sh);
+      gi++;
+    }
+    out[i] = cur_tag;
+  }
+  return out;
+}
 
 static size_t g_cap = [] {
   if (const char* v = getenv("QWENOX_RCKPT_MAX"))
@@ -224,7 +297,7 @@ static std::vector<int> reconstruct_toks(const RadixNode* n) {
   std::vector<int> out;
   out.reserve(n ? n->depth : 0);
   for (size_t i = chain.size(); i-- > 0;)
-    out.insert(out.end(), chain[i]->key.begin(), chain[i]->key.end());
+    for (int64_t k : chain[i]->key) out.push_back(decode_key_tok(k));
   return out;
 }
 
@@ -242,7 +315,7 @@ static void cleanup_upward(RadixNode* n) {
   while (n && n->parent) {
     RadixNode* p = n->parent;
     if (!n->state && n->children.empty()) {
-      const int k0 = n->key[0];
+      const int64_t k0 = n->key[0];
       g_by_id.erase(n->id);
       if (g_node_count > 0) g_node_count--;
       p->children.erase(k0);
@@ -254,13 +327,13 @@ static void cleanup_upward(RadixNode* n) {
       std::unique_ptr<RadixNode> ch = std::move(it->second);
       n->children.clear();
       // Merge n->key + ch->key into ch->key
-      std::vector<int> merged;
+      std::vector<int64_t> merged;
       merged.reserve(n->key.size() + ch->key.size());
       merged.insert(merged.end(), n->key.begin(), n->key.end());
       merged.insert(merged.end(), ch->key.begin(), ch->key.end());
       ch->key = std::move(merged);
       ch->parent = p;
-      const int k0 = n->key[0];
+      const int64_t k0 = n->key[0];
       g_by_id.erase(n->id);
       if (g_node_count > 0) g_node_count--;
       p->children[k0] = std::move(ch);
@@ -364,32 +437,32 @@ static bool evict_one(GpuModel& m) {
   return true;
 }
 
-// Insert or locate exact token sequence `toks` in the Radix Tree, splitting an
+// Insert or locate exact key sequence `keys` in the Radix Tree, splitting an
 // edge if needed. Bumps last_access along the traversed path.
-static RadixNode* insert_path(const std::vector<int>& toks) {
+static RadixNode* insert_path(const std::vector<int64_t>& keys) {
   RadixNode* cur = ensure_root();
   const uint64_t now = ++g_clock;
   size_t off = 0;
-  const size_t n = toks.size();
+  const size_t n = keys.size();
   while (off < n) {
-    auto it = cur->children.find(toks[off]);
+    auto it = cur->children.find(keys[off]);
     if (it == cur->children.end()) {
       auto leaf = std::make_unique<RadixNode>();
       leaf->id = g_next_id++;
       leaf->parent = cur;
-      leaf->key.assign(toks.begin() + (ptrdiff_t)off, toks.end());
+      leaf->key.assign(keys.begin() + (ptrdiff_t)off, keys.end());
       leaf->depth = n;
       leaf->last_access = now;
       RadixNode* raw = leaf.get();
       g_by_id[raw->id] = raw;
       g_node_count++;
-      cur->children[toks[off]] = std::move(leaf);
+      cur->children[keys[off]] = std::move(leaf);
       return raw;
     }
     RadixNode* ch = it->second.get();
     const size_t klen = ch->key.size();
     size_t l = 0;
-    while (l < klen && off + l < n && ch->key[l] == toks[off + l]) l++;
+    while (l < klen && off + l < n && ch->key[l] == keys[off + l]) l++;
     if (l == klen) {
       ch->last_access = now;
       cur = ch;
@@ -411,7 +484,7 @@ static RadixNode* insert_path(const std::vector<int>& toks) {
     std::unique_ptr<RadixNode> ch_own = std::move(it->second);
     ch_own->key.erase(ch_own->key.begin(), ch_own->key.begin() + (ptrdiff_t)l);
     ch_own->parent = mid_raw;
-    const int ch_k0 = ch_own->key[0];
+    const int64_t ch_k0 = ch_own->key[0];
     mid_raw->children[ch_k0] = std::move(ch_own);
     it->second = std::move(mid);
 
@@ -495,7 +568,7 @@ void prune(const std::vector<int64_t>& chist) {
       bool ok = (off + klen <= chist.size());
       if (ok) {
         for (size_t i = 0; i < klen; i++) {
-          if (chist[off + i] != ch->key[i]) {
+          if (chist[off + i] != decode_key_tok(ch->key[i])) {
             ok = false;
             break;
           }
@@ -529,17 +602,31 @@ static bool save_impl(GpuModel& m, const std::vector<int>& toks, bool mtp,
   }
   const int nqsa = g_cfg.layers / 4, ngdn = g_cfg.layers - nqsa;
   const bool mtp_ok = mtp && m.kv_nl > nqsa && m.mtp_pos == m.pos - 1;
-  const bool req_mrope = m.mrope_active_ && has_image_tok(toks.data(), toks.size());
+  const size_t n_imgs = m.mrope_active_
+                            ? std::min(count_image_runs(toks.data(), toks.size()),
+                                       m.mrope_grids_.size())
+                            : 0;
+  const bool req_mrope = n_imgs > 0;
+  const uint64_t prefix_ih =
+      (req_mrope && n_imgs < m.img_prefix_hashes_.size())
+          ? m.img_prefix_hashes_[n_imgs]
+          : (req_mrope ? m.img_hash_ : 0);
 
   prune(m.chist);
-  RadixNode* node = insert_path(toks);
+  const std::vector<int64_t> keys = build_keys(
+      toks.data(), toks.size(),
+      req_mrope ? &m.mrope_grids_ : nullptr,
+      req_mrope ? &m.img_single_hashes_ : nullptr);
+  RadixNode* node = insert_path(keys);
   if (pinned_hint) node->pinned_hint = true;
 
   if (node->state) {
     const Ck& ex = *node->state;
     const bool same_vis =
         (ex.mrope == req_mrope) &&
-        (!req_mrope || (ex.img_hash == m.img_hash_ && ex.grids == m.mrope_grids_));
+        (!req_mrope ||
+         (ex.img_hash == prefix_ih && ex.grids.size() == n_imgs &&
+          std::equal(ex.grids.begin(), ex.grids.end(), m.mrope_grids_.begin())));
     if (same_vis && (ex.mtp_ok || !mtp_ok)) {
       touch_path(node);
       return true;
@@ -576,8 +663,8 @@ static bool save_impl(GpuModel& m, const std::vector<int>& toks, bool mtp,
   if (req_mrope) {
     ck->mrope = true;
     ck->rope_delta = m.rope_delta_;
-    ck->img_hash = m.img_hash_;
-    ck->grids = m.mrope_grids_;
+    ck->img_hash = prefix_ih;
+    ck->grids.assign(m.mrope_grids_.begin(), m.mrope_grids_.begin() + (ptrdiff_t)n_imgs);
   }
   // Evict lower-priority GDN states BEFORE attaching if pool is at capacity.
   // Note: `node` itself currently has state==nullptr, so evict_gdn_state()
@@ -626,27 +713,32 @@ bool fill_temp(GpuModel& m, int cut_pos, bool mtp, PinBuf&& pre_s, Ck& ck) {
   return true;
 }
 
-// Longest restorable checkpoint in the Radix Tree whose tokens are a strict
-// prefix of `prompt` (strictly shorter: a full-length match has no logits).
-// Returns node id (> 0), or -1 on miss.
+// Longest restorable checkpoint in the Radix Tree whose tokens (and prefix
+// images, when M-RoPE is active) are a strict prefix of `prompt` (strictly
+// shorter: a full-length match has no logits). Returns node id (> 0), or -1.
 int match(const std::vector<int>& prompt, const std::vector<int64_t>& chist,
           bool req_mrope, const std::vector<std::array<int, 3>>* req_grids,
-          uint64_t req_img_hash) {
+          const std::vector<uint64_t>* req_single_hashes,
+          const std::vector<uint64_t>* req_prefix_hashes) {
   if (!g_on || !g_root || prompt.size() < 2) return -1;
   prune(chist);
+  const std::vector<int64_t> keys = build_keys(
+      prompt.data(), prompt.size(),
+      req_mrope ? req_grids : nullptr,
+      req_mrope ? req_single_hashes : nullptr);
   RadixNode* cur = g_root.get();
   RadixNode* best = nullptr;
   size_t off = 0;
-  const size_t lim = prompt.size() - 1;  // strict prefix only
+  const size_t lim = keys.size() - 1;  // strict prefix only
   while (off < lim) {
-    auto it = cur->children.find(prompt[off]);
+    auto it = cur->children.find(keys[off]);
     if (it == cur->children.end()) break;
     RadixNode* ch = it->second.get();
     const size_t klen = ch->key.size();
     if (off + klen > lim) break;
     bool eq = true;
     for (size_t i = 0; i < klen; i++) {
-      if (ch->key[i] != prompt[off + i]) {
+      if (ch->key[i] != keys[off + i]) {
         eq = false;
         break;
       }
@@ -656,10 +748,18 @@ int match(const std::vector<int>& prompt, const std::vector<int64_t>& chist,
     cur = ch;
     if (cur->state) {
       const Ck& ck = *cur->state;
-      if (!ck.mrope || (req_mrope && req_grids && ck.grids == *req_grids &&
-                        ck.img_hash == req_img_hash)) {
-        best = cur;
+      bool ok_vis = !ck.mrope;
+      if (ck.mrope && req_mrope && req_grids) {
+        const size_t k = ck.grids.size();
+        const uint64_t want_ih =
+            (req_prefix_hashes && k < req_prefix_hashes->size())
+                ? (*req_prefix_hashes)[k]
+                : 0;
+        ok_vis = k <= req_grids->size() &&
+                 std::equal(ck.grids.begin(), ck.grids.end(), req_grids->begin()) &&
+                 ck.img_hash == want_ih;
       }
+      if (ok_vis) best = cur;
     }
   }
   return best ? best->id : -1;
@@ -677,18 +777,21 @@ bool has_mtp(int id) {
 
 // The checkpoint of exactly hist[0, n), or nullptr. The pointer is valid
 // until the next save/restore/eviction (GPU owner thread only).
-const Ck* find(const std::vector<int>& hist, size_t n) {
+const Ck* find(const std::vector<int>& hist, size_t n,
+               const std::vector<std::array<int, 3>>* grids = nullptr,
+               const std::vector<uint64_t>* single_hashes = nullptr) {
   if (!g_on || !g_root || n == 0 || n > hist.size()) return nullptr;
+  const std::vector<int64_t> keys = build_keys(hist.data(), n, grids, single_hashes);
   RadixNode* cur = g_root.get();
   size_t off = 0;
   while (off < n) {
-    auto it = cur->children.find(hist[off]);
+    auto it = cur->children.find(keys[off]);
     if (it == cur->children.end()) return nullptr;
     RadixNode* ch = it->second.get();
     const size_t klen = ch->key.size();
     if (off + klen > n) return nullptr;
     for (size_t i = 0; i < klen; i++)
-      if (ch->key[i] != hist[off + i]) return nullptr;
+      if (ch->key[i] != keys[off + i]) return nullptr;
     off += klen;
     cur = ch;
   }
@@ -698,18 +801,22 @@ const Ck* find(const std::vector<int>& hist, size_t n) {
 // Longest common prefix of `prompt` with any path in the Radix Tree: O(lcp)
 // instead of O(N * len). Feeds fork_cut so a diverging prompt automatically
 // creates a shared branch node at the divergence point.
-size_t lcp(const std::vector<int>& prompt) {
+size_t lcp(const std::vector<int>& prompt,
+           const std::vector<std::array<int, 3>>* grids = nullptr,
+           const std::vector<uint64_t>* single_hashes = nullptr) {
   if (!g_root || prompt.empty()) return 0;
+  const std::vector<int64_t> keys =
+      build_keys(prompt.data(), prompt.size(), grids, single_hashes);
   RadixNode* cur = g_root.get();
   size_t off = 0;
-  const size_t n = prompt.size();
+  const size_t n = keys.size();
   while (off < n) {
-    auto it = cur->children.find(prompt[off]);
+    auto it = cur->children.find(keys[off]);
     if (it == cur->children.end()) break;
     RadixNode* ch = it->second.get();
     const size_t klen = ch->key.size();
     size_t l = 0;
-    while (l < klen && off + l < n && ch->key[l] == prompt[off + l]) l++;
+    while (l < klen && off + l < n && ch->key[l] == keys[off + l]) l++;
     off += l;
     if (l < klen) break;
     cur = ch;

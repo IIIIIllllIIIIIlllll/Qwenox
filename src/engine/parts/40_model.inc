@@ -684,6 +684,8 @@ struct GpuModel {
   size_t img_emb_rows = 0, img_emb_cap = 0;
   std::vector<int2> img_inj;       // per image token: (embed row, prompt pos)
   uint64_t img_hash_ = 0;          // FNV-1a of the request's patch bytes (cont guard)
+  std::vector<uint64_t> img_single_hashes_;  // per-image FNV-1a (Radix key / pick_slot)
+  std::vector<uint64_t> img_prefix_hashes_;  // [k] = fnv1a_patches(patches, k)
   int2* d_img_inj = nullptr;       // [maxbatch] chunk-local upload scratch
   std::vector<int2> h_img_inj;     // host staging for the chunk slice
   float *d_Rb, *d_Rhatb, *d_xb, *d_yb, *d_Gb, *d_t320b, *d_w4b;
@@ -1546,7 +1548,7 @@ struct GpuModel {
   X(pos) X(ple_ringpos) X(chist) X(ngram) X(jx_ngram) X(ng_gate) X(ng_cs) X(pld_ctl_) X(mtp_pos) \
   X(kv_seq) X(d_ptab)                                                         \
   X(mrope_active_) X(rope_delta_) X(mrope_pos_) X(mrope_grids_) X(d_rdelta)   \
-  X(img_inj) X(img_hash_) X(d_img_emb) X(img_emb_rows) X(img_emb_cap)         \
+  X(img_inj) X(img_hash_) X(img_single_hashes_) X(img_prefix_hashes_) X(d_img_emb) X(img_emb_rows) X(img_emb_cap) \
   X(mtp_tap_capture) X(spec_snap) X(vsnap_row0_) X(ngram_verify_active)       \
   X(cut_abs) X(cut_r_) X(cut_hit) X(cut_mtp_hit) X(cut_plan_)                 \
   X(cut_alloc_s_fn) X(cut_done_fn) X(d_mR)                                    \
@@ -3359,6 +3361,8 @@ struct GpuModel {
     img_inj.clear();  // vision per-request state dies with the mrope request
     img_emb_rows = 0;
     img_hash_ = 0;
+    img_single_hashes_.clear();
+    img_prefix_hashes_.clear();
     mrope_grids_.clear();
     if (!mrope_active_ && rope_delta_ == 0) return;
     mrope_active_ = false;
@@ -3401,7 +3405,9 @@ struct GpuModel {
   bool vision_embeds(const std::vector<int>& ids,
                      const std::vector<std::array<int, 3>>& grids,
                      const std::vector<std::vector<float>>& patches,
-                     int cached = 0) {
+                     int cached = 0,
+                     const std::vector<uint64_t>* pre_single = nullptr,
+                     const std::vector<uint64_t>* pre_prefix = nullptr) {
     img_inj.clear();
     img_emb_rows = 0;
     const int IMG = 248056, VID = 248057, MERGE = 2;
@@ -3497,7 +3503,15 @@ struct GpuModel {
       return false;
     }
     img_emb_rows = emb_off;
-    img_hash_ = fnv1a_patches(patches);
+    if (pre_single && pre_prefix &&
+        pre_single->size() == patches.size() &&
+        pre_prefix->size() == patches.size() + 1) {
+      img_single_hashes_ = *pre_single;
+      img_prefix_hashes_ = *pre_prefix;
+    } else {
+      fnv1a_patch_hashes(patches, &img_single_hashes_, &img_prefix_hashes_);
+    }
+    img_hash_ = img_prefix_hashes_.empty() ? 0 : img_prefix_hashes_.back();
     return true;
   }
 

@@ -132,32 +132,41 @@ KV。池大小 = `max(KV_POOL_TOKENS, MAX_CONTEXT)`（向上取整到页），�
 
 KV 复用的语义：`hist` 记录该槽实际 ingest 过的 token，只有它是新 prompt 的严格
 前缀（且后面还有新 token）才续跑；其它情况走 RAM 检查点、再 SSD 快照、最后全量
-重算。M-RoPE：含图像 token 的前缀只在像素相同（patch hash）时复用，纯文本前缀
-是文本 KV、任意请求共享。
+重算。`pick_slot` 在比较 `hist` 时同时校验共享图像的网格与单图 patch hash，使同
+分辨率不同图片能命中各自对应的槽位而不互相错选。M-RoPE 前缀复用按前缀内包含的
+前 `k` 张图（网格与累积 patch hash）校验，覆盖 live 槽、`rckpt` 与 `kvsnap` 三
+级：后续轮次保留既有图片并追加新图时仍可复用前序图像的 KV 并跳过对应 ViT 前向；
+纯文本前缀仍是文本 KV、文本与视觉请求共享。
 
 ### 缓存三级：live 槽 → rckpt（RAM）→ kvsnap（SSD）
 
 - **live 槽**：上面的严格前缀续跑，零成本。
-- **rckpt（RAM 检查点，Radix 树）**：在消息边界（API 的 `SNAPS`）、prompt 末尾、
-  回合结束、以及 decode 中的 `CKPT` 暂停 token（`<tool_call>` / `</think>`，用于
-  下一轮 token 缓存 splice）处保存。内容：GDN 循环状态 `d_S` + conv + PLE ring +
-  indexer raw 的主机 pinned 副本（约 118 MB/个），并**钉住**其前缀的 KV 页
-  （refcount，分页模式）。在 MTP lockstep 时保存的 checkpoint 还含 MTP 流状态
-  （`d_R`/`d_miraw`/`mtp_pos`），恢复后投机继续可用。个数上限 `RCKPT_MAX`
-  （`QWENOX_RCKPT_MAX`，conf 默认 8；未设时默认 16，并按
+- **rckpt（RAM 检查点，Radix 树）**：在全对话的消息边界与末尾切点（API 的
+  `SNAPS`，包含图像之后的消息边界及最后一个 `<|vision_end|>` 之后的位置）、
+  prompt 末尾、回合结束、以及 decode 中的 `CKPT` 暂停 token（`<tool_call>` /
+  `</think>`，用于下一轮 token 缓存 splice）处保存。Radix 树边键对图像/视频占位
+  段附加网格与单图 patch hash 的 62 位标识，同分辨率不同图片会自动分叉到独立子树
+  而互不覆盖，检查点仅绑定该前缀内前 `k` 张图的视觉元数据。内容：GDN 循环状态
+  `d_S` + conv + PLE ring + indexer raw 的主机 pinned 副本（约 118 MB/个），并
+  **钉住**其前缀的 KV 页（refcount，分页模式）。在 MTP lockstep 时保存的
+  checkpoint 还含 MTP 流状态（`d_R`/`d_miraw`/`mtp_pos`），恢复后投机继续可用。
+  个数上限 `RCKPT_MAX`（`QWENOX_RCKPT_MAX`，conf 默认 8；未设时默认 16，并按
   `min(64, max(16, max(槽数, 池容纳条数)×8))` 自动放大）；最短保存长度 512
   （`QWENOX_RCKPT_MIN`）。GDN 状态池满时按优先级淘汰：先冗余链中中间态，再
   冷叶子/非分支节点，最后保护级（分支节点、system prompt/fork 保护点、命中 ≥ 2
   次的节点）。KV 页池压力时从最叶子端的可恢复节点按 LRU 淘汰（保护共享分支
   祖先）。
-- **kvsnap（SSD 快照，默认关）**：内容寻址的页（页 key = 全前缀哈希链，共享
-  前缀的对话共享页）+ checkpoint（存 GDN 状态、尾页 token 等）。两级 LRU
-  （probation / hot），容量 `KVSNAP_MAX_GB`，最短 4096 token。SSD checkpoint 比
-  RAM checkpoint 长很多时按"恢复耗时 vs 补 prefill 耗时"自动选 SSD
-  （`prefer_over_ram`，`QWENOX_KVSNAP_OVER_RAM=0` 则 RAM 恒优先）。
-- **fork checkpoint**（`QWENOX_FORK_CKPT`，默认开）：prompt 与更早序列共享前缀
-  但在该处没有 checkpoint 时，本次 prefill 在分叉点（对齐到 64，距起点 ≥ 512
-  token 才值得）多存一个检查点，之后在同一处 fork 的序列都能从那里续跑。
+- **kvsnap（SSD 快照，默认关）**：内容寻址的页（页 key = 全前缀哈希链，视觉请
+  求按前缀内图像数量 `k=0..K` 分别计算种子，共享前 `k` 张图的对话共享页与检查
+  点）+ checkpoint（存 GDN 状态、尾页 token 等）。两级 LRU（probation / hot），
+  容量 `KVSNAP_MAX_GB`，最短 4096 token。SSD checkpoint 比 RAM checkpoint 长很多
+  时按"恢复耗时 vs 补 prefill 耗时"自动选 SSD（`prefer_over_ram`，
+  `QWENOX_KVSNAP_OVER_RAM=0` 则 RAM 恒优先）。
+- **fork checkpoint**（`QWENOX_FORK_CKPT`，默认开）：纯文本与视觉 prompt 均适用；
+  当 prompt 与更早序列共享前缀但在该处没有 checkpoint 时，本次 prefill 在分叉点
+  （对齐到 64，距起点 ≥ 512 token 才值得）多存一个检查点，之后在同一处 fork 的序
+  列都能从那里续跑。分叉切点不会落进图像占位段内部：整图命中时吸附到
+  `<|vision_end|>` 之后，部分重叠时回退到 `<|vision_start|>` 之前。
 
 ### 池不够时
 

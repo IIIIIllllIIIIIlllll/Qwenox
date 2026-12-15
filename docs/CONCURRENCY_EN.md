@@ -197,41 +197,57 @@ priority:
 KV-reuse semantics: `hist` records the tokens the slot has actually
 ingested; continuation happens only when it is a strict prefix of the new
 prompt (with new tokens after it). Other cases fall through to RAM
-checkpoint, then SSD snapshot, then full recompute. M-RoPE: a prefix
-containing image tokens is reused only when the pixels match (patch hash);
-pure-text prefixes are text KV, shared by any request.
+checkpoint, then SSD snapshot, then full recompute. When comparing `hist`,
+`pick_slot` also verifies each shared image's grid and per-image patch hash
+so same-resolution different images select their own matching slot. M-RoPE
+prefix reuse validates the leading `k` images inside the prefix (grids and
+cumulative patch hash) across all three tiers (live slot, `rckpt`, and
+`kvsnap`): follow-up turns that keep earlier images and append new ones
+still reuse the earlier images' KV and skip their ViT forward; pure-text
+prefixes remain text KV, shared across text and vision requests.
 
 ### Three cache tiers: live slot → rckpt (RAM) → kvsnap (SSD)
 
 - **Live slot**: the strict-prefix continuation above, zero cost.
-- **rckpt (RAM checkpoint, radix tree)**: saved at message boundaries (the
-  API's `SNAPS`), at prompt end, at turn end, and at `CKPT` pause tokens
-  during decode (`<tool_call>` / `</think>`, used for the next round's token
-  cache splice). Contents: a host-pinned copy of the GDN recurrent state
-  `d_S` + conv + PLE ring + indexer raw (~118 MB each), and it **pins** the
-  KV pages of its prefix (refcount, paged mode). A checkpoint saved during
-  MTP lockstep also contains MTP stream state (`d_R`/`d_miraw`/`mtp_pos`),
-  so speculation stays available after restore. Count limit `RCKPT_MAX`
-  (`QWENOX_RCKPT_MAX`, conf default 8; when unset, defaults to 16 and grows
-  automatically by `min(64, max(16, max(slots, pool capacity)×8))`); minimum
-  saved length 512 (`QWENOX_RCKPT_MIN`). When the GDN state pool is full,
-  eviction goes by priority: first intermediate states in redundant chains,
-  then cold leaves / non-branch nodes, and last the protected tier (branch
-  nodes, system-prompt/fork protection points, nodes hit ≥ 2 times). Under
-  KV page-pool pressure, recoverable nodes are evicted LRU from the most
+- **rckpt (RAM checkpoint, radix tree)**: saved at message and tail
+  boundaries across the full conversation (the API's `SNAPS`, including
+  boundaries after images and right after the last `<|vision_end|>`), at
+  prompt end, at turn end, and at `CKPT` pause tokens during decode
+  (`<tool_call>` / `</think>`, used for the next round's token cache
+  splice). Radix-tree edge keys tag image/video placeholder runs with a
+  62-bit mix of grid and per-image patch hash so same-resolution different
+  images branch into independent subtrees without overwriting each other,
+  and each checkpoint binds only the visual metadata of the leading `k`
+  images contained in its prefix. Contents: a host-pinned copy of the GDN
+  recurrent state `d_S` + conv + PLE ring + indexer raw (~118 MB each), and
+  it **pins** the KV pages of its prefix (refcount, paged mode). A
+  checkpoint saved during MTP lockstep also contains MTP stream state
+  (`d_R`/`d_miraw`/`mtp_pos`), so speculation stays available after restore.
+  Count limit `RCKPT_MAX` (`QWENOX_RCKPT_MAX`, conf default 8; when unset,
+  defaults to 16 and grows automatically by
+  `min(64, max(16, max(slots, pool capacity)×8))`); minimum saved length
+  512 (`QWENOX_RCKPT_MIN`). When the GDN state pool is full, eviction goes
+  by priority: first intermediate states in redundant chains, then cold
+  leaves / non-branch nodes, and last the protected tier (branch nodes,
+  system-prompt/fork protection points, nodes hit ≥ 2 times). Under KV
+  page-pool pressure, recoverable nodes are evicted LRU from the most
   leafward end (protecting shared branch ancestors).
 - **kvsnap (SSD snapshot, off by default)**: content-addressed pages (page
-  key = full-prefix hash chain, so conversations sharing a prefix share
-  pages) + checkpoints (GDN state, tail-page tokens, etc.). Two-level LRU
-  (probation / hot), capacity `KVSNAP_MAX_GB`, minimum 4096 tokens. When an
-  SSD checkpoint is much longer than the RAM one, SSD is chosen
-  automatically by "restore time vs re-prefill time" (`prefer_over_ram`;
-  `QWENOX_KVSNAP_OVER_RAM=0` makes RAM always win).
-- **fork checkpoint** (`QWENOX_FORK_CKPT`, default on): when a prompt shares
-  a prefix with an earlier sequence but no checkpoint exists at that point,
-  this prefill saves an extra checkpoint at the fork (aligned to 64, worth
-  it only ≥ 512 tokens from the start), and sequences forking at the same
-  point later can all continue from there.
+  key = full-prefix hash chain; vision prompts derive a seed per prefix
+  image count `k=0..K`, so conversations sharing the first `k` images share
+  pages and checkpoints) + checkpoints (GDN state, tail-page tokens, etc.).
+  Two-level LRU (probation / hot), capacity `KVSNAP_MAX_GB`, minimum 4096
+  tokens. When an SSD checkpoint is much longer than the RAM one, SSD is
+  chosen automatically by "restore time vs re-prefill time"
+  (`prefer_over_ram`; `QWENOX_KVSNAP_OVER_RAM=0` makes RAM always win).
+- **fork checkpoint** (`QWENOX_FORK_CKPT`, default on): applies to both
+  text and vision prompts; when a prompt shares a prefix with an earlier
+  sequence but no checkpoint exists at that point, this prefill saves an
+  extra checkpoint at the fork (aligned to 64, worth it only ≥ 512 tokens
+  from the start), and sequences forking at the same point later can all
+  continue from there. Fork cuts never split an image/video placeholder run
+  (snapping to right after `<|vision_end|>` when the full image matched, or
+  retreating before `<|vision_start|>` on partial overlap).
 
 ### When the pool runs short
 

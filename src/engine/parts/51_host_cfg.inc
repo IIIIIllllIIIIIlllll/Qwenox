@@ -89,8 +89,22 @@ static uint64_t file_id(const std::string& path) {
   return h;
 }
 // Plain requests: the fingerprint. M-RoPE requests: placeholder ids are
-// pixel-agnostic, so the vision tower, the patch-bytes hash and the grids are
-// folded into the seed (a different image never shares a page key).
+// pixel-agnostic, so the vision tower, the patch-bytes hash and the grids of
+// the images inside the prefix are folded into the seed (a different image
+// never shares a page key, while a follow-up that adds later images still
+// matches checkpoints covering the earlier prefix images).
+static uint64_t seed_for_prefix(size_t k, const std::vector<uint64_t>& prefix_hashes,
+                                const std::vector<std::array<int, 3>>& grids) {
+  if (k == 0) return g_fp;
+  const size_t n = std::min(k, grids.size());
+  const uint64_t img_hash = n < prefix_hashes.size() ? prefix_hashes[n] : 0;
+  uint64_t h = mix64(g_fp ^ 0x6d726f7065ULL);
+  h = mix64(h ^ g_vis_id);
+  h = mix64(h ^ img_hash);
+  for (size_t i = 0; i < n; i++)
+    for (int v : grids[i]) h = mix64(h ^ (uint32_t)v);
+  return h;
+}
 static uint64_t seed_for(bool mrope, uint64_t img_hash,
                          const std::vector<std::array<int, 3>>& grids) {
   if (!mrope) return g_fp;
@@ -101,10 +115,26 @@ static uint64_t seed_for(bool mrope, uint64_t img_hash,
     for (int v : g) h = mix64(h ^ (uint32_t)v);
   return h;
 }
+static std::vector<uint64_t> seeds_for(bool mrope, const std::vector<uint64_t>& prefix_hashes,
+                                       const std::vector<std::array<int, 3>>& grids) {
+  std::vector<uint64_t> out;
+  out.reserve(mrope ? grids.size() + 1 : 1);
+  out.push_back(g_fp);
+  if (mrope) {
+    for (size_t k = 1; k <= grids.size(); k++)
+      out.push_back(seed_for_prefix(k, prefix_hashes, grids));
+  }
+  return out;
+}
 // Seed of a live-state prefix: one without image tokens is text KV (see
-// has_image_tok) and is keyed like a text request's, so it is shared.
+// has_image_tok) and is keyed like a text request's, so it is shared; one with
+// k images is keyed by only those first k images.
 static uint64_t seed_of(const GpuModel& m, const int* toks, size_t n) {
-  if (!m.mrope_active_ || !has_image_tok(toks, n)) return g_fp;
+  if (!m.mrope_active_) return g_fp;
+  const size_t k = std::min(count_image_runs(toks, n), m.mrope_grids_.size());
+  if (k == 0) return g_fp;
+  if (k < m.img_prefix_hashes_.size())
+    return seed_for_prefix(k, m.img_prefix_hashes_, m.mrope_grids_);
   return seed_for(true, m.img_hash_, m.mrope_grids_);
 }
 
@@ -1086,7 +1116,9 @@ static void capture_rc(GpuModel& m, const std::vector<int>& toks, bool mtp,
 static void capture_ram(GpuModel& m, const std::vector<int>& hist, size_t n,
                         std::vector<Pending>& out) {
   if (!g_on || n == 0 || n >= hist.size() || (int)hist.size() != m.pos) return;
-  const rckpt::Ck* rc = rckpt::find(hist, n);
+  const rckpt::Ck* rc = rckpt::find(
+      hist, n, m.mrope_active_ ? &m.mrope_grids_ : nullptr,
+      m.mrope_active_ ? &m.img_single_hashes_ : nullptr);
   if (!rc) {
     fprintf(stderr, "kvsnap: pause checkpoint of %zu tokens not saved (no RAM copy)\n", n);
     return;
@@ -1255,22 +1287,23 @@ static void commit_seed(GpuModel& m, const std::vector<int>& hist,
             log_ts(), qwait, g_qcap / 1048576.0);
 }
 
-// A vision request's state before its first image is keyed as text
-// (seed_of), later states with its image seed: one pass per seed, since the
-// page keys chain from the seed (pages below the first image may then be
-// stored under both).
+// A vision request's states may span different prefix image counts (0 = text
+// prefix g_fp, 1..K = first k images): commit one pass per distinct seed,
+// since page keys chain from the seed.
 static void commit(GpuModel& m, const std::vector<int>& hist, std::vector<Pending>& pend) {
-  std::vector<Pending> img;
-  for (size_t i = 0; i < pend.size();) {
-    if (pend[i].ck->seed != g_fp) {
-      img.push_back(std::move(pend[i]));
-      pend.erase(pend.begin() + (std::ptrdiff_t)i);
-    } else {
-      i++;
+  while (!pend.empty()) {
+    const uint64_t seed = pend.front().ck->seed;
+    std::vector<Pending> grp;
+    for (size_t i = 0; i < pend.size();) {
+      if (pend[i].ck->seed == seed) {
+        grp.push_back(std::move(pend[i]));
+        pend.erase(pend.begin() + (std::ptrdiff_t)i);
+      } else {
+        i++;
+      }
     }
+    commit_seed(m, hist, grp, seed);
   }
-  commit_seed(m, hist, pend, g_fp);
-  commit_seed(m, hist, img, seed_for(m.mrope_active_, m.img_hash_, m.mrope_grids_));
 }
 
 // ---- tier choice -------------------------------------------------------------
@@ -1352,23 +1385,33 @@ static bool prefer_over_ram(const CkEnt& e, size_t ram_n, bool ram_mtp, long lon
 
 // ---- restore -----------------------------------------------------------------
 // Longest published checkpoint whose tokens are a strict prefix of `prompt`
-// (strictly shorter: a full-length match has no logits to resume from).
-// `seed2` (optional): a second seed to search, e.g. g_fp for the text
-// prefix of a vision prompt. The returned entry is marked busy until
-// restore() releases it.
-static std::shared_ptr<CkEnt> match(const std::vector<int>& prompt, uint64_t seed,
-                                    uint64_t seed2 = 0) {
-  if (!g_on || prompt.size() < 2) return nullptr;
-  if (seed2 == seed) seed2 = 0;
+// (strictly shorter: a full-length match has no logits to resume from) under
+// any of `seeds` (e.g. g_fp for text prefixes + seed_for_prefix(k) for k=1..K).
+// The returned entry is marked busy until restore() releases it.
+static std::shared_ptr<CkEnt> match(const std::vector<int>& prompt,
+                                    const std::vector<uint64_t>& seeds) {
+  if (!g_on || prompt.size() < 2 || seeds.empty()) return nullptr;
+  std::vector<uint64_t> uniq;
+  uniq.reserve(seeds.size());
+  for (uint64_t s : seeds) {
+    if (std::find(uniq.begin(), uniq.end(), s) == uniq.end()) uniq.push_back(s);
+  }
   const int np = (int)((prompt.size() - 1) / KV_PAGE);
-  const std::vector<uint64_t> ch = chain(seed, prompt.data(), np);
-  const std::vector<uint64_t> ch2 =
-      seed2 ? chain(seed2, prompt.data(), np) : std::vector<uint64_t>();
+  std::vector<std::vector<uint64_t>> chains;
+  chains.reserve(uniq.size());
+  for (uint64_t s : uniq) chains.push_back(chain(s, prompt.data(), np));
   std::lock_guard<std::mutex> lk(g_mtx);
   std::shared_ptr<CkEnt> best;
   for (auto& e : g_ck) {
-    if (!e->pub || (e->seed != seed && (!seed2 || e->seed != seed2))) continue;
-    const std::vector<uint64_t>& c = e->seed == seed ? ch : ch2;
+    if (!e->pub) continue;
+    size_t si = uniq.size();
+    for (size_t i = 0; i < uniq.size(); i++)
+      if (uniq[i] == e->seed) {
+        si = i;
+        break;
+      }
+    if (si == uniq.size()) continue;
+    const std::vector<uint64_t>& c = chains[si];
     if ((size_t)e->n >= prompt.size() ||
         (best && e->n <= best->n) || e->nc > np || c[(size_t)e->nc] != e->base ||
         !std::equal(e->tail.begin(), e->tail.end(),
@@ -1380,18 +1423,42 @@ static std::shared_ptr<CkEnt> match(const std::vector<int>& prompt, uint64_t see
   return best;
 }
 
+static std::shared_ptr<CkEnt> match(const std::vector<int>& prompt, uint64_t seed,
+                                    uint64_t seed2 = 0) {
+  std::vector<uint64_t> seeds{seed};
+  if (seed2 && seed2 != seed) seeds.push_back(seed2);
+  return match(prompt, seeds);
+}
+
 // Tokens of `prompt` in leading full pages that some cached sequence also
 // holds (page-key chain): a page-granular lower bound on how far an earlier
 // sequence shared this prompt. Fork detection after a restart, when no live
 // slot or RAM checkpoint remembers that sequence.
-static size_t shared_tokens(const std::vector<int>& prompt, uint64_t seed) {
-  if (!g_on || prompt.size() < 2) return 0;
+static size_t shared_tokens(const std::vector<int>& prompt,
+                            const std::vector<uint64_t>& seeds) {
+  if (!g_on || prompt.size() < 2 || seeds.empty()) return 0;
+  std::vector<uint64_t> uniq;
+  uniq.reserve(seeds.size());
+  for (uint64_t s : seeds) {
+    if (std::find(uniq.begin(), uniq.end(), s) == uniq.end()) uniq.push_back(s);
+  }
   const int np = (int)((prompt.size() - 1) / KV_PAGE);
-  const std::vector<uint64_t> ch = chain(seed, prompt.data(), np);
+  std::vector<std::vector<uint64_t>> chains;
+  chains.reserve(uniq.size());
+  for (uint64_t s : uniq) chains.push_back(chain(s, prompt.data(), np));
   std::lock_guard<std::mutex> lk(g_mtx);
-  int i = 0;
-  while (i < np && g_ch.count(ch[(size_t)i + 1])) i++;
-  return (size_t)i * KV_PAGE;
+  int best_i = 0;
+  for (const auto& ch : chains) {
+    int i = 0;
+    while (i < np && g_ch.count(ch[(size_t)i + 1])) i++;
+    if (i > best_i) best_i = i;
+  }
+  return (size_t)best_i * KV_PAGE;
+}
+
+static size_t shared_tokens(const std::vector<int>& prompt, uint64_t seed) {
+  std::vector<uint64_t> seeds{seed};
+  return shared_tokens(prompt, seeds);
 }
 
 static double secs_since(std::chrono::steady_clock::time_point t) {
@@ -2330,6 +2397,16 @@ struct Slot {
   // fed to forward). KV reuse: a GEN whose prompt extends hist exactly
   // continues from live state instead of re-prefilling.
   std::vector<int> hist;
+  // Vision identity of the images inside `hist` (mirrored from GpuModel under
+  // g_sm so pick_slot / log_prefix_miss can distinguish same-size images without
+  // touching GpuModel::slots_ off the GPU turn).
+  std::vector<std::array<int, 3>> grids;
+  std::vector<uint64_t> img_single_hashes;
+  void clear_hist() {
+    hist.clear();
+    grids.clear();
+    img_single_hashes.clear();
+  }
   uint64_t seq = 0;       // admission order of the request it runs
   uint64_t last_use = 0;  // LRU among idle slots
   uint64_t owner = 0;     // connection id of the last request (N=1 affinity)
@@ -2353,13 +2430,49 @@ static std::atomic<uint64_t> g_conn_id{0};
 static thread_local int tl_slot = -1;  // slot of the GPU-owning worker
 static int g_reserve_decode = 4096;
 
+static inline bool is_vis_pad(int id) { return id == 248056 || id == 248057; }
+
+// Visual-aware longest common prefix of `a` (live slot) and `b` (incoming prompt):
+// every shared image/video placeholder run must also match in grid and per-image
+// patch hash. On an image mismatch, stops right before that image's placeholder
+// run (and before its leading <|vision_start|> if present).
+static size_t vision_prefix_lcp(
+    const std::vector<int>& a,
+    const std::vector<std::array<int, 3>>& a_grids,
+    const std::vector<uint64_t>& a_hashes,
+    const std::vector<int>& b,
+    const std::vector<std::array<int, 3>>* b_grids,
+    const std::vector<uint64_t>* b_hashes) {
+  const size_t lim = std::min(a.size(), b.size());
+  size_t gi = 0;
+  for (size_t i = 0; i < lim; i++) {
+    if (a[i] != b[i]) return i;
+    if (is_vis_pad(a[i]) && (i == 0 || !is_vis_pad(a[i - 1]))) {
+      const bool a_has_g = gi < a_grids.size();
+      const bool b_has_g = b_grids && gi < b_grids->size();
+      const bool a_has_h = gi < a_hashes.size();
+      const bool b_has_h = b_hashes && gi < b_hashes->size();
+      const bool grid_ok = a_has_g && b_has_g && a_grids[gi] == (*b_grids)[gi];
+      const bool hash_ok = (!a_has_h && !b_has_h) ||
+                           (a_has_h && b_has_h && a_hashes[gi] == (*b_hashes)[gi]);
+      if (!grid_ok || !hash_ok)
+        return (i > 0 && a[i - 1] == 248053) ? i - 1 : i;
+      gi++;
+    }
+  }
+  return lim;
+}
+
 // Idle slot for a prompt: the longest hist that is a strict prefix (live
-// continuation), else an empty slot, else the least recently used one whose
-// connection is gone (owner 0), else an idle slot that shares >=75% of its
-// live tokens with this prompt (same conversation whose tail diverged, e.g.
-// stripped <think> or re-rendered tool call -- reuse its own stale slot
-// instead of evicting another active conversation), else the LRU idle slot.
-static int pick_slot(const std::vector<int>& ids) {
+// continuation, matching image grids/hashes when vision tokens are present),
+// else an empty slot, else the least recently used one whose connection is
+// gone (owner 0), else an idle slot that shares >=75% of its live tokens with
+// this prompt (same conversation whose tail diverged, e.g. stripped <think> or
+// re-rendered tool call -- reuse its own stale slot instead of evicting another
+// active conversation), else the LRU idle slot.
+static int pick_slot(const std::vector<int>& ids,
+                     const std::vector<std::array<int, 3>>* req_grids = nullptr,
+                     const std::vector<uint64_t>* req_single_hashes = nullptr) {
   int best = -1, empty = -1, lru = -1, orphan = -1, same = -1;
   size_t bestn = 0, samel = 0;
   for (int i = 0; i < (int)g_slots.size(); i++) {
@@ -2370,17 +2483,15 @@ static int pick_slot(const std::vector<int>& ids) {
       if (empty < 0) empty = i;
       continue;
     }
-    if (n < ids.size() && n > bestn &&
-        std::equal(s.hist.begin(), s.hist.end(), ids.begin())) {
+    const size_t l =
+        vision_prefix_lcp(s.hist, s.grids, s.img_single_hashes, ids, req_grids, req_single_hashes);
+    if (n < ids.size() && l == n && n > bestn) {
       best = i;
       bestn = n;
     }
     if (lru < 0 || s.last_use < g_slots[(size_t)lru].last_use) lru = i;
     if (s.owner == 0 && (orphan < 0 || s.last_use < g_slots[(size_t)orphan].last_use))
       orphan = i;
-    size_t l = 0;
-    const size_t lim = std::min(n, ids.size());
-    while (l < lim && s.hist[l] == ids[l]) l++;
     if (l >= 256 && l * 4 >= n * 3 &&
         (same < 0 || l > samel ||
          (l == samel && s.last_use < g_slots[(size_t)same].last_use))) {
@@ -2401,18 +2512,21 @@ static int pick_slot(const std::vector<int>& ids) {
 // reply means the client re-tokenized history differently from what was
 // generated; a short lcp is just another conversation. Returns that lcp
 // (0 for a live continuation or when no idle slot holds tokens).
-static size_t log_prefix_miss(long long req, const std::vector<int>& ids, int chosen) {
-  const std::vector<int>& ch = g_slots[(size_t)chosen].hist;
-  if (!ch.empty() && ch.size() < ids.size() &&
-      std::equal(ch.begin(), ch.end(), ids.begin()))
+static size_t log_prefix_miss(long long req, const std::vector<int>& ids, int chosen,
+                              const std::vector<std::array<int, 3>>* req_grids = nullptr,
+                              const std::vector<uint64_t>* req_single_hashes = nullptr) {
+  const Slot& cs = g_slots[(size_t)chosen];
+  if (!cs.hist.empty() && cs.hist.size() < ids.size() &&
+      vision_prefix_lcp(cs.hist, cs.grids, cs.img_single_hashes, ids, req_grids,
+                        req_single_hashes) == cs.hist.size())
     return 0;  // live continuation
   int best = -1;
   size_t bl = 0;
   for (int i = 0; i < (int)g_slots.size(); i++) {
     const Slot& s = g_slots[(size_t)i];
     if (s.busy || s.hist.empty()) continue;
-    size_t l = 0;
-    while (l < s.hist.size() && l < ids.size() && s.hist[l] == ids[l]) l++;
+    const size_t l = vision_prefix_lcp(s.hist, s.grids, s.img_single_hashes, ids,
+                                       req_grids, req_single_hashes);
     if (best < 0 || l > bl) {
       best = i;
       bl = l;
@@ -2448,7 +2562,9 @@ static size_t log_prefix_miss(long long req, const std::vector<int>& ids, int ch
 // after all other requests have left.
 static int slot_admit(GpuModel& m, const std::vector<int>& ids, int max_tokens,
                       const std::atomic<bool>& cancel, long long req,
-                      const VisionMemDemand& vision = VisionMemDemand{}) {
+                      const VisionMemDemand& vision = VisionMemDemand{},
+                      const std::vector<std::array<int, 3>>* req_grids = nullptr,
+                      const std::vector<uint64_t>* req_single_hashes = nullptr) {
   std::unique_lock<std::mutex> lk(g_sm);
   const uint64_t t = g_ticket++;
   g_wait.push_back(t);
@@ -2460,7 +2576,7 @@ static int slot_admit(GpuModel& m, const std::vector<int>& ids, int max_tokens,
       g_scv.notify_all();
       return -1;
     }
-    if (g_wait.front() == t && pick_slot(ids) >= 0) {
+    if (g_wait.front() == t && pick_slot(ids, req_grids, req_single_hashes) >= 0) {
       lk.unlock();
       g_turn.acquire();
       lk.lock();
@@ -2471,7 +2587,7 @@ static int slot_admit(GpuModel& m, const std::vector<int>& ids, int max_tokens,
         g_turn.release();
         return -1;
       }
-      const int s = pick_slot(ids);
+      const int s = pick_slot(ids, req_grids, req_single_hashes);
       if (s >= 0) {
         // 视觉内存分两侧记账：ViT 工作区在 Windows 下由设备 arena 一次性预留
         //（vision_arena_need），其余（嵌入行增长 + 安全余量）仍走 hipMalloc
@@ -2549,10 +2665,8 @@ static int slot_admit(GpuModel& m, const std::vector<int>& ids, int max_tokens,
         }
         if (m.nslots > 1 && m.kv_paged) {
           const Slot& sl = g_slots[(size_t)s];
-          size_t lcp = 0;
-          while (lcp < sl.hist.size() && lcp < ids.size() &&
-                 sl.hist[lcp] == ids[lcp])
-            lcp++;
+          const size_t lcp = vision_prefix_lcp(
+              sl.hist, sl.grids, sl.img_single_hashes, ids, req_grids, req_single_hashes);
           const bool cont = !sl.hist.empty() && lcp == sl.hist.size() &&
                             lcp < ids.size();
           const int target = kv_admission_target(ids.size(), max_tokens,
@@ -2581,7 +2695,8 @@ static int slot_admit(GpuModel& m, const std::vector<int>& ids, int max_tokens,
           }
           g_slots[(size_t)s].reserved = target;
         }
-        g_slots[(size_t)s].fork_lcp = log_prefix_miss(req, ids, s);
+        g_slots[(size_t)s].fork_lcp =
+            log_prefix_miss(req, ids, s, req_grids, req_single_hashes);
         g_wait.pop_front();
         Slot& sl = g_slots[(size_t)s];
         sl.busy = true;
@@ -2641,15 +2756,46 @@ static bool prefill_srpt() {
 // skipped: that is the usual retokenized tail of the previous reply, which
 // the </think> / <tool_call> checkpoints already cover and no later prompt
 // will repeat. Returns the cut, or 0. QWENOX_FORK_CKPT=0 disables.
+// Keep fork cuts outside image/video placeholder runs: if `cc` lands inside
+// (or right after without <|vision_end|>) a run that `raw_lcp` fully matched,
+// snap up to right after <|vision_end|> so later requests skip ViT forward too;
+// if `raw_lcp` ended mid-run (different-sized image), retreat before the run.
+static size_t snap_fork_cut_vision(const std::vector<int>& ids, size_t cc,
+                                   size_t raw_lcp, bool allow_up) {
+  if (cc == 0 || cc >= ids.size()) return cc;
+  if (is_vis_pad(ids[cc]) || is_vis_pad(ids[cc - 1])) {
+    size_t run_s = cc;
+    while (run_s > 0 && is_vis_pad(ids[run_s - 1])) run_s--;
+    size_t run_e = cc;
+    while (run_e < ids.size() && is_vis_pad(ids[run_e])) run_e++;
+    if (allow_up && raw_lcp >= run_e) {
+      size_t up = run_e;
+      if (up < ids.size() && ids[up] == 248054 && up + 1 <= raw_lcp &&
+          up + 1 < ids.size())
+        up++;
+      return up < ids.size() ? up : 0;
+    }
+    return (run_s > 0 && ids[run_s - 1] == 248053) ? run_s - 1 : run_s;
+  }
+  return cc;
+}
+
 static size_t fork_cut(const std::vector<int>& ids, size_t slot_lcp, size_t base,
-                       size_t min_tokens, long long req) {
+                       size_t min_tokens, long long req,
+                       const std::vector<std::array<int, 3>>* grids = nullptr,
+                       const std::vector<uint64_t>* single_hashes = nullptr,
+                       const std::vector<uint64_t>* ssd_seeds = nullptr) {
   static const bool on = !GpuModel::env_zero("QWENOX_FORK_CKPT");
   constexpr size_t FORK_ALIGN = 64, FORK_MIN_GAIN = 512;
   if (!on) return 0;
   auto down = [](size_t l) { return l > FORK_ALIGN ? (l - 1) / FORK_ALIGN * FORK_ALIGN : 0; };
-  const size_t from_slot = down(slot_lcp);
-  const size_t from_ram = rckpt::enabled() ? down(rckpt::lcp(ids)) : 0;
-  const size_t from_ssd = kvsnap::shared_tokens(ids, kvsnap::g_fp);
+  const size_t ram_raw = rckpt::enabled() ? rckpt::lcp(ids, grids, single_hashes) : 0;
+  const size_t from_slot = snap_fork_cut_vision(ids, down(slot_lcp), slot_lcp, true);
+  const size_t from_ram = snap_fork_cut_vision(ids, down(ram_raw), ram_raw, true);
+  const size_t ssd_raw =
+      ssd_seeds ? kvsnap::shared_tokens(ids, *ssd_seeds)
+                : kvsnap::shared_tokens(ids, kvsnap::g_fp);
+  const size_t from_ssd = snap_fork_cut_vision(ids, ssd_raw, ssd_raw, false);
   const size_t cc = std::max({from_slot, from_ram, from_ssd});
   if (cc < base + FORK_MIN_GAIN || cc >= ids.size() || cc < min_tokens) return 0;
   fprintf(stderr, "%s fork: req %lld shares a prefix with an earlier sequence (%s); "
@@ -3190,7 +3336,7 @@ static bool starve(GpuModel& m) {
     fprintf(stderr, "%s [kvpage] pool dry: dropped idle slot %d (%zu tokens, %d pages)\n",
             log_ts(), v, g_slots[(size_t)v].hist.size(), m.slot_pages(v));
     m.slot_reset(v, cur);
-    g_slots[(size_t)v].hist.clear();
+    g_slots[(size_t)v].clear_hist();
     g_slots[(size_t)v].mtp_live = false;
     publish_kvstat_locked(m);
     return true;
@@ -3291,8 +3437,14 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     vision_demand.max_p = std::max(vision_demand.max_p, p);
     vision_demand.rows = vision_mem_add(vision_demand.rows, (size_t)p / 4);
   }
+  std::vector<uint64_t> req_single_hashes, req_prefix_hashes;
+  if (!vpatches.empty())
+    fnv1a_patch_hashes(vpatches, &req_single_hashes, &req_prefix_hashes);
+  const bool req_has_mrope = !g.mrope_grids.empty();
   const int s =
-      slot_admit(m, g.ids, g.max_tokens, cancel, (long long)g.req, vision_demand);
+      slot_admit(m, g.ids, g.max_tokens, cancel, (long long)g.req, vision_demand,
+                 req_has_mrope ? &g.mrope_grids : nullptr,
+                 !req_single_hashes.empty() ? &req_single_hashes : nullptr);
   if (s == -3) {
     finish(err_line());
     return;
@@ -3332,7 +3484,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     std::lock_guard<std::mutex> lk(g_sm);
     victim = sl.abort;
     if (m.nslots == 1 && sl.owner != c.id) {  // batch-1: reuse per connection
-      hist.clear();
+      sl.clear_hist();
       mtp_live = false;
     }
     sl.owner = c.id;
@@ -3340,7 +3492,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
   if (victim) {  // reset by a pool overflow while queued for the GPU
     fprintf(stderr, "%s serve: req %lld aborted: KV pool needed by an earlier "
             "request\n", log_ts(), (long long)g.req);
-    hist.clear();
+    sl.clear_hist();
     mtp_live = false;
     finish(err_line());
     return;
@@ -3392,12 +3544,20 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     // whatever this request's images are — see has_image_tok): a
     // follow-up that keeps the earlier images and adds new ones continues.
     const auto& live_g = m.mrope_grids_;
+    const size_t live_k = cont ? count_image_runs(hist.data(), mcp) : 0;
+    const uint64_t live_kh =
+        (live_k < m.img_prefix_hashes_.size())
+            ? m.img_prefix_hashes_[live_k]
+            : (live_k == live_g.size() ? m.img_hash_ : 0);
+    const uint64_t req_kh =
+        (live_k < req_prefix_hashes.size()) ? req_prefix_hashes[live_k] : 0;
     const bool live_imgs_same =
-        live_g.size() <= g.mrope_grids.size() &&
-        std::equal(live_g.begin(), live_g.end(), g.mrope_grids.begin()) &&
-        fnv1a_patches(vpatches, live_g.size()) == m.img_hash_;
+        live_k <= live_g.size() && live_k <= g.mrope_grids.size() &&
+        std::equal(live_g.begin(), live_g.begin() + (ptrdiff_t)live_k,
+                   g.mrope_grids.begin()) &&
+        live_kh == req_kh;
     if (!g.mrope_grids.empty() && cont &&
-        ((!live_imgs_same && has_image_tok(hist.data(), mcp)) ||
+        ((!live_imgs_same && live_k > 0) ||
          getenv("QWENOX_VISION_NOCONT"))) {
       fprintf(stderr, "%s vision: req %lld: live prefix %zu not reused "
               "(its images differ)\n", log_ts(), (long long)g.req, mcp);
@@ -3409,15 +3569,16 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     // it covers a much longer prefix than the best RAM checkpoint, restoring
     // it beats prefilling the difference (kvsnap::prefer_over_ram).
     const bool is_mrope = !g.mrope_grids.empty();
-    const uint64_t req_ih = is_mrope && !cont ? fnv1a_patches(vpatches) : 0;
+    const std::vector<uint64_t> ssd_seeds =
+        !kvs.dir.empty()
+            ? kvsnap::seeds_for(is_mrope, req_prefix_hashes, g.mrope_grids)
+            : std::vector<uint64_t>();
     std::shared_ptr<kvsnap::CkEnt> ssd_ck;  // busy until restored or released
     if (!cont && !kvs.dir.empty())
       // M-RoPE requests: placeholder ids are pixel-agnostic, so the vision
-      // tower, grids and patch-bytes hash are folded into the page-key seed;
-      // a different image is simply a cache miss. + the text prefix of a
-      // vision prompt (g_fp).
-      ssd_ck = kvsnap::match(g.ids, kvsnap::seed_for(is_mrope, req_ih, g.mrope_grids),
-                             kvsnap::g_fp);
+      // tower, prefix grids and prefix patch-bytes hash are folded into each
+      // prefix image count's page-key seed (+ g_fp for text-only prefixes).
+      ssd_ck = kvsnap::match(g.ids, ssd_seeds);
     kvsnap::BusyGuard ssd_busy{ssd_ck};
     if (!cont && rckpt::enabled()) {
       // RAM checkpoint tier (llama.cpp-style PARTIAL_ONLY): only GDN
@@ -3429,7 +3590,9 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
       // restores it too and speculation stays available.
       auto r0 = std::chrono::steady_clock::now();
       int ci = rckpt::match(g.ids, m.chist, is_mrope,
-                            is_mrope ? &g.mrope_grids : nullptr, req_ih);
+                            is_mrope ? &g.mrope_grids : nullptr,
+                            !req_single_hashes.empty() ? &req_single_hashes : nullptr,
+                            !req_prefix_hashes.empty() ? &req_prefix_hashes : nullptr);
       if (ci >= 0 && ssd_ck &&
           kvsnap::prefer_over_ram(*ssd_ck, rckpt::length(ci), rckpt::has_mtp(ci),
                                   (long long)g.req))
@@ -3464,7 +3627,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
         n_cached = (int)mcp;
         mtp_live = ck_mtp;
       } else {
-        hist.clear();  // live state undefined after a failed restore
+        sl.clear_hist();  // live state undefined after a failed restore
       }
     }
     if (!cont) m.reset_state();
@@ -3477,13 +3640,18 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     // (a cont turn skips reset_state).
     if (!g.mrope_grids.empty()) {
       if (!m.set_mrope(g.ids, g.mrope_grids)) {
+        sl.grids.clear();
+        sl.img_single_hashes.clear();
         fprintf(stderr, "vision: req %lld rejected: grids do not cover "
                 "the image token runs\n", (long long)g.req);
         finish(err_line());
         return;
       }
       if (g.vimg > 0 &&
-          !m.vision_embeds(g.ids, g.mrope_grids, vpatches, n_cached)) {
+          !m.vision_embeds(g.ids, g.mrope_grids, vpatches, n_cached,
+                           &req_single_hashes, &req_prefix_hashes)) {
+        sl.grids.clear();
+        sl.img_single_hashes.clear();
         finish(err_line());
         return;
       }
@@ -3492,6 +3660,8 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     } else {
       m.clear_mrope();
     }
+    sl.grids = m.mrope_grids_;
+    sl.img_single_hashes = m.img_single_hashes_;
     std::unordered_set<int> eos(g.eos.begin(), g.eos.end());
     // CKPT tokens (e.g. <tool_call>, </think>): pause mid-decode right before
     // one commits and checkpoint that position (rckpt), so the next turn --
@@ -3639,10 +3809,12 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
       const size_t min_cut = rckpt::enabled() ? rckpt::min_tokens() : kvs.min_tokens;
       const size_t sys_cut = !g.snaps.empty() ? g.snaps.front() : 0;
       for (size_t cc : g.snaps)
-        if (cc > base && cc < g.ids.size() && cc >= min_cut)
+        if (cc > base && cc < g.ids.size() && cc >= min_cut &&
+            !is_inside_image_run(g.ids.data(), g.ids.size(), cc))
           cuts.push_back(cc);
       for (size_t cc : {g.snap2, g.snap})
-        if (cc > base && cc < g.ids.size() && cc >= min_cut)
+        if (cc > base && cc < g.ids.size() && cc >= min_cut &&
+            !is_inside_image_run(g.ids.data(), g.ids.size(), cc))
           cuts.push_back(cc);
       // With SSD kvsnap off under concurrent slots, keep BOTH the earliest
       // message boundary cut (system prompt) and the latest boundary cut (plus
@@ -3652,13 +3824,17 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
         std::sort(cuts.begin(), cuts.end());
         cuts = {cuts.front(), cuts.back()};
       }
-      if (sys_cut > base && sys_cut < g.ids.size() && sys_cut >= min_cut)
+      if (sys_cut > base && sys_cut < g.ids.size() && sys_cut >= min_cut &&
+          !is_inside_image_run(g.ids.data(), g.ids.size(), sys_cut))
         hint_cuts.insert(sys_cut);
-      if (g.mrope_grids.empty())
-        if (size_t cc = fork_cut(g.ids, sl.fork_lcp, base, min_cut, (long long)g.req)) {
-          cuts.push_back(cc);
-          hint_cuts.insert(cc);
-        }
+      if (size_t cc = fork_cut(
+              g.ids, sl.fork_lcp, base, min_cut, (long long)g.req,
+              is_mrope ? &g.mrope_grids : nullptr,
+              !req_single_hashes.empty() ? &req_single_hashes : nullptr,
+              !kvs.dir.empty() ? &ssd_seeds : nullptr)) {
+        cuts.push_back(cc);
+        hint_cuts.insert(cc);
+      }
     }
     std::sort(cuts.begin(), cuts.end());
     cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
@@ -4513,7 +4689,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     clear_cut();
     m.mtp_tap_capture = m.spec_snap = m.ngram_verify_active = false;
     m.reset_state();
-    hist.clear();
+    sl.clear_hist();
     mtp_live = false;
     char cb[96];
     snprintf(cb, sizeof cb, "D %lld cancel 0 0 0.0 0.0\n", (long long)g.req);
@@ -4532,7 +4708,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     clear_cut();
     m.mtp_tap_capture = m.spec_snap = m.ngram_verify_active = false;
     m.reset_state();
-    hist.clear();
+    sl.clear_hist();
     mtp_live = false;
     finish(err_line());
     perfsnap::write_idle(s);

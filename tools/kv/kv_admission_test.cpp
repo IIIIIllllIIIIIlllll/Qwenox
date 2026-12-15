@@ -62,11 +62,16 @@ static size_t devarena_free_bytes() { return g_test_arena_free.load(); }
 
 namespace rckpt {
 static bool enabled() { return false; }
-static size_t lcp(const std::vector<int>&) { return 0; }
+static size_t lcp(const std::vector<int>&,
+                  const std::vector<std::array<int, 3>>* = nullptr,
+                  const std::vector<uint64_t>* = nullptr) {
+  return 0;
+}
 }
 namespace kvsnap {
 static uint64_t g_fp = 0;
 static size_t shared_tokens(const std::vector<int>&, uint64_t) { return 0; }
+static size_t shared_tokens(const std::vector<int>&, const std::vector<uint64_t>&) { return 0; }
 }
 
 #include "kv_admission_serve.inc"
@@ -550,6 +555,70 @@ static void test_kvstat_breakdown() {
   std::puts("PASS kvstat paged breakdown, progress update, and JSON");
 }
 
+static void test_vision_slot_pick_and_fork_cut() {
+  reset_slots(2);
+  // Build a prompt with 10 text tokens, <|vision_start|>, 600 <|image_pad|>, <|vision_end|>, 20 tail tokens.
+  auto make_vis_prompt = [](int tail_seed, int extra = 0) {
+    std::vector<int> t;
+    for (int i = 0; i < 10; i++) t.push_back(100 + i);
+    t.push_back(248053);  // <|vision_start|>
+    t.insert(t.end(), 600, 248056);  // <|image_pad|>
+    t.push_back(248054);  // <|vision_end|>
+    for (int i = 0; i < 20 + extra; i++) t.push_back(tail_seed + i);
+    return t;
+  };
+  const std::vector<std::array<int, 3>> g1 = {{1, 48, 50}};
+  const std::vector<uint64_t> hA = {0x1111111111111111ULL};
+  const std::vector<uint64_t> hB = {0x2222222222222222ULL};
+  const std::vector<uint64_t> hC = {0x3333333333333333ULL};
+
+  {
+    std::lock_guard<std::mutex> lk(g_sm);
+    g_slots[0].hist = make_vis_prompt(500);
+    g_slots[0].grids = g1;
+    g_slots[0].img_single_hashes = hA;
+    g_slots[0].owner = 1;
+    g_slots[0].last_use = 10;
+
+    g_slots[1].hist = make_vis_prompt(500);
+    g_slots[1].grids = g1;
+    g_slots[1].img_single_hashes = hB;
+    g_slots[1].owner = 2;
+    g_slots[1].last_use = 20;
+  }
+
+  // Continuation with image B must pick slot 1 even though slot 0 has identical token IDs.
+  const std::vector<int> req_b = make_vis_prompt(500, 5);
+  {
+    std::lock_guard<std::mutex> lk(g_sm);
+    require(pick_slot(req_b, &g1, &hB) == 1, "pick_slot selects matching same-size image slot");
+    // Different image C must NOT match the 600 pad tokens (lcp stops before <|vision_start|> = 10).
+    const size_t lcp_c = vision_prefix_lcp(g_slots[0].hist, g_slots[0].grids,
+                                           g_slots[0].img_single_hashes, req_b, &g1, &hC);
+    require(lcp_c == 10, "vision_prefix_lcp stops before mismatched same-size image");
+  }
+
+  // Same image A diverging immediately after <|vision_end|> (at index 612):
+  // down(612) = 576 lands inside the pad run [11, 611), so fork_cut must snap
+  // up to 612 (right after <|vision_end|>) instead of splitting the image run.
+  const std::vector<int> req_a_fork = make_vis_prompt(900);
+  size_t lcp_a = 0;
+  {
+    std::lock_guard<std::mutex> lk(g_sm);
+    lcp_a = vision_prefix_lcp(g_slots[0].hist, g_slots[0].grids,
+                              g_slots[0].img_single_hashes, req_a_fork, &g1, &hA);
+  }
+  require(lcp_a == 612, "vision_prefix_lcp matches through <|vision_end|>");
+  const size_t cut = fork_cut(req_a_fork, lcp_a, 0, 512, 1, &g1, &hA, nullptr);
+  require(cut == 612, "fork_cut snaps out of image pad run to <|vision_end|>");
+
+  // Partial overlap inside an image run (raw_lcp = 400 < run_e = 611) must
+  // retreat before <|vision_start|> (index 10) rather than cutting mid-image.
+  const size_t retreated = snap_fork_cut_vision(req_a_fork, 384, 400, true);
+  require(retreated == 10, "snap_fork_cut_vision retreats before partial image run");
+  std::puts("PASS vision pick_slot, vision_prefix_lcp, and fork_cut snapping");
+}
+
 int main() {
   try {
     test_arithmetic();
@@ -562,6 +631,7 @@ int main() {
     test_continuation_and_single_slot();
     test_churn();
     test_kvstat_breakdown();
+    test_vision_slot_pick_and_fork_cut();
     std::puts("ALL PASS (KV admission host regression)");
     return 0;
   } catch (const std::exception& error) {

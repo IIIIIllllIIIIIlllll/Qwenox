@@ -7,25 +7,40 @@ using chat_template::json;
 
 namespace {
 
-// Same added-token ids as main.cpp: <|image_pad|> / <|video_pad|>.
-constexpr int kImagePadId = 248056, kVideoPadId = 248057;
+// Same added-token ids as main.cpp: <|vision_end|>, <|image_pad|>, <|video_pad|>.
+constexpr int kVisionEndId = 248054, kImagePadId = 248056, kVideoPadId = 248057;
 
 bool is_pad_id(int id) { return id == kImagePadId || id == kVideoPadId; }
 
-size_t text_token_count(const std::vector<int>& ids) {
-    return static_cast<size_t>(std::find_if(ids.begin(), ids.end(), is_pad_id) -
-                               ids.begin());
+// Token index whose byte offset is exactly cc, or -1. `starts` is monotonically
+// non-decreasing across the full sequence (expanded image pads share their
+// placeholder's byte offset; tokens after <|image_pad|> strictly increase).
+// Never cut at a pad token (inside or right before an image pad run).
+long long token_at_char(const std::vector<size_t>& starts, const std::vector<int>& ids,
+                        size_t cc) {
+    const size_t n = std::min(starts.size(), ids.size());
+    const auto it = std::lower_bound(starts.begin(), starts.begin() + (ptrdiff_t)n, cc);
+    const size_t ti = static_cast<size_t>(it - starts.begin());
+    if (ti < n && ti > 0 && *it == cc && !is_pad_id(ids[ti])) return static_cast<long long>(ti);
+    return -1;
 }
 
-// The token index whose byte offset is exactly cc, or -1. starts is ascending
-// inside the text-only prefix [0, n_text) (expanded image pads beyond it share
-// their span's offset).
-long long token_at_char(const std::vector<size_t>& starts, size_t n_text, size_t cc) {
-    const auto it =
-        std::lower_bound(starts.begin(), starts.begin() + (ptrdiff_t)n_text, cc);
-    const size_t ti = static_cast<size_t>(it - starts.begin());
-    if (ti < n_text && ti > 0 && *it == cc) return static_cast<long long>(ti);
-    return -1;
+// Token index immediately after the last image/video run's <|vision_end|>, so
+// follow-up requests that reuse the same image with a different trailing prompt
+// can hit a checkpoint right after the image without re-running ViT or image prefill.
+long long last_vision_end_cut(const std::vector<int>& ids) {
+    size_t last_pad = ids.size();
+    for (size_t i = ids.size(); i-- > 0;) {
+        if (is_pad_id(ids[i])) {
+            last_pad = i;
+            break;
+        }
+    }
+    if (last_pad == ids.size()) return -1;
+    size_t cut = last_pad + 1;
+    if (cut < ids.size() && ids[cut] == kVisionEndId) cut++;
+    if (cut == 0 || cut >= ids.size() || is_pad_id(ids[cut])) return -1;
+    return static_cast<long long>(cut);
 }
 
 // A prefix render is a stable boundary only when it is an exact char prefix
@@ -54,14 +69,14 @@ std::vector<long long> compute_snap_cuts(const chat_template::json& messages,
                                          const std::string& text,
                                          const std::vector<int>& ids,
                                          const std::vector<size_t>& starts) {
-    const size_t n_text = text_token_count(ids);
     opts.add_generation_prompt = nullptr;  // prefix renders stop at message ends
     std::vector<long long> cuts;
-    std::unordered_set<size_t> seen;
+    std::unordered_set<long long> seen_tok;
+    const auto add_tok = [&](long long ti) {
+        if (ti > 0 && cuts.size() < 8 && seen_tok.insert(ti).second) cuts.push_back(ti);
+    };
     const auto consider = [&](size_t cc) {
-        if (!seen.insert(cc).second) return;
-        const long long ti = token_at_char(starts, n_text, cc);
-        if (ti >= 0) cuts.push_back(ti);
+        add_tok(token_at_char(starts, ids, cc));
     };
     // Always include k=1 (end of messages[0], typically the system prompt) so
     // long multi-turn agent sessions never lose the shared system-prompt cut.
@@ -77,15 +92,26 @@ std::vector<long long> compute_snap_cuts(const chat_template::json& messages,
         tail_cut_char(messages, opts, text, &tail);
         for (size_t cc : tail) consider(cc);
     }
+    const long long vcut = last_vision_end_cut(ids);
+    bool vcut_done = (vcut < 0);
     // The remaining cuts are the largest token boundaries; walking message ends
-    // from the tail reaches them after ~7 renders instead of n-1.
+    // from the tail reaches them after ~7 renders instead of n-1. Interleave
+    // `vcut` at its descending rank so the top-8 selection matches the reference.
     for (size_t k = messages.size(); k-- > 2 && cuts.size() < 8;) {
         json prefix = json::array();
         for (size_t i = 0; i < k; i++) prefix.push_back(messages[i]);
         const chat_template::RenderResult pr =
             chat_template::render_chat_template(&prefix, opts);
-        if (exact_prefix(pr, text)) consider(pr.text.size());
+        if (!exact_prefix(pr, text)) continue;
+        const long long ti = token_at_char(starts, ids, pr.text.size());
+        if (ti < 0) continue;
+        if (!vcut_done && ti <= vcut) {
+            add_tok(vcut);
+            vcut_done = true;
+        }
+        add_tok(ti);
     }
+    if (!vcut_done) add_tok(vcut);
     std::sort(cuts.begin(), cuts.end());
     return cuts;
 }
@@ -117,22 +143,31 @@ std::vector<long long> compute_snap_cuts_ref(const chat_template::json& messages
     cut_chars.erase(std::unique(cut_chars.begin(), cut_chars.end()),
                     cut_chars.end());
     std::vector<long long> cuts;
-    if (cut_chars.empty()) return cuts;
-    const size_t n_text = text_token_count(ids);
-    bool keep_first = false;
-    size_t ti = 0;
+    long long k1_tok = -1;
     for (size_t cc : cut_chars) {
-        while (ti < n_text && starts[ti] < cc) ti++;
-        if (ti < n_text && starts[ti] == cc && ti > 0) {
-            if (has_k1 && cc == k1_char && cuts.empty()) keep_first = true;
-            cuts.push_back((long long)ti);
+        const long long ti = token_at_char(starts, ids, cc);
+        if (ti > 0) {
+            if (has_k1 && cc == k1_char) k1_tok = ti;
+            cuts.push_back(ti);
         }
     }
+    const long long vcut = last_vision_end_cut(ids);
+    if (vcut > 0) cuts.push_back(vcut);
+    std::sort(cuts.begin(), cuts.end());
+    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
     if (cuts.size() > 8) {
-        if (keep_first)
-            cuts.erase(cuts.begin() + 1, cuts.end() - 7);
-        else
+        if (k1_tok > 0) {
+            std::vector<long long> kept;
+            kept.reserve(8);
+            kept.push_back(k1_tok);
+            for (size_t i = cuts.size(); i-- > 0 && kept.size() < 8;) {
+                if (cuts[i] != k1_tok) kept.push_back(cuts[i]);
+            }
+            std::sort(kept.begin(), kept.end());
+            cuts = std::move(kept);
+        } else {
             cuts.erase(cuts.begin(), cuts.end() - 8);
+        }
     }
     return cuts;
 }

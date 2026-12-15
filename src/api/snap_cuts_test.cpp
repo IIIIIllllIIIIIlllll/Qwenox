@@ -80,6 +80,14 @@ void run_case(const char* name, const json& messages, chat_template::Options opt
     const std::vector<long long> want =
         compute_snap_cuts_ref(messages, opts, rr.text, ids, starts);
     if (got != want) fail(name, got, want);
+    // Invariant: no cut may land on an image/video pad token (inside a pad run).
+    for (long long c : got) {
+        if (c <= 0 || static_cast<size_t>(c) >= ids.size() ||
+            ids[static_cast<size_t>(c)] == 248056 || ids[static_cast<size_t>(c)] == 248057) {
+            fail(std::string(name) + "(bad-cut)", got, want);
+            break;
+        }
+    }
 }
 
 json msg(const char* role, const std::string& content) {
@@ -180,7 +188,7 @@ void fixtures() {
                  opts);
     }
     // Adversarial contents: template markers typed as text, empty content,
-    // image mid-conversation (cuts must stop at the first pad id).
+    // image mid-conversation (cuts must cover boundaries after images too).
     run_case("marker-text",
              json::array({msg("user", "what does <|im_end|> mean?"),
                           msg("assistant", "it ends a turn; </think> ends thinking"),
@@ -195,6 +203,42 @@ void fixtures() {
                           msg("assistant", "a dot"),
                           msg("user", "thanks")}),
              base_opts(), {small_frame()});
+    // Explicit post-image cut assertions: single vision message must produce
+    // both a <|vision_end|> cut and a tail cut before <|im_end|>, and a
+    // multi-turn conversation must keep cuts after the image.
+    {
+        const json single_vis = json::array({image_msg("describe this picture")});
+        chat_template::RenderResult rr =
+            chat_template::render_chat_template(&single_vis, base_opts());
+        std::vector<int> ids;
+        std::vector<size_t> starts;
+        if (rr.ok && encode(rr.text, {small_frame()}, &ids, &starts)) {
+            const auto cuts = compute_snap_cuts(single_vis, base_opts(), rr.text, ids, starts);
+            size_t last_pad = 0;
+            for (size_t i = 0; i < ids.size(); ++i)
+                if (ids[i] == 248056) last_pad = i;
+            if (cuts.size() < 2 || static_cast<size_t>(cuts.front()) <= last_pad ||
+                static_cast<size_t>(cuts.back()) <= static_cast<size_t>(cuts.front())) {
+                fail("vision-post-image-cuts", cuts, {});
+            }
+        }
+        const json multi_vis = json::array({msg("system", "sys"),
+                                            image_msg("what is this"),
+                                            msg("assistant", "a dot"),
+                                            msg("user", "follow up")});
+        chat_template::RenderResult rr2 =
+            chat_template::render_chat_template(&multi_vis, base_opts());
+        if (rr2.ok && encode(rr2.text, {small_frame()}, &ids, &starts)) {
+            const auto cuts = compute_snap_cuts(multi_vis, base_opts(), rr2.text, ids, starts);
+            size_t last_pad = 0;
+            for (size_t i = 0; i < ids.size(); ++i)
+                if (ids[i] == 248056) last_pad = i;
+            int after_img = 0;
+            for (long long c : cuts)
+                if (static_cast<size_t>(c) > last_pad) after_img++;
+            if (after_img < 3) fail("vision-multiturn-cuts", cuts, {});
+        }
+    }
     // Long conversations at the bench sizes.
     for (int n : {9, 50, 200, 400}) {
         json msgs = json::array();
