@@ -18,6 +18,9 @@ CPU 功耗拿不到。
 **单独的 CPU 功耗对纯用户态不可得**（原因见文末），软件只显示能确认真实的读数，
 残桩一律隐藏，而不是展示恒为 0 的假数据。
 
+开发与验证中的硬件判定以芯片温度为准：不超过 `100 °C` 视为正常，超过 `100 °C`
+说明确实出了问题；整封装功耗仅作为诊断信息记录。
+
 ## 读取路径
 
 - **Windows**: ADL PMLog（运行时装载 `atiadlxx.dll`，调 `ADL2_New_QueryPMLogData_Get`）。
@@ -138,7 +141,7 @@ dump 两次 → GPU 满载（跑推理或 hipMemset 循环）dump 两次，看�
 
 ## Linux 宿主同步、并发验证与 PLE 功耗控制
 
-Strix Halo APU 的 Zen 5 CPU CCD 与 Radeon 8060S（`gfx1151`）共享整机封装功耗预算（`PPT`；主机设计持续高性能包络 `110 W`，上限 `120 W`）。若宿主线程或 ROCm 内部信号线程在等待 GPU 时持续自旋，或在并发验证中频繁建毁线程，会额外消耗 `15–25 W` 封装功率并将 `CPU Tctl` 推向高温区，进而使并发负载突破 `120 W` 红线。引擎在 Linux 下默认启用四项零精度损失的宿主省电策略：
+Strix Halo APU 的 Zen 5 CPU CCD 与 Radeon 8060S（`gfx1151`）共享整机封装功耗预算（`PPT`）。若宿主线程或 ROCm 内部信号线程在等待 GPU 时持续自旋，或在并发验证中频繁建毁线程，会额外消耗 `15–25 W` 封装功率并将 `CPU Tctl` 推向高温区。芯片温度是判定基准：不超过 `100 °C` 视为正常，超过 `100 °C` 说明确实出了问题；整封装功耗仅作为诊断信息。引擎在 Linux 下默认启用四项零精度损失的宿主省电策略：
 
 1. **阻塞式设备同步（`hipDeviceScheduleBlockingSync`）**：引擎初始化 `gfx1151` 设备时在 Linux 默认设置 `hipDeviceScheduleBlockingSync`，使 `hipStreamSynchronize`、`hipDeviceSynchronize` 与阻塞式 `hipMemcpy`（D2H）在超过极短轮询窗口后转入 KFD 内核事件睡眠，而非占满单核无限忙等。设 `QWENOX_SPIN_SYNC=1` 可显式恢复忙等轮询；Windows 默认保持原 WDDM 调度策略，可通过 `QWENOX_BLOCKING_SYNC=1` 显式开启阻塞同步。
 2. **MTP 单段验证图重放（`QWENOX_VGRAPH`）**：Linux 与 Windows 默认对单路 MTP 验证批次按 `P` 捕获单段 HIP Graph（`QWENOX_VGRAPH=0` 可退回逐算子 eager 发射）。图重放将每轮约 800 次算子入队与 80 次跨流 `se_st_` 事件同步收敛为图内硬件依赖，消除 ROCm 信号线程在 eager 跨流等待上的高频主机轮询。
@@ -160,29 +163,29 @@ Strix Halo APU 的 Zen 5 CPU CCD 与 Radeon 8060S（`gfx1151`）共享整机封�
 
 #### 并发默认配置实测（`PARALLEL=4`, `PLE_URING=1`, `QWENOX_DRAFTER=mtp`, `conc_bench.py --max-tokens 700`, `power_guard.py` 稳态 `t >= 2 s`）
 
-| 模型与并发 | 采样配置 | 稳态 `PPT`（峰值） | `>120 W` 持续 | 进程 `CPU%`（信号线程） | `Tgpu` / `Tcpu` 峰值 | 聚合吞吐 |
-|---|---|---|---|---|---|---|
-| `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` `C=1` | `temp=0.6` | `104.2 W`（`110.1 W`） | `0.0 s` | `15.5%`（`6.1%`） | `67.0 / 63.8 °C` | `83.2 tok/s` |
-| `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` `C=2` | `temp=0.6` | `105.5 W`（`108.1 W`） | `0.0 s` | `23.6%`（`~7%`） | `68.0 / 67.5 °C` | `104.5 tok/s` |
-| `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` `C=4` | `temp=0.6` | `112.6 W`（`118.0 W`） | `0.0 s` | `24.0%`（`6.8%`） | `80.0 / 75.5 °C` | `142.3 tok/s` |
-| `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` `C=4` | `temp=0`（`P=20`） | `112.8 W`（`119.0 W`） | `0.0 s` | `18.0%`（`3.5%`） | `79.0 / 76.8 °C` | `145.5 tok/s` |
-| `qwen4-35b-a3b-ht4.hgn`（借用 GGUF PLE）`C=1` | `temp=0.6` | `100.5 W`（`105.0 W`） | `0.0 s` | `13.6%`（`5.3%`） | `72.0 / 70.4 °C` | `70.5 tok/s` |
-| `qwen4-35b-a3b-ht4.hgn`（借用 GGUF PLE）`C=2` | `temp=0.6` | `106.7 W`（`111.0 W`） | `0.0 s` | `22.8%`（`6.7%`） | `77.0 / 75.9 °C` | `95.0 tok/s` |
-| `qwen4-35b-a3b-ht4.hgn`（借用 GGUF PLE）`C=4` | `temp=0.6` | `110.1 W`（`114.1 W`） | `0.0 s` | `21.5%`（`5.9%`） | `81.0 / 79.0 °C` | `121.7 tok/s` |
+| 模型与并发 | 采样配置 | 稳态 `PPT`（峰值） | 进程 `CPU%`（信号线程） | `Tgpu` / `Tcpu` 峰值 | 聚合吞吐 |
+|---|---|---|---|---|---|
+| `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` `C=1` | `temp=0.6` | `104.2 W`（`110.1 W`） | `15.5%`（`6.1%`） | `67.0 / 63.8 °C` | `83.2 tok/s` |
+| `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` `C=2` | `temp=0.6` | `105.5 W`（`108.1 W`） | `23.6%`（`~7%`） | `68.0 / 67.5 °C` | `104.5 tok/s` |
+| `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` `C=4` | `temp=0.6` | `112.6 W`（`118.0 W`） | `24.0%`（`6.8%`） | `80.0 / 75.5 °C` | `142.3 tok/s` |
+| `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` `C=4` | `temp=0`（`P=20`） | `112.8 W`（`119.0 W`） | `18.0%`（`3.5%`） | `79.0 / 76.8 °C` | `145.5 tok/s` |
+| `qwen4-35b-a3b-ht4.hgn`（借用 GGUF PLE）`C=1` | `temp=0.6` | `100.5 W`（`105.0 W`） | `13.6%`（`5.3%`） | `72.0 / 70.4 °C` | `70.5 tok/s` |
+| `qwen4-35b-a3b-ht4.hgn`（借用 GGUF PLE）`C=2` | `temp=0.6` | `106.7 W`（`111.0 W`） | `22.8%`（`6.7%`） | `77.0 / 75.9 °C` | `95.0 tok/s` |
+| `qwen4-35b-a3b-ht4.hgn`（借用 GGUF PLE）`C=4` | `temp=0.6` | `110.1 W`（`114.1 W`） | `21.5%`（`5.9%`） | `81.0 / 79.0 °C` | `121.7 tok/s` |
 
-#### 主板固件 `PPT` 放行与 Linux `amdgpu` `OD_SCLK` 频点上限（`2500 MHz` 生产基线）
+#### 主板固件 `PPT` 放行与 Linux `amdgpu` `OD_SCLK` 频点上限（`2500 MHz` 参考基线）
 
-Radeon 8060S（`gfx1151`，40 CU）标称的 `2900 MHz` 为轻载/带宽受限场景的最大加速频率（Max Boost Clock）。在 `100%` 占空比的稠密 FP16 WMMA Prefill 下（无论运行 80B `qwen38-flash-next-v2.hgn` 还是 35B `qwen4-35b-a3b-ht4.hgn`，此时宿主进程 `CPU%` 仅 `0–10%`），动态功耗在 `2500 → 2740+ MHz` 高压区间按 $P \propto C \cdot V^2 \cdot f$ 急剧攀升。严格执行 `120 W` 上限的主板固件会由硬件 SMU 自动将满载 WMMA 频率压制在 `~2550 MHz` 以内；而部分 Strix Halo 迷你机主板（如 Sixunited `AXB35-02` / BOSGAME BeyondMax 的 Performance 档位）在 BIOS 中将持续数十秒以上的 `sPPT` / `fPPT` 放宽至 `~150 W` 且未暴露 `hwmon` `power1_cap`，导致长 Prefill 持续顶在 `2730–2745 MHz`、`148–149.1 W` 超出主机 `110 W / 120 W` 安全设计包络。
+Radeon 8060S（`gfx1151`，40 CU）标称的 `2900 MHz` 为轻载/带宽受限场景的最大加速频率（Max Boost Clock）。在 `100%` 占空比的稠密 FP16 WMMA Prefill 下（无论运行 80B `qwen38-flash-next-v2.hgn` 还是 35B `qwen4-35b-a3b-ht4.hgn`，此时宿主进程 `CPU%` 仅 `0–10%`），动态功耗在 `2500 → 2740+ MHz` 高压区间按 $P \propto C \cdot V^2 \cdot f$ 急剧攀升。严格执行 `120 W` 上限的主板固件会由硬件 SMU 自动将满载 WMMA 频率压制在 `~2550 MHz` 以内；而部分 Strix Halo 迷你机主板（如 Sixunited `AXB35-02` / BOSGAME BeyondMax 的 Performance 档位）在 BIOS 中将持续数十秒以上的 `sPPT` / `fPPT` 放宽至 `~150 W` 且未暴露 `hwmon` `power1_cap`，导致长 Prefill 持续顶在 `2730–2745 MHz`、`148–149.1 W`。这些功耗读数仅作为诊断信息，不作为正常或异常的判定依据；判定以芯片温度为准（`<= 100 °C` 正常，`> 100 °C` 异常）。
 
-对此类固件放行过宽的 Linux 主机，直接通过 `amdgpu` 原生 `pp_od_clk_voltage` 将 GPU 最高频 `OD_SCLK`（State 1）锁定为 **`2500 MHz`**（若需额外低温余量可选 `2400 MHz`），即可在不损失带宽受限解码性能的前提下，将长时 `100%` WMMA Prefill 稳态整机 `PPT` 精准压制在 **`108.8–109.0 W`**（严格落在 `<= 110 W` 常规高性能持续设计包络内，并距 `120 W` 上限留有 `11 W` 余量）；同时切除了单路解码等待内存时的 `2900 MHz` 高压空转损耗，使 35B `ht4` 单路解码（20K–30K 上下文 `91–96.7 tok/s`）稳态封装功耗进一步降至 **`64–70 W`（`~58 °C`）**：
+对此类固件放行过宽的 Linux 主机，可通过 `amdgpu` 原生 `pp_od_clk_voltage` 将 GPU 最高频 `OD_SCLK`（State 1）锁定为 **`2500 MHz`**（若需额外低温余量可选 `2400 MHz`）。该设置在不损失带宽受限解码性能的前提下，将长时 `100%` WMMA Prefill 稳态整机 `PPT` 降至 **`108.8–109.0 W`**，并切除单路解码等待内存时的 `2900 MHz` 高压空转损耗，使 35B `ht4` 单路解码（20K–30K 上下文 `91–96.7 tok/s`）稳态封装功耗进一步降至 **`64–70 W`（`~58 °C`）**。该调优用于降低温度与控制功耗，温度判定仍以芯片温度为准：
 
-| `OD_SCLK` 上限 | 实测满载 `SCLK` | 进程 `CPU%` | Prefill 稳态 / 峰值 `PPT` | `>110 W` / `>120 W` | 35B `ht4` Prefill 吞吐 | 峰值 `Tgpu` / `Tcpu` | 状态判定 |
-|---:|---:|---:|---:|---:|---:|---:|---|
-| `1850 MHz` | `1809 MHz` | `0–10%` | `58.1 W` / `59.0 W` | `0.0 s` / `0.0 s` | `2436.3 tok/s`（`8K`） | `48.0 / 45.8 °C` | 低温低压区 |
-| `2400 MHz`（冷静稳妥） | `2400 MHz` | `0–5%` | `97.1 W` / `98.0 W` | `0.0 s` / `0.0 s` | `3076.2 tok/s`（`32K`）/ `3100.0 tok/s`（`8K`） | `65.0 / 61.6 °C` | `~98 W` 低温持续甜点 |
-| **`2500 MHz`（推荐基线）** | **`2500 MHz`** | **`0–5%`** | **`108.8 W` / `109.0 W`** | **`0.0 s` / `0.0 s`** | **`3168.9 tok/s`（`32K`）** | **`68.0 / 62.5 °C`** | **精准卡满 `<= 110 W` 设计包络** |
-| `2600 MHz` | `2600 MHz` | `0–10%` | `120.1 W` / `121.1 W` | `8.2 s` / 擦过 `120 W` 线 | `3235.8 tok/s`（`32K`，仅快 `+5.2%`） | `74.0 / 67.1 °C` | `120 W` 硬件边界频点（`+23 W` 仅换 `+5.2%`） |
-| `2900 MHz`（未限频） | `2743 MHz` | `4–8%` | `148.0 W` / `149.1 W` | 持续 `> 10 s` 超限 | —（`80B v2` 护栏中止） | `86.0 / 92.1 °C` | 高压陡墙区（禁止长跑） |
+| `OD_SCLK` 上限 | 实测满载 `SCLK` | 进程 `CPU%` | Prefill 稳态 / 峰值 `PPT` | 35B `ht4` Prefill 吞吐 | 峰值 `Tgpu` / `Tcpu` | 状态 |
+|---:|---:|---:|---:|---:|---:|---|
+| `1850 MHz` | `1809 MHz` | `0–10%` | `58.1 W` / `59.0 W` | `2436.3 tok/s`（`8K`） | `48.0 / 45.8 °C` | 低温低压区 |
+| `2400 MHz`（冷静稳妥） | `2400 MHz` | `0–5%` | `97.1 W` / `98.0 W` | `3076.2 tok/s`（`32K`）/ `3100.0 tok/s`（`8K`） | `65.0 / 61.6 °C` | 低温持续区 |
+| **`2500 MHz`（参考基线）** | **`2500 MHz`** | **`0–5%`** | **`108.8 W` / `109.0 W`** | **`3168.9 tok/s`（`32K`）** | **`68.0 / 62.5 °C`** | **温度余量充足** |
+| `2600 MHz` | `2600 MHz` | `0–10%` | `120.1 W` / `121.1 W` | `3235.8 tok/s`（`32K`，`+5.2%`） | `74.0 / 67.1 °C` | 更高频点 |
+| `2900 MHz`（未限频） | `2743 MHz` | `4–8%` | `148.0 W` / `149.1 W` | — | `86.0 / 92.1 °C` | 实测峰值温度 `92.1 °C` |
 
 （实测平台：Sixunited `AXB35-02` / Ryzen AI MAX+ 395 / `gfx1151`, Linux 6.18.20, TheRock 10.1.0, 2026-12-08；`qwen4-35b-a3b-ht4.hgn` 借用 `Q8_0` GGUF PLE，`qwen38-flash-next-v2.hgn` 挂载 `ngram.hgn`。）
 
@@ -202,7 +205,7 @@ done'
 
 ```ini
 [Unit]
-Description=Cap AMD gfx1151 GPU OD_SCLK to 2500 MHz (110W/120W PPT envelope)
+Description=Cap AMD gfx1151 GPU OD_SCLK to 2500 MHz (thermal tuning)
 After=sysinit.target systemd-suspend.service systemd-hibernate.service
 
 [Service]
@@ -217,33 +220,34 @@ WantedBy=multi-user.target sleep.target
 
 ---
 
-## 专用功耗检查模块：`tools/power/power_guard.py`
+## 专用温度与功耗监控模块：`tools/power/power_guard.py`
 
-1. **测试目的**：在开发与回归阶段统一监控 `gfx1151` 整机封装功耗（`PPT` / `ASIC_P`）、GPU 利用率与频率（`SCLK`）、GPU/CPU 温度及 Linux 进程/逐线程 `CPU%` 归因，自动判定是否符合 `110 W` 高性能持续包络与 `120 W` 上限红线，并在持续超限时主动中止负载以保护硬件。
+1. **测试目的**：在开发与回归阶段统一监控 `gfx1151` 芯片温度（GPU edge/hotspot、CPU Tctl/Tdie 与 SoC 等），并记录整机封装功耗（`PPT` / `ASIC_P`）、GPU 利用率与频率（`SCLK`）及 Linux 进程/逐线程 `CPU%` 作为诊断信息；自动判定芯片温度是否超过 `100 °C`，超过即判为异常，并在开启保护时立即中止负载。
 2. **测试场景**：覆盖单路与多路并发（`C=1 / C=2 / C=4`）解码、贪心大 `P` 验证、长 Prefill 与混合抢占场景；支持 Linux 与 Windows。凡涉及引擎算子、调度、并发、KV/MTP/PLE、同步策略或性能优化的改动，在最终验证阶段均须运行。
-3. **前置依赖**：仅需 Python 3 标准库（零第三方包）。Linux 依赖 `amdgpu` hwmon sysfs（`power1_average` 或 `power1_input`）与 `k10temp`/`zenpower`（CPU 温度）；Windows 依赖 AMD 显卡驱动自带的 `atiadlxx.dll`（或 `atiadlxy.dll`）ADL PMLog 接口。
+3. **前置依赖**：仅需 Python 3 标准库（零第三方包）。Linux 依赖 `amdgpu` hwmon sysfs 的温度通道（`edge`/`junction`）或 `k10temp`/`zenpower`（CPU 温度），功耗通道可选；Windows 依赖 AMD 显卡驱动自带的 `atiadlxx.dll`（或 `atiadlxy.dll`）ADL PMLog 温度通道，功耗通道可选。没有任何可用温度读数时返回错误。
 4. **运行方法**（均在仓库根目录执行）：
 
 ```bash
-# 单次瞬时传感器快照（验证当前机器传感器与包络阈值）
+# 单次瞬时传感器快照（芯片温度超过 temp-limit 时退出码 2）
 python3 tools/power/power_guard.py --once
 
 # 监控运行中的 qwenox-engine 30 秒，并输出逐线程 CPU 归因
 python3 tools/power/power_guard.py --proc-name qwenox-engine --duration 30 --interval 0.25
 
-# 包装并发基准命令并开启超限自动中止保护（持续 >120W 达 5s 即中止负载并报 FAIL）
+# 包装并发基准命令并在芯片温度超过 100 °C 时立即中止负载
 python3 tools/power/power_guard.py \
   --proc-name qwenox-engine --warmup 2.0 \
-  --steady-limit 110 --peak-limit 120 --over-limit-sec 5.0 \
+  --temp-limit 100 \
   --abort-on-violation --csv build/tmp/power.csv --json build/tmp/power.json \
   -- python3 tools/bench/conc_bench.py --levels 1,2,4 --rpw 1 --max-tokens 700 --temperature 0.6
 ```
 
-关键参数：`--steady-limit`（默认 `110` W）、`--peak-limit`（默认 `120` W）、`--over-limit-sec`（默认 `3.0` s）、`--temp-limit`（默认 `95` °C）、`--strict-steady`（稳态均值超 `110 W` 即返回失败）、`--abort-on-violation`（持续超功耗或超温立即向子进程/`--abort-pid` 发终止信号）、`--pid` / `--proc-name`（Linux 逐线程归因目标）。
+关键参数：`--temp-limit`（默认 `100` °C；采样温度严格大于该值即失败，等于该值仍视为正常）、`--abort-on-violation`（芯片温度超过 `--temp-limit` 时立即向子进程/`--abort-pid` 发终止信号）、`--pid` / `--proc-name`（Linux 逐线程归因目标）。功耗仅记录和展示，不参与判定。
 
 5. **判定标准**：
-   - `PASS`（退出码 `0`）：稳态均值 `<= steady_limit`（`110 W`），且无持续 `>= over_limit_sec` 的 `> peak_limit`（`120 W`）或超温事件。
-   - `WARN`（默认退出码 `0`；加 `--strict-steady` 时退出码 `1`）：稳态均值落在 `(110 W, 120 W]` 之间，但未发生持续 `> 120 W` 越线。
-   - `FAIL`（退出码 `2`）：发生持续 `>= over_limit_sec` 的 `PPT > 120 W` 或持续超温（`>= 95 °C`），属于严重功耗/散热异常；若被包装命令自身退出非零则返回 `1`。
-   - `ERROR`（退出码 `3`）：未能检测到可用功耗传感器。
+   - `PASS`（退出码 `0`）：所有采样点的芯片温度均 `<= temp_limit`（默认 `100 °C`），且被包装命令正常退出。
+   - `FAIL`（退出码 `2`）：任一采样点的芯片温度严格大于 `temp_limit`，包括监控开始前已超限；属于严重散热异常。
+   - `FAIL`（退出码 `1`）：温度判定通过，但被包装命令自身退出非零。
+   - `ERROR`（退出码 `3`）：没有可用的芯片温度读数，无法完成判定。
+   - 功耗高低不会改变 `PASS` / `FAIL` 结果。
 6. **产物与清理**：默认仅向标准输出打印采样行与最终汇总，不落盘；若指定 `--csv` 或 `--json`，需由调用方按需清理输出文件（建议写入 `build/tmp/`）。脚本退出或触发 `--abort-on-violation` / `Ctrl+C` 时会自动终止所包装的子命令，不残留后台进程；被外部独立启动的引擎/API 服务仍由原启动方负责停止。

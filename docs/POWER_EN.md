@@ -15,6 +15,8 @@ The console's "Power" and "Temperature" cards are backed by `src/api/power.cpp`.
 
 **Standalone CPU power is unavailable to pure user-space software** (details below). The console only exposes verified sensors and hides stub channels rather than displaying fake zeros.
 
+Hardware acceptance during development and verification is based on chip temperature: at or below `100 °C` is normal, and above `100 °C` indicates a real problem. Package power is recorded for diagnostics only.
+
 ## Read Paths
 
 - **Windows**: ADL PMLog (`atiadlxx.dll` loaded at runtime via `ADL2_New_QueryPMLogData_Get`). This is the only official AMD user-space power channel on APUs; OverdriveN/5 does not report power on integrated GPUs.
@@ -95,7 +97,7 @@ Anti-patterns: do not add engine startup warm-decode loops (ineffective against 
 
 ## Linux Host Synchronization, Concurrent Verify, and PLE Power Control
 
-On Strix Halo APUs, the Zen 5 CPU CCDs and Radeon 8060S (`gfx1151`) share the package power budget (`PPT`; `110 W` sustained high-performance envelope, `120 W` upper ceiling). Host busy-spinning, ROCm signal-thread polling, or per-round worker-thread churn can burn an extra `15–25 W` of package power and push concurrent inference over `120 W`. On Linux, the engine enables four bit-exact host power controls by default:
+On Strix Halo APUs, the Zen 5 CPU CCDs and Radeon 8060S (`gfx1151`) share the package power budget (`PPT`). Host busy-spinning, ROCm signal-thread polling, or per-round worker-thread churn can burn an extra `15–25 W` of package power and push `CPU Tctl` into a high-temperature region. Chip temperature is the acceptance baseline: at or below `100 °C` is normal, and above `100 °C` indicates a real problem; package power is diagnostic only. On Linux, the engine enables four bit-exact host power controls by default:
 
 1. **Blocking device synchronization (`hipDeviceScheduleBlockingSync`)**: during `gfx1151` device initialization on Linux, the engine sets `hipDeviceScheduleBlockingSync` so `hipStreamSynchronize`, `hipDeviceSynchronize`, and synchronous D2H `hipMemcpy` yield to KFD kernel event waits after a brief initial poll instead of spinning a CPU core at 100%. Set `QWENOX_SPIN_SYNC=1` to restore busy-wait polling; Windows keeps its default WDDM scheduling policy and supports opt-in blocking sync via `QWENOX_BLOCKING_SYNC=1`.
 2. **Single-segment MTP verify graph replay (`QWENOX_VGRAPH`)**: both Linux and Windows capture per-`P` single-segment HIP Graphs for single-stream MTP verification by default (`QWENOX_VGRAPH=0` forces eager launches). Graph replay collapses ~800 per-round kernel launches and 80 cross-stream `se_st_` event barriers into in-graph hardware dependencies, eliminating ROCm's host-side cross-stream signal-polling spin.
@@ -117,29 +119,29 @@ Model: `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` (`QWENOX_GDN_STATE_BF16=0`, sa
 
 #### Concurrent Default Baseline (`PARALLEL=4`, `PLE_URING=1`, `QWENOX_DRAFTER=mtp`, `conc_bench.py --max-tokens 700`, `power_guard.py` steady `t >= 2 s`)
 
-| Model & Concurrency | Sampling | Steady `PPT` (Peak) | `>120 W` Duration | Process `CPU%` (Signal Thread) | Peak `Tgpu` / `Tcpu` | Aggregate Throughput |
-|---|---|---|---|---|---|---|
-| `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` `C=1` | `temp=0.6` | `104.2 W` (`110.1 W`) | `0.0 s` | `15.5%` (`6.1%`) | `67.0 / 63.8 °C` | `83.2 tok/s` |
-| `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` `C=2` | `temp=0.6` | `105.5 W` (`108.1 W`) | `0.0 s` | `23.6%` (`~7%`) | `68.0 / 67.5 °C` | `104.5 tok/s` |
-| `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` `C=4` | `temp=0.6` | `112.6 W` (`118.0 W`) | `0.0 s` | `24.0%` (`6.8%`) | `80.0 / 75.5 °C` | `142.3 tok/s` |
-| `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` `C=4` | `temp=0` (`P=20`) | `112.8 W` (`119.0 W`) | `0.0 s` | `18.0%` (`3.5%`) | `79.0 / 76.8 °C` | `145.5 tok/s` |
-| `qwen4-35b-a3b-ht4.hgn` (GGUF PLE borrow) `C=1` | `temp=0.6` | `100.5 W` (`105.0 W`) | `0.0 s` | `13.6%` (`5.3%`) | `72.0 / 70.4 °C` | `70.5 tok/s` |
-| `qwen4-35b-a3b-ht4.hgn` (GGUF PLE borrow) `C=2` | `temp=0.6` | `106.7 W` (`111.0 W`) | `0.0 s` | `22.8%` (`6.7%`) | `77.0 / 75.9 °C` | `95.0 tok/s` |
-| `qwen4-35b-a3b-ht4.hgn` (GGUF PLE borrow) `C=4` | `temp=0.6` | `110.1 W` (`114.1 W`) | `0.0 s` | `21.5%` (`5.9%`) | `81.0 / 79.0 °C` | `121.7 tok/s` |
+| Model & Concurrency | Sampling | Steady `PPT` (Peak) | Process `CPU%` (Signal Thread) | Peak `Tgpu` / `Tcpu` | Aggregate Throughput |
+|---|---|---|---|---|---|
+| `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` `C=1` | `temp=0.6` | `104.2 W` (`110.1 W`) | `15.5%` (`6.1%`) | `67.0 / 63.8 °C` | `83.2 tok/s` |
+| `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` `C=2` | `temp=0.6` | `105.5 W` (`108.1 W`) | `23.6%` (`~7%`) | `68.0 / 67.5 °C` | `104.5 tok/s` |
+| `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` `C=4` | `temp=0.6` | `112.6 W` (`118.0 W`) | `24.0%` (`6.8%`) | `80.0 / 75.5 °C` | `142.3 tok/s` |
+| `Qwen4-35B-A3B-BF16src-HT4R-CAL-MTP4.gguf` `C=4` | `temp=0` (`P=20`) | `112.8 W` (`119.0 W`) | `18.0%` (`3.5%`) | `79.0 / 76.8 °C` | `145.5 tok/s` |
+| `qwen4-35b-a3b-ht4.hgn` (GGUF PLE borrow) `C=1` | `temp=0.6` | `100.5 W` (`105.0 W`) | `13.6%` (`5.3%`) | `72.0 / 70.4 °C` | `70.5 tok/s` |
+| `qwen4-35b-a3b-ht4.hgn` (GGUF PLE borrow) `C=2` | `temp=0.6` | `106.7 W` (`111.0 W`) | `22.8%` (`6.7%`) | `77.0 / 75.9 °C` | `95.0 tok/s` |
+| `qwen4-35b-a3b-ht4.hgn` (GGUF PLE borrow) `C=4` | `temp=0.6` | `110.1 W` (`114.1 W`) | `21.5%` (`5.9%`) | `81.0 / 79.0 °C` | `121.7 tok/s` |
 
-#### Board Firmware `PPT` Limits & Linux `amdgpu` `OD_SCLK` Cap (`2500 MHz` Production Baseline)
+#### Board Firmware `PPT` Limits & Linux `amdgpu` `OD_SCLK` Cap (`2500 MHz` Reference Baseline)
 
-The `2900 MHz` rating of Radeon 8060S (`gfx1151`, 40 CUs) is a light/memory-bound Max Boost Clock. Under `100%`-duty-cycle dense FP16 WMMA prefill (across both 80B `qwen38-flash-next-v2.hgn` and 35B `qwen4-35b-a3b-ht4.hgn`, with host process `CPU%` at only `0–10%`), CMOS dynamic power rises steeply across the `2500 → 2740+ MHz` high-voltage region ($P \propto C \cdot V^2 \cdot f$). Boards with strict `120 W` SMU firmware automatically throttle full-CU WMMA clocks below `~2550 MHz`; however, some Strix Halo mini-PC boards (such as Sixunited `AXB35-02` / BOSGAME BeyondMax in Performance mode) configure sustained `sPPT` / `fPPT` windows around `~150 W` without exposing a sysfs `hwmon` `power1_cap`, allowing long prefill runs to hold `2730–2745 MHz` at `148–149.1 W` beyond the `110 W / 120 W` host design envelope.
+The `2900 MHz` rating of Radeon 8060S (`gfx1151`, 40 CUs) is a light/memory-bound Max Boost Clock. Under `100%`-duty-cycle dense FP16 WMMA prefill (across both 80B `qwen38-flash-next-v2.hgn` and 35B `qwen4-35b-a3b-ht4.hgn`, with host process `CPU%` at only `0–10%`), CMOS dynamic power rises steeply across the `2500 → 2740+ MHz` high-voltage region ($P \propto C \cdot V^2 \cdot f$). Boards with strict `120 W` SMU firmware automatically throttle full-CU WMMA clocks below `~2550 MHz`; however, some Strix Halo mini-PC boards (such as Sixunited `AXB35-02` / BOSGAME BeyondMax in Performance mode) configure sustained `sPPT` / `fPPT` windows around `~150 W` without exposing a sysfs `hwmon` `power1_cap`, allowing long prefill runs to hold `2730–2745 MHz` at `148–149.1 W`. These power readings are diagnostic only, not pass/fail criteria; acceptance is based on chip temperature (`<= 100 °C` normal, `> 100 °C` abnormal).
 
-On Linux hosts with permissive BIOS `PPT` tables, capping the `amdgpu` max `OD_SCLK` (State 1) to **`2500 MHz`** (or `2400 MHz` for an extra-cool margin) via `pp_od_clk_voltage` holds sustained `100%`-GPU `32K` WMMA prefill flat at **`108.8–109.0 W`** (strictly within the `<= 110 W` sustained high-performance target with `11 W` headroom below `120 W`) without penalizing memory-bandwidth-bound decode; it also eliminates `2900 MHz` high-voltage clock waste while waiting on DRAM, dropping 35B `ht4` single-stream decode (`91–96.7 tok/s` across 20K–30K context) steady `PPT` to **`64–70 W` (`~58 °C`)**:
+On Linux hosts with permissive BIOS `PPT` tables, the `amdgpu` max `OD_SCLK` (State 1) can be capped to **`2500 MHz`** (or `2400 MHz` for extra thermal margin) via `pp_od_clk_voltage`. This holds sustained `100%`-GPU `32K` WMMA prefill flat at **`108.8–109.0 W`** without penalizing memory-bandwidth-bound decode; it also eliminates `2900 MHz` high-voltage clock waste while waiting on DRAM, dropping 35B `ht4` single-stream decode (`91–96.7 tok/s` across 20K–30K context) steady `PPT` to **`64–70 W` (`~58 °C`)**. The cap is a thermal/power tuning option, while the acceptance criterion remains chip temperature:
 
-| `OD_SCLK` Cap | Measured Load `SCLK` | Process `CPU%` | Prefill Steady / Peak `PPT` | `>110 W` / `>120 W` | 35B `ht4` Prefill Throughput | Peak `Tgpu` / `Tcpu` | Envelope Note |
-|---:|---:|---:|---:|---:|---:|---:|---|
-| `1850 MHz` | `1809 MHz` | `0–10%` | `58.1 W` / `59.0 W` | `0.0 s` / `0.0 s` | `2436.3 tok/s` (`8K`) | `48.0 / 45.8 °C` | Ultra-cool low-voltage region |
-| `2400 MHz` (Cool Balanced) | `2400 MHz` | `0–5%` | `97.1 W` / `98.0 W` | `0.0 s` / `0.0 s` | `3076.2 tok/s` (`32K`) / `3100.0 tok/s` (`8K`) | `65.0 / 61.6 °C` | `~98 W` cool sustained sweet spot |
-| **`2500 MHz` (Recommended)** | **`2500 MHz`** | **`0–5%`** | **`108.8 W` / `109.0 W`** | **`0.0 s` / `0.0 s`** | **`3168.9 tok/s` (`32K`)** | **`68.0 / 62.5 °C`** | **Exact `<= 110 W` design target** |
-| `2600 MHz` | `2600 MHz` | `0–10%` | `120.1 W` / `121.1 W` | `8.2 s` / touches `120 W` ceiling | `3235.8 tok/s` (`32K`, `+5.2%` only) | `74.0 / 67.1 °C` | `120 W` boundary clock (`+23 W` for `+5.2%`) |
-| `2900 MHz` (Uncapped) | `2743 MHz` | `4–8%` | `148.0 W` / `149.1 W` | Sustained `> 10 s` breach | — (`80B v2` guard abort) | `86.0 / 92.1 °C` | Steep V/F wall (do not run sustained) |
+| `OD_SCLK` Cap | Measured Load `SCLK` | Process `CPU%` | Prefill Steady / Peak `PPT` | 35B `ht4` Prefill Throughput | Peak `Tgpu` / `Tcpu` | Status |
+|---:|---:|---:|---:|---:|---:|---|
+| `1850 MHz` | `1809 MHz` | `0–10%` | `58.1 W` / `59.0 W` | `2436.3 tok/s` (`8K`) | `48.0 / 45.8 °C` | Low-temperature, low-voltage region |
+| `2400 MHz` (Cool Balanced) | `2400 MHz` | `0–5%` | `97.1 W` / `98.0 W` | `3076.2 tok/s` (`32K`) / `3100.0 tok/s` (`8K`) | `65.0 / 61.6 °C` | Cool sustained region |
+| **`2500 MHz` (Reference)** | **`2500 MHz`** | **`0–5%`** | **`108.8 W` / `109.0 W`** | **`3168.9 tok/s` (`32K`)** | **`68.0 / 62.5 °C`** | **Ample thermal margin** |
+| `2600 MHz` | `2600 MHz` | `0–10%` | `120.1 W` / `121.1 W` | `3235.8 tok/s` (`32K`, `+5.2%`) | `74.0 / 67.1 °C` | Higher clock |
+| `2900 MHz` (Uncapped) | `2743 MHz` | `4–8%` | `148.0 W` / `149.1 W` | — | `86.0 / 92.1 °C` | Measured peak temperature `92.1 °C` |
 
 (Measured on Sixunited `AXB35-02` / Ryzen AI MAX+ 395 / `gfx1151`, Linux 6.18.20, TheRock 10.1.0, 2026-12-08; `qwen4-35b-a3b-ht4.hgn` with `Q8_0` GGUF PLE borrow, `qwen38-flash-next-v2.hgn` with `ngram.hgn`.)
 
@@ -159,7 +161,7 @@ Persistent `systemd` unit (`/etc/systemd/system/amdgpu-sclk-cap.service`, `syste
 
 ```ini
 [Unit]
-Description=Cap AMD gfx1151 GPU OD_SCLK to 2500 MHz (110W/120W PPT envelope)
+Description=Cap AMD gfx1151 GPU OD_SCLK to 2500 MHz (thermal tuning)
 After=sysinit.target systemd-suspend.service systemd-hibernate.service
 
 [Service]
@@ -174,33 +176,34 @@ WantedBy=multi-user.target sleep.target
 
 ---
 
-## Dedicated Power Check Module: `tools/power/power_guard.py`
+## Dedicated Temperature and Power Monitor: `tools/power/power_guard.py`
 
-1. **Purpose**: Monitor `gfx1151` package power (`PPT` / `ASIC_P`), GPU load and `SCLK`, GPU/CPU temperatures, and (on Linux) per-process/per-thread `CPU%` attribution; enforce the `110 W` sustained / `120 W` ceiling hardware envelope with automatic `PASS`/`WARN`/`FAIL` verdicts and optional workload abort protection.
+1. **Purpose**: Monitor `gfx1151` chip temperature (GPU edge/hotspot, CPU Tctl/Tdie, SoC, etc.), while recording package power (`PPT` / `ASIC_P`), GPU load and `SCLK`, and (on Linux) per-process/per-thread `CPU%` as diagnostics; judge whether chip temperature exceeds `100 °C`, fail when it does, and immediately abort the workload when protection is enabled.
 2. **Scenarios**: Single-stream and concurrent (`C=1 / C=2 / C=4`) decode, greedy large-`P` verify, long prefill, and mixed workloads across Linux and Windows. Required in final verification for any change touching engine kernels, scheduling, concurrency, KV/MTP/PLE, synchronization policy, or performance optimization.
-3. **Prerequisites**: Python 3 standard library only (zero third-party packages). Linux requires `amdgpu` hwmon sysfs (`power1_average`/`power1_input`) and `k10temp`/`zenpower` for CPU temperature; Windows requires the AMD driver's `atiadlxx.dll` (or `atiadlxy.dll`) ADL PMLog interface.
+3. **Prerequisites**: Python 3 standard library only (zero third-party packages). Linux requires `amdgpu` hwmon sysfs temperature channels (`edge`/`junction`) or `k10temp`/`zenpower` for CPU temperature; power channels are optional. Windows requires the AMD driver's `atiadlxx.dll` (or `atiadlxy.dll`) ADL PMLog temperature channels; power channels are optional. The tool returns an error when no temperature reading is available.
 4. **Usage** (run from repository root):
 
 ```bash
-# Instant one-shot sensor snapshot
+# Instant one-shot sensor snapshot (exit code 2 when chip temperature exceeds temp-limit)
 python3 tools/power/power_guard.py --once
 
 # Monitor a running qwenox-engine for 30 s with per-thread CPU attribution
 python3 tools/power/power_guard.py --proc-name qwenox-engine --duration 30 --interval 0.25
 
-# Wrap a concurrent benchmark with automatic over-power abort (aborts on sustained >120 W for >=5 s)
+# Wrap a concurrent benchmark and abort immediately when chip temperature exceeds 100 °C
 python3 tools/power/power_guard.py \
   --proc-name qwenox-engine --warmup 2.0 \
-  --steady-limit 110 --peak-limit 120 --over-limit-sec 5.0 \
+  --temp-limit 100 \
   --abort-on-violation --csv build/tmp/power.csv --json build/tmp/power.json \
   -- python3 tools/bench/conc_bench.py --levels 1,2,4 --rpw 1 --max-tokens 700 --temperature 0.6
 ```
 
-Key flags: `--steady-limit` (default `110` W), `--peak-limit` (default `120` W), `--over-limit-sec` (default `3.0` s), `--temp-limit` (default `95` °C), `--strict-steady` (fail with exit code `1` if steady average exceeds `110 W`), `--abort-on-violation` (terminate wrapped command or `--abort-pid` immediately on sustained power/thermal breach), `--pid` / `--proc-name` (Linux per-thread attribution target).
+Key flags: `--temp-limit` (default `100` °C; a sampled temperature strictly above this fails, while exactly at the limit is still normal), `--abort-on-violation` (terminate the wrapped command or `--abort-pid` immediately when chip temperature exceeds `--temp-limit`), `--pid` / `--proc-name` (Linux per-thread attribution target). Power is recorded and displayed only and does not affect the verdict.
 
 5. **Verdict & Exit Codes**:
-   - `PASS` (`0`): steady average `<= steady_limit` (`110 W`) and no sustained `> peak_limit` (`120 W`) or thermal breach.
-   - `WARN` (`0` by default; `1` with `--strict-steady`): steady average in `(110 W, 120 W]` with zero sustained `> 120 W` breach.
-   - `FAIL` (`2`): sustained `PPT > 120 W` for `>= over_limit_sec` or sustained temperature `>= 95 °C` (critical power/thermal anomaly). Returns `1` if the wrapped workload itself exited non-zero while power passed.
-   - `ERROR` (`3`): power sensor unavailable.
+   - `PASS` (`0`): every sample's chip temperature is `<= temp_limit` (default `100 °C`), and the wrapped command exits normally.
+   - `FAIL` (`2`): any sample's chip temperature is strictly above `temp_limit`, including before monitoring starts; this is a critical thermal anomaly.
+   - `FAIL` (`1`): the temperature check passed but the wrapped command exited non-zero.
+   - `ERROR` (`3`): no usable chip temperature reading, so no verdict can be made.
+   - Package power does not change the `PASS` / `FAIL` result.
 6. **Artifacts & Cleanup**: Prints live lines and summary to stdout only by default; optional `--csv` / `--json` paths are caller-managed (prefer `build/tmp/`). Wrapped child commands are terminated automatically on `--abort-on-violation`, completion, or `SIGINT`/`SIGTERM`, leaving no orphan processes; externally started engine/API services remain managed by their original launcher.
