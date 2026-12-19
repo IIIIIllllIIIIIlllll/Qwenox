@@ -120,6 +120,28 @@ cases cover `hv=32/48/64` dynamic row widths (`gdn_row_f`) across `rowsave`,
 replace full-model numerical and performance regression (for the full regression
 see the "Reproduction" section of NGRAM_EN.md).
 
+## Prefill stall regression
+
+Run after changes to prefill events, [stall detection](CRASHDIAG_EN.md#prefill-stalls)
+or Windows supervision. Requires Python 3 and a C++17 compiler. Windows also needs Git
+Bash, the Windows SDK and available ephemeral loopback ports. No HIP, GPU, model or
+tokenizer is required.
+
+```bash
+# Windows
+python tools/pipeline/prefill_watch_test.py --cxx "${THEROCK:-/c/therock-dist-windows-gfx1151-10.1.0}/lib/llvm/bin/clang++.exe"
+# Linux
+python3 tools/pipeline/prefill_watch_test.py --cxx g++
+```
+
+The runner extracts the production progress and wait functions and simulates HIP events
+to check layer estimates, chunk boundaries, timer resets, safe readback after cancellation,
+query errors and blocked queries or readbacks. Windows also runs a stub engine to check
+one retry and a manual stop during diagnostic collection. Expect exit code 0 and
+`PREFILL WATCH TEST: PASS` in about 40 seconds. Test children exit automatically and
+the runner cleans binaries, logs and crash reports under `build/watch-*/`.
+GPU stalls and driver behavior require separate hardware validation.
+
 ## GGUF chat-template regression
 
 The template-routing test covers the HGN internal template, GGUF embedded templates (including Qwen4-35B-A3B `off`/`low`/`high`/`xhigh` thinking effort options, `/admin/overrides` validation and force/default conflict reconciliation, and updated console static assets), chat-template error attribution and alerting (HTTP 400 `chat_template_error`, `/health` `events` summary, `logs/api-events.jsonl` persistence, `/logs` queries, and `/admin/logs/clear`), HTTP 503 from chat endpoints when the GGUF template is missing, and unaffected raw completions. Run `bash build.sh api` (or `bash build_win.sh api` on Windows) first, then:

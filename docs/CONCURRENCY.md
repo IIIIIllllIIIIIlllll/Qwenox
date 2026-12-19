@@ -83,6 +83,10 @@ MTP 层的 KV（独立 1 层按 `QWENOX_MTP_KV_TYPE` 分配）与 indexer keys�
 
 ## prefill：分段轮转（平分）
 
+各槽独立复用层进度事件，每个分块只查询本槽当前分块已记录的事件。层间让出和
+排队不计入[预填充停滞计时](CRASHDIAG.md#预填充停滞)。客户端取消后，
+在途分块等待末层和结果读回完成再回收槽位。超时退出会中断所有槽位，不能自动重放请求。
+
 - **分段**：`PARALLEL>1` 时 prompt 分段 = `min(CONC_PREFILL_CHUNK, 单路分段)`，
   只缩不放（默认 8192；引擎变量 `QWENOX_CONC_PREFILL_CHUNK`，启动时一次定死，
   只有一个请求也按它分段；0 = 用单路分段）。`PREFILL_CHUNK` 管工作区显存和

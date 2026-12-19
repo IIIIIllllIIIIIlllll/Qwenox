@@ -8,6 +8,42 @@ recorder** logs continuously while running and is written out on crash; and
 the API packs everything needed for troubleshooting into a **diagnostic
 bundle** (zip) — the user only has to send that one file back.
 
+## Prefill stalls
+
+Search the engine log for `[prefill-watch]`. On Windows the API writes
+`logs/engine-api-*.log`. Keep the log from the failed process. A restarted engine opens a new log.
+
+After a serving prefill chunk is submitted, an independent thread monitors the wait for
+the last layer event and final readback without calling HIP. It logs `stall` after
+15 seconds without a newly completed layer or probe and every 30 seconds thereafter.
+At 120 seconds by default it logs `timeout`, attempts a crash report and ends the engine
+with exit code 86. All in-flight slots are interrupted. The timer excludes queuing,
+PLE disk reads, kernel submission, inter-layer handoffs, subsequent MTP work and decode.
+Event queries that return anything other than success or not-ready trigger an immediate
+`query-error` with the HIP error code and exit code 1.
+
+- `req/slot` identify the request and slot. `base/P` give the absolute chunk start and
+  actual length. `done` is the highest confirmed layer and `next` the first unconfirmed
+  layer. Both are zero-based with -1 for none. Ordinary token progress is an estimate
+  based on completed layers.
+- `kind` identifies GDN or QSA. The default `stage=layer` gives layer resolution.
+  Set `QWENOX_PREFILL_TRACE=1` to add three events per layer for `hc-in`, `attention`,
+  `hc-mlp` and `moe+write`. These probes can affect submission timing.
+  `stage=readback` includes tail work and the copy after the last layer event.
+  Event boundaries alone cannot identify a faulty kernel.
+- `idle_ms` measures time without progress. `cancel` samples the cancellation flag.
+  `hip_error/query_layer` identify a failed query. Free system memory and process
+  resident memory are in MiB.
+- Set `QWENOX_PREFILL_STALL_SEC` to 30–86400 seconds or 0 for warnings only.
+  Invalid values select the default. On Windows set the environment before starting
+  the API. Explicit HIP errors remain fatal.
+
+For its own ready child exiting with code 86, the Windows API collects diagnostics
+and retries once with the launch configuration. A stop request, an occupied port or
+another exit of the replacement prevents further retries until a manual start.
+External engines and Linux scripts use their own supervision. See the
+[host regression](BUILD_EN.md#prefill-stall-regression).
+
 ## What the user does
 
 **Windows (web launcher / tray app)**

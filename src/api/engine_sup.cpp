@@ -30,6 +30,10 @@
 #endif
 
 namespace enginesup {
+#ifdef _WIN32
+static bool start_locked(const std::string& root, const svcconf::Conf& conf,
+                         std::string* err, bool allow_retry);
+#endif
 namespace {
 
 std::mutex g_mtx;
@@ -151,9 +155,15 @@ DWORD WINAPI tee_thread(LPVOID param) {
     return 0;
 }
 
+struct Retry {
+    std::string root;
+    svcconf::Conf conf;
+};
+
 // 监管线程：starting →（心跳应答）→ running →（进程退出）→ exited/stopped；
 // starting 超过 START_TIMEOUT 秒则杀掉并记 exited。
-DWORD WINAPI monitor_thread(LPVOID) {
+DWORD WINAPI monitor_thread(LPVOID param) {
+    std::unique_ptr<Retry> retry(static_cast<Retry*>(param));
     long timeout = 1800;
     if (const char* e = getenv("START_TIMEOUT")) {
         char* end = nullptr;
@@ -192,6 +202,8 @@ DWORD WINAPI monitor_thread(LPVOID) {
         ci.pid = g_st.pid;
         ci.log = g_st.log;
         ci.start_unix = g_st.start_unix;
+        if (code == engine_net::kPrefillStallExit)
+            g_st.detail = "prefill GPU wait timed out";
         ci.detail = g_st.detail;
         hook = g_crash_hook;
     }
@@ -211,6 +223,10 @@ DWORD WINAPI monitor_thread(LPVOID) {
     }
     {
         std::lock_guard<std::mutex> lk(g_mtx);
+        // A stop during diagnostic collection also vetoes recovery. Only a
+        // manual start grants one retry, and only after readiness was observed.
+        const bool recover = retry && !g_stopping && g_st.state == "running" &&
+                             code == engine_net::kPrefillStallExit;
         g_st.exit_code = code;
         g_st.pid = 0;
         g_st.diag = diag;
@@ -219,6 +235,19 @@ DWORD WINAPI monitor_thread(LPVOID) {
         g_stopping = false;
         CloseHandle(g_proc);
         g_proc = nullptr;
+        if (recover) {
+            std::string err;
+            if (probe(g_host, g_port) != Probe::down)
+                err = "engine port occupied";
+            else if (start_locked(retry->root, retry->conf, &err, false)) {
+                g_st.diag = diag;
+                g_st.detail = "restarted once after prefill timeout";
+                fprintf(stderr, "qwenox-api: %s (previous pid %d)\n", g_st.detail.c_str(), ci.pid);
+                return 0;
+            }
+            g_st.detail = "prefill timeout, restart failed: " + err;
+            fprintf(stderr, "qwenox-api: %s\n", g_st.detail.c_str());
+        }
     }
     return 0;
 }
@@ -358,6 +387,18 @@ Status status(const std::string& host, int port, std::string* snap) {
 bool start(const std::string& root, const svcconf::Conf& conf, std::string* err) {
 #ifdef _WIN32
     std::lock_guard<std::mutex> lk(g_mtx);
+    return start_locked(root, conf, err, true);
+#else
+    (void)root;
+    (void)conf;
+    *err = "engine start/stop is only supported on Windows";
+    return false;
+#endif
+}
+
+#ifdef _WIN32
+static bool start_locked(const std::string& root, const svcconf::Conf& conf,
+                         std::string* err, bool allow_retry) {
     if (g_st.state == "starting" || (g_st.state == "running" && !g_st.external)) {
         *err = "engine already running";
         return false;
@@ -691,18 +732,23 @@ bool start(const std::string& root, const svcconf::Conf& conf, std::string* err)
     g_st.log = log_path;
     g_st.start_unix = static_cast<int64_t>(time(nullptr));
     g_stopping = false;
-    HANDLE m = CreateThread(nullptr, 0, monitor_thread, nullptr, 0, nullptr);
-    if (m) CloseHandle(m);
+    Retry* retry = allow_retry ? new Retry{root, conf} : nullptr;
+    HANDLE m = CreateThread(nullptr, 0, monitor_thread, retry, 0, nullptr);
+    if (!m) {
+        *err = "cannot monitor engine, error " + std::to_string(GetLastError());
+        delete retry;
+        TerminateProcess(g_proc, 1);
+        CloseHandle(g_proc);
+        g_proc = nullptr;
+        g_st = Status{};
+        return false;
+    }
+    CloseHandle(m);
     fprintf(stderr, "qwenox-api: engine starting (pid %lu), log: %s\n",
             static_cast<unsigned long>(pi.dwProcessId), log_path.c_str());
     return true;
-#else
-    (void)root;
-    (void)conf;
-    *err = "engine start/stop is only supported on Windows";
-    return false;
-#endif
 }
+#endif
 
 bool stop(std::string* err) {
 #ifdef _WIN32
@@ -713,8 +759,10 @@ bool stop(std::string* err) {
         return false;
     }
     g_stopping = true;
+    if (WaitForSingleObject(g_proc, 0) == WAIT_OBJECT_0) return true;
     if (!TerminateProcess(g_proc, 1)) {  // 锁内终止：避免与监管线程的 CloseHandle 竞态
         const DWORD e = GetLastError();
+        if (WaitForSingleObject(g_proc, 0) == WAIT_OBJECT_0) return true;
         g_stopping = false;
         fprintf(stderr, "qwenox-api: TerminateProcess(engine pid %d) failed, error %lu\n",
                 g_st.pid, e);

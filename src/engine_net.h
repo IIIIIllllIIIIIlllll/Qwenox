@@ -13,6 +13,7 @@
 namespace engine_net {
 
 inline constexpr const char* kDefaultHost = "127.0.0.1";
+inline constexpr int kPrefillStallExit = 86;
 
 inline bool address(const std::string& host, int port, sockaddr_in* addr) {
   *addr = {};

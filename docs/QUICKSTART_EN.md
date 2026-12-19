@@ -70,6 +70,11 @@ If your filenames or directories differ from the defaults, change them in the we
 
 Double-click `start_win.exe` in the package root.
 
+The engine exits by default after 120 seconds without progress while waiting for
+submitted prefill work. The Windows API retries its own ready engine once. In-flight
+requests are interrupted. Keep the failed engine's `logs/engine-api-*.log` and look for
+`[prefill-watch]`. See [prefill stalls](CRASHDIAG_EN.md#prefill-stalls) for scope and settings.
+
 ### Linux
 
 Run the following command in the package root:

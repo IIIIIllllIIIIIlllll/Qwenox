@@ -120,6 +120,25 @@ build/snap_cuts_test ./models/tokenizer 100  # SNAPS 切点；需要真实 token
 
 `build/http_selftest` 默认在 `127.0.0.1:8799` 提供 `/v1/models`、`/echo`、`/sse` 等手动测试路由，会持续运行直到按 **Ctrl+C**，不要把它当作自动返回测试结果的程序。
 
+### 预填充停滞回归
+
+修改预填充事件、[停滞检测](CRASHDIAG.md#预填充停滞)或 Windows 引擎监管时运行。
+使用 Python 3 和 C++17 编译器，无需 HIP、GPU、模型或词表。Windows 在 Git Bash
+中运行，需要 Windows SDK 和可用的本机回环临时端口。
+
+```bash
+# Windows
+python tools/pipeline/prefill_watch_test.py --cxx "${THEROCK:-/c/therock-dist-windows-gfx1151-10.1.0}/lib/llvm/bin/clang++.exe"
+# Linux
+python3 tools/pipeline/prefill_watch_test.py --cxx g++
+```
+
+工具提取实际进度和等待代码，用模拟 HIP 事件验证完成层折算、分块边界、计时重置、
+取消时安全读回、查询错误、查询阻塞和读回阻塞。Windows 另用模拟引擎验证 API
+仅自动拉起一次和打包期间主动停止。约 40 秒，退出码 0 且末行
+`PREFILL WATCH TEST: PASS` 为成功。测试子进程、模拟日志与崩溃报告位于
+`build/watch-*/`，结束时自动清理。真实 GPU 停滞和驱动行为需另行验证。
+
 ### GGUF 聊天模板回归
 
 模板路由测试验证 HGN 内部模板、GGUF 内嵌模板（含 Qwen4-35B-A3B 的 `off`/`low`/`high`/`xhigh` 思考等级、`/admin/overrides` 校验与强制/默认冲突协调以及控制台静态资源同步）、模板渲染异常归因（HTTP 400 `chat_template_error`、`/health` `events` 摘要、`logs/api-events.jsonl` 持久化、`/logs` 查询与 `/admin/logs/clear` 清空）、缺模板时聊天端点返回 503 以及原始 completions 不受影响。先运行 `bash build.sh api`（Windows 为 `bash build_win.sh api`），再执行：

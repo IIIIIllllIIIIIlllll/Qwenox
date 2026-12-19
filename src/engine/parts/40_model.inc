@@ -1,4 +1,55 @@
 #include "../penalty_state.h"
+#include "../prefill_watch.h"
+#ifdef _WIN32
+#include <psapi.h>
+#endif
+
+static void prefill_report(const prefill_watch::State& s, prefill_watch::Ms idle, bool fatal,
+                           int hip_error = 0, int query_layer = -1) {
+  long long avail = -1, rss = -1;
+#ifdef _WIN32
+  MEMORYSTATUSEX ms{};
+  ms.dwLength = sizeof(ms);
+  if (GlobalMemoryStatusEx(&ms)) avail = (long long)(ms.ullAvailPhys >> 20);
+  PROCESS_MEMORY_COUNTERS pm{};
+  if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pm, sizeof(pm)))
+    rss = (long long)(pm.WorkingSetSize >> 20);
+#else
+  uint64_t resident = 0, locked = 0;
+  memstats_proc(&resident, &locked);
+  rss = (long long)(resident >> 20);
+  std::ifstream mem("/proc/meminfo");
+  std::string key;
+  while (mem >> key) {
+    if (key == "MemAvailable:") {
+      long long kb;
+      if (mem >> kb) avail = kb / 1024;
+      break;
+    }
+  }
+#endif
+  const int next = s.done + 1 < s.layers ? s.done + 1 : -1;
+  char msg[512];
+  snprintf(msg, sizeof(msg),
+           "[prefill-watch] %s req=%lld slot=%d base=%d P=%d layers=%d done=%d next=%d "
+           "kind=%s stage=%s idle_ms=%lld cancel=%d hip_error=%d query_layer=%d "
+           "avail_mib=%lld rss_mib=%lld",
+           hip_error ? "query-error" : fatal ? "timeout" : "stall",
+           s.req, s.slot, s.base, s.rows, s.layers, s.done, next,
+           next < 0 ? "tail" : is_qsa(next) ? "qsa" : "gdn", s.stage,
+           (long long)idle.count(), (int)s.cancelled, hip_error, query_layer, avail, rss);
+  fprintf(stderr, "%s %s\n", log_ts(), msg);
+  fflush(stderr);
+  crashdiag::note("%s", msg);
+  if (!fatal) return;
+  crashdiag::report_fatal("prefill-watch", msg);
+  // A stuck runtime cannot safely unwind slots or run HIP exit handlers.
+  const int code = hip_error ? 1 : engine_net::kPrefillStallExit;
+#ifdef _WIN32
+  TerminateProcess(GetCurrentProcess(), code);
+#endif
+  std::_Exit(code);
+}
 
 #ifndef MOE_KC
 #define MOE_KC 32
@@ -1111,12 +1162,13 @@ struct GpuModel {
   // perfsnap（tooltip/悬浮窗）200ms 节奏，与 1s stderr 日志行解耦
   std::chrono::steady_clock::time_point prog_snap_last;
   int64_t prog_snap_last_est = 0;
-  hipEvent_t prog_ev[64] = {};  // per-layer completion probes (DisableTiming)
-  // 进度事件跨 chunk 复用：stale 的完成状态会让"已完成层数"在块边界虚高再
-  // 回落，进度行打印负的瞬时 tok/s（16384 块下 -9558 tok/s 实测）。按 chunk
-  // 递增世代号，prog_print 只认当前 chunk 记录的事件。
-  unsigned prog_gen = 0;
-  unsigned prog_ev_gen[64] = {};
+  // A light borrower can record its own probes while the owner is parked.
+  // Only [0, prog_recorded) belongs to the current chunk of this slot.
+  struct LayerProbe {
+    hipEvent_t end = nullptr, part[3] = {};
+  };
+  std::vector<LayerProbe> prog_ev;
+  int prog_recorded = 0, prog_done = -1;
   int live_spec_rounds = 0;
   int live_spec_commits = 0;
   int live_spec_proposed = 0;
@@ -1554,6 +1606,7 @@ struct GpuModel {
   X(cut_abs) X(cut_r_) X(cut_hit) X(cut_mtp_hit) X(cut_plan_)                 \
   X(cut_alloc_s_fn) X(cut_done_fn) X(d_mR)                                    \
   X(prog_total) X(prog_base) X(prog_last_est) X(prog_req) X(prog_t0) X(pf_end) \
+  X(prog_ev) X(prog_recorded) X(prog_done) \
   X(prog_last) X(prog_snap_last) X(prog_snap_last_est) X(last_spec_rounds) X(last_spec_commit) X(last_spec_rollbacks) \
   X(last_spec_proposed) X(last_ng_rounds) X(last_ng_proposed)                \
   X(last_ng_accepted) X(live_spec_rounds) X(live_spec_commits)                \
@@ -11096,7 +11149,8 @@ struct GpuModel {
 
   void enq_layer_b(int l, int P, bool fuse_prev_mlp = false,
                    bool flush_mlp = true, int base = 0,
-                   const int* dvb = nullptr, bool skip_qsa_idx = false) {
+                   const int* dvb = nullptr, bool skip_qsa_idx = false,
+                   bool trace_parts = false) {
     vz_base_ = base;  // QWENOX_VIZ: this batch's row positions
     vz_dvb_ = dvb;
     vz_rowtab_ = nullptr;
@@ -11108,6 +11162,7 @@ struct GpuModel {
     // (enq_layer_norm_b + qsa_idx_b); start at the attention projections.
     // Callers pass it only for QSA layers.
     if (!skip_qsa_idx) enq_layer_norm_b(l, P, fuse_prev_mlp);
+    if (trace_parts) prog_record(prog_ev[l].part[0]);
     KP(is_qsa(l) ? "qsa" : "gdn");
     if (is_qsa(l)) {
       if (skip_qsa_idx)  // P3-B: indexer ran eagerly between graph segments
@@ -11116,6 +11171,7 @@ struct GpuModel {
         qsa_b(l, l / 4, P, base, dvb);
     } else
       gdn_b(l, l - (l + 1) / 4, P);
+    if (trace_parts) prog_record(prog_ev[l].part[1]);
     if (dbg) {
       h_rms("gpu", l, "attn-x", d_xb + (size_t)(P - 1) * 2560, 2560);
       h_rms("gpu", l, "attn-y", d_yb + (size_t)(P - 1) * 2560, 2560);
@@ -11143,6 +11199,7 @@ struct GpuModel {
       gr_read_b(mlp_prefix, P);
     }
     hc_skip_xb_f32_ = false;
+    if (trace_parts) prog_record(prog_ev[l].part[2]);
     KP("moe");
     // B2-1 (QWENOX_HC_FUSE_WRITE, 默认关 — KPROF 实测回退，见 HANDOFF-PREFILL-ALL
     // §4 B2-1 状态段): fold the mlp site's HC write-back into the moe reduce
@@ -11270,18 +11327,43 @@ struct GpuModel {
   // is non-blocking (hipErrorNotReady is the expected answer for in-flight
   // layers), so this never serializes the pipeline the way the
   // QWENOX_PHASE sync profiling does.
-  void prog_print(int P) {
+  static void prog_record(hipEvent_t& ev) {
+    if (!ev) CK(hipEventCreateWithFlags(&ev, hipEventDisableTiming));
+    CK(hipEventRecord(ev, g_str));
+  }
+  bool prog_ready(hipEvent_t ev, int layer, int base, int P, const char* stage,
+                  const std::atomic<bool>* cancel) {
+    const hipError_t e = hipEventQuery(ev);
+    if (e == hipSuccess) return true;
+    if (e != hipErrorNotReady)
+      prefill_report({prog_req, bound_, base, P, g_cfg.layers, prog_done, stage,
+                      cancel && cancel->load(std::memory_order_relaxed)},
+                     prefill_watch::Ms(0), true, (int)e, layer);
+    return false;
+  }
+  void prog_print(int base, int P, const std::atomic<bool>* cancel,
+                  prefill_watch::Watch::Scope* watch = nullptr) {
     auto now = std::chrono::steady_clock::now();
     const double siv = std::chrono::duration<double>(now - prog_snap_last).count();
     const double iv = std::chrono::duration<double>(now - prog_last).count();
     if (siv < 0.05 && iv < 1.0) return;
-    int done = -1;
-    for (int k = g_cfg.layers - 1; k >= 0; --k)
-      if (prog_ev[k] && prog_ev_gen[k] == prog_gen &&
-          hipEventQuery(prog_ev[k]) == hipSuccess) {
-        done = k;
+    for (int k = prog_recorded - 1; k > prog_done; --k)
+      if (prog_ready(prog_ev[k].end, k, base, P, "layer", cancel)) {
+        prog_done = k;
         break;
       }
+    const int done = prog_done;
+    if (watch) {
+      const int next = done + 1;
+      const char* stage = "layer";
+      int i = 0;
+      if (next < prog_recorded && prog_ev[next].part[0]) {
+        const char* parts[] = {"hc-in", "attention", "hc-mlp", "moe+write"};
+        while (i < 3 && prog_ready(prog_ev[next].part[i], next, base, P, parts[i], cancel)) ++i;
+        stage = parts[i];
+      }
+      watch->progress(done, stage, i);
+    }
     // done+1 of g_cfg.layers layers finished (L0 counts as one layer).
     double frac = double(done + 1) / g_cfg.layers;
     int64_t est = prog_base + (int64_t)(P * frac);
@@ -11306,27 +11388,29 @@ struct GpuModel {
       prog_last_est = est;
     }
   }
-  void prog_probe(int l, int P) {
-    if (l < 0 || l >= 64) return;
-    if (!prog_ev[l])
-      CK(hipEventCreateWithFlags(&prog_ev[l], hipEventDisableTiming));
-    CK(hipEventRecord(prog_ev[l], g_str));
-    prog_ev_gen[l] = prog_gen;
-    prog_print(P);
+  void prog_probe(int l, int base, int P, const std::atomic<bool>* cancel) {
+    prog_record(prog_ev[l].end);
+    prog_recorded = l + 1;
+    prog_print(base, P, cancel);
   }
   // The layer enqueue is fully asynchronous: every probe above fires within
   // the first fraction of a second of host time, then the host blocks on the
   // final readback. Real progress is therefore reported while WAITING for
-  // the graph to drain — poll the last layer's event here at 1 s cadence.
-  void prog_wait(int P) {
-    if (!prog_ev[g_cfg.layers - 1]) return;
-    // 1 ms poll (was 20 ms: up to 20 ms of TTFT per served chunk end, i.e. at
-    // the snapshot cut and again at the prompt end). prog_print self-limits
-    // to its 1 s cadence.
-    while (hipEventQuery(prog_ev[g_cfg.layers - 1]) == hipErrorNotReady) {
-      prog_print(P);
+  // the graph to drain. No slot handoff or PLE disk wait in this scope.
+  void prog_wait(int base, int P, const std::atomic<bool>* cancel, int* id) {
+    using namespace prefill_watch;
+    static Watch monitor([](const State& s, Ms idle, bool fatal) {
+      prefill_report(s, idle, fatal);
+    }, std::chrono::seconds(timeout_seconds(getenv("QWENOX_PREFILL_STALL_SEC"))));
+    Watch::Scope watch(monitor, {prog_req, bound_, base, P, g_cfg.layers, prog_done}, cancel);
+    const int last = g_cfg.layers - 1;
+    while (!prog_ready(prog_ev[last].end, last, base, P, "layer", cancel)) {
+      prog_print(base, P, cancel, &watch);
       std::this_thread::sleep_for(std::chrono::microseconds(1000));
     }
+    watch.progress(last, "readback");
+    // Cancellation cannot release pages or pinned buffers before the tail drains.
+    CK(hipMemcpy(id, d_argmax, sizeof(*id), hipMemcpyDeviceToHost));
   }
 
   // ---- PLE gather flights ---------------------------------------------------
@@ -11705,7 +11789,9 @@ struct GpuModel {
       id = prefill_chunk(
           std::vector<int>(tokens.begin() + off, tokens.begin() + off + n),
           base + off, final, quiet, nxt.empty() ? nullptr : &nxt,
-          nxt2.empty() ? nullptr : &nxt2);
+          nxt2.empty() ? nullptr : &nxt2, cancel);
+      if (cancel && cancel->load(std::memory_order_relaxed))
+        throw ReqCancelled("prefill aborted: client gone");
       // DFlash2: build the draft context K/V for this chunk's (last <= 2048)
       // positions before the next chunk overwrites the tap ring.
       if (df2.on && df2.cap_mode == 1) df2_inject_chunk(base + off, n);
@@ -11748,7 +11834,8 @@ struct GpuModel {
 
   int prefill_chunk(const std::vector<int>& tokens, int base = 0, bool final = true,
                     bool quiet = false, const std::vector<int>* nxt = nullptr,
-                    const std::vector<int>* nxt2 = nullptr) {
+                    const std::vector<int>* nxt2 = nullptr,
+                    const std::atomic<bool>* cancel = nullptr) {
     int P = (int)tokens.size();
     if (P < 1 || base + P > maxctx || base < 0 || P > maxbatch_cap) {
       fprintf(stderr, "prefill_chunk: base=%d P=%d out of range "
@@ -11756,7 +11843,13 @@ struct GpuModel {
       exit(1);
     }
     vr_flush_pending();  // save any unconsumed verify-pool windows before overwriting d_Rb/d_grow/d_csnap
-    if (prog_total > 0) prog_gen++;  // 本 chunk 的进度事件属新世代（见 prog_ev_gen）
+    static const bool parts = getenv("QWENOX_PREFILL_TRACE") && !env_zero("QWENOX_PREFILL_TRACE");
+    const bool trace_parts = prog_total > 0 && parts;
+    if (prog_total > 0) {
+      prog_ev.resize(g_cfg.layers);
+      prog_recorded = 0;
+      prog_done = -1;
+    }
     kv_prepare(base, base + P);  // A2/A3: back (and unshare) rows [base, base+P)
     set_vbase(base);  // P3-A: all base-reading batch kernels this chunk read d_vbase
     cut_begin_chunk(base, P);
@@ -11824,10 +11917,10 @@ struct GpuModel {
     }
     DpfScope dpf(*this, P);
     dpf.layer(0);
-    enq_layer_b(0, P, false, true, base);
+    enq_layer_b(0, P, false, true, base, nullptr, false, trace_parts);
     win_kick();
     dpf.pause();
-    if (prog_total > 0) prog_probe(0, P);
+    if (prog_total > 0) prog_probe(0, base, P, cancel);
     phase("embed+L0", TP);
     if (ple_on) {
       KP("ple_wait");  // 否则 join 的磁盘等待会落进上一个分段（hc3）
@@ -11851,10 +11944,10 @@ struct GpuModel {
       bool fuse_prev = gr_scatter_norm && l > 1;
       bool flush_mlp = !gr_scatter_norm || l == g_cfg.layers - 1;
       dpf.layer(l);
-      enq_layer_b(l, P, fuse_prev, flush_mlp, base);
+      enq_layer_b(l, P, fuse_prev, flush_mlp, base, nullptr, false, trace_parts);
       dpf.pause();
       if (win_kick_stride() > 0 && l % win_kick_stride() == 0) win_kick();
-      if (prog_total > 0) prog_probe(l, P);
+      if (prog_total > 0) prog_probe(l, base, P, cancel);
       conc_borrow_yield(base, P, l);  // D1b: no-op unless armed and contended
       if (l == 24) phase("L01-24", TP);
       if (phase_prof && getenv("QWENOX_PHASE")[0] == '2') {
@@ -11952,8 +12045,8 @@ struct GpuModel {
     if (final) enq_final();
     phase("final", TP);
     int id = -1;
-    if (final && prog_total > 0) prog_wait(P);
-    if (final) CK(hipMemcpy(&id, d_argmax, 4, hipMemcpyDeviceToHost));
+    if (final && prog_total > 0) prog_wait(base, P, cancel, &id);
+    else if (final) CK(hipMemcpy(&id, d_argmax, 4, hipMemcpyDeviceToHost));
     if (final && cvec_.probe_on()) {  // 诊断：投影 hook 的 host 端读回（非捕获路径）
       CK(hipStreamSynchronize(g_str));
       cvec_.probe_report();

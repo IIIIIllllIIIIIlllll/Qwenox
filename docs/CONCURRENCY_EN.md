@@ -125,6 +125,11 @@ rounds and plain serial decode do not participate in batching.
 
 ## Prefill: segmented rotation (sharing)
 
+Each slot reuses its own layer events. Queries cover only events recorded for the current
+chunk. Queueing and inter-layer handoffs are outside the [prefill stall timer](CRASHDIAG_EN.md#prefill-stalls).
+After cancellation the in-flight chunk waits for the last layer and result readback before
+releasing the slot. A timeout exit interrupts all slots. Requests are not replayed.
+
 - **Segmentation**: with `PARALLEL>1`, prompt segments are
   `min(CONC_PREFILL_CHUNK, single-stream segment)` — shrink only (default
   8192; engine variable `QWENOX_CONC_PREFILL_CHUNK`, fixed once at startup;
