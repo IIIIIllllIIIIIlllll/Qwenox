@@ -50,6 +50,29 @@ def parse_sse(raw):
     return events
 
 
+def parse_anthropic_sse(raw):
+    comments = []
+    events = []
+    for frame in raw.decode("utf-8").split("\n\n"):
+        if not frame:
+            continue
+        lines = frame.split("\n")
+        if all(line.startswith(":") for line in lines):
+            comments.extend(lines)
+            continue
+        event_name = None
+        data_lines = []
+        for line in lines:
+            if line.startswith("event: "):
+                event_name = line[7:]
+            elif line.startswith("data: "):
+                data_lines.append(line[6:])
+        check(event_name is not None and len(data_lines) == 1,
+              "anthropic-sse-frame", frame[:120])
+        events.append((event_name, json.loads(data_lines[0])))
+    return comments, events
+
+
 def engine_command(engine, command):
     host, port = engine.rsplit(":", 1)
     with socket.create_connection((host, int(port)), timeout=2) as conn:
@@ -677,6 +700,107 @@ def main():
     check(len(slow_result) == args.slots and all(r[0] == 200 for r in slow_result),
           "engine-queued-owner-completes")
     check(slow_wall < 3.5, "engine-slots-run-concurrently", f"{slow_wall:.1f}s")
+
+    # Anthropic streaming cache-hit reporting: message_start must carry the
+    # prefill cache_read_input_tokens from the engine's C line, including after
+    # a >1s prefill (keep-alive comment must not emit a premature message_start),
+    # with forced tool_choice, and across stop_sequences cancellation (D cancel).
+    anthropic_base = {
+        "messages": [{"role": "user", "content": "hello cached context"}],
+        "enable_thinking": False,
+        "temperature": 1,
+        "max_tokens": 16,
+        "stream": True,
+    }
+    status, _, raw = request(args.base, "/v1/messages/count_tokens", {
+        "messages": anthropic_base["messages"],
+        "enable_thinking": False,
+    })
+    prompt_n = json.loads(raw)["input_tokens"]
+    want_cached = max(1, prompt_n - 3) if prompt_n > 3 else max(0, prompt_n - 1)
+    check(status == 200 and want_cached > 0, "anthropic-count-tokens", raw[:200])
+
+    # 9201: fast cache hit
+    status, _, raw = request(args.base, "/v1/messages", dict(anthropic_base, seed=9201))
+    comments, aevents = parse_anthropic_sse(raw)
+    starts = [d for n, d in aevents if n == "message_start"]
+    deltas = [d for n, d in aevents if n == "message_delta"]
+    check(status == 200 and len(starts) == 1 and len(deltas) == 1 and
+          starts[0]["message"]["usage"]["cache_read_input_tokens"] == want_cached and
+          starts[0]["message"]["usage"]["input_tokens"] == prompt_n - want_cached and
+          starts[0]["message"]["usage"]["output_tokens"] == 0 and
+          deltas[0]["usage"]["cache_read_input_tokens"] == want_cached and
+          deltas[0]["usage"]["input_tokens"] == prompt_n - want_cached and
+          deltas[0]["usage"]["output_tokens"] == 1,
+          "anthropic-stream-cache-hit-message-start", raw[:1200])
+
+    # 9202: slow prefill (>1s) sends SSE keep-alive comment, then message_start with cache hit
+    status, _, raw = request(args.base, "/v1/messages", dict(anthropic_base, seed=9202))
+    comments, aevents = parse_anthropic_sse(raw)
+    starts = [d for n, d in aevents if n == "message_start"]
+    deltas = [d for n, d in aevents if n == "message_delta"]
+    check(status == 200 and comments and len(starts) == 1 and len(deltas) == 1 and
+          aevents[0][0] == "message_start" and
+          starts[0]["message"]["usage"]["cache_read_input_tokens"] == want_cached and
+          starts[0]["message"]["usage"]["input_tokens"] == prompt_n - want_cached and
+          deltas[0]["usage"]["cache_read_input_tokens"] == want_cached,
+          "anthropic-stream-slow-prefill-cache-hit", raw[:1200])
+
+    # 9203: legacy engine omitting C falls back gracefully in message_start, final in message_delta
+    status, _, raw = request(args.base, "/v1/messages", dict(anthropic_base, seed=9203))
+    _, aevents = parse_anthropic_sse(raw)
+    starts = [d for n, d in aevents if n == "message_start"]
+    deltas = [d for n, d in aevents if n == "message_delta"]
+    check(status == 200 and len(starts) == 1 and len(deltas) == 1 and
+          starts[0]["message"]["usage"]["cache_read_input_tokens"] == 0 and
+          starts[0]["message"]["usage"]["input_tokens"] == prompt_n and
+          deltas[0]["usage"]["cache_read_input_tokens"] == want_cached and
+          deltas[0]["usage"]["input_tokens"] == prompt_n - want_cached,
+          "anthropic-stream-legacy-engine-fallback", raw[:1200])
+
+    # 9204: stop_sequences cancels via X -> D cancel, preserving cache counts in both events
+    status, _, raw = request(args.base, "/v1/messages",
+                             dict(anthropic_base, seed=9204, stop_sequences=["is"]))
+    _, aevents = parse_anthropic_sse(raw)
+    starts = [d for n, d in aevents if n == "message_start"]
+    deltas = [d for n, d in aevents if n == "message_delta"]
+    check(status == 200 and len(starts) == 1 and len(deltas) == 1 and
+          deltas[0]["delta"]["stop_reason"] == "stop_sequence" and
+          deltas[0]["delta"]["stop_sequence"] == "is" and
+          starts[0]["message"]["usage"]["cache_read_input_tokens"] == want_cached and
+          starts[0]["message"]["usage"]["input_tokens"] == prompt_n - want_cached and
+          deltas[0]["usage"]["cache_read_input_tokens"] == want_cached and
+          deltas[0]["usage"]["input_tokens"] == prompt_n - want_cached,
+          "anthropic-stream-stop-sequence-cache-hit", raw[:1200])
+
+    # 9205: forced tool_choice defers parser_prefix until after C arrives
+    forced_tool_body = {
+        "messages": [{"role": "user", "content": "what time is it?"}],
+        "tools": [{"name": "get_time",
+                   "input_schema": tools[1]["function"]["parameters"]}],
+        "tool_choice": {"type": "tool", "name": "get_time"},
+        "temperature": 1,
+        "seed": 9205,
+        "max_tokens": 80,
+        "stream": True,
+    }
+    status, _, raw = request(args.base, "/v1/messages/count_tokens", {
+        "messages": forced_tool_body["messages"],
+        "tools": forced_tool_body["tools"],
+        "tool_choice": forced_tool_body["tool_choice"],
+    })
+    tool_prompt_n = json.loads(raw)["input_tokens"]
+    tool_want_cached = max(1, tool_prompt_n - 3)
+    status, _, raw = request(args.base, "/v1/messages", forced_tool_body)
+    _, aevents = parse_anthropic_sse(raw)
+    starts = [d for n, d in aevents if n == "message_start"]
+    deltas = [d for n, d in aevents if n == "message_delta"]
+    check(status == 200 and len(starts) == 1 and len(deltas) == 1 and
+          starts[0]["message"]["usage"]["cache_read_input_tokens"] == tool_want_cached and
+          starts[0]["message"]["usage"]["input_tokens"] == tool_prompt_n - tool_want_cached and
+          deltas[0]["delta"]["stop_reason"] == "tool_use" and
+          deltas[0]["usage"]["cache_read_input_tokens"] == tool_want_cached,
+          "anthropic-stream-forced-tool-cache-hit", raw[:1400])
 
     print("RESULT PASS")
 

@@ -79,6 +79,9 @@ using TokenFn = std::function<bool(int /*token*/, float /*logprob*/)>;
 // Called periodically during generation, including while T lines keep arriving.
 // Returning false cancels the request, but generate() still drains its D line.
 using WaitFn = std::function<bool()>;
+// Called once prefill completes and the engine emits `C <req> <n_prompt> <n_cached>`
+// ahead of the first T line (omitted by older engines).
+using PrefillFn = std::function<void(long long /*n_prompt*/, int /*n_cached*/)>;
 
 // The `GEN ...` request line for these params, newline included. Exposed so the
 // grammar can be checked without a live engine (tools/eng_cli --dump-req).
@@ -130,11 +133,14 @@ class EngineClient {
     // Run one GEN to completion (or until `on_token` asks to stop). Blocks.
     // `on_wait` is called at roughly one-second intervals during prefill and
     // decode, so front-ends can check disconnects and send streaming heartbeats.
+    // `on_prefill`, if provided, is called when the engine emits its prefill
+    // summary (`C <req> <n_prompt> <n_cached>`) before the first token.
     // `on_token` may be empty. On transport failure returns a result with
     // transport_ok = false; a protocol-level rejection (D ... error) returns
     // transport_ok = true with reason == "error".
     GenResult generate(const GenParams& p, const TokenFn& on_token,
-                       const WaitFn& on_wait = {});
+                       const WaitFn& on_wait = {},
+                       const PrefillFn& on_prefill = {});
 
     // Write `X <req>` without disturbing an in-flight read. Safe to call from
     // another thread (e.g. when the HTTP client disconnects).

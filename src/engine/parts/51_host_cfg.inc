@@ -4005,6 +4005,20 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
       sl.stage = 2;
       publish_kvstat_locked(m);
     }
+    // Report prompt/cache counts ahead of the first T line so streaming
+    // front-ends (Anthropic message_start) can emit cache_read_input_tokens
+    // before decoding finishes.
+    {
+      char cb[96];
+      int cl = snprintf(cb, sizeof cb, "C %lld %zu %d\n",
+                        (long long)g.req, g.ids.size(), n_cached);
+      if (!c.send(std::string(cb, cl))) {
+        perfsnap::write_idle(s);
+        c.in_flight = false;
+        sock_shutdown(c.fd);
+        return;
+      }
+    }
     auto d0 = std::chrono::steady_clock::now();
     int ngen = 0;
     bool dead = false;

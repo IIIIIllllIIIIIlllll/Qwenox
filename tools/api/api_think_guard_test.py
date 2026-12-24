@@ -121,7 +121,7 @@ def messages(env, body, stream):
     status, _, raw = request(env.base, "/v1/messages", body)
     check(status == 200, "messages-status", raw[:800])
     out = {"reasoning": "", "content": "", "calls": [], "finish": None, "usage": None,
-           "raw": raw}
+           "start_usage": None, "raw": raw}
     if not stream:
         m = json.loads(raw)
         for block in m["content"]:
@@ -139,7 +139,9 @@ def messages(env, body, stream):
         if not data:
             continue
         e = json.loads(data[0])
-        if e["type"] == "content_block_start":
+        if e["type"] == "message_start":
+            out["start_usage"] = e["message"]["usage"]
+        elif e["type"] == "content_block_start":
             blocks[e["index"]] = dict(e["content_block"], partial="")
         elif e["type"] == "content_block_delta":
             b, d = blocks[e["index"]], e["delta"]
@@ -213,6 +215,13 @@ def run_checks(env):
         r = messages(env, dict(greedy, messages=user, max_tokens=key), True)
         check(r["content"].strip() == "Hi" and guard_of(r) == "resumed_empty_answer",
               f"{name}-messages-stream", r["raw"][:1500])
+        if key == 7200:
+            check(r["start_usage"] is not None and
+                  r["start_usage"]["cache_read_input_tokens"] == 4 and
+                  r["usage"]["cache_read_input_tokens"] == 4 and
+                  r["start_usage"]["input_tokens"] == r["usage"]["input_tokens"],
+                  "B-messages-stream-preserves-first-run-cache-hit",
+                  {"start": r["start_usage"], "delta": r["usage"]})
 
     # The first resume ends at once: greedy does not retry (it would replay),
     # sampling retries with a fresh seed.

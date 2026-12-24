@@ -455,7 +455,8 @@ std::string build_gen_request(const GenParams& p) {
 }
 
 GenResult EngineClient::generate(const GenParams& p, const TokenFn& on_token,
-                                 const WaitFn& on_wait) {
+                                 const WaitFn& on_wait,
+                                 const PrefillFn& on_prefill) {
     GenResult out;
     std::lock_guard<std::mutex> lk(gen_mtx_);
     if (!valid_vision_payload(p)) {
@@ -481,9 +482,12 @@ GenResult EngineClient::generate(const GenParams& p, const TokenFn& on_token,
             return out;
     }
 
-    // --- read T lines until the D terminator ------------------------------
+    // --- read C / T lines until the D terminator --------------------------
     bool saw_any = false;
     bool cancelled = false;
+    bool has_prefill = false;
+    long long prefill_prompt = 0;
+    int prefill_cached = 0;
     bool heartbeat = static_cast<bool>(on_wait);
     double next_heartbeat = now_s() + 1.0;
     // Grace for the engine's D-ack after a cancel: a healthy engine answers
@@ -530,7 +534,16 @@ GenResult EngineClient::generate(const GenParams& p, const TokenFn& on_token,
         std::istringstream ss(l);
         std::string kind;
         ss >> kind;
-        if (kind == "T") {
+        if (kind == "C") {
+            long long req = 0, n_prompt = 0;
+            int n_cached = 0;
+            if (!(ss >> req >> n_prompt >> n_cached)) continue;
+            if (req != p.req) continue;
+            has_prefill = true;
+            prefill_prompt = n_prompt;
+            prefill_cached = n_cached;
+            if (!cancelled && on_prefill) on_prefill(n_prompt, n_cached);
+        } else if (kind == "T") {
             long long req = 0;
             int tok = 0;
             if (!(ss >> req >> tok)) continue;
@@ -572,9 +585,15 @@ GenResult EngineClient::generate(const GenParams& p, const TokenFn& on_token,
             out.ng_rounds = (int)num(10, 0);
             out.ng_proposed = (int)num(11, 0);
             out.ng_accepted = (int)num(12, 0);
+            // A cancelled request returns `D <req> cancel 0 0 0.0 0.0`; keep
+            // the prefill counts already reported by `C` (e.g. stop_sequences).
+            if (has_prefill && out.n_prompt == 0) {
+                out.n_prompt = prefill_prompt;
+                out.n_cached = prefill_cached;
+            }
             return out;
         }
-        // PONG / I / C / anything else: not ours, drop.
+        // PONG / I / anything else: not ours, drop.
     }
 }
 

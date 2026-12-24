@@ -178,6 +178,26 @@ python tools/api/api_disconnect_test.py --api build/qwenox-win.exe --slots 2
 
 成功时末尾输出 `RESULT PASS`。
 
+### API 协议与流式用量回归
+
+`tools/api/api_regression_test.py` 与 `tools/api/api_think_guard_test.py` 配合确定性假引擎 `tools/api/api_fake_engine.py` 验证 OpenAI Chat Completions、Completions、Responses 与 Anthropic Messages 协议行为，覆盖参数校验、工具调用、WebP/图像输入、并发排队、思考护栏续写（含不覆盖首轮缓存计数）以及流式 Token/缓存命中上报（引擎预填充完成后下发 `C <req> <n_prompt> <n_cached>`，Anthropic `/v1/messages` 流式在 `message_start` 即返回准确的 `input_tokens` 与 `cache_read_input_tokens`；长预填充排队期间先发 SSE `: keep-alive` 注释；强制 `tool_choice`、命中 `stop_sequences` 与无 `C` 行的旧引擎回退均被覆盖）。
+
+前置依赖为编译好的 API 二进制（`bash build.sh api` 或 Windows `bash build_win.sh api`）、Python 3 标准库与 `data/tokenizer`，不需要 GPU 或模型权重。`api_think_guard_test.py` 会自动拉起并停止假引擎与 API，结束时清理临时目录：
+
+```bash
+python3 tools/api/api_think_guard_test.py --api build/qwenox-api
+```
+
+运行 `api_regression_test.py` 时先分别启动本地假引擎与测试 API，结束后停止两个进程（Windows 将 `--api` 替换为 `build/qwenox-win.exe --console`）：
+
+```bash
+python3 tools/api/api_fake_engine.py --port 18730 --slots 1
+build/qwenox-api --engine 127.0.0.1:18730 --port 18731 --tokenizer data/tokenizer --overrides ""
+python3 tools/api/api_regression_test.py --base http://127.0.0.1:18731 --engine 127.0.0.1:18730 --slots 1
+```
+
+两项测试成功时均以退出码 `0` 并在末尾输出 `RESULT PASS`；不保留持久产物。
+
 ### API 服务端覆盖验证
 
 `tools/api/api_override_verify.sh` 验证 `/admin/overrides` 服务端参数覆盖（控制台「采样」子页）的功能、持久化与鉴权。覆盖校验（非法字段/模式/取值返回 400）、强制/默认值/上限语义、贪心与思考字段改写、`seed` 覆盖（固定种子的改写与注入、`-1` 剥掉客户端固定种子恢复每次请求随机）、`X-Qwenox-Overrides` 响应头、重启后覆盖表从文件恢复以及 `QWENOX_API_ADMIN_KEY` 管理密钥鉴权。

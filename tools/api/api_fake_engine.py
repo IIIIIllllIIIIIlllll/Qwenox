@@ -273,9 +273,13 @@ def handle(conn):
                                       "max_tokens": max_tokens, "seed": seed,
                                       "sampled": "SAMPLE" in fields, "bias": bias,
                                       "tail": ids[-40:]})
+                guard_cached = 0
+                if guard_key == 7200:
+                    guard_cached = max(0, n_ids - 1) if resumed else min(4, max(0, n_ids - 1))
+                send_line(conn, f"C {req} {n_ids} {guard_cached}")
                 for token in tokens:
                     send_line(conn, f"T {req} {token} -0.1")
-                send_line(conn, f"D {req} {reason} {n_ids} {len(tokens)} 1.0 2.0 0 0 0 0 0")
+                send_line(conn, f"D {req} {reason} {n_ids} {len(tokens)} 1.0 2.0 0 0 0 {guard_cached} 0")
                 continue
 
             if "424242" in fields:
@@ -283,10 +287,47 @@ def handle(conn):
             if "31337" in fields:
                 time.sleep(2)
             if "5150" in fields:  # aborted mid-decode (shared KV pool full)
+                send_line(conn, f"C {req} {n_ids} 0")
                 send_line(conn, f"T {req} 12675 -0.125")
                 send_line(conn, f"D {req} error 0 0 0.0 0.0 0 0 0 0 0")
                 continue
-            if "9001" in fields:
+            emit_c = True
+            n_cached = 0
+            if seed in (9201, 9202, 9203, 9204, 9205):
+                n_cached = max(1, n_ids - 3) if n_ids > 3 else max(0, n_ids - 1)
+                if seed == 9202:
+                    time.sleep(1.5)
+                if seed == 9203:
+                    emit_c = False
+                if seed == 9204:
+                    send_line(conn, f"C {req} {n_ids} {n_cached}")
+                    send_line(conn, f"T {req} 4130 -0.5")
+                    send_line(conn, f"T {req} 284 -0.25")
+                    cancelled = False
+                    deadline = time.monotonic() + 0.5
+                    while time.monotonic() < deadline and not cancelled:
+                        if select.select([conn], [], [], 0.01)[0]:
+                            chunk = conn.recv(65536)
+                            if not chunk:
+                                return
+                            pending += chunk
+                        while b"\n" in pending:
+                            command, pending = pending.split(b"\n", 1)
+                            if command == f"X {req}".encode("ascii"):
+                                cancelled = True
+                                break
+                    if cancelled:
+                        send_line(conn, f"D {req} cancel 0 0 0.0 0.0")
+                    else:
+                        send_line(conn, f"D {req} done {n_ids} 2 1.0 2.0 0 0 0 {n_cached} 0")
+                    continue
+                if seed == 9205:
+                    tokens = [27, 15704, 28, 41843, 29, 198, 37186, 73594, 29086,
+                              198, 510, 15704, 29, 198, 510, 1628, 29, 198, 248059]
+                    tokens = [(token, -0.1) for token in tokens]
+                else:
+                    tokens = [(12675, -0.125)]
+            elif "9001" in fields:
                 tokens = [
                     248069, 271, 248058, 198, 27, 1628, 27362, 67017, 29, 198,
                     27, 15704, 28, 8656, 29, 198, 98116, 198, 510, 15704, 29,
@@ -323,9 +364,11 @@ def handle(conn):
                 tokens = [(12675, -0.125)]  # enable_thinking=false -> "Hi"
             else:
                 tokens = [(248069, -0.75), (12675, -0.125)]  # "</think>Hi"
+            if emit_c:
+                send_line(conn, f"C {req} {n_ids} {n_cached}")
             for token, logprob in tokens:
                 send_line(conn, f"T {req} {token} {logprob}")
-            send_line(conn, f"D {req} done {n_ids} {len(tokens)} 1.0 2.0 0 0 0 0 0")
+            send_line(conn, f"D {req} done {n_ids} {len(tokens)} 1.0 2.0 0 0 0 {n_cached} 0")
 
 
 def main():

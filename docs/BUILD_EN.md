@@ -191,6 +191,22 @@ python tools/api/api_disconnect_test.py --api build/qwenox-api
 python tools/api/api_disconnect_test.py --api build/qwenox-api --slots 2
 ```
 
+API protocol, think-guard, and streaming cache-usage regressions (`tools/api/api_regression_test.py` and `tools/api/api_think_guard_test.py` with `tools/api/api_fake_engine.py`) require only the built API binary, Python 3 stdlib, and `data/tokenizer` (no GPU or model weights). They cover OpenAI Chat Completions, Completions, Responses, and Anthropic Messages validation, tool calling, image inputs, slot queuing, think-guard resumption (preserving first-run cache counts), and streaming cache-hit reporting (`C <req> <n_prompt> <n_cached>` emitted once prefill completes so Anthropic `message_start` carries exact `input_tokens` and `cache_read_input_tokens`, SSE `: keep-alive` comments during long prefill/queue waits, forced `tool_choice`, `stop_sequences` cancellation, and legacy engines without `C`). `api_think_guard_test.py` starts and stops its own fake engine and API and cleans its temporary directory; on Windows use `--api build/qwenox-win.exe`:
+
+```bash
+python3 tools/api/api_think_guard_test.py --api build/qwenox-api
+```
+
+For `api_regression_test.py`, start the fake engine and API (on Windows pass `--console` to `build/qwenox-win.exe`), run the test, then stop both processes:
+
+```bash
+python3 tools/api/api_fake_engine.py --port 18730 --slots 1
+build/qwenox-api --engine 127.0.0.1:18730 --port 18731 --tokenizer data/tokenizer --overrides ""
+python3 tools/api/api_regression_test.py --base http://127.0.0.1:18731 --engine 127.0.0.1:18730 --slots 1
+```
+
+Both scripts exit `0` and end with `RESULT PASS` on success, leaving no persistent artifacts.
+
 Engine listen-address regression (no model needed):
 
 ```bash
