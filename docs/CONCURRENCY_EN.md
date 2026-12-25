@@ -96,7 +96,8 @@ rounds and plain serial decode do not participate in batching.
   `[B][2048]` sampled shortlist scoring, and deferred batched post-verify MTP
   ingest (`mtp_ingest_vseg`, `QWENOX_MTP_INGEST_BATCH=0` reverts to immediate
   per-slot ingest). Window = `QWENOX_DR_WAIT_MS` (default 25 ms).
-  `QWENOX_NO_DR=1` disables it.
+  `QWENOX_NO_DR=1` disables the rendezvous. Both ingest paths write draft K/V
+  rows through each slot's page table before drafting resumes.
 - Membership counting: the whole decode loop counts as a member (every exit
   path decrements, or the rendezvous would wait out the timeout forever);
   sampled chain decoding skips standalone serial `ngram` rounds while peers

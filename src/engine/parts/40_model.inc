@@ -13511,19 +13511,11 @@ struct GpuModel {
     return true;
   }
 
-  // Batch QSA for the MTP layer (mirrors qsa_b flash path).
-  // kv_only (aggr 10-05): ingest needs only the persistent state this layer
-  // leaves behind — indexer keys + raw ring and the K/V rows. The query path,
-  // selection, flash, gate and o_proj outputs are never read by any ingest
-  // caller, so they are skipped (identical KV -> identical drafts).
-  void mtp_qsa_b(int P, int base, bool kv_only = false) {
+  // Fast paths may finish index selection early. They must still return to
+  // mtp_qsa_b for the K/V projections and stores, including KV-only ingest.
+  void mtp_index_b(int P, int base, bool kv_only) {
     const char* pfx = "mtp.layers.0.self_attn";
     char buf[128];
-    // Table-driven rope (M-RoPE requests carry their 3-row positions in the
-    // table; text gets the same absolute-position table, bit-identical to
-    // the inline fp64 path it replaces).
-    rope_tab_ensure_all(g_cfg.rope_theta, 64);
-    ensure_rope_cs(base, P);
     if (qsa_dense) {
       for (auto& cs : chunk_cuts_)
         if (cs.abs > 0 && cs.abs - 1 >= base && cs.abs - 1 <= base + P)
@@ -13578,14 +13570,12 @@ struct GpuModel {
             run_index_vg_q8_chunked(qa8, qas, d_mik8, d_miks, sela, nb, a0, total_count,
                                     kv_paged ? d_ptab : nullptr);
         }
-        KP_SUB_END();
         return;
       }
       if (!kv_only)
-      launch_k_index_q(dim3(P, 4), 128, 0, g_str, d_iproj, d_minorm, d_iq, P,
-                                               g_cfg.norm_eps, g_cfg.rope_theta,
-                                               nullptr, base, d_ropecs, nullptr,
-                                               nullptr, d_iqh);
+        launch_k_index_q(dim3(P, 4), 128, 0, g_str, d_iproj, d_minorm, d_iq, P,
+                         g_cfg.norm_eps, g_cfg.rope_theta, nullptr, base, d_ropecs,
+                         nullptr, nullptr, d_iqh);
       uint16_t* const mikh =
           d_ikh ? d_ikh + (size_t)(g_cfg.layers / 4) * ik_layer_blocks * 128
                 : nullptr;
@@ -13625,7 +13615,6 @@ struct GpuModel {
           run_index_wmma32_fast(d_iqh + (size_t)(a0 - base) * 512, skeys16,
                                 d_iselected + (size_t)(a0 - base) * g_index_budget,
                                 nb, a0, base + P - a0)) {
-        KP_SUB_END();
         return;
       }
       const int grid =
@@ -13682,6 +13671,22 @@ struct GpuModel {
         first = nxt;
       }
     }
+  }
+
+  // Batch QSA for the MTP layer (mirrors qsa_b flash path).
+  // kv_only (aggr 10-05): ingest needs only the persistent state this layer
+  // leaves behind — indexer keys + raw ring and the K/V rows. The query path,
+  // selection, flash, gate and o_proj outputs are never read by any ingest
+  // caller, so they are skipped (identical KV -> identical drafts).
+  void mtp_qsa_b(int P, int base, bool kv_only = false) {
+    const char* pfx = "mtp.layers.0.self_attn";
+    char buf[128];
+    // Table-driven rope (M-RoPE requests carry their 3-row positions in the
+    // table; text gets the same absolute-position table, bit-identical to
+    // the inline fp64 path it replaces).
+    rope_tab_ensure_all(g_cfg.rope_theta, 64);
+    ensure_rope_cs(base, P);
+    mtp_index_b(P, base, kv_only);
     if (!kv_only) {
       snprintf(buf, sizeof buf, "%s.q_proj.weight", pfx);
       gemm(wview(ckpt.at(buf)), d_xb, d_qgb, P);
@@ -13862,7 +13867,42 @@ struct GpuModel {
       exit(1);
     }
     std::vector<int> shifted(prompt.begin() + 1, prompt.end());
-    mtp_ingest_b(d_mtap, shifted, P - 1, 0);
+    // Prefill already populated these rows. Poison only the draft layer so
+    // a skipped store cannot pass this replay by reading the previous K/V.
+    auto check_ingest = [&](void* keys, void* values, size_t row_bytes) {
+      kv_runs(0, P - 1, KV_PAGE, [&](int, size_t pr, int n) {
+        for (void* buf : {keys, values})
+          CK(hipMemsetAsync((uint8_t*)buf + pr * row_bytes, 0xff,
+                            (size_t)n * row_bytes, g_str));
+      });
+      mtp_ingest_b(d_mtap, shifted, P - 1, 0);
+      CK(hipStreamSynchronize(g_str));
+      std::vector<uint8_t> rows;
+      kv_runs(0, P - 1, KV_PAGE, [&](int lr, size_t pr, int n) {
+        rows.resize((size_t)n * row_bytes);
+        for (void* buf : {keys, values}) {
+          CK(hipMemcpy(rows.data(), (uint8_t*)buf + pr * row_bytes, rows.size(),
+                       hipMemcpyDeviceToHost));
+          for (int i = 0; i < n; ++i) {
+            const auto* row = rows.data() + (size_t)i * row_bytes;
+            if (std::all_of(row, row + row_bytes, [](uint8_t b) { return b == 0xff; })) {
+              fprintf(stderr, "mtp-test: missing %s write at row %d\n",
+                      buf == keys ? "K" : "V", lr + i);
+              exit(1);
+            }
+          }
+        }
+      });
+    };
+    if (mtp_kv_q8)
+      check_ingest(d_mkcq, d_mvcq, KV_Q8_ROW_BYTES);
+    else if (mtp_kv_nvfp4)
+      check_ingest(d_mkcn, d_mvcn, KV_NVFP4_ROW_BYTES);
+    else if (mtp_kv_fp32)
+      check_ingest(d_mkcf, d_mvcf, 512 * sizeof(float));
+    else
+      check_ingest(d_mkcb, d_mvcb, 512 * sizeof(uint16_t));
+    if (P > 1) fprintf(stderr, "mtp-test: K/V writes PASS (%d rows)\n", P - 1);
     int cur = first_id, hits = 0, n = 0;
     auto T0 = std::chrono::steady_clock::now();
     for (int g = 0; g < K; g++) {

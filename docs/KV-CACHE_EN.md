@@ -12,6 +12,7 @@ The engine selects storage precisions for the **main model trunk** and the **MTP
 
 ## Common semantics
 
+- When MTP ingests a prompt or an accepted prefix in a batch, it stores K and V in the draft cache format after index selection. KV-only ingest can skip queries and attention outputs. See [MTP self-checks](MTP_EN.md#offline-reproduction-and-self-check).
 - K and V rows are rounded directly from FP32 with round-to-nearest-even at
   store time. Decode expands them back to FP32 in the split attention
   kernel.

@@ -43,6 +43,7 @@ API（槽位守卫队列）和引擎（FIFO 准入队列）里排队，直到有
 的共享行窗口按槽备份一份（9 行 ≈ 50 MB，`QWENOX_VR_RESTORE`，见确定性一节）。
 MTP 层的 KV（独立 1 层按 `QWENOX_MTP_KV_TYPE` 分配）与 indexer keys（pool layer nqsa）
 共用同一份分页表，和主干 KV 一样按页取用，不按 `MAX_CONTEXT` 每路预分配。
+逐槽补录与跨槽合批补录都要按各槽的页表写入对应的草稿 K/V 行，完成后才能继续起草。
 
 ## decode：会合合批（聚合）
 

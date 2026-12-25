@@ -102,6 +102,22 @@ temperature=0 是贪心对照，但不保证提高接受率。之后用你日常
 
 ## 离线复现与自检
 
+### 检查草稿层 K/V 写入
+
+`--mtp-test` 用真实模型检查草稿层是否写入了每一行 K/V。准备一个支持 MTP 的 GGUF、配套草稿和文本提示的 token ID 文件（每行一个 ID）。提示至少含 2 个 token，长度不超过预填充分块大小。将 `MODEL`、`DRAFT`、`IDS` 分别设为这三个文件的路径，在仓库根目录运行以下命令。
+
+```bash
+QWENOX_GGUF_MTP="$DRAFT" QWENOX_INDEX_Q8=1 QWENOX_KV_PAGED=1 \
+  QWENOX_PREFILL_CHUNK=4096 python3 tools/power/power_guard.py --abort-on-violation -- \
+  build/qwenox-engine "$MODEL" --tokens-file "$IDS" --maxctx 8192 --mtp-test 8
+```
+
+测试先用标记字节覆盖草稿缓存，再重放提示。长度为 P 的提示应打印 `K/V writes PASS`，行数为 P−1。若整行保留标记，程序报告缺失的 K 或 V 及行号并以非零状态退出。后续的 top-1 接受率仅供参考。测试不写出权重或缓存文件。
+
+默认只补录索引和 K/V。要覆盖完整注意力路径，设置 `QWENOX_MTP_INGEST_FULL=1`，用 2113 个 token 的提示分别测试 `QWENOX_INDEX_Q8=1` 和 `0`。回到默认路径前请取消设置 `QWENOX_MTP_INGEST_FULL`。
+
+### 解码对照
+
 离线复现 API 的 decode 路径（`tools/pp_prod.sh <tok> LABEL SPEC=256 ...`，`GAMMA=0` 为 auto）：
 
 - `QWENOX_SPEC_CHAIN=1`：chain drafter；不设为纯 MTP。

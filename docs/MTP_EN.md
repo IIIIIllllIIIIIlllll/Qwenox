@@ -102,6 +102,22 @@ temperature=0 is the greedy control but does not guarantee a higher acceptance r
 
 ## Offline reproduction and self-check
 
+### Check draft K/V writes
+
+`--mtp-test` checks each draft K/V row with real weights. Set `MODEL`, `DRAFT` and `IDS` to the paths of an MTP-capable GGUF, its matching draft file and a text prompt encoded as one token ID per line. Use at least two tokens and stay within one prefill chunk. Run this command from the repository root.
+
+```bash
+QWENOX_GGUF_MTP="$DRAFT" QWENOX_INDEX_Q8=1 QWENOX_KV_PAGED=1 \
+  QWENOX_PREFILL_CHUNK=4096 python3 tools/power/power_guard.py --abort-on-violation -- \
+  build/qwenox-engine "$MODEL" --tokens-file "$IDS" --maxctx 8192 --mtp-test 8
+```
+
+The test fills the draft cache with a marker and replays the prompt. For P tokens, expect `K/V writes PASS` with P−1 rows. If an entire row retains the marker, the test reports the missing K or V and the row number, then exits with a nonzero status. The subsequent top-1 acceptance rate is diagnostic. The test saves no weights or cache files.
+
+By default the engine ingests only the index and K/V. To exercise full attention, set `QWENOX_MTP_INGEST_FULL=1` and run a 2113-token prompt with `QWENOX_INDEX_Q8=1` and again with `0`. Unset `QWENOX_MTP_INGEST_FULL` to restore the default path.
+
+### Compare decoding modes
+
 To reproduce the API decode path offline (`tools/pp_prod.sh <tok> LABEL SPEC=256 ...`; `GAMMA=0` is auto):
 
 - `QWENOX_SPEC_CHAIN=1`: chain drafter; unset = pure MTP.
