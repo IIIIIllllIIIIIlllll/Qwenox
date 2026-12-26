@@ -421,6 +421,15 @@ inline void scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
   }
 }
 
+// Q4_0 stores the first 16 signed codes in the low nibbles, the next 16
+// in the high nibbles. Keep the original (possibly negative) FP16 scale.
+inline void unpack_q4_0(const uint8_t* codes, int8_t* out) {
+  for (int j = 0; j < 16; ++j) {
+    out[j] = (int8_t)((codes[j] & 15) - 8);
+    out[j + 16] = (int8_t)((codes[j] >> 4) - 8);
+  }
+}
+
 // Dequantize one row of `k` elements of type `t` starting at `src`.
 inline void dequant_row(uint32_t t, const uint8_t* src, float* y, uint64_t k) {
   static const uint8_t signs_tab[128] = GGUF_KSIGNS_IQ2XS_INIT;
@@ -433,6 +442,16 @@ inline void dequant_row(uint32_t t, const uint8_t* src, float* y, uint64_t k) {
     for (uint64_t i = 0; i < k; i++) {
       uint16_t h; memcpy(&h, src + 2 * i, 2);
       uint32_t u = (uint32_t)h << 16; memcpy(&y[i], &u, 4);
+    }
+    return;
+  }
+  if (t == Q4_0) {
+    for (uint64_t b = 0; b < k / 32; ++b, src += 18) {
+      uint16_t dh; memcpy(&dh, src, 2);
+      const float d = h2f(dh);
+      int8_t codes[32];
+      unpack_q4_0(src + 2, codes);
+      for (int j = 0; j < 32; ++j) y[b * 32 + j] = d * codes[j];
     }
     return;
   }

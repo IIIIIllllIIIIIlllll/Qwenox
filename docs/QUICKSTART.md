@@ -57,6 +57,8 @@ GGUF 主模型已包含词表（API、启动脚本与内置 `--bench` 均优先�
 
 网页启动器在 GGUF 模式的“推理设置 → 推理选项”中提供“GGUF 稠密层格式”选择（`service.conf` 的 `GGUF_NATIVE`）：`bf16`（默认）保留 BF16 稠密层，避免重量化精度损失，但增加权重读取量和显存占用；`1` 自动保留 K/IQ4 与全 BF16 模型的原生格式，混合量化模型的 BF16 稠密层转为 `q8g32`；`0` 将非 `Q8_0` 稠密层统一转为 `q8g32`。脚本启动对应 `QWENOX_GGUF_NATIVE`，改动重启后生效。
 
+Agent-Venus-125BA6B-Q4_K_M 的四个分片放在同一目录。`GGUF_FILE` 指向首片，设置 `MTP=1`、`GGUF_MTP_FILE=""`、`GGUF_PLE_FILE=""`、`QSA_INDEXER_BUDGET=0`，使用内置 MTP、Q5_0 PLE 和 2048 token 的索引预算。清空外置专家补丁配置，分片目录不要混放其他 MTP 文件。加载器将 Q4_0 专家展开为 Q8_0，将 Q4_K/Q5_K 混合 gate/up 中的 Q4_K 一侧展开为 Q5_K。默认 q8g32 映射下的 Q4_0 稠密矩阵沿用原块比例。这些转换保留原整数值和比例，不改写 GGUF。加载时需要为展开的专家预留额外内存。Linux 保持注册供推理使用，Windows 复制到设备 arena 后释放暂存区。
+
 “Router Q8 量化”是独立的推理选项，对带 BF16 Router 的 HGN / GGUF 生效。默认 `ROUTER_Q8=0`，保留原始 BF16 Router 权重；设为 `1` 时按行量化为 INT8，减少权重读取量但引入量化误差。脚本启动对应 `QWENOX_ROUTER_Q8`，改动重启后生效。
 
 GGUF 权重可在加载时重压缩稠密层以降低解码带宽占用（不影响词嵌入与 MTP 草稿头）。网页启动器在 GGUF 模式下提供「dense Q6 重压缩」开关（`GGUF_DENSE_Q6`，脚本启动等价于环境变量 `QWENOX_GGUF_DENSE_Q6=1`）：稠密层转为 `q6g64`（约 0.76× 字节），每次启动多花约 10 秒一次性转换；gfx1151 + UD-IQ4_XS-i4r GGUF 实测（32×512 KLD 口径）Mean KLD 0.036、PPL +1.2%、decode 约 +7%。另有仅环境变量的 `QWENOX_GGUF_DENSE_Q4=1` 将稠密层与 `lm_head` 转为 `IQ4_NL`（约 0.53× 字节），`QWENOX_GGUF_DENSE_Q4=2` 仅压缩稠密层、保留 `lm_head` 为 `q8g32`；Q4 的精度代价明显更大（同口径 PPL +19%），未提供启动器开关。对于 4-branch HC 模型（`d=2560`），verify HC fusion（2-launch 融合路径）默认同时支持 `q6g64` 与 GGUF 原生 `q8g32`（`Q8_0`）HC 权重，无需额外环境变量；单槽位小批量验证下 `q8g32`（`P <= 8`）与 `Q6_K`（`P <= 5`）默认走低开销多行 GEMV 路径。

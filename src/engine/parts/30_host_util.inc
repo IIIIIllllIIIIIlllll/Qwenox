@@ -535,6 +535,41 @@ static void devarena_init(const Checkpoint& ck, int maxctx) {
 // (mtp.layers.0.mlp.experts.*) are not in the main GGUF: with
 // QWENOX_GGUF_MTP=<sidecar> they come from its blk.<layers>.ffn_*_exps (Q8_0,
 // same kernels; QWENOX_GGUF_MTP_EXPERTS=0 keeps the hgn ones).
+// Widen only tensors that cannot share an existing expert kernel. No
+// requantization: preserve scales/minima and all integer codes. Allocate
+// whole pages so Linux registration cannot alias an adjacent heap object.
+struct GgExpandedExpert {
+  gguf::Tensor tensor;
+  std::unique_ptr<uint8_t[]> storage;
+
+  explicit GgExpandedExpert(const gguf::Tensor& src) : tensor(src) {
+    const bool k = src.type == gguf::Q4_K;
+    const size_t in = k ? 144 : 18, out = k ? 176 : 34;
+    const uint64_t blocks = src.numel() / (k ? 256 : 32);
+    if ((!k && src.type != gguf::Q4_0) || !src.data || !blocks ||
+        src.ne[0] % (k ? 256 : 32) || blocks > (SIZE_MAX - 8190) / out ||
+        src.nbytes != blocks * in)
+      throw std::runtime_error("invalid GGUF expert for widening: " + src.name);
+    tensor.type = k ? gguf::Q5_K : gguf::Q8_0;
+    tensor.nbytes = blocks * out;
+    storage.reset(new uint8_t[(size_t)tensor.nbytes + 8190]);
+    auto* dst = (uint8_t*)(((uintptr_t)storage.get() + 4095) & ~(uintptr_t)4095);
+    tensor.data = dst;
+    tensor.shard = -1;  // synthetic: Windows must copy from RAM, not the GGUF range
+    for (size_t b = 0; b < blocks; ++b, dst += out) {
+      const uint8_t* p = src.data + b * in;
+      if (k) {
+        memcpy(dst, p, 16);
+        memset(dst + 16, 0, 32);  // Q5_K high bits
+        memcpy(dst + 48, p + 16, 128);
+      } else {
+        memcpy(dst, p, 2);
+        gguf::unpack_q4_0(p + 2, (int8_t*)(dst + 2));
+      }
+    }
+  }
+};
+
 struct GgExperts {
   const uint8_t *gate = nullptr, *up = nullptr, *down = nullptr;
   int tgu = 0, tdn = 0;  // gguf::Type of gate/up and of down
@@ -542,6 +577,7 @@ struct GgExperts {
   // hipHostRegister'd mmap pointers. Windows: load_arena copies them into the
   // device arena and re-points gate/up/down there.
   const gguf::Tensor* src[3] = {nullptr, nullptr, nullptr};
+  std::unique_ptr<GgExpandedExpert> expanded[3];
 };
 static gguf::File* g_gguf = nullptr;
 static gguf::File* g_gguf_mtp = nullptr;  // QWENOX_GGUF_MTP external sidecar
@@ -1001,10 +1037,25 @@ static void gguf_experts_open() {
       t[i] = &f.at(n);
     }
     const uint64_t D = g_cfg.d, M = g_cfg.moe_mid, E = g_cfg.experts;
-    if (t[0]->ne[0] != D || t[0]->ne[1] != M || t[0]->ne[2] != E || t[1]->type != t[0]->type ||
+    if (t[0]->ne[3] != 1 || t[1]->ne[3] != 1 || t[2]->ne[3] != 1 ||
+        t[0]->ne[0] != D || t[0]->ne[1] != M || t[0]->ne[2] != E ||
         t[1]->ne[0] != D || t[1]->ne[1] != M || t[1]->ne[2] != E || t[2]->ne[0] != M ||
         t[2]->ne[1] != D || t[2]->ne[2] != E)
       throw std::runtime_error("QWENOX_GGUF: unexpected expert shapes/types at layer " +
+                               std::to_string(l));
+    GgExperts g;
+    const bool mixed_k = (t[0]->type == gguf::Q4_K && t[1]->type == gguf::Q5_K) ||
+                         (t[1]->type == gguf::Q4_K && t[0]->type == gguf::Q5_K);
+    for (int i = 0; i < 3; ++i) {
+      if (t[i]->type != gguf::Q4_0 && !(i < 2 && mixed_k && t[i]->type == gguf::Q4_K))
+        continue;
+      g.expanded[i] = std::make_unique<GgExpandedExpert>(*t[i]);
+      fprintf(stderr, "gguf experts: %s widened %s -> %s\n", t[i]->name.c_str(),
+              gguf::type_name(t[i]->type), gguf::type_name(g.expanded[i]->tensor.type));
+      t[i] = &g.expanded[i]->tensor;
+    }
+    if (t[0]->type != t[1]->type)
+      throw std::runtime_error("QWENOX_GGUF: incompatible gate/up types at layer " +
                                std::to_string(l));
     // UD-Q4_K_XL: Q4_K/Q5_K gate+up, Q5_1/Q8_0 down; UD-IQ4_XS: mixed IQ
     // gate+up, Q5_0/IQ4_NL/Q8_0/Q2_0 down (per-layer mix); MTP sidecar: Q8_0 / Q4_K.
@@ -1027,7 +1078,11 @@ static void gguf_experts_open() {
       rs.push_back({a, b});
       bytes += x->nbytes;
     }
-    GgExperts g{t[0]->data, t[1]->data, t[2]->data, (int)t[0]->type, (int)t[2]->type};
+    g.gate = t[0]->data;
+    g.up = t[1]->data;
+    g.down = t[2]->data;
+    g.tgu = (int)tg;
+    g.tdn = (int)td;
     for (int i = 0; i < 3; i++) g.src[i] = t[i];
     return g;
   };
@@ -1055,16 +1110,24 @@ static void gguf_experts_open() {
       merged.push_back(r);
   }
 #ifndef _WIN32
+  size_t registered = 0;
   for (const Range& r : merged) {
     madvise((void*)r.a, r.b - r.a, MADV_WILLNEED);
     hipError_t re = hipHostRegister((void*)r.a, r.b - r.a, hipHostRegisterMapped);
-    if (re != hipSuccess)
+    if (re != hipSuccess) {
+      while (registered) {
+        const hipError_t undo = hipHostUnregister((void*)merged[--registered].a);
+        if (undo != hipSuccess)
+          fprintf(stderr, "gguf experts: unregister failed: %s\n", hipGetErrorString(undo));
+      }
       throw std::runtime_error(std::string("QWENOX_GGUF: hipHostRegister: ") +
                                hipGetErrorString(re));
+    }
+    ++registered;
   }
 #endif
   g_ggx = std::move(trunk);
-  g_ggx_mtp = mtpx;
+  g_ggx_mtp = std::move(mtpx);
   g_ggx_opened = true;
   double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   (void)n_q5k;
@@ -1477,9 +1540,11 @@ static void load_arena(const Checkpoint& ck) {
       const gguf::Tensor* t = g->src[i];
       const gguf::File* f = (g == &g_ggx_mtp && g_gguf_mtp) ? g_gguf_mtp : g_gguf;
       Job j{t->name, t->data, arena + off, (size_t)t->nbytes};
-      j.os_handle = f->mappings()[t->shard].os_handle;
-      j.foff = t->file_off;
-      j.path = f->mappings()[t->shard].path;
+      if (t->shard >= 0) {
+        j.os_handle = f->mappings()[t->shard].os_handle;
+        j.foff = t->file_off;
+        j.path = f->mappings()[t->shard].path;
+      }
       jobs.push_back(j);
       *ptrs[i] = arena + off;
       off += (t->nbytes + 255) & ~255ull;
@@ -1632,6 +1697,12 @@ static void load_arena(const Checkpoint& ck) {
     }
     CK(hipStreamDestroy(st[i]));
   }
+  for (GgExperts* g : ggx_arena)
+    for (auto& e : g->expanded)
+      if (e) {
+        e->storage.reset();
+        e->tensor.data = nullptr;  // retain shape and byte counts for diagnostics
+      }
   for (auto& kv : nb_files) CloseHandle(kv.second);  // 专用直读句柄，灌完即关
 #else
   const size_t STAGE = 64ull << 20;

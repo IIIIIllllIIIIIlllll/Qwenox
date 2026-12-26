@@ -102,6 +102,7 @@ bash build.sh test
 - `index_q8_top1024_exact` 将 Top-1024 升序块号与 CPU 排序逐项比较，包含同分情况。Q8 WMMA 的 FP32 评分须与参考值完全一致。两档预算都覆盖四路并集掩码，以及连续和分页 KV 的分区注意力。注意力对 CPU 参考使用测试打印的误差界。
 - `zone_pad_flat_exact` 和 `zone_pad_paged_exact` 比较 QSA 分区末趟门控的连续布局与填充布局，覆盖空末区、非空末区和平铺或重排的 KV 页。
 - `spec_greedy_floor` 覆盖禁用、严格阈值边界、首个候选排除、尾部截断及与成本门控的组合。Q2 紧凑词表修正的索引和图重放另见 [MTP 采样算子测试](MTP.md#解码算子与模型自检)。
+- `gguf_q40_widen_exact` 检查 Q4_0 有符号码、零比例、负比例、行与块重排和专家暂存。 `gguf_q4k_q5k_widen_exact` 比较连续块反量化后的 FP32 字节，`gguf_widen_short_rejected` 要求复制前拒绝截断输入。实模型按[快速开始](QUICKSTART.md)配置 Agent Venus，运行 `QWENOX_BENCH_FORMAT=gguf build/qwenox-engine --bench`，确认预算 2048、主干 48 层、内置 MTP、Q5_0 PLE，且预填充与解码均正常完成。
 - `router_group_e512_exact` 检查 512 专家、top-10 的 GGUF 去重分组布局。覆盖 2、4、5、8 行以及全部共享、部分共享、互不共享的输入，逐项核对专家编号、成员数、槽位顺序、计数器复位和边界哨兵。
 - `ht_wmma_pair_partial_exact` 对 dtype 16 双投影逐一检查 1 至 16 行批次，两个不同输出行距下的有效行均须与 17 行带边界检查的路径逐位相同，紧邻输出的哨兵行须保持全零。`ht4r_moe_g2_h_p7_m*_relrms` 检查多趟路由专家计算，覆盖 3-bit 和 4-bit 双缓冲读取，相对均方根误差上限为 0.005。
 - `draft_q2_rescore_*` 将 HT4（2048 维）和 HT（2560 维）的 1 行、4 行重算结果与完整输出头 GEMV 对照。分数绝对误差上限 0.05，置信度绝对误差上限 0.0001，候选 argmax 必须相同。`draft_q2_q8_tail_n8_exact` 只在最后 512 维给出非零输入，检查 8 行选块与 Q8 分数。`moe_q4k_q51_verify_exact` 将 2、5、8 行输出与 12 行批次对应行逐位对照。

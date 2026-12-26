@@ -5,7 +5,7 @@
 // The result is a set of synthetic hgn::Tensor records (hgn::Checkpoint::
 // add_synthetic) under the exact hgn names, so the loader, wview/gemv/gemm
 // and the small-tensor uploads keep working unchanged:
-//   * Q8_0 matrices  -> dtype 8 q8g32 planar (lossless repack)
+//   * Q4_0 / Q8_0 matrices -> dtype 8 q8g32 planar (lossless repack)
 //   * F32 matrices   -> dtype 0 bf16 (router gate, ssm_alpha/beta, shexp gate,
 //                        HC inject; also the Q8_0 MTP inject)
 //   * F32 vectors    -> dtype 1 f32 (norms, conv1d, A_log, dt_bias)
@@ -489,7 +489,7 @@ inline void add_q8(hgn::Checkpoint& ck, const std::string& name, const gguf::Ten
     put(ck, d, std::move(buf));
     return;
   }
-  if (t.type != gguf::Q8_0) {
+  if (t.type != gguf::Q8_0 && t.type != gguf::Q4_0) {
     uint32_t be, bb;
     gguf::block_info(t.type, be, bb);
     need(be != 0, name + " <- " + t.name + ": unsupported type " + gguf::type_name(t.type));
@@ -538,13 +538,16 @@ inline void add_q8(hgn::Checkpoint& ck, const std::string& name, const gguf::Ten
   std::vector<uint8_t> buf(Ro * Co + Ro * nbo * 2);
   int8_t* q = (int8_t*)buf.data();
   uint16_t* s = (uint16_t*)(buf.data() + Ro * Co);
+  const uint64_t block_bytes = t.type == gguf::Q4_0 ? 18 : 34;
   par_for(Ro, [&](uint64_t r0, uint64_t r1) {
     for (uint64_t r = r0; r < r1; r++) {
-      const uint8_t* src = t.data + (uint64_t)(rows.empty() ? r : rows[r]) * nbs * 34;
+      const uint8_t* src = t.data + (uint64_t)(rows.empty() ? r : rows[r]) * nbs * block_bytes;
       for (uint64_t b = 0; b < nbo; b++) {
-        const uint8_t* bk = src + (uint64_t)(blks.empty() ? b : blks[b]) * 34;
+        const uint8_t* bk = src + (uint64_t)(blks.empty() ? b : blks[b]) * block_bytes;
         memcpy(&s[r * nbo + b], bk, 2);
-        memcpy(q + r * Co + b * 32, bk + 2, 32);
+        int8_t* dst = q + r * Co + b * 32;
+        if (t.type == gguf::Q4_0) gguf::unpack_q4_0(bk + 2, dst);
+        else memcpy(dst, bk + 2, 32);
       }
     }
   }, 256);

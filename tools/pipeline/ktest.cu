@@ -5842,6 +5842,64 @@ int main() {
     check("bf16_gemv_mr_xbf16_vs_f32", mr_xbf_diff, 0.0);
     check("bf16_gemv_mr_xbf16_rowinv", mr_ri_diff, 0.0);
 
+    // Expert widening and dense column/row permutations must preserve every code.
+    {
+      gguf::Tensor src{};
+      src.name = "test.q4";
+      src.type = gguf::Q4_0;
+      src.nd = 2;
+      src.ne[0] = 64;
+      src.ne[1] = 2;
+      uint8_t raw[4 * 18];
+      for (int b = 0; b < 4; ++b) {
+        const uint16_t scale = gguf_map::f2h((b - 2) * 0.5f);
+        memcpy(raw + b * 18, &scale, 2);
+        for (int j = 0; j < 16; ++j) raw[b * 18 + j + 2] = j | ((15 - j) << 4);
+      }
+      src.data = raw;
+      src.nbytes = sizeof(raw);
+      GgExpandedExpert wide(src);
+      float a[128], b[128];
+      gguf::dequant_row(src.type, raw, a, 128);
+      gguf::dequant_row(wide.tensor.type, wide.tensor.data, b, 128);
+      bool exact = wide.tensor.nbytes == 136 && wide.tensor.shard < 0 &&
+                   !memcmp(a, b, sizeof(a)) && ((uintptr_t)wide.tensor.data % 4096 == 0);
+      hgn::Checkpoint mapped;
+      gguf_map::add_q8(mapped, "mtp.test.q4", src, {2, 64}, {1, 0}, {1, 0});
+      const auto& dst = mapped.at("mtp.test.q4");
+      exact &= dst.dtype == 8 && dst.data_size == 136;
+      for (int i = 0; i < 4 && exact; ++i) {
+        exact &= !memcmp(dst.data + 128 + 2 * i, raw + (3 - i) * 18, 2);
+        for (int j = 0; j < 32; ++j) {
+          const int code = j < 16 ? j - 8 : 23 - j;
+          exact &= (int8_t)dst.data[i * 32 + j] == code;
+          exact &= a[i * 32 + j] == code * ((i - 2) * 0.5f);
+        }
+      }
+      check("gguf_q40_widen_exact", exact ? 0 : 1, 0);
+      src.type = gguf::Q4_K;
+      src.ne[0] = 256;
+      uint8_t packed[288];
+      for (int i = 0; i < 288; ++i) packed[i] = (uint8_t)(i * 53 + 17);
+      for (int i : {0, 144}) {
+        packed[i] = packed[i + 2] = 0;
+        packed[i + 1] = 0x38;
+        packed[i + 3] = 0x34;
+      }
+      src.data = packed;
+      src.nbytes = sizeof(packed);
+      GgExpandedExpert k(src);
+      float ref[512], got[512];
+      gguf::dequant_row(src.type, packed, ref, 512);
+      gguf::dequant_row(k.tensor.type, k.tensor.data, got, 512);
+      check("gguf_q4k_q5k_widen_exact",
+            k.tensor.nbytes == 352 && !memcmp(ref, got, sizeof(ref)) ? 0 : 1, 0);
+      --src.nbytes;
+      bool rejected = false;
+      try { GgExpandedExpert invalid(src); } catch (const std::runtime_error&) { rejected = true; }
+      check("gguf_widen_short_rejected", rejected ? 0 : 1, 0);
+    }
+
     // gguf_map::add_q8 BF16 native passthrough (zero-copy view + row/block remap)
     const bool prev_nat = gguf_map::g_native_dense;
     const bool prev_nat_bf16 = gguf_map::g_native_bf16_dense;
