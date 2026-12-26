@@ -9,8 +9,8 @@
   轮转，任意时刻只有一条 prompt 在上卡。k 条 prompt 同时 prefill 时每条大约
   分到 1/k 的吞吐（见下文 SRPT 规则）。
 
-每条序列的 greedy 输出与它单独运行时逐位一致；带 seed 的采样请求（API 显式传
-`seed`，引擎协议 `SEEDED`）同样一致。没给 seed 的采样请求本来就随机，不保证。
+并发对拍使用 greedy 或带 seed 的采样请求（API 显式传 `seed`，引擎协议
+`SEEDED`）。无 seed 的采样请求不保证复现。GGUF 并发生成的限制见[确定性](#确定性)。
 
 ## 配置
 
@@ -212,8 +212,8 @@ embedding 分配中途失败也会清理部分分配、返回请求级错误，�
 
 ## 确定性
 
-- **逐位一致**：每条序列的 greedy 输出与单独运行逐位一致（合批 draft/verify
-  与串行逐槽路径自测逐位相同）；带 seed 的采样同样一致。
+- **对拍范围**：合批 draft/verify 与逐槽串行路径的自测检查逐位一致。整模生成还需
+  在固定输入下交换请求到达顺序，分别对比单路和并发的输出 token。
 - **会合 verify 的行窗口备份**（`QWENOX_VR_RESTORE`，默认开）：多条序列的 MTP
   verify 合成一批跑完后 GPU 会先交出去，各序列再依次回来提交/回滚，期间别的
   请求（prefill、ngram verify、单段 verify）可能已经改写了共享缓冲里它们那几行。
@@ -225,19 +225,19 @@ embedding 分配中途失败也会清理部分分配、返回请求级错误，�
   `hipDeviceSynchronize()` 供诊断）。
 - **投机验证的行不变性**（`QWENOX_SPEC_ROW_INVARIANT`，默认开）：投机验证与拒绝
   后的前缀重放固定使用逐行等价的 `q8_128`（`QWENOX_INDEX_Q8=0` 时为 FP32）indexer 评分，并禁用该路径上的提前 BF16
-  gate、MoE LUT 和 QSA union，避免动态 γ 或并发调度改变 greedy / fixed-seed 输出。
+  gate、MoE LUT 和 QSA union，减少动态 γ 或并发调度对 greedy / fixed-seed 输出的影响。
   `=0` 恢复快速路径和更高吞吐，但近似平局处可能重新出现输出分叉；普通 prefill
   不受此开关影响。
-- **MoE down 投影去原子化**：单 token decode 的 MoE down 投影（`moe()` /
-  `mtp_moe()`）原先靠 float `atomicAdd` 累加 10 个专家，累加顺序取决于 wave
-  调度，时序一变最后一位就不同，几千 token 后可能翻转近似平局的 token。现在
-  单 token 路径与小批量 verify 一样走 `k_q4cp_gemv_gd_topk_h16<10>`（专家部分和
-  留在寄存器里按专家顺序求和，无原子操作），速度不变。`QWENOX_MOE_DOWN_ATOMIC=1`
-  切回旧路径做对比。
-- GGUF 权重上 greedy 在近似平局处偶尔会不同（Windows UD-IQ4_XS 实测：10 个
-  请求里有 1 个在第 27 个 token 上分叉）：并发时 γ 按实时会合人数选，而 GGUF
-  路径的输出对 γ 不严格不变。需要严格一致时设 `QWENOX_OCC_FORCE=4`，greedy 的
-  γ 在任何并发下都固定（吞吐会低一些）。
+- **MoE down 投影去原子化**：Q4CP 单 token decode 与小批量 verify 使用
+  `k_q4cp_gemv_gd_topk_h16<10>`，在寄存器中按专家顺序归约部分和。
+  `QWENOX_MOE_DOWN_ATOMIC=1` 使用受 wave 调度顺序影响的原子累加。
+- **GGUF 的限制**：`QWENOX_OCC_FORCE=4` 固定投机步数，不能保证并发 greedy 输出
+  逐位一致。在 Linux 6.18.20、TheRock 10.1.0、`gfx1151`、Qwen3.8 Flash Next
+  UD-Q4_K_XL、BF16 PLE、分页 BF16 KV、4 槽、MTP 下，交换 1024 和 320 token
+  请求的到达顺序，320 token 请求可能生成不同序列。关闭或启用
+  [稠密权重缓存](BENCHMARK.md#稠密权重的-bf16-缓存)均需检查此边界。
+  诊断时可在固定 γ 的同时设置 `QWENOX_NO_VR=1 QWENOX_NO_DR=1 QWENOX_CONC_PREFILL=0`，
+  隔离跨槽合批和层间借出。该组合会改变调度和吞吐，仅用于对拍。
 
 日志关键字：`[kvpage] pool dry: dropped idle slot`、`aborting the later
 request`、`serve: req N failed:`、`[radix] hit:` / `[radix] evict_state` /

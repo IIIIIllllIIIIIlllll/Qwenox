@@ -83,6 +83,39 @@ build/qwenox-engine-win.exe --bench
 | `QWENOX_PURGE_STANDBY` | 关 | 仅 Windows：每次 prefill 采样前清空系统 Standby 页缓存，量真冷态；需要管理员权限，失败打警告后继续 |
 | `PREFILL_CHUNK` | `0` | prefill 分段大小；`0` 使用平台默认值 |
 
+### 稠密权重的 BF16 缓存
+
+环境变量 `QWENOX_DENSE_SHADOW=device` 让 HGN 和 GGUF 在加载时将主模型线性注意力、自注意力和共享专家的量化二维投影解量化到同一块 HIP 设备内存。预填充 GEMM 直接读取 BF16 副本，合并的 gate/up、GDN a/b 投影可复用相邻副本。只缓存解量化后不超过 64 MiB 且至少两行的矩阵。原生 BF16、路由专家、HC、词表和草稿模型不占用这块缓存。单 token 解码仍读原权重。
+
+未设置或设为 `0` 时关闭。`1` 选择 HGN v2 的 HT/Q6 锁页主机缓存。两种模式均额外占用内存，日志 `dense shadow:` 报告实际大小。缓存分配失败会打印原因并回退到按需解量化。分配成功时需为后续 KV、视觉塔和并发请求留出余量。比较时同时检查加载时间、短增量延迟、长提示吞吐和峰值内存。
+
+在相同的 `service.conf`、token 文件集和上下文配置下运行两组，按相同的基座深度和追加长度逐行比较。测试 GGUF 时将 `hgn` 换成 `gguf`。
+
+```bash
+for mode in 0 device; do
+  QWENOX_DENSE_SHADOW="$mode" QWENOX_BENCH_FORMAT=hgn MTP_GAMMA=4 \
+  BENCH_INCREMENT_BASE=2048 BENCH_INCREMENT_SIZES=64,128,256,512,1024,2048 \
+  BENCH_INCREMENT_REPEATS=2 BENCH_SERIAL=1 \
+  python3 tools/power/power_guard.py --abort-on-violation --proc-name qwenox-engine \
+    -- build/qwenox-engine --bench || break
+done
+```
+
+#### 增量吞吐参考（tok/s）
+
+Linux 6.18.20，Ryzen AI MAX+ 395 / Radeon 8060S（`gfx1151`），TheRock 10.1.0，单路、分页 BF16 KV、PLE 开启、`ROUTER_Q8=0`。HGN 使用 Qwen3.8 Flash Next HT43 和 r2 HT4 drafter，GGUF 使用 Dongfangshuo Qwen3.8 Flash Next UD-Q4_K_XL、Q4_K_M MTP、外置 BF16 PLE 和 `GGUF_NATIVE=bf16`。设备缓存分别占 5.47 和 5.42 GiB。
+
+复现时在独立测试目录的 `data/qsa-oracle/` 只放仓库中的 `2048.tokens`、`8192.tokens`，增量语料取后者。上面的命令额外设 `MAX_CONTEXT=16384 PREFILL_CHUNK=16384 BENCH_PREFILL_REPEATS=1 BENCH_DECODE_REPEATS=1 BENCH_DECODE_TOKENS=32`。两轮追加共用一个基座，第二轮从 6080 开始。同一长度的吞吐按两轮 token 总数除以总毫秒数再乘 1000 计算。
+
+| 格式与缓存 | +64 | +128 | +256 | +512 | +1024 | +2048 |
+|---|---:|---:|---:|---:|---:|---:|
+| HGN 关闭 | 245.6 | 393.5 | 606.4 | 825.1 | 1270.9 | 1525.2 |
+| HGN device | 287.9 | 438.3 | 606.2 | 910.2 | 1380.5 | 1600.1 |
+| GGUF 关闭 | 223.1 | 355.0 | 531.1 | 801.7 | 1309.0 | 1563.0 |
+| GGUF device | 256.4 | 393.5 | 559.9 | 877.5 | 1410.2 | 1633.0 |
+
+### 其他配置
+
 GGUF 基准同时读取 `service.conf` 的 `ROUTER_Q8`、`GGUF_NATIVE` 与 `GGUF_DENSE_Q6` 并传递给引擎；对比稠密层格式时，应保持模型、KV、上下文和并发等其他配置一致。
 
 运行时从当前目录和可执行文件所在目录向上查找 `service.conf` 来定位项目

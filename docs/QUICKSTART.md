@@ -63,6 +63,10 @@ GGUF 权重可在加载时重压缩稠密层以降低解码带宽占用（不影
 
 文件名或目录与默认配置不同时，可以直接在网页启动器中修改，也可以编辑 `service.conf`。
 
+### 可选的稠密权重缓存
+
+短增量 prefill 较多、内存充裕时，可在启动引擎前设置环境变量 `QWENOX_DENSE_SHADOW=device`，例如 `QWENOX_DENSE_SHADOW=device bash start_hgn.sh` 或 `QWENOX_DENSE_SHADOW=device bash start_gguf.sh`。它为注意力和共享专家的量化投影额外保存 BF16 副本，可能多占数 GiB。查看启动日志中的 `dense shadow:` 确认大小。默认关闭，取消变量或设为 `0` 并重启即可关闭。详见[基准对照方法](BENCHMARK.md#稠密权重的-bf16-缓存)。
+
 ## 3. 启动网页启动器
 
 ### Windows

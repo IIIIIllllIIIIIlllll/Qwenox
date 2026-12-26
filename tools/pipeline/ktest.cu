@@ -421,6 +421,32 @@ int main() {
   test_cvec_apply();
   test_cvec_fused();
   test_cvec_fingerprint();
+  {
+    Tensor t;
+    t.ndims = 2;
+    t.dims[0] = 8192;
+    t.dims[1] = 4096;
+    t.dtype = 16;
+    const char* proj = "layers.0.linear_attn.in_proj_qkv.weight";
+    const char* mix = "layers.0.attn_hyper_connection.input_mix_weight_down.weight";
+    auto eligible = [&](const char* name, bool device = true) {
+      return GpuModel::dense_shadow_candidate(name, t, device);
+    };
+    bool ok = eligible(proj) && eligible(proj, false) && !eligible(mix) && !eligible(mix, false);
+    t.dims[0]++;
+    ok &= !eligible(proj);
+    t.dims[0] = 640;
+    t.dtype = 8;
+    ok &= eligible("layers.1.self_attn.q_proj.weight") &&
+          eligible("layers.2.mlp.shared_expert.up_proj.weight") && !eligible(proj, false) &&
+          !eligible("mtp.layers.0.linear_attn.in_proj_qkv.weight");
+    t.ndims = 3;
+    ok &= !eligible(proj);
+    t.ndims = 2;
+    t.dtype = 0;
+    ok &= !eligible(proj);
+    check("dense_shadow_selection", ok ? 0 : 1, 0);
+  }
   // ---- 1. k_rmsnorm_zc_grouped batched wrap (grid = 4*P, ngroups = 4) ----
   {
     const int P = 3, G = 4, N = 2560;
@@ -685,6 +711,17 @@ int main() {
     printf("%-28s mismatches=%zu %s\n", "q8g32_g4_deq_bitexact", deq_mism,
            deq_mism == 0 ? "PASS" : "FAIL");
     if (deq_mism) fails++;
+
+    // The shadow must decode the repacked view, not the on-disk Q8 layout.
+    WView packed{};
+    packed.dtype = 25;
+    packed.data = dg4;
+    packed.rows = rows;
+    packed.cols = cols;
+    TCK(hipMemset(dbf1, 0, bf1.size() * 2));
+    GpuModel::dpf_deq(packed, dbf1, nullptr);
+    TCK(hipMemcpy(bf1.data(), dbf1, bf1.size() * 2, hipMemcpyDeviceToHost));
+    check("dense_shadow_q8g32_g4_exact", bf0 == bf1 ? 0 : 1, 0);
 
     k_q8g32_g4_wmma<1, false, 4><<<(unsigned)(((rows >> 2) + 3) / 4), 128>>>(dg4, dx, dy1, rows, cols, cols);
     k_q8g32_g4_wmma<3, false, 4><<<(unsigned)(((rows >> 2) + 3) / 4), 128>>>(dg4, dx, dy3, rows, cols, cols);

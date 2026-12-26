@@ -120,6 +120,8 @@ cases cover `hv=32/48/64` dynamic row widths (`gdn_row_f`) across `rowsave`,
 replace full-model numerical and performance regression (for the full regression
 see the "Reproduction" section of NGRAM_EN.md).
 
+`dense_shadow_selection` checks the 64 MiB limit, matrix dimensions, weight types and exclusion of in-place HC scaling. `dense_shadow_q8g32_g4_exact` compares the BF16 cache output for repacked Q8 against standard Q8 dequantization bit for bit. Run the [full-model BF16 cache comparison](BENCHMARK_EN.md#bf16-cache-for-dense-weights) and compare the `ppl_token` rows from `--ppl` with identical tokens, chunk sizes and KV settings.
+
 ## Prefill stall regression
 
 Run after changes to prefill events, [stall detection](CRASHDIAG_EN.md#prefill-stalls)

@@ -323,14 +323,8 @@ struct GpuModel {
   int dpf_cur_ = -1;     // layer whose slot gemm_wbf16 may read (main waited its ready event)
   bool dpf_busy_ = false;  // a chunk's pipeline owns the slots (nested borrower chunks skip dpf)
   size_t dpf_bytes_ = 0;   // slot size
-  // Opt-in dense bf16 shadow (QWENOX_DENSE_SHADOW=1): all ht/q6g64 dense
-  // weights dequantized once at load into pinned host memory; gemm_wbf16 then
-  // returns the shadow instead of re-running the dequant every chunk. Same
-  // kernels, same bytes -> bit-identical. Cost: ~7 GiB locked host RAM, and
-  // the dense GEMMs read the shadow over the CPU/GPU fabric instead of VRAM.
-  // Measured 128K (Windows, paged 512K, c6144): 1709.5 vs 1779-1791 tok/s
-  // without it (-4%) -- the host read costs more than the 46 ms/chunk dequant.
-  // Kept as a documented negative result; production stays off.
+  // Immutable BF16 copies for prefill GEMMs. A non-null host pointer owns
+  // the pinned allocation; otherwise the device pointer owns the allocation.
   uint8_t* dense_shadow_host_ = nullptr;
   uint8_t* dense_shadow_dev_ = nullptr;
   size_t dense_shadow_bytes_ = 0;
@@ -406,7 +400,10 @@ struct GpuModel {
     const int s = l & 1;
     CK(hipEventRecord(dpf_free_[s], g_str));  // g_str is past every earlier reader of slot s
     CK(hipStreamWaitEvent(dpf_st_, dpf_free_[s], 0));
-    for (const DpfW& e : dpf_list_[l]) dpf_deq(e.w, (uint16_t*)(dpf_slot_[s] + e.off), dpf_st_);
+    for (const DpfW& e : dpf_list_[l]) {
+      if (dense_shadow_dev_ && dense_shadow_off_.count(e.w.data)) continue;
+      dpf_deq(e.w, (uint16_t*)(dpf_slot_[s] + e.off), dpf_st_);
+    }
     CK(hipEventRecord(dpf_ready_[s], dpf_st_));
     dpf_slot_layer_[s] = l;
   }
@@ -420,6 +417,11 @@ struct GpuModel {
     dpf_cur_ = l;
   }
   const uint16_t* dpf_lookup(const WView& w) const {
+    if (dense_shadow_dev_) {
+      auto it = dense_shadow_off_.find(w.data);
+      if (it != dense_shadow_off_.end())
+        return (const uint16_t*)(dense_shadow_dev_ + it->second);
+    }
     if (dpf_cur_ < 0) return nullptr;
     auto it = dpf_idx_.find(w.data);
     if (it == dpf_idx_.end() || it->second.first != dpf_cur_) return nullptr;
@@ -2481,7 +2483,7 @@ struct GpuModel {
       viz::g_meta.df2_hc_mixed = df2.use_hc_mixed;
       for (int i = 0; i < kDf2Layers; i++) viz::g_meta.df2_trunk[i] = df2.trunk_layer[i];
     }
-    dense_shadow_init();  // no-op unless QWENOX_DENSE_SHADOW=1
+    dense_shadow_init();
     // 控制向量（33_cvec.inc）：启动期固定；必须在 build_graphs 之前加载。
     // 配置/文件错误直接退出（不静默降级），与其它启动期致命错误一致。
     try {
@@ -2531,9 +2533,10 @@ struct GpuModel {
       CK(hipDeviceSynchronize());  // no cvec kernel may still read the vectors
       cvec_.release();
     }
-    if (dense_shadow_host_) {
+    if (dense_shadow_dev_) {
       CK(hipDeviceSynchronize());  // no GEMM may still read the shadow
-      CK(hipHostFree(dense_shadow_host_));
+      if (dense_shadow_host_) CK(hipHostFree(dense_shadow_host_));
+      else CK(hipFree(dense_shadow_dev_));
       dense_shadow_host_ = nullptr;
       dense_shadow_dev_ = nullptr;
       dense_shadow_off_.clear();
@@ -5673,51 +5676,69 @@ struct GpuModel {
   // A = W (transa=T, lda=K), B = X (transb=N, ldb=K), C = Y (ldc=N).
   // W -> bf16 for the LT / WMMA paths: dense bf16 is used in place, the
   // quantized dtypes dequant into the shared d_wbf16 scratch (<= 64 MiB).
-  // QWENOX_DENSE_SHADOW=1: one-time dequant of every ht/q6g64 dense weight into
-  // a pinned host shadow. gemm_wbf16 returns the shadow entry, so the per-chunk
-  // dequant (ht_deq) disappears. Bit-identical (same dequant kernels/bytes).
+  static bool dense_shadow_candidate(const std::string& name, const Tensor& t, bool device) {
+    if (t.ndims != 2 || name.rfind("layers.", 0) != 0 || t.dims[0] < 2 ||
+        !t.dims[1] || t.dims[0] > (32ull << 20) / t.dims[1]) return false;
+    // HC mix-down can scale its scratch in place. Never cache that matrix.
+    if (name.find(".input_mix_weight_down.") != std::string::npos) return false;
+    if (!device) return is_ht_dtype(t.dtype) || t.dtype == 24;
+    return (dpf_dtype(t.dtype) || is_ht_dtype(t.dtype)) &&
+           (name.find(".linear_attn.") != std::string::npos ||
+            name.find(".self_attn.") != std::string::npos ||
+            name.find(".mlp.shared_expert.") != std::string::npos);
+  }
+
+  // QWENOX_DENSE_SHADOW=1: pinned HT/Q6 weights. "device": cache read-only
+  // attention and shared-expert projections in a single HIP allocation.
   void dense_shadow_init() {
-    if (!getenv("QWENOX_DENSE_SHADOW")) return;
-    if (!g_hgn_v2) {
+    const char* mode = getenv("QWENOX_DENSE_SHADOW");
+    if (!mode || !*mode || !strcmp(mode, "0")) return;
+    const bool device = !strcmp(mode, "device");
+    if (!device && !g_hgn_v2) {
       fprintf(stderr, "dense shadow: only hgn v2; off\n");
       return;
     }
-    struct Item {
-      const uint8_t* data;
-      WView w;
-      size_t off;
-    };
-    std::vector<Item> items;
+    std::vector<std::pair<std::string, WView>> items;
     size_t total = 0;
     for (const auto& kv : ckpt.tensors()) {
       const Tensor& t = kv.second;
-      if ((!is_ht_dtype(t.dtype) && t.dtype != 24) || t.ndims != 2) continue;
-      if (kv.first.rfind("layers.", 0) != 0) continue;
-      const WView w = wview(t);
-      const size_t b = (size_t)w.rows * w.cols * 2;
-      if (b > ((size_t)64 << 20) || w.rows < 2) continue;  // gemm_wbf16 would throw
-      items.push_back({w.data, w, total});
-      total += (b + 255) & ~(size_t)255;
+      if (dense_shadow_candidate(kv.first, t, device)) items.emplace_back(kv.first, wview(t));
     }
-    if (items.empty() || total == 0) return;
-    void* host = nullptr;
-    if (hipHostMalloc(&host, total, hipHostMallocDefault) != hipSuccess) {
-      fprintf(stderr, "dense shadow: hipHostMalloc %.2f GiB failed; off\n",
-              total / 1073741824.0);
+    if (items.empty()) return;
+    // Keep gate/up and in_proj_a/b adjacent for the merged GEMMs.
+    std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+      return a.first < b.first;
+    });
+    std::unordered_map<const uint8_t*, size_t> offsets;
+    for (const auto& e : items) {
+      const WView& w = e.second;
+      if (!offsets.emplace(w.data, total).second) {
+        fprintf(stderr, "dense shadow: aliased weight %s; off\n", e.first.c_str());
+        return;
+      }
+      total += (w.rows * w.cols * 2 + 255) & ~(size_t)255;
+    }
+    void *host = nullptr, *dev = nullptr;
+    const hipError_t err = device ? hipMalloc(&dev, total)
+                                  : hipHostMalloc(&host, total, hipHostMallocDefault);
+    if (err != hipSuccess) {
+      fprintf(stderr, "dense shadow: %s %.2f GiB failed (%s); off\n",
+              device ? "hipMalloc" : "hipHostMalloc", total / 1073741824.0, hipGetErrorString(err));
+      (void)hipGetLastError();
       return;
     }
-    void* dev = nullptr;
-    CK(hipHostGetDevicePointer(&dev, host, 0));
-    for (const Item& e : items) {
-      v2_deq_bf16(e.w, (uint16_t*)((char*)dev + e.off), g_str);
-      dense_shadow_off_[e.data] = e.off;
+    if (host) CK(hipHostGetDevicePointer(&dev, host, 0));
+    for (const auto& e : items) {
+      const WView& w = e.second;
+      dpf_deq(w, (uint16_t*)((char*)dev + offsets.at(w.data)), g_str);
     }
     CK(hipStreamSynchronize(g_str));
+    dense_shadow_off_.swap(offsets);
     dense_shadow_host_ = (uint8_t*)host;
     dense_shadow_dev_ = (uint8_t*)dev;
     dense_shadow_bytes_ = total;
-    fprintf(stderr, "dense shadow: %zu weights, %.2f GiB pinned host\n",
-            items.size(), total / 1073741824.0);
+    fprintf(stderr, "dense shadow: %zu weights, %.2f GiB %s\n",
+            dense_shadow_off_.size(), total / 1073741824.0, device ? "device" : "pinned host");
   }
 
   const uint16_t* gemm_wbf16(const WView& w) {
@@ -5727,11 +5748,6 @@ struct GpuModel {
       const uint16_t* p = wpre_override_;
       wpre_override_ = nullptr;
       return p;
-    }
-    if (w.dtype != 0 && dense_shadow_dev_) {
-      auto it = dense_shadow_off_.find(w.data);
-      if (it != dense_shadow_off_.end())
-        return (const uint16_t*)(dense_shadow_dev_ + it->second);
     }
     if (w.dtype != 0)
       if (const uint16_t* pre = dpf_lookup(w)) return pre;  // dequantized ahead (dpf)

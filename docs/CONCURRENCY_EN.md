@@ -14,10 +14,9 @@ do not queue behind the previous one's generation. Two behaviors:
   only one prompt is on the GPU at any moment. When k prompts prefill at
   once, each gets roughly 1/k of the throughput (see the SRPT rules below).
 
-Each sequence's greedy output is bit-identical to running it alone; seeded
-sampling requests (the API passes `seed` explicitly, engine protocol
-`SEEDED`) are equally consistent. Sampling requests without a seed are
-random by nature and not guaranteed.
+Use greedy decoding or seeded sampling (explicit API `seed`, engine protocol
+`SEEDED`) for concurrency comparisons. Unseeded sampling has no reproducibility
+guarantee. See [Determinism](#determinism) for concurrent GGUF limitations.
 
 ## Configuration
 
@@ -310,9 +309,9 @@ lowering the KV pool, context, or image size.
 
 ## Determinism
 
-- **Bit-identical**: each sequence's greedy output is bit-identical to
-  running it alone (batched draft/verify self-tests bit-identical against
-  the serial per-slot path); seeded sampling is equally consistent.
+- **Test scope**. Batched draft/verify self-tests check bitwise agreement
+  with serial per-slot execution. For full-model generation, also vary arrival
+  order with fixed inputs and compare solo and concurrent token sequences.
 - **Rendezvous verify row-window backup** (`QWENOX_VR_RESTORE`, default on):
   after several sequences' MTP verifies run as one batch, the GPU is handed
   over first and the sequences come back one by one to commit/roll back — in
@@ -330,24 +329,23 @@ lowering the KV pool, context, or image size.
   default on): speculative verify and the prefix replay after rejection
   always use row-wise-equivalent `q8_128` (or FP32 when `QWENOX_INDEX_Q8=0`)
   indexer scoring, and the early BF16
-  gate, MoE LUT, and QSA union are disabled on this path, so dynamic γ or
-  concurrent scheduling cannot change greedy / fixed-seed output. `=0`
+  gate, MoE LUT, and QSA union are disabled on this path to reduce the impact
+  of dynamic γ and scheduling on greedy and fixed-seed outputs. `=0`
   restores the fast path and higher throughput, but output divergence may
   reappear at near-ties; ordinary prefill is unaffected by this switch.
-- **De-atomized MoE down projection**: single-token decode's MoE down
-  projection (`moe()` / `mtp_moe()`) previously accumulated 10 experts via
-  float `atomicAdd`, whose order depends on wave scheduling — the last bit
-  changed with timing and could flip near-tie tokens after a few thousand
-  tokens. The single-token path now uses
-  `k_q4cp_gemv_gd_topk_h16<10>` like small-batch verify (the expert part
-  stays in registers and is summed in expert order, no atomics), at the same
-  speed. `QWENOX_MOE_DOWN_ATOMIC=1` switches back for comparison.
-- On GGUF weights, greedy occasionally differs at near-ties (measured on
-  Windows UD-IQ4_XS: 1 of 10 requests diverged at token 27): under
-  concurrency γ is chosen by the live rendezvous population, and the GGUF
-  path's output is not strictly γ-invariant. For strict consistency set
-  `QWENOX_OCC_FORCE=4`, which fixes greedy's γ under any concurrency (at
-  some throughput cost).
+- **MoE down projection**. Q4CP single-token decode and small-batch verify
+  use `k_q4cp_gemv_gd_topk_h16<10>` to sum partial results in expert order
+  in registers. With `QWENOX_MOE_DOWN_ATOMIC=1`, wave scheduling affects the
+  order of atomic additions.
+- **GGUF limitation**. `QWENOX_OCC_FORCE=4` fixes speculation depth but cannot
+  guarantee identical concurrent greedy output. On Linux 6.18.20, TheRock
+  10.1.0, `gfx1151`, Qwen3.8 Flash Next UD-Q4_K_XL, BF16 PLE, paged BF16 KV,
+  four slots and MTP, reversing the arrival order of 1024- and 320-token
+  requests can change the generated sequence for the 320-token prompt.
+  Check this case with the [dense weight cache](BENCHMARK_EN.md#bf16-cache-for-dense-weights)
+  both off and on. For diagnosis, pin γ and set
+  `QWENOX_NO_VR=1 QWENOX_NO_DR=1 QWENOX_CONC_PREFILL=0` to isolate cross-slot
+  batching and inter-layer lending. These settings change scheduling and throughput.
 
 Log keywords: `[kvpage] pool dry: dropped idle slot`, `aborting the later
 request`, `serve: req N failed:`, `[radix] hit:` / `[radix] evict_state` /

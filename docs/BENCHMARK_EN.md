@@ -93,6 +93,39 @@ always governed by `service.conf`:
 | `QWENOX_PURGE_STANDBY` | off | Windows only: purge the system standby page cache before each prefill sample to measure the true cold state; needs administrator privileges, warns and continues on failure |
 | `PREFILL_CHUNK` | `0` | Prefill chunk size; `0` uses the platform default |
 
+### BF16 cache for dense weights
+
+Set `QWENOX_DENSE_SHADOW=device` to dequantize quantized 2D linear attention, self-attention and shared expert projections in the main HGN or GGUF model into one HIP device allocation at load time. Prefill GEMMs read these BF16 copies directly. Merged gate/up and GDN a/b projections can reuse adjacent copies. Eligible matrices have at least two rows and take at most 64 MiB each after conversion. Native BF16 tensors, routed experts, HC, vocabulary and draft weights are excluded. Single-token decode keeps reading the original weights.
+
+Unset the variable or set it to `0` to disable caching. Use `1` for the pinned host cache of HGN v2 HT/Q6 weights. Both modes need additional memory. Check the `dense shadow:` log line for the allocation size. If allocation fails, the engine logs the error and falls back to on-demand dequantization. Leave room for KV, vision and concurrent requests after allocation. Compare load time, short increment latency, long prompt throughput and peak memory.
+
+Keep `service.conf`, token files and context settings identical. Compare rows at the same base depth and increment size. Replace `hgn` with `gguf` for GGUF runs.
+
+```bash
+for mode in 0 device; do
+  QWENOX_DENSE_SHADOW="$mode" QWENOX_BENCH_FORMAT=hgn MTP_GAMMA=4 \
+  BENCH_INCREMENT_BASE=2048 BENCH_INCREMENT_SIZES=64,128,256,512,1024,2048 \
+  BENCH_INCREMENT_REPEATS=2 BENCH_SERIAL=1 \
+  python3 tools/power/power_guard.py --abort-on-violation --proc-name qwenox-engine \
+    -- build/qwenox-engine --bench || break
+done
+```
+
+#### Increment throughput reference (tok/s)
+
+Linux 6.18.20, Ryzen AI MAX+ 395 / Radeon 8060S (`gfx1151`), TheRock 10.1.0, single sequence, paged BF16 KV, PLE enabled, `ROUTER_Q8=0`. HGN uses Qwen3.8 Flash Next HT43 with the r2 HT4 drafter. GGUF uses Dongfangshuo Qwen3.8 Flash Next UD-Q4_K_XL with Q4_K_M MTP, external BF16 PLE and `GGUF_NATIVE=bf16`. Device caches occupy 5.47 and 5.42 GiB respectively.
+
+For reproduction, use an isolated test tree with only the repository's `2048.tokens` and `8192.tokens` in `data/qsa-oracle/`. The latter supplies the increment corpus. Add `MAX_CONTEXT=16384 PREFILL_CHUNK=16384 BENCH_PREFILL_REPEATS=1 BENCH_DECODE_REPEATS=1 BENCH_DECODE_TOKENS=32` to the command above. Both ladder passes share one growing context. The second starts at 6080 tokens. Each rate uses the total tokens at that size across both passes divided by their combined time in seconds.
+
+| Format and cache | +64 | +128 | +256 | +512 | +1024 | +2048 |
+|---|---:|---:|---:|---:|---:|---:|
+| HGN off | 245.6 | 393.5 | 606.4 | 825.1 | 1270.9 | 1525.2 |
+| HGN device | 287.9 | 438.3 | 606.2 | 910.2 | 1380.5 | 1600.1 |
+| GGUF off | 223.1 | 355.0 | 531.1 | 801.7 | 1309.0 | 1563.0 |
+| GGUF device | 256.4 | 393.5 | 559.9 | 877.5 | 1410.2 | 1633.0 |
+
+### Other settings
+
 GGUF benchmarks also read `ROUTER_Q8`, `GGUF_NATIVE`, and `GGUF_DENSE_Q6` from `service.conf` and pass them to the engine. When comparing dense-weight formats, keep the model, KV type, context, concurrency, and other settings unchanged.
 
 The benchmark locates the project root by searching upward from the current
