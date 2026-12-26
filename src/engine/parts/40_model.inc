@@ -1439,6 +1439,15 @@ struct GpuModel {
       if (s_next * T_eff >= H + dv_next) return -1;
       return k;
     }
+
+    // Greedy only. Dropping a sampled token based on its own probability
+    // would change the proposal law used by rejection sampling.
+    int greedy_decision(int d, int cap, float p, float& survival, int ctx_pos,
+                        float stop, float floor) const {
+      if (floor > 0.f && p < floor) return d;
+      if (on) return step_decision(false, d, cap, p, survival, ctx_pos);
+      return (d + 1 == cap || p < stop) ? d + 1 : -1;
+    }
   };
   SpecCostCal spec_cost_;
 
@@ -14687,6 +14696,21 @@ struct GpuModel {
   // 散文 54.4 -> 65.5、8K 上下文 56.3 -> 65.4；θ 0.8 / 0.95、γ 5/6/7 都不
   // 更好。（11-09 Windows 测到"总速反降"是当时 verify 轮固定成本高，已过时。）
   static float greedy_conf() { return 0.9f; }
+  float greedy_verify_floor() const {
+    if (nslots != 1) return 0.f;
+    static const float floor = [] {
+      const char* value = getenv("QWENOX_SPEC_GREEDY_FLOOR");
+      if (!value || !*value) return 0.f;
+      char* end = nullptr;
+      const float p = strtof(value, &end);
+      if (*end || !std::isfinite(p) || p < 0.f || p > 1.f) {
+        fprintf(stderr, "QWENOX_SPEC_GREEDY_FLOOR expects a probability in [0,1], disabled\n");
+        return 0.f;
+      }
+      return p;
+    }();
+    return floor;
+  }
   // QWENOX_JOINT（默认开；0 = 关）：联合起草。ngram 表在轮首未命中时，
   // 走 MTP 轮；MTP 草稿链定稿后，用"历史 + cur + 草稿"的扩展历史再查一次
   // ngram 表，命中则把接续（至多 8-g 个，与 halogen 的 8 个 verify 行一致）
@@ -14723,17 +14747,11 @@ struct GpuModel {
     CK(hipMemcpy(ph, d_arr, (size_t)gd * sizeof(float), hipMemcpyDeviceToHost));
     float sc_s = 1.f;
     const int cap = std::min(gd, g);
-    if (spec_cost_.on) {
-      for (int j = 0; j < cap; j++) {
-        const int dec = spec_cost_.step_decision(false, j, cap, ph[j], sc_s, pos);
-        if (dec >= 0) return dec;
-      }
-      return cap;
+    for (int j = 0; j < cap; j++) {
+      const int dec = spec_cost_.greedy_decision(j, cap, ph[j], sc_s, pos, th, greedy_verify_floor());
+      if (dec >= 0) return dec;
     }
-    for (int j = 0; j < cap - 1; j++) {
-      if (ph[j] < th) return j + 1;
-    }
-    return g;
+    return cap;
   }
   // 采样置信门（上游 HALOGEN_SAMPLED_GATE 口径，t1 = 0.95、t2 = 0.98 与上游
   // 一致；QWENOX_SAMPLED_GATE 已随门控默认化退役）：第二个草稿需第一次
@@ -14981,6 +14999,7 @@ struct GpuModel {
       // 置信度/成本门控：每步草稿后把草稿分布的 top-1 概率流式写入 conf_arr，
       // 按 spec_cost 或固定阈值决定是否继续起草（只截 verify 行数，输出不变）。
       const float gth = greedy_conf();
+      const float floor = greedy_verify_floor();
       float* d_conf = (gth > 0.f || spec_cost_.on) ? conf_arr() : nullptr;
       // 置信度门控的口径跟随草稿实际打分范围：QDV1 子表只写了 n_dv 项（Q2 重算为 2048 项）。
       const int dvn_conf = (n_dv > 0 && q2_dv_on) ? 2048
@@ -15004,29 +15023,26 @@ struct GpuModel {
           float p0 = 1.f;
           CK(hipMemcpy(&p0, d_conf, sizeof(float), hipMemcpyDeviceToHost));
           float sc_s = 1.f;
-          const int dec0 = spec_cost_.on
-                               ? spec_cost_.step_decision(false, 0, gd, p0, sc_s, pos)
-                               : (p0 >= gth ? -1 : 1);
+          const int dec0 = spec_cost_.greedy_decision(0, gd, p0, sc_s, pos, gth, floor);
           if (dec0 < 0) {
             for (; produced < gd; ++produced) {
               const int j = produced;
               mtp_step(d_mR, 0, nullptr, true, d_argmax_arr + j - 1,
                        d_argmax_arr + j);
-              if (j + 1 < gd || spec_cost_.on) {
+              if (j + 1 < gd || spec_cost_.on || floor > 0.f) {
                 enq_draft_conf(d_conf + j);
                 float pj = 1.f;
                 CK(hipMemcpy(&pj, d_conf + j, sizeof(float), hipMemcpyDeviceToHost));
-                const int decj = spec_cost_.on
-                                     ? spec_cost_.step_decision(false, j, gd, pj, sc_s, pos)
-                                     : (pj >= gth ? -1 : (j + 1));
+                const int decj = spec_cost_.greedy_decision(j, gd, pj, sc_s, pos, gth, floor);
                 if (decj >= 0) { produced = decj; break; }
               }
             }
           } else {
             produced = dec0;
           }
-          CK(hipMemcpy(drafts.data(), d_argmax_arr, (size_t)produced * sizeof(int),
-                       hipMemcpyDeviceToHost));
+          if (produced > 0)
+            CK(hipMemcpy(drafts.data(), d_argmax_arr, (size_t)produced * sizeof(int),
+                         hipMemcpyDeviceToHost));
           g = std::min(g, produced);
         } else {
           for (int j = 1; j < gd; j++) {
@@ -15048,21 +15064,17 @@ struct GpuModel {
           float p0 = 1.f;
           CK(hipMemcpy(&p0, d_conf, sizeof(float), hipMemcpyDeviceToHost));
           float sc_s = 1.f;
-          const int dec0 = spec_cost_.on
-                               ? spec_cost_.step_decision(false, 0, gd, p0, sc_s, pos)
-                               : (p0 >= gth ? -1 : 1);
+          const int dec0 = spec_cost_.greedy_decision(0, gd, p0, sc_s, pos, gth, floor);
           if (dec0 < 0) {
             for (; produced < gd && !(eos && eos->count(drafts[produced - 1])); ++produced) {
               const int j = produced;
               drafts[j] = mtp_step(d_mR, drafts[j - 1]);
               if (eos && eos->count(drafts[j])) { ++produced; break; }
-              if (j + 1 < gd || spec_cost_.on) {
+              if (j + 1 < gd || spec_cost_.on || floor > 0.f) {
                 enq_draft_conf(d_conf + j);
                 float pj = 1.f;
                 CK(hipMemcpy(&pj, d_conf + j, sizeof(float), hipMemcpyDeviceToHost));
-                const int decj = spec_cost_.on
-                                     ? spec_cost_.step_decision(false, j, gd, pj, sc_s, pos)
-                                     : (pj >= gth ? -1 : (j + 1));
+                const int decj = spec_cost_.greedy_decision(j, gd, pj, sc_s, pos, gth, floor);
                 if (decj >= 0) { produced = decj; break; }
               }
             }
@@ -15533,6 +15545,7 @@ struct GpuModel {
         // draft 1's indexer ring rows are truth; later drafts pollute them.
         // 置信度门控：同 spec_loop，逐步写 top-1 概率，突发结束一次读回。
         const float gth = greedy_conf();
+        const float floor = greedy_verify_floor();
         float* d_conf = (gth > 0.f || spec_cost_.on) ? conf_arr() : nullptr;
         const int dvn_conf = q2_dv_on ? 2048 : n_dv > 0 ? n_dv
                              : draft_vocab > 0 ? std::min(draft_vocab, g_cfg.vocab) : g_cfg.vocab;
@@ -15547,29 +15560,26 @@ struct GpuModel {
             float p0 = 1.f;
             CK(hipMemcpy(&p0, d_conf, sizeof(float), hipMemcpyDeviceToHost));
             float sc_s = 1.f;
-            const int dec0 = spec_cost_.on
-                                 ? spec_cost_.step_decision(false, 0, gd, p0, sc_s, pos)
-                                 : (p0 >= gth ? -1 : 1);
+            const int dec0 = spec_cost_.greedy_decision(0, gd, p0, sc_s, pos, gth, floor);
             if (dec0 < 0) {
               for (; produced < gd; ++produced) {
                 const int j = produced;
                 mtp_step(d_mR, 0, nullptr, true, d_argmax_arr + j - 1,
                          d_argmax_arr + j);
-                if (j + 1 < gd || spec_cost_.on) {
+                if (j + 1 < gd || spec_cost_.on || floor > 0.f) {
                   top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
                   float pj = 1.f;
                   CK(hipMemcpy(&pj, d_conf + j, sizeof(float), hipMemcpyDeviceToHost));
-                  const int decj = spec_cost_.on
-                                       ? spec_cost_.step_decision(false, j, gd, pj, sc_s, pos)
-                                       : (pj >= gth ? -1 : (j + 1));
+                  const int decj = spec_cost_.greedy_decision(j, gd, pj, sc_s, pos, gth, floor);
                   if (decj >= 0) { produced = decj; break; }
                 }
               }
             } else {
               produced = dec0;
             }
-            CK(hipMemcpy(drafts.data(), d_argmax_arr, (size_t)produced * sizeof(int),
-                         hipMemcpyDeviceToHost));
+            if (produced > 0)
+              CK(hipMemcpy(drafts.data(), d_argmax_arr, (size_t)produced * sizeof(int),
+                           hipMemcpyDeviceToHost));
             g = std::min(g, produced);
           } else {
             for (int j = 1; j < gd; j++) {
@@ -15591,20 +15601,16 @@ struct GpuModel {
             float p0 = 1.f;
             CK(hipMemcpy(&p0, d_conf, sizeof(float), hipMemcpyDeviceToHost));
             float sc_s = 1.f;
-            const int dec0 = spec_cost_.on
-                                 ? spec_cost_.step_decision(false, 0, gd, p0, sc_s, pos)
-                                 : (p0 >= gth ? -1 : 1);
+            const int dec0 = spec_cost_.greedy_decision(0, gd, p0, sc_s, pos, gth, floor);
             if (dec0 < 0) {
               for (; produced < gd; ++produced) {
                 const int j = produced;
                 drafts[j] = mtp_step(d_mR, drafts[j - 1]);
-                if (j + 1 < gd || spec_cost_.on) {
+                if (j + 1 < gd || spec_cost_.on || floor > 0.f) {
                   top1_prob_enq(d_logits, dvn_conf, d_conf + j, g_str);
                   float pj = 1.f;
                   CK(hipMemcpy(&pj, d_conf + j, sizeof(float), hipMemcpyDeviceToHost));
-                  const int decj = spec_cost_.on
-                                       ? spec_cost_.step_decision(false, j, gd, pj, sc_s, pos)
-                                       : (pj >= gth ? -1 : (j + 1));
+                  const int decj = spec_cost_.greedy_decision(j, gd, pj, sc_s, pos, gth, floor);
                   if (decj >= 0) { produced = decj; break; }
                 }
               }

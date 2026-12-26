@@ -65,6 +65,12 @@ The single-row Q2 sampling graph maps global token IDs to the 16 selected blocks
 MTP_GAMMA=2 bash start_hgn.sh    # use start_gguf.sh for GGUF weights
 ```
 
+### Greedy confidence floor
+
+`QWENOX_SPEC_GREEDY_FLOOR` is optional and defaults to `0` (disabled). It accepts a finite probability in [0,1]. Invalid values produce a warning and disable the floor. On single-slot greedy MTP, including the MTP leg of chain mode, a draft with top-1 probability strictly below the floor is left out of verification along with its suffix. If this happens at the first draft, the target processes just the current token. The first draft's KV row still belongs to the committed prefix. The floor uses the active head's scoring domain, including the 2,048 rescored entries for Q2. It does not apply to prompt lookup, n-gram proposals, sampling or multi-slot deployments.
+
+An experimental starting point for low-acceptance prompts is `QWENOX_SPEC_GREEDY_FLOOR=0.30`. Check throughput at fixed output as well as natural greedy output. Shorter batches can change floating-point rounding and may lose useful drafts. Leave the floor off when output reproducibility is required. A higher ratio of accepted drafts alone does not establish a speedup.
+
 ### Cost and deployment settings
 
 **Changing γ only requires an engine restart, not a rebuild.** When `MTP_GAMMA > 0` the launcher exports it as `QWENOX_SPEC_GAMMA`; when launching the engine manually you can also set `QWENOX_SPEC_GAMMA=2` directly. When an external V2 draft head includes all five `mtp.spec_cost.*` (`cal_g`, `abar_g`, `cal_s`, `abar_s`, `t`) f32 calibration tensors, those small tensors stay host-side off the GPU weight arena and **calibrated marginal-value gating is enabled by default** (raising the offline `--gamma 0` greedy cap to 7; using steady-state ms/token `T` against the geometry verify cost table `v_ms[1..8]` and draft step cost `H` to decide per step whether to drop/keep the tail draft and whether to continue drafting, with linear attention row-cost adjustment for `ctx >= 16384`; set `QWENOX_SPEC_COST=0` to fall back to the fixed confidence thresholds θ = 0.9 / 0.95 / 0.98, or override `T` via `QWENOX_SPEC_COST_T=Tg[,Ts]`).

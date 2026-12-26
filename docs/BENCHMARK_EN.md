@@ -130,6 +130,8 @@ To isolate the batch plan, keep the binary and Q2 setting fixed. Test ceilings o
 
 #### Low-acceptance prompts
 
+Use a fixed prompt, e.g. `data/qsa-oracle/2048.tokens`, with the matching model and tokenizer. Compare `QWENOX_SPEC_GREEDY_FLOOR=0` and `0.30` on single-slot greedy runs. Compare generated IDs separately from forced timing. A shorter verify batch may change the greedy trajectory. Report the number of verification rounds, `commit/round`, rollbacks and total throughput. A discarded proposal does not count towards the acceptance denominator.
+
 For sampling, leave the floor off. Run the same prompt with `QWENOX_DRAFT_Q2=1`, `--spec-gen 160 --gamma 7` and `QWENOX_SPEC_SAMPLE=1,20,0.95,42,1.0,0.2`. Repeat with seeds 43 and 44. The last two fields set presence and frequency penalties. Use a separate control with both penalties zero. Compare binaries within the same penalty settings. Modifying the draft distribution can change individual seeded outputs. The [graph tests](MTP_EN.md#decode-kernel-and-model-checks) check the correction math against a CPU reference.
 
 ### BF16 cache for dense weights

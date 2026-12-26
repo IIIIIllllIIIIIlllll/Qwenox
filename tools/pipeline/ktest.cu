@@ -417,6 +417,22 @@ __global__ void __launch_bounds__(256) k_gr_scatter_norm_inj_bf16_old(
 int main() {
   test_kv_q8();
   test_kv_nvfp4();
+  {
+    GpuModel::SpecCostCal cost;
+    float survival = 1.f;
+    auto pick = [&](int d, float p, float floor) {
+      return cost.greedy_decision(d, 7, p, survival, 2048, 0.9f, floor);
+    };
+    bool ok = pick(0, 0.1f, 0.f) == 1 && pick(0, 0.1f, 0.3f) == 0 &&
+              pick(0, 0.3f, 0.3f) == 1 && pick(3, 0.29f, 0.3f) == 3 &&
+              pick(1, 0.92f, 0.3f) == -1 && pick(6, 1.f, 0.3f) == 7;
+    cost.on = true;
+    cost.t_g = 16.f;
+    std::fill_n(cost.cal_g, 50, 1.f);
+    std::fill_n(cost.abar_g, 8, 1.f);
+    ok &= pick(0, 0.1f, 0.3f) == 0 && pick(0, 0.9f, 0.3f) == -1;
+    check("spec_greedy_floor", ok ? 0. : 1., 0.);
+  }
   test_kv_fp16();
   test_cvec_apply();
   test_cvec_fused();
