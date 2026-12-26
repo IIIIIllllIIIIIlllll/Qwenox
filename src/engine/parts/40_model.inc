@@ -488,13 +488,13 @@ struct GpuModel {
   int* d_dv_ids = nullptr;  // 子表下标 -> 全局 token id（设备）
   std::vector<int> h_dv_ids;
   int n_dv = 0;
-  // Draft Q2 coarse + Top-16 128-row block exact HT4 rescore (QWENOX_DRAFT_Q2=0 disables).
+  // Draft Q2 coarse + Top-16 128-row block HT or Q8 rescore (QWENOX_DRAFT_Q2=0 disables).
   bool q2_dv_on = false;
   int q2_hmode = 2;  // 0=ht(16), 1=ht4r(26), 2=ht4(27)
   WView q2_lm{};
   uint4* d_q2_words = nullptr;
   __half* d_q2_scales = nullptr;
-  __half* d_q2_xh = nullptr;    // [8][K] input-rotated fp16 x
+  __half* d_q2_xh = nullptr;    // [8][K] fp16 x (rotated for HT)
   float* d_q2_cval = nullptr;   // [8][n_cand]
   int* d_q2_cblk = nullptr;     // [8][n_cand]
   int* d_q2_chosen = nullptr;   // [8][16]
@@ -2541,6 +2541,10 @@ struct GpuModel {
       dense_shadow_dev_ = nullptr;
       dense_shadow_off_.clear();
     }
+    if (p_q2_out_ids) {
+      CK(hipDeviceSynchronize());  // captured draft graphs write these mapped ids
+      CK(hipHostFree(p_q2_out_ids));
+    }
     if (rbh) rocblas_destroy_handle(rbh);
     if (lth) hipblasLtDestroy(lth);
 #ifndef _WIN32
@@ -3106,8 +3110,17 @@ struct GpuModel {
     }
     const uint32_t n = (uint32_t)h_dv_ids.size();
     const Tensor& lm = ckpt.at("lm_head.weight");
-    if (lm.dtype != 16) {  // 非 ht：行收集路径（GGUF 原生 / bf16 / q8g32），不重量化
-      setup_draft_vocab_gather(lm);
+    // Changing the shortlist changes draft probabilities and may change
+    // verify batch sizes. Keep 2560 opt-in for reproducible deployments.
+    const char* q2_env = getenv("QWENOX_DRAFT_Q2");
+    const bool q2_shape = (g_cfg.d == 2048 && (lm.dtype == 26 || lm.dtype == 27)) ||
+                          (g_cfg.d == 2560 && (lm.dtype == 16 || lm.dtype == 8) &&
+                           q2_env && strcmp(q2_env, "1") == 0);
+    const bool q2 = q2_shape && !df2.on && !env_zero("QWENOX_DRAFT_Q2") &&
+                    n >= 2048 && n <= 262144 && (wview(lm).rows % 128) == 0 &&
+                    !(lm.dtype == 8 && keep_draft_q8());
+    if (lm.dtype != 16 || q2) {
+      setup_draft_vocab_gather(lm, q2);
       return;
     }
     const Tensor& emb = ckpt.at("embed_tokens.weight");  // q4cp codebook 来源
@@ -3192,12 +3205,14 @@ struct GpuModel {
             n_dv, 100.0 * n / g_cfg.vocab, total / 1048576.0);
   }
 
-  // 非 ht lm_head 的 QDV1 变体：按 id 表从源表整行收集（字节原样，无重量化
-  // 误差）。支持 GGUF 原生（dtype 100+，行连续）、q8g32（dtype 8，codes 与
-  // scales 双平面各收一次）、bf16（dtype 0）。收集后 w_dv 走同 dtype 的既有
-  // gemv 路径（ggd_gemv / q8g32_gemv_small / k_bf16_gemv），draft argmax 后
-  // 经 k_dv_map 映回全局 id——与 ht+q4cp 版同一消费点。
-  void setup_draft_vocab_gather(const Tensor& lm) {
+  static bool keep_draft_q8() {
+    const char* q8 = getenv("QWENOX_DRAFT_LM_Q8");
+    return (q8 && strcmp(q8, "0") != 0) || env_zero("QWENOX_DRAFT_LM_IQ4");
+  }
+
+  // Q2 keeps original block ids for rescoring. Other formats materialize
+  // w_dv in shortlist order and map the winning row through d_dv_ids.
+  void setup_draft_vocab_gather(const Tensor& lm, bool q2) {
     const int n = (int)h_dv_ids.size();
     const uint64_t K = g_cfg.d;
     const WView wlm = wview(lm);
@@ -3221,10 +3236,8 @@ struct GpuModel {
       DALLOC(&p, tbl);
       launch_rows_gather32(wlm.data, rb, d_dv_ids, p, n, rb / 4, g_str);
       tname = ggd_dtype(lm.dtype) ? "gguf-native" : (lm.dtype == 24 ? "q6g64" : "bf16");
-    } else if (lm.dtype == 8) {
-      const char* q8_env = getenv("QWENOX_DRAFT_LM_Q8");
-      const bool keep_q8 = (q8_env && strcmp(q8_env, "0") != 0) || env_zero("QWENOX_DRAFT_LM_IQ4");
-      if (!keep_q8 && (K % 64) == 0) {
+    } else if (lm.dtype == 8 && !q2) {
+      if (!keep_draft_q8() && (K % 64) == 0) {
         const uint64_t rb = K / 32 * 18;
         tbl = (size_t)n * rb;
         DALLOC(&p, tbl);
@@ -3242,20 +3255,21 @@ struct GpuModel {
                              g_str);
         tname = "q8g32";
       }
-    } else if ((lm.dtype == 26 || lm.dtype == 27) && (K % 128) == 0 && (wlm.rows % 128) == 0) {
-      if (!env_zero("QWENOX_DRAFT_Q2") && K == 2048 && n >= 2048 && n <= 262144) {
-        const int hmode = (lm.dtype == 27) ? 2 : 1;
+    } else if (q2 || ((lm.dtype == 26 || lm.dtype == 27) &&
+                      (K % 128) == 0 && (wlm.rows % 128) == 0)) {
+      if (q2) {
+        const int hmode = (lm.dtype == 27) ? 2 : (lm.dtype == 26 ? 1 : 0);
         const size_t n_pad = ((size_t)n + 127u) & ~127u;
         const size_t L = (size_t)K / 64;
         const size_t w_bytes = n_pad * L * sizeof(uint4);
-        const size_t s_bytes = n_pad * L * sizeof(__half);
+        const size_t s_bytes = n_pad * 32 * sizeof(__half);
         DALLOC(&d_q2_words, w_bytes);
         DALLOC(&d_q2_scales, s_bytes);
         if (n_pad > (size_t)n) {
           CK(hipMemsetAsync(d_q2_words + (size_t)n * L, 0, (n_pad - (size_t)n) * L * sizeof(uint4),
                             g_str));
-          CK(hipMemsetAsync(d_q2_scales + (size_t)n * L, 0,
-                            (n_pad - (size_t)n) * L * sizeof(__half), g_str));
+          CK(hipMemsetAsync(d_q2_scales + (size_t)n * 32, 0,
+                            (n_pad - (size_t)n) * 32 * sizeof(__half), g_str));
         }
         const uint64_t chunk = 16384;
         __half* d_tmp = nullptr;
@@ -3264,8 +3278,12 @@ struct GpuModel {
         for (uint64_t r0 = 0; r0 < wlm.rows; r0 += chunk) {
           const uint64_t cr = std::min(chunk, wlm.rows - r0);
           const int nty = (int)(cr / 128);
-          launch_k_ht_deq_inrot_f16(nty * (int)ntx, wlm.data + (r0 / 128) * ntx * 8192,
-                                    wlm.svh + r0, d_tmp, (int)K, hmode, g_str);
+          if (lm.dtype == 8)
+            launch_k_q8_draft_deq_f16((const int8_t*)wlm.data + r0 * K,
+                (const __half*)(wlm.data + wlm.rows * K) + r0 * (K / 32), d_tmp, (int)cr, g_str);
+          else
+            launch_k_ht_deq_inrot_f16(nty * (int)ntx, wlm.data + (r0 / 128) * ntx * 8192,
+                                      wlm.svh + r0, d_tmp, (int)K, hmode, g_str);
           launch_k_f16_chunk_gather_q2(d_tmp, r0, cr, (int)K, d_dv_ids, d_q2_words, d_q2_scales,
                                        n, g_str);
         }
@@ -3289,7 +3307,8 @@ struct GpuModel {
         CK(hipGetLastError());
         fprintf(stderr,
                 "draft vocab: %d ids (%.1f%% of vocab), q2+top16-rescore(%s) table %.0f MiB\n",
-                n_dv, 100.0 * n / g_cfg.vocab, lm.dtype == 27 ? "ht4" : "ht4r",
+                n_dv, 100.0 * n / g_cfg.vocab, lm.dtype == 8 ? "q8g32" :
+                lm.dtype == 16 ? "ht" : lm.dtype == 27 ? "ht4" : "ht4r",
                 (w_bytes + s_bytes) / 1048576.0);
         return;
       }
@@ -12842,18 +12861,26 @@ struct GpuModel {
     }
   }
 
-  // Score n (1..8) draft rows with Q2 coarse GEMV + Top-16 128-row block exact HT4 rescore.
+  // Score n (1..8) draft rows with Q2 coarse GEMV + Top-16 128-row block HT or Q8 rescore.
   // Writes compact exact [n][2048] logits into dst_logits, their global token ids into
   // d_q2_out_ids, exact argmax global token id into d_q2_amx, and top-1 prob into d_q2_conf.
   void draft_q2_logits(const float* x_in, float* dst_logits, int n) {
     const int K = g_cfg.d;
-    v2_rot(x_in, K, d_q2_xh, K, q2_lm.suh, nullptr, K, n, true);
-    launch_k_draft_q2_gemv_k2048(d_q2_words, d_q2_scales, d_q2_xh, d_dv_ids, n, n_dv,
-                                 d_q2_cval, d_q2_cblk, g_str);
+    const bool q8 = q2_lm.dtype == 8;
+    if (q8)
+      launch_f32_to_f16_v4(x_in, d_q2_xh, (size_t)n * K / 4, g_str);
+    else
+      v2_rot(x_in, K, d_q2_xh, K, q2_lm.suh, nullptr, K, n, true);
+    launch_k_draft_q2_gemv(d_q2_words, d_q2_scales, d_q2_xh, d_dv_ids, n, K, n_dv,
+                           d_q2_cval, d_q2_cblk, g_str);
     launch_k_draft_q2_select_top16(d_q2_cval, d_q2_cblk, q2_ncand, n, d_q2_chosen, g_str);
-    launch_k_draft_q2_rescore_ht(q2_lm.data, d_q2_xh, d_q2_chosen, K, n, d_q2_part,
-                                 q2_hmode, g_str);
-    launch_k_draft_q2_rescore_out(d_q2_part, d_q2_chosen, q2_lm.svh, n, dst_logits,
+    if (q8)
+      launch_k_draft_q2_rescore_q8((const int8_t*)q2_lm.data,
+          (const __half*)(q2_lm.data + q2_lm.rows * K), x_in, d_q2_chosen, n, d_q2_part, g_str);
+    else
+      launch_k_draft_q2_rescore_ht(q2_lm.data, d_q2_xh, d_q2_chosen, K, n, d_q2_part,
+                                   q2_hmode, g_str);
+    launch_k_draft_q2_rescore_out(d_q2_part, d_q2_chosen, q8 ? nullptr : q2_lm.svh, n, dst_logits,
                                   d_q2_out_ids, d_q2_amx, d_q2_conf, g_str);
   }
 
@@ -13020,7 +13047,7 @@ struct GpuModel {
     static const bool mgraph_off = env_zero("QWENOX_MGRAPH");
     const bool use_dv = (n_dv > 0);
     if (mgraph_off || draft_vocab > 0 ||
-        (use_dv && ((n_dv & 3) != 0 || n_dv < k)) ||
+        (use_dv && ((n_dv & 3) != 0 || (q2_dv_on ? 2048 : n_dv) < k)) ||
         (tap != d_R && tap != d_mR) || dbg || perf || g_kprof_on || ws_lent_ ||
         !p_zc_sm_hdr || !d_zc_sm_hdr || !p_sm_ci || !p_sm_cv || !d_sm_ci_zc ||
         !d_sm_cv_zc || !p_sm_cand_n_zc || !d_sm_cand_n_zc ||
@@ -13032,10 +13059,11 @@ struct GpuModel {
     if (!d_sm_scratch)
       DALLOC(&d_sm_scratch, (size_t)SMS_ROWS * g_cfg.vocab * 4);
     const int vocab = (use_dv && q2_dv_on) ? 2048 : (use_dv ? n_dv : g_cfg.vocab);
+    const int* q2_blocks = use_dv && q2_dv_on ? d_q2_chosen : nullptr;
     auto enq_samp_tail = [&](hipStream_t st) {
       launch_k_f32_copy_vec4_hdr(std::min<unsigned>(256u, (unsigned)((vocab / 4 + 255) / 256)), 256, 0, st, d_sm_scratch, d_logits, vocab, d_zc_sm_hdr);
       launch_k_corr_apply_hdr(dim3(1, 1), 256, 0, st, d_sm_scratch, vocab, d_sm_ci_zc,
-                                                   d_sm_cv_zc, d_zc_sm_hdr);
+                                                   d_sm_cv_zc, d_zc_sm_hdr, q2_blocks);
       launch_k_tk_init_hdr(1, 32, 0, st, d_sm_ctrl, d_zc_sm_hdr);
       launch_k_zero_u32(1, 256, 0, st, d_sm_hist, 4096);
       launch_k_tk_hist_hdr_0(dim3(8, 1), 256, 0, st, d_logits, d_sm_scratch, vocab, vocab,
@@ -13051,10 +13079,11 @@ struct GpuModel {
                                                    SMS_TCAP, d_zc_sm_hdr);
     };
     kv_prepare(mtp_pos, mtp_pos + 1);
-    // 子词表草稿下 d_logits 按子表下标排列，跳过全局 id 索引的 bias/penalty 修正
-    // （verify 阶段仍对完整分布施加全部修正，拒绝采样保持严格无偏）。
-    p_zc_sm_hdr[0] = use_dv ? 0 : sm_nb;
-    p_zc_sm_hdr[1] = use_dv ? 0 : sm_nh;
+    // Full-vocabulary and Q2 drafts can apply global-id corrections.
+    // A plain QDV1 table has no block map and keeps its original policy.
+    const bool correct = !use_dv || q2_blocks;
+    p_zc_sm_hdr[0] = correct ? sm_nb : 0;
+    p_zc_sm_hdr[1] = correct ? sm_nh : 0;
     p_zc_sm_hdr[2] = k;
     int rb;
     memcpy(&rb, &sm_repeat, 4);
@@ -15503,13 +15532,10 @@ struct GpuModel {
         flush_pending_mtp_ingest();
         // draft 1's indexer ring rows are truth; later drafts pollute them.
         // 置信度门控：同 spec_loop，逐步写 top-1 概率，突发结束一次读回。
-        // 口径跟随草稿实际打分范围：QDV1 子表只写了 n_dv 项。
         const float gth = greedy_conf();
         float* d_conf = (gth > 0.f || spec_cost_.on) ? conf_arr() : nullptr;
-        const int dvn_conf = n_dv > 0 ? n_dv
-                                      : draft_vocab > 0
-                                            ? std::min(draft_vocab, g_cfg.vocab)
-                                            : g_cfg.vocab;
+        const int dvn_conf = q2_dv_on ? 2048 : n_dv > 0 ? n_dv
+                             : draft_vocab > 0 ? std::min(draft_vocab, g_cfg.vocab) : g_cfg.vocab;
         static const bool conf_early = !env_zero("QWENOX_CONF_EARLY_STOP");
         if (draft_desync) {
           mtp_step(d_R, cur, nullptr, true, nullptr, d_argmax_arr);
@@ -15868,11 +15894,13 @@ struct GpuModel {
         } else if (gres == 0) {
           // Candidate overflow: d_logits is pristine; run dense draw on it.
           if (n_dv > 0) {
-            std::vector<float> sub((size_t)n_dv);
-            CK(hipMemcpy(sub.data(), d_logits, (size_t)n_dv * 4,
-                         hipMemcpyDeviceToHost));
+            const int count = q2_dv_on ? 2048 : n_dv;
+            std::vector<float> sub((size_t)count);
+            CK(hipMemcpy(sub.data(), d_logits, (size_t)count * 4, hipMemcpyDeviceToHost));
             q_rows[j].assign(g_cfg.vocab, -1e30f);
-            for (int ii = 0; ii < n_dv; ii++) q_rows[j][h_dv_ids[ii]] = sub[ii];
+            const int* ids = q2_dv_on ? p_q2_out_ids : h_dv_ids.data();
+            for (int ii = 0; ii < count; ii++)
+              if (std::isfinite(sub[ii])) q_rows[j][ids[ii]] = sub[ii];
           } else {
             q_rows[j].resize(g_cfg.vocab);
             CK(hipMemcpy(q_rows[j].data(), d_logits, (size_t)g_cfg.vocab * 4,
@@ -17291,7 +17319,7 @@ struct GpuModel {
       const int vocab = g_cfg.vocab;
       launch_k_f32_copy_vec4_hdr(std::min<unsigned>(256u, (unsigned)((vocab / 4 + 255) / 256)), 256, 0, cap, d_sm_scratch, d_logits, vocab, d_zc_sm_hdr);
       launch_k_corr_apply_hdr(dim3(1, 1), 256, 0, cap, d_sm_scratch, vocab, d_sm_ci_zc,
-                                                    d_sm_cv_zc, d_zc_sm_hdr);
+                                                    d_sm_cv_zc, d_zc_sm_hdr, nullptr);
       launch_k_tk_init_hdr(1, 32, 0, cap, d_sm_ctrl, d_zc_sm_hdr);
       launch_k_zero_u32(1, 256, 0, cap, d_sm_hist, 4096);
       launch_k_tk_hist_hdr_0(dim3(8, 1), 256, 0, cap, d_logits, d_sm_scratch, vocab, vocab,

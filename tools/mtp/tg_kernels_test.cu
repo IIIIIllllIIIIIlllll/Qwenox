@@ -34,7 +34,10 @@
 // argmax_rows (inside the extracted block) falls back to this for >65 rows.
 __global__ void k_argmax(const float* __restrict__, int, int* __restrict__) {}
 
+// The extracted section omits engine_kernels.h. Match single-TU linkage.
+#define QWENOX_TU_API static
 #include "tg_kernels.inc"
+#undef QWENOX_TU_API
 
 static int fails = 0;
 static void bad(const char* what) {
@@ -314,10 +317,71 @@ static void test_corr(int n, float repeat) {
     CK(hipFree(p));
 }
 
+// Replay the same graph with a different shortlist each time. A global
+// correction outside the selected blocks must not alias a compact id.
+static void test_corr_graph(bool compact) {
+  constexpr int n = 2048;
+  const int ci[] = {0, 127, 128, 2047, 248319, 0, 128, 129, 2047, 248319};
+  const float cv[] = {1.f, -1.f, -2.f, 3.f, 1.f, 0.25f, 0.5f, 1.f, 0.25f, 0.5f};
+  std::vector<float> x(n + 2);
+  for (int i = 0; i < n + 2; i++) x[i] = (i % 17 - 8) * 0.25f;
+  int *d_ci, *d_hdr, *d_blocks;
+  float *d_x, *d_cv;
+  CK(hipMalloc(&d_ci, sizeof ci)); CK(hipMalloc(&d_cv, sizeof cv));
+  CK(hipMalloc(&d_hdr, 4 * sizeof(int))); CK(hipMalloc(&d_blocks, 16 * sizeof(int)));
+  CK(hipMalloc(&d_x, x.size() * sizeof(float)));
+  CK(hipMemcpy(d_ci, ci, sizeof ci, hipMemcpyHostToDevice));
+  CK(hipMemcpy(d_cv, cv, sizeof cv, hipMemcpyHostToDevice));
+  hipStream_t st;
+  hipGraph_t graph;
+  hipGraphExec_t exec;
+  CK(hipStreamCreate(&st));
+  CK(hipStreamBeginCapture(st, hipStreamCaptureModeGlobal));
+  k_corr_apply_hdr<<<1, 256, 0, st>>>(d_x + 1, n, d_ci, d_cv, d_hdr, compact ? d_blocks : nullptr);
+  CK(hipStreamEndCapture(st, &graph));
+  CK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+  for (int pass = 0; pass < 4; pass++) {
+    int blocks[16];
+    std::fill_n(blocks, 16, -1);
+    blocks[0] = pass ? 1 : 1939;
+    blocks[1] = pass ? 0 : 15;
+    blocks[15] = pass ? 1939 : 0;
+    const float repeat = pass == 0 ? 1.25f : pass == 1 ? 0.8f : 1.f;
+    int hdr[4] = {pass == 3 ? 0 : 5, pass == 3 ? 0 : 5, 20, 0};
+    memcpy(hdr + 3, &repeat, sizeof repeat);
+    auto ref = x;
+    for (int j = 0; j < n; j++) {
+      if (compact && blocks[j / 128] < 0) continue;
+      const int id = compact ? blocks[j / 128] * 128 + j % 128 : j;
+      float& v = ref[j + 1];
+      for (int i = 0; i < hdr[0]; i++)
+        if (id == ci[i]) v += cv[i];
+      for (int i = hdr[0]; i < hdr[0] + hdr[1]; i++) {
+        if (id != ci[i]) continue;
+        if (repeat != 1.f) v = v <= 0.f ? v * repeat : v / repeat;
+        v -= cv[i];
+      }
+    }
+    CK(hipMemcpy(d_blocks, blocks, sizeof blocks, hipMemcpyHostToDevice));
+    CK(hipMemcpy(d_hdr, hdr, sizeof hdr, hipMemcpyHostToDevice));
+    CK(hipMemcpy(d_x, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice));
+    CK(hipGraphLaunch(exec, st));
+    CK(hipStreamSynchronize(st));
+    std::vector<float> got(x.size());
+    CK(hipMemcpy(got.data(), d_x, x.size() * sizeof(float), hipMemcpyDeviceToHost));
+    if (memcmp(got.data(), ref.data(), x.size() * sizeof(float)) != 0)
+      bad(compact ? "Q2 corrections differ from CPU" : "full corrections differ from CPU");
+  }
+  CK(hipGraphExecDestroy(exec)); CK(hipGraphDestroy(graph)); CK(hipStreamDestroy(st));
+  CK(hipFree(d_ci)); CK(hipFree(d_cv)); CK(hipFree(d_hdr)); CK(hipFree(d_blocks)); CK(hipFree(d_x));
+}
+
 int main() {
   for (int n : {248320, 151937, 4099}) test_argmax(n);
   for (int n : {248320, 151937}) test_topk(n);
   for (float repeat : {1.0f, 1.03f, 0.8f}) test_corr(248320, repeat);
+  test_corr_graph(false);
+  test_corr_graph(true);
   printf(fails ? "FAIL\n" : "PASS\n");
   return fails ? 1 : 0;
 }

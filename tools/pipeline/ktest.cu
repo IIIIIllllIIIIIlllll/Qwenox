@@ -7441,9 +7441,10 @@ int main() {
       TCK(hipFree(ids)); TCK(hipFree(cnt)); TCK(hipFree(meta));
     }
 
-    // (i) DraftQ2Head: input-rotated Q2 coarse + Top-16 block exact HT4 rescore (n=1, n=4)
-    {
-      constexpr int O = 4096, K = 2048, NB = O / 128, N = 4;
+    // (i) DraftQ2Head: input-rotated Q2 coarse + Top-16 block HT4 / HT rescore
+    for (int K : {2048, 2560}) {
+      const int mode = K == 2048 ? 2 : 0;
+      constexpr int O = 4096, NB = O / 128, N = 4;
       const int ntx = K / 128;
       std::vector<uint8_t> codes((size_t)NB * ntx * 8192);
       uint32_t st = 0x13579bdfu;
@@ -7465,7 +7466,7 @@ int main() {
       float *dcval = nullptr, *dpart = nullptr, *dout_log = nullptr, *dconf = nullptr;
       TCK(hipMalloc(&df16, (size_t)O * K * 2));
       TCK(hipMalloc(&dxh, (size_t)N * K * 2));
-      TCK(hipMalloc(&dq2w, (size_t)O * 32 * sizeof(uint4)));
+      TCK(hipMalloc(&dq2w, (size_t)O * (K / 64) * sizeof(uint4)));
       TCK(hipMalloc(&dq2s, (size_t)O * 32 * sizeof(__half)));
       TCK(hipMalloc(&ddv, O * 4));
       TCK(hipMemcpy(ddv, dv_ids.data(), O * 4, hipMemcpyHostToDevice));
@@ -7479,9 +7480,9 @@ int main() {
       TCK(hipMalloc(&damx, (size_t)N * 4));
       TCK(hipMalloc(&dconf, (size_t)N * 4));
 
-      launch_k_ht_deq_inrot_f16(NB * ntx, dw, dsvh, df16, K, 2, g_str);
+      launch_k_ht_deq_inrot_f16(NB * ntx, dw, dsvh, df16, K, mode, g_str);
       launch_k_f16_chunk_gather_q2(df16, 0, O, K, ddv, dq2w, dq2s, O, g_str);
-      WView w{}; w.dtype = 27; w.data = dw; w.rows = O; w.cols = K; w.suh = dsuh; w.svh = dsvh;
+      WView w{}; w.dtype = mode ? 27 : 16; w.data = dw; w.rows = O; w.cols = K; w.suh = dsuh; w.svh = dsvh;
       ht_gemv(w, dx, false, K, dref, O, N, 0, O);
       TCK(hipStreamSynchronize(g_str));
       std::vector<float> href = dget(dref, N * O);
@@ -7489,9 +7490,9 @@ int main() {
       for (int nr : {1, 4}) {
         const unsigned waves = (unsigned)nr * (K / 128);
         launch_k_v2_rot_v1((waves + 7) / 8, 1, 1, 256, 0, dx, K, dxh, K, dsuh, nullptr, K, nr, g_str);
-        launch_k_draft_q2_gemv_k2048(dq2w, dq2s, dxh, ddv, nr, O, dcval, dcblk, g_str);
+        launch_k_draft_q2_gemv(dq2w, dq2s, dxh, ddv, nr, K, O, dcval, dcblk, g_str);
         launch_k_draft_q2_select_top16(dcval, dcblk, ncand, nr, dchosen, g_str);
-        launch_k_draft_q2_rescore_ht(dw, dxh, dchosen, K, nr, dpart, 2, g_str);
+        launch_k_draft_q2_rescore_ht(dw, dxh, dchosen, K, nr, dpart, mode, g_str);
         launch_k_draft_q2_rescore_out(dpart, dchosen, dsvh, nr, dout_log, dout_ids, damx, dconf, g_str);
         TCK(hipStreamSynchronize(g_str));
         std::vector<float> hlog = dget(dout_log, nr * 2048), hconf = dget(dconf, nr);
@@ -7504,6 +7505,7 @@ int main() {
           int best_id = -1;
           for (int j = 0; j < 2048; j++) {
             const int gid = hids[r * 2048 + j];
+            if (gid < 0 || gid >= O) { max_res_err = INFINITY; continue; }
             const float lv = hlog[r * 2048 + j];
             max_res_err = std::max(max_res_err, fabs((double)lv - (double)href[r * O + gid]));
             if (lv > best_v || (lv == best_v && gid < best_id)) { best_v = lv; best_id = gid; }
@@ -7514,11 +7516,11 @@ int main() {
           conf_err = std::max(conf_err, fabs((double)hconf[r] - 1.0 / se));
         }
         char tag[64];
-        snprintf(tag, sizeof tag, "draft_q2_rescore_n%d_err", nr);
+        snprintf(tag, sizeof tag, "draft_q2_rescore_k%d_n%d_err", K, nr);
         check(tag, max_res_err, 5e-2);
-        snprintf(tag, sizeof tag, "draft_q2_rescore_n%d_amx", nr);
+        snprintf(tag, sizeof tag, "draft_q2_rescore_k%d_n%d_amx", K, nr);
         check(tag, amx_err, 0.0);
-        snprintf(tag, sizeof tag, "draft_q2_rescore_n%d_conf", nr);
+        snprintf(tag, sizeof tag, "draft_q2_rescore_k%d_n%d_conf", K, nr);
         check(tag, conf_err, 1e-4);
       }
 
@@ -7527,6 +7529,62 @@ int main() {
       TCK(hipFree(dq2s)); TCK(hipFree(ddv)); TCK(hipFree(dcval)); TCK(hipFree(dcblk));
       TCK(hipFree(dchosen)); TCK(hipFree(dpart)); TCK(hipFree(dout_log));
       TCK(hipFree(dout_ids)); TCK(hipFree(damx)); TCK(hipFree(dconf));
+    }
+
+    // Only the fifth packed dword carries signal. Check both the coarse
+    // winner and all 2048 original Q8 scores against an exact dyadic dot.
+    {
+      constexpr int K = 2560, O = 4096, N = 8, NC = O / 64;
+      std::vector<int8_t> q((size_t)O * K, 0);
+      std::vector<__half> sc((size_t)O * (K / 32), __float2half(1.f / 128));
+      std::vector<float> x(N * K, 0.f);
+      for (int i = 0; i < O; i++)
+        for (int c = 2048; c < K; c++)
+          q[i * K + c] = (int8_t)(i == O - 1 ? 100 : 1 + i % 61);
+      for (int r = 0; r < N; r++)
+        for (int c = 2048; c < K; c++) x[r * K + c] = (r + 1) / 32.f;
+      auto* dq = dup(q);
+      auto* ds = dup(sc);
+      auto* dx = dup(x);
+      __half *df = nullptr, *dxh = nullptr, *dsc = nullptr;
+      uint4* dw = nullptr;
+      TCK(hipMalloc(&df, (size_t)O * K * sizeof(__half)));
+      TCK(hipMalloc(&dxh, (size_t)N * K * sizeof(__half)));
+      TCK(hipMalloc(&dsc, (size_t)O * 32 * sizeof(__half)));
+      TCK(hipMalloc(&dw, (size_t)O * (K / 64) * sizeof(uint4)));
+      int *db = nullptr, *dc = nullptr, *di = nullptr, *da = nullptr;
+      TCK(hipMalloc(&db, N * NC * 4));
+      TCK(hipMalloc(&dc, N * 16 * 4));
+      TCK(hipMalloc(&di, N * 2048 * 4));
+      TCK(hipMalloc(&da, N * 4));
+      float *dv = dalloc(N * NC), *dp = dalloc(N * 4 * 2048), *dl = dalloc(N * 2048);
+      launch_k_q8_draft_deq_f16(dq, ds, df, O, g_str);
+      launch_k_f16_chunk_gather_q2(df, 0, O, K, nullptr, dw, dsc, O, g_str);
+      launch_f32_to_f16_v4(dx, dxh, N * K / 4, g_str);
+      launch_k_draft_q2_gemv(dw, dsc, dxh, nullptr, N, K, O, dv, db, g_str);
+      launch_k_draft_q2_select_top16(dv, db, NC, N, dc, g_str);
+      launch_k_draft_q2_rescore_q8(dq, ds, dx, dc, N, dp, g_str);
+      launch_k_draft_q2_rescore_out(dp, dc, nullptr, N, dl, di, da, nullptr, g_str);
+      TCK(hipStreamSynchronize(g_str));
+      std::vector<int> ids(N * 2048), amx(N);
+      TCK(hipMemcpy(ids.data(), di, ids.size() * 4, hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(amx.data(), da, N * 4, hipMemcpyDeviceToHost));
+      auto logits = dget(dl, N * 2048);
+      double err = 0.;
+      for (int r = 0; r < N; r++) {
+        if (ids[r * 2048] != O - 128 || amx[r] != O - 1) err = INFINITY;
+        for (int j = 0; j < 2048; j++) {
+          const int id = ids[r * 2048 + j];
+          if (id < 0 || id >= O) { err = INFINITY; continue; }
+          const double ref = (id == O - 1 ? 100 : 1 + id % 61) * (r + 1) / 8.;
+          err = std::max(err, fabs(logits[r * 2048 + j] - ref));
+        }
+      }
+      check("draft_q2_q8_tail_n8_exact", err, 0.);
+      TCK(hipFree(dq)); TCK(hipFree(ds)); TCK(hipFree(dx)); TCK(hipFree(df));
+      TCK(hipFree(dxh)); TCK(hipFree(dsc)); TCK(hipFree(dw)); TCK(hipFree(db));
+      TCK(hipFree(dc)); TCK(hipFree(di)); TCK(hipFree(da)); TCK(hipFree(dv));
+      TCK(hipFree(dp)); TCK(hipFree(dl));
     }
 
     // (j) k_ht_gemv_multi_p (P=2,4, HMode=2, 3 matrices) & ht_wmma_pair (distinct ys2)

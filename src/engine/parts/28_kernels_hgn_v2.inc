@@ -1311,7 +1311,7 @@ __global__ __launch_bounds__(256) void k_ht_deq_bf16_h(const uint8_t* __restrict
   }
 }
 
-// ---- Draft Q2 coarse + Top-8 128-row block exact HT4 rescore ----------------
+// ---- Draft Q2 coarse + Top-16 128-row block HT or Q8 rescore ----------------
 // Dequantize ht/ht4r/ht4 tiles into input-rotated domain W_eff = svh * H128 * G / sqrt(128)
 // as FP16 [nty*128, K]. Dot with x_rot = H128(x * suh) / sqrt(128) equals W * x identically,
 // while keeping weights Hadamard-smoothed for high-accuracy 2-bit quantization.
@@ -1391,12 +1391,23 @@ __global__ __launch_bounds__(256) void k_ht_deq_inrot_f16(const uint8_t* __restr
   }
 }
 
-// Quantize a chunk [r0, r0+cr) of input-rotated FP16 rows into strided 2-bit symmetric Q2
-// ({-1.5, -0.5, +0.5, +1.5} * scale per 64 weights; 32 uint4 words + 32 fp16 scales per K=2048 row).
-// Strided column layout: pair m (0..31) of group k (0..L-1) encodes half2 index m*L + k
-// so lane k reads LDS x[r*H + m*L + k] with zero bank conflicts.
+__global__ __launch_bounds__(256) void k_q8_draft_deq_f16(
+    const int8_t* q, const __half* scales, __half* out) {
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  out[i] = __float2half((float)q[i] * __half2float(scales[i / 32]));
+}
+
+QWENOX_TU_API void launch_k_q8_draft_deq_f16(const int8_t* q, const __half* scales,
+                                            __half* out, int rows, hipStream_t st_) {
+  k_q8_draft_deq_f16<<<rows * 10, 256, 0, st_>>>(q, scales, out);
+}
+
+// One wave per row. Each lane quantizes 64 (K=2048) or 80 (K=2560)
+// strided weights with one scale. Store the optional fifth dword in a
+// separate plane within the row to keep the uint4 loads contiguous.
+template <int K>
 __global__ __launch_bounds__(256) void k_f16_chunk_gather_q2(
-    const __half* __restrict__ src_f16, uint64_t r0, uint64_t cr, int K,
+    const __half* __restrict__ src_f16, uint64_t r0, uint64_t cr,
     const int* __restrict__ dv_ids, uint4* __restrict__ dst_words,
     __half* __restrict__ dst_scales, int n_out) {
   const int lane = threadIdx.x & 31;
@@ -1406,74 +1417,75 @@ __global__ __launch_bounds__(256) void k_f16_chunk_gather_q2(
   const uint64_t gid = dv_ids ? (uint64_t)dv_ids[out_r] : (uint64_t)out_r;
   if (gid < r0 || gid >= r0 + cr) return;
   const __half2* row_h2 = reinterpret_cast<const __half2*>(src_f16 + (size_t)(gid - r0) * K);
-  const int L = K / 64;
-  for (int k = lane; k < L; k += 32) {
-    float wv[64];
-    float sum_sq = 0.f;
+  constexpr int L = 32, G = K / L;
+  const int k = lane;
+  float wv[G];
+  float sum_sq = 0.f;
 #pragma unroll
-    for (int m = 0; m < 32; m++) {
-      const __half2 h2 = row_h2[m * L + k];
-      const float a = __low2float(h2);
-      const float b = __high2float(h2);
-      wv[2 * m] = a;
-      wv[2 * m + 1] = b;
-      sum_sq = fmaf(a, a, fmaf(b, b, sum_sq));
-    }
-    float s = sqrtf(sum_sq * (1.f / 64.f));
-    if (s > 1e-12f) {
-      for (int it = 0; it < 2; it++) {
-        float num = 0.f, den = 0.f;
-        const float inv = 1.f / s;
-#pragma unroll
-        for (int i = 0; i < 64; i++) {
-          int q = (int)floorf(wv[i] * inv + 2.0f);
-          q = q < 0 ? 0 : (q > 3 ? 3 : q);
-          const float c = (float)q - 1.5f;
-          num = fmaf(wv[i], c, num);
-          den = fmaf(c, c, den);
-        }
-        if (den > 0.f && num > 0.f) s = num / den;
-      }
-    } else {
-      s = 0.f;
-    }
-    const __half sh = __float2half(s);
-    const float sq = __half2float(sh);
-    const float inv_s = (sq > 0.f) ? (1.f / sq) : 0.f;
-    uint32_t w4[4];
-#pragma unroll
-    for (int wi = 0; wi < 4; wi++) {
-      uint32_t word = 0;
-#pragma unroll
-      for (int jj = 0; jj < 8; jj++) {
-        const int m = wi * 8 + jj;
-        int q0 = (int)floorf(wv[2 * m] * inv_s + 2.0f);
-        int q1 = (int)floorf(wv[2 * m + 1] * inv_s + 2.0f);
-        q0 = q0 < 0 ? 0 : (q0 > 3 ? 3 : q0);
-        q1 = q1 < 0 ? 0 : (q1 > 3 ? 3 : q1);
-        word |= ((uint32_t)q0 << (2 * jj)) | ((uint32_t)q1 << (16 + 2 * jj));
-      }
-      w4[wi] = word;
-    }
-    dst_words[(size_t)out_r * L + k] = make_uint4(w4[0], w4[1], w4[2], w4[3]);
-    dst_scales[(size_t)out_r * L + k] = sh;
+  for (int m = 0; m < G / 2; m++) {
+    const __half2 h2 = row_h2[m * L + k];
+    const float a = __low2float(h2);
+    const float b = __high2float(h2);
+    wv[2 * m] = a;
+    wv[2 * m + 1] = b;
+    sum_sq = fmaf(a, a, fmaf(b, b, sum_sq));
   }
+  float s = sqrtf(sum_sq * (1.f / G));
+  if (s > 1e-12f) {
+    for (int it = 0; it < 2; it++) {
+      float num = 0.f, den = 0.f;
+      const float inv = 1.f / s;
+#pragma unroll
+      for (int i = 0; i < G; i++) {
+        int q = (int)floorf(wv[i] * inv + 2.0f);
+        q = q < 0 ? 0 : (q > 3 ? 3 : q);
+        const float c = (float)q - 1.5f;
+        num = fmaf(wv[i], c, num);
+        den = fmaf(c, c, den);
+      }
+      if (den > 0.f && num > 0.f) s = num / den;
+    }
+  } else {
+    s = 0.f;
+  }
+  const __half sh = __float2half(s);
+  const float sq = __half2float(sh);
+  const float inv_s = (sq > 0.f) ? (1.f / sq) : 0.f;
+  uint32_t w4[G / 16];
+#pragma unroll
+  for (int wi = 0; wi < G / 16; wi++) {
+    uint32_t word = 0;
+#pragma unroll
+    for (int jj = 0; jj < 8; jj++) {
+      const int m = wi * 8 + jj;
+      int q0 = (int)floorf(wv[2 * m] * inv_s + 2.0f);
+      int q1 = (int)floorf(wv[2 * m + 1] * inv_s + 2.0f);
+      q0 = q0 < 0 ? 0 : (q0 > 3 ? 3 : q0);
+      q1 = q1 < 0 ? 0 : (q1 > 3 ? 3 : q1);
+      word |= ((uint32_t)q0 << (2 * jj)) | ((uint32_t)q1 << (16 + 2 * jj));
+    }
+    w4[wi] = word;
+  }
+  uint4* dst = dst_words + (size_t)out_r * (K / 64);
+  if constexpr (K == 2560) reinterpret_cast<uint32_t*>(dst + L)[k] = w4[4];
+  dst[k] = make_uint4(w4[0], w4[1], w4[2], w4[3]);
+  dst_scales[(size_t)out_r * L + k] = sh;
 }
 
 using dq2_f16x2_t = _Float16 __attribute__((ext_vector_type(2)));
 
-// Coarse 2-bit draft GEMV for K=2048 (L=32 uint4/row, 576 B/row), zero-padded to 128-row blocks.
+// Coarse 2-bit draft GEMV (576 or 704 B/row), zero-padded to 128-row blocks.
 // 1 block = 128 output rows (8 waves x 16 rows/wave, 4 rows/step).
 // Precomputes lane-wise 1.5*sum(x) once per workgroup so inner loop uses a single __hsub2(hh, bias).
 // Skips global logit writes (rescore outputs exact top-2048 logits) and emits 2 per-64-row max
 // candidates (val, orig_128_blk) per block.
-template <int NR>
-__global__ __launch_bounds__(256) void k_draft_q2_gemv_k2048(
+template <int NR, int K>
+__global__ __launch_bounds__(256) void k_draft_q2_gemv(
     const uint4* __restrict__ words, const __half* __restrict__ scales,
     const __half* __restrict__ xh, const int* __restrict__ dv_ids, int n, int n_rows,
     float* __restrict__ cand_val, int* __restrict__ cand_blk) {
   static_assert(NR >= 1 && NR <= 8, "NR in 1..8");
-  constexpr int H = 1024;  // K / 2 half2 elements
+  constexpr int H = K / 2;  // K / 2 half2 elements
   extern __shared__ uint32_t dq2_xs_raw[];
   const __half2* xs = reinterpret_cast<const __half2*>(dq2_xs_raw);
   __shared__ float wmax_v[8][NR];
@@ -1486,14 +1498,14 @@ __global__ __launch_bounds__(256) void k_draft_q2_gemv_k2048(
   for (int i = tid; i < NR * H; i += 256) dq2_xs_raw[i] = (i < n * H) ? xh_u32[i] : 0u;
   __syncthreads();
 
-  // Precompute 1.5 * sum_{m=0..31}(x_lo + x_hi) per lane once per workgroup.
+  // Precompute 1.5 * sum_{m=0..K/64-1}(x_lo + x_hi) per lane once per workgroup.
   float xsum[NR];
 #pragma unroll
   for (int r = 0; r < NR; r++) {
     float s = 0.f;
     if (r < n) {
 #pragma unroll
-      for (int m = 0; m < 32; m++) {
+      for (int m = 0; m < K / 64; m++) {
         const __half2 h2 = xs[r * H + m * 32 + lane];
         s += __low2float(h2) + __high2float(h2);
       }
@@ -1515,7 +1527,8 @@ __global__ __launch_bounds__(256) void k_draft_q2_gemv_k2048(
 #pragma unroll
     for (int q = 0; q < 4; q++) {
       const size_t idx = (size_t)(row0 + q) * 32 + lane;
-      w[q] = __builtin_nontemporal_load(reinterpret_cast<const hv2::nt_v4u*>(words + idx));
+      const uint4* row = words + (size_t)(row0 + q) * (K / 64);
+      w[q] = __builtin_nontemporal_load(reinterpret_cast<const hv2::nt_v4u*>(row + lane));
       const uint16_t sh =
           __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(scales + idx));
       sc[q] = __half2float(__ushort_as_half(sh));
@@ -1537,12 +1550,16 @@ __global__ __launch_bounds__(256) void k_draft_q2_gemv_k2048(
 #pragma unroll
     for (int q = 0; q < 4; q++) {
       const int row = row0 + q;
-      const uint32_t w4[4] = {raw[q][0], raw[q][1], raw[q][2], raw[q][3]};
+      uint32_t w4[5] = {raw[q][0], raw[q][1], raw[q][2], raw[q][3], 0};
+      if constexpr (K == 2560) {
+        const uint4* tail = words + (size_t)row * 40 + 32;
+        w4[4] = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(tail) + lane);
+      }
       float part[NR];
 #pragma unroll
       for (int r = 0; r < NR; r++) part[r] = 0.f;
 #pragma unroll
-      for (int wi = 0; wi < 4; wi++) {
+      for (int wi = 0; wi < K / 512; wi++) {
 #pragma unroll
         for (int jj = 0; jj < 8; jj++) {
           const uint32_t h = ((w4[wi] >> (jj * 2)) & 0x00030003u) | 0x64006400u;
@@ -1709,7 +1726,7 @@ template <int HMode = 2>
 __global__ __launch_bounds__(256) void k_draft_q2_rescore_ht(
     const uint8_t* __restrict__ codes, const __half* __restrict__ xh,
     const int* __restrict__ chosen, int K, float* __restrict__ partial) {
-  __shared__ float s_xh[512];   // up to tpb=4 tiles x 128 floats (K=2048, KS=4)
+  __shared__ float s_xh[640];   // up to 5 tiles x 128 floats (K=2560, KS=4)
   __shared__ float s_zw[1024];  // 8 waves x 128 floats
   const int s = (int)blockIdx.x;
   const int slot = (int)blockIdx.y;
@@ -1722,7 +1739,7 @@ __global__ __launch_bounds__(256) void k_draft_q2_rescore_ht(
   if (blk < 0) return;
 
   const int ntx = K >> 7;
-  const int tpb = ntx / 4;  // K=2048 -> tpb=4
+  const int tpb = ntx / 4;  // 4 tiles for 2048, 5 for 2560
   const int tx0 = s * tpb;
   const __half* xr = xh + (size_t)r * K + tx0 * 128;
   for (int i = tid; i < tpb * 128; i += 256) s_xh[i] = __half2float(xr[i]);
@@ -1785,8 +1802,44 @@ __global__ __launch_bounds__(256) void k_draft_q2_rescore_ht(
   }
 }
 
-// Combine split-K=4 partials for all 16 rescored blocks (2048 exact ht4 tokens per row),
-// run FWHT-128 + svh, write compact exact logits [n][2048] + global token ids [n][2048],
+// Planar Q8_0 output head. One wave per row, four independent partials
+// so the compact output reduction can share the HT layout.
+__global__ __launch_bounds__(256) void k_draft_q2_rescore_q8(
+    const int8_t* __restrict__ codes, const __half* __restrict__ scales,
+    const float* __restrict__ x, const int* __restrict__ chosen,
+    float* __restrict__ partial) {
+  const int r = blockIdx.z, slot = blockIdx.y, row = blockIdx.x * 8 + (threadIdx.x >> 5);
+  const int blk = chosen[r * 16 + slot];
+  if (blk < 0) return;
+  const int lane = threadIdx.x & 31;
+  const int gid = blk * 128 + row;
+  const int8_t* q = codes + (size_t)gid * 2560;
+  float acc[4] = {};
+#pragma unroll
+  for (int i = 0; i < 10; i++) {
+    const int c = i * 256 + lane * 8;
+    const int8_t* v = q + c;
+    const float sc = __half2float(scales[(size_t)gid * 80 + c / 32]);
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+      acc[j & 3] = fmaf((float)v[j] * sc, x[r * 2560 + c + j], acc[j & 3]);
+  }
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc[j] += __shfl_xor(acc[j], off, 32);
+    if (!lane) partial[((r * 16 + slot) * 4 + j) * 128 + row] = acc[j];
+  }
+}
+
+QWENOX_TU_API void launch_k_draft_q2_rescore_q8(const int8_t* codes, const __half* scales,
+                                               const float* x, const int* chosen, int n,
+                                               float* partial, hipStream_t st_) {
+  k_draft_q2_rescore_q8<<<dim3(16, 16, n), 256, 0, st_>>>(codes, scales, x, chosen, partial);
+}
+
+// Combine split-K=4 partials for all 16 rescored blocks (2048 tokens per row),
+// run FWHT-128 + svh for HT, write compact logits [n][2048] + global token ids [n][2048],
 // and compute exact argmax global token id + top-1 softmax probability over the 2048 exact tokens.
 // Grid: n, Block: 512 (16 waves = 16 blocks).
 __global__ __launch_bounds__(512) void k_draft_q2_rescore_out(
@@ -1814,12 +1867,12 @@ __global__ __launch_bounds__(512) void k_draft_q2_rescore_out(
       const int c = j * 32 + lane;
       v[j] = p[c] + p[128 + c] + p[256 + c] + p[384 + c];
     }
-    hv2::fwht128(v[0], v[1], v[2], v[3], lane);
+    if (svh) hv2::fwht128(v[0], v[1], v[2], v[3], lane);
 #pragma unroll
     for (int j = 0; j < 4; j++) {
       const int c = j * 32 + lane;
       const int gid = blk * 128 + c;
-      const float lv = v[j] * hv2::kRs128 * svh[gid];
+      const float lv = svh ? v[j] * hv2::kRs128 * svh[gid] : v[j];
       v[j] = lv;
       g[j] = gid;
       const size_t oidx = (size_t)r * 2048 + (size_t)w * 128 + c;
@@ -1903,26 +1956,39 @@ QWENOX_TU_API void launch_k_ht_deq_inrot_f16(int ntiles, const uint8_t* codes, c
 QWENOX_TU_API void launch_k_f16_chunk_gather_q2(const __half* src_f16, uint64_t r0, uint64_t cr,
                                                 int K, const int* dv_ids, uint4* dst_words,
                                                 __half* dst_scales, int n_out, hipStream_t st_) {
-  k_f16_chunk_gather_q2<<<(unsigned)((n_out + 7) / 8), 256, 0, st_>>>(
-      src_f16, r0, cr, K, dv_ids, dst_words, dst_scales, n_out);
+  const unsigned grid = (unsigned)((n_out + 7) / 8);
+  if (K == 2560)
+    k_f16_chunk_gather_q2<2560><<<grid, 256, 0, st_>>>(
+        src_f16, r0, cr, dv_ids, dst_words, dst_scales, n_out);
+  else
+    k_f16_chunk_gather_q2<2048><<<grid, 256, 0, st_>>>(
+        src_f16, r0, cr, dv_ids, dst_words, dst_scales, n_out);
 }
-QWENOX_TU_API void launch_k_draft_q2_gemv_k2048(const uint4* words, const __half* scales,
+template <int K>
+static void draft_q2_gemv_impl(const uint4* words, const __half* scales,
                                                 const __half* xh, const int* dv_ids, int n,
                                                 int n_rows, float* cand_val, int* cand_blk,
                                                 hipStream_t st_) {
   const unsigned gx = (unsigned)((n_rows + 127) / 128);
   if (n == 1)
-    k_draft_q2_gemv_k2048<1><<<gx, 256, 1 * 1024 * 4, st_>>>(
+    k_draft_q2_gemv<1, K><<<gx, 256, 1 * K * 2, st_>>>(
         words, scales, xh, dv_ids, n, n_rows, cand_val, cand_blk);
   else if (n <= 2)
-    k_draft_q2_gemv_k2048<2><<<gx, 256, 2 * 1024 * 4, st_>>>(
+    k_draft_q2_gemv<2, K><<<gx, 256, 2 * K * 2, st_>>>(
         words, scales, xh, dv_ids, n, n_rows, cand_val, cand_blk);
   else if (n <= 4)
-    k_draft_q2_gemv_k2048<4><<<gx, 256, 4 * 1024 * 4, st_>>>(
+    k_draft_q2_gemv<4, K><<<gx, 256, 4 * K * 2, st_>>>(
         words, scales, xh, dv_ids, n, n_rows, cand_val, cand_blk);
   else
-    k_draft_q2_gemv_k2048<8><<<gx, 256, 8 * 1024 * 4, st_>>>(
+    k_draft_q2_gemv<8, K><<<gx, 256, 8 * K * 2, st_>>>(
         words, scales, xh, dv_ids, n, n_rows, cand_val, cand_blk);
+}
+QWENOX_TU_API void launch_k_draft_q2_gemv(const uint4* words, const __half* scales,
+                                          const __half* xh, const int* dv_ids, int n, int K,
+                                          int n_rows, float* cand_val, int* cand_blk,
+                                          hipStream_t st_) {
+  const auto fn = K == 2560 ? draft_q2_gemv_impl<2560> : draft_q2_gemv_impl<2048>;
+  fn(words, scales, xh, dv_ids, n, n_rows, cand_val, cand_blk, st_);
 }
 QWENOX_TU_API void launch_k_draft_q2_select_top16(const float* cand_val, const int* cand_blk,
                                                   int n_cand, int n, int* chosen,

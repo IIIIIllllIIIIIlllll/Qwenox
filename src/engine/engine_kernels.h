@@ -1304,7 +1304,9 @@ void launch_k_ht4n_deq_bf16(int gx, int gy, int gz, int nb, int lds, const uint8
 void launch_k_ht4n_deq_bf16_h(int gx, int gy, int gz, int nb, int lds, const uint8_t* codes, const float* suh, const float* svh, uint16_t* out, int K, hipStream_t st_);
 void launch_k_ht_deq_inrot_f16(int ntiles, const uint8_t* codes, const float* svh, __half* out, int K, int hmode, hipStream_t st_);
 void launch_k_f16_chunk_gather_q2(const __half* src_f16, uint64_t r0, uint64_t cr, int K, const int* dv_ids, uint4* dst_words, __half* dst_scales, int n_out, hipStream_t st_);
-void launch_k_draft_q2_gemv_k2048(const uint4* words, const __half* scales, const __half* xh, const int* dv_ids, int n, int n_rows, float* cand_val, int* cand_blk, hipStream_t st_);
+void launch_k_q8_draft_deq_f16(const int8_t* q, const __half* scales, __half* out, int rows, hipStream_t st_);
+void launch_k_draft_q2_rescore_q8(const int8_t* codes, const __half* scales, const float* x, const int* chosen, int n, float* partial, hipStream_t st_);
+void launch_k_draft_q2_gemv(const uint4* words, const __half* scales, const __half* xh, const int* dv_ids, int n, int K, int n_rows, float* cand_val, int* cand_blk, hipStream_t st_);
 void launch_k_draft_q2_select_top16(const float* cand_val, const int* cand_blk, int n_cand, int n, int* chosen, hipStream_t st_);
 void launch_k_draft_q2_rescore_ht(const uint8_t* codes, const __half* xh, const int* chosen, int K, int n, float* partial, int hmode, hipStream_t st_);
 void launch_k_draft_q2_rescore_out(const float* partial, const int* chosen, const float* svh, int n, float* out_logits, int* out_ids, int* out_amx, float* out_conf, hipStream_t st_);
@@ -1709,7 +1711,7 @@ void launch_k_ple_ring_wr(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const 
 void launch_k_repeat4_b(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* x, float* R, int d);
 void launch_k_dv_map(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const int* ids, int* io);
 void launch_k_f32_copy_vec4_hdr(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, float* dst, const float* src, size_t n, const int* hdr);
-void launch_k_corr_apply_hdr(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, float* x, int stride, const int* ci, const float* cv, const int* hdr);
+void launch_k_corr_apply_hdr(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, float* x, int stride, const int* ci, const float* cv, const int* hdr, const int* q2_blocks);
 void launch_k_tk_init_hdr(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, int* ctrl, const int* hdr);
 void launch_k_zero_u32(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, unsigned* dst, int n);
 void launch_k_tk_hist_hdr_0(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const float* logits, const float* scratch, int n, int stride, const int* ctrl, unsigned* hist, const int* hdr);

@@ -382,15 +382,33 @@ __global__ void k_corr_apply(float* __restrict__ x, int stride,
 __global__ void k_corr_apply_hdr(float* __restrict__ x, int stride,
                                  const int* __restrict__ ci,
                                  const float* __restrict__ cv,
-                                 const int* __restrict__ hdr) {
+                                 const int* __restrict__ hdr,
+                                 const int* __restrict__ q2_blocks) {
   const int nb = hdr[0], nh = hdr[1];
   if ((nb | nh) == 0) return;
   float* xr = x + (size_t)blockIdx.y * stride;
   const float repeat = __int_as_float(hdr[3]);
-  for (int i = threadIdx.x; i < nb; i += blockDim.x) xr[ci[i]] += cv[i];
+  // Q2 rows are 16 distinct blocks of 128 original vocabulary ids.
+  // Re-read the selection on each graph replay. An absent block has no
+  // proposal mass, so its correction belongs only to target verification.
+  auto column = [&](int id) {
+    if (!q2_blocks) return id;
+    if (id < 0) return -1;
+    int slot = -1;
+#pragma unroll
+    for (int j = 0; j < 16; j++)
+      if (q2_blocks[j] == (id >> 7)) slot = j;
+    return slot < 0 ? -1 : slot * 128 + (id & 127);
+  };
+  for (int i = threadIdx.x; i < nb; i += blockDim.x) {
+    const int col = column(ci[i]);
+    if ((unsigned)col < (unsigned)stride) xr[col] += cv[i];
+  }
   __syncthreads();
   for (int i = threadIdx.x; i < nh; i += blockDim.x) {
-    float& v = xr[ci[nb + i]];
+    const int col = column(ci[nb + i]);
+    if ((unsigned)col >= (unsigned)stride) continue;
+    float& v = xr[col];
     if (repeat != 1.0f) v = v <= 0.0f ? v * repeat : v / repeat;
     v -= cv[nb + i];
   }

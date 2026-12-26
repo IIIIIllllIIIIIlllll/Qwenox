@@ -19,13 +19,23 @@ drafter 也可以用 `QWENOX_DRAFTER` 环境变量直接指定（启动器不覆
 
 ### 草稿头高频子词表（QDV1）
 
-GGUF 与 HGN + MTP 部署默认自动构建高频子词表（GGUF 读取内嵌词表；HGN 自动探测 `QWENOX_TOKENIZER_DIR` 或权重同目录下的 `tokenizer/tokenizer.json` / `tokenizer.json`）：保留 `98,304` 前缀高频区 + 全部 CJK 汉字 + 特殊/附加 token，按 128 行对齐（约 `151K` 词，占完整 248K 词表的 61.0%），供 Greedy 与采样草稿 HIP Graph 使用以降低草稿阶段 `lm_head` 访存耗时。当主模型 `lm_head` 为 `ht4r`（`dtype 26`）或 `ht4`（`dtype 27`）且 `d=2048` 时，默认启用输入旋转域 2-bit 粗筛 + Top-16 128 行块精确 HT4 重算草稿头（`DraftQ2Head`：加载期反量化至输入旋转域并量化为 576 B/行对称 Q2 粗表，151K 词约占 `83 MiB`；推理期粗算筛选 16 个原始 128 行块共 2,048 个 token 做精确 HT4 重算，并在输出核内直接融合精确 `argmax`、精确 `top-1` 概率与紧凑 `[n][2048]` 采样 logits，设 `QWENOX_DRAFT_Q2=0` 可退回 `IQ4_NL`）；当 `lm_head` 为 `q8g32`（`Q8_0`）或不满足上述条件且为 `ht4r`/`ht4` 时，加载期在 GPU 上将草稿子表重编码为 `IQ4_NL`（4.5 bit/weight），其余编码格式原样收集子表行。验证阶段始终使用完整词表，输出分布保持严格无偏。
+GGUF 读取内嵌词表，HGN 在 `QWENOX_TOKENIZER_DIR`、权重目录下的 `tokenizer/` 或权重同目录中查找 `tokenizer.json`。自动子表包含前 98,304 个 token、CJK 汉字及特殊和附加 token，按 128 行对齐，典型大小为 248,320 词中的 151,424 词。贪心与采样草稿图使用子表，主模型始终用完整词表验证。
+
+| 输出头 | 默认草稿表 | Q2 粗筛表 |
+|---|---|---|
+| HT4R / HT4（dtype 26/27），d=2048 | Q2 | 576 B/行，83 MiB |
+| HT（dtype 16），d=2560 | Q4CP | 704 B/行，102 MiB |
+| 平面 Q8_0（q8g32），d=2560 | IQ4_NL | 704 B/行，102 MiB |
+
+容量按 151,424 行计算。Q2 要求子表有 2,048–262,144 行且完整输出头行数为 128 的倍数。DFlash2 使用实体子表。HT 在输入旋转域粗筛，Q8 在原始输入域粗筛。每行最多选出 16 个互异的原词表块，每块 128 行，使用原输出头重算。块内可以包含子表以外的 token。紧凑的 2,048 个分数用于贪心选择、置信度计算和采样提案。更换提案可能改变接受率、验证批大小和固定种子的输出序列，分数接近时贪心序列也可能分叉。复测见 [MTP 解码基准](BENCHMARK.md#mtp-解码)。
+
+单行 Q2 采样图在每次重放时把全局 token ID 映射到当轮选中的 16 个词块。取 top-k 前先加 logit 偏置，再按已提交的历史施加重复、存在和频率惩罚。未入选的词在提案中的概率为零，尚未验收的草稿不计入草稿惩罚历史。主模型仍在完整词表上应用全部修正，并使用实际提案概率进行拒绝采样。存在修正时，固定种子也可能产生不同序列。未启用 Q2 的普通 QDV1 子表草稿图不应用全局 ID 修正。
 
 - `QWENOX_DRAFT_VOCAB_FILE=<path>`：使用自定义 QDV1 文件（可由 `tools/mtp/make_draft_vocab.py` 生成）。
 - `QWENOX_DRAFT_VOCAB_FILE=0`（或 `off` / `none`）：显式关闭子词表，草稿头回退完整词表。
 - `QWENOX_DRAFT_VOCAB_PREFIX=<N>`：指定自动构建子词表时的前缀高频区行数（默认 `98304`）。
 - `QWENOX_TOKENIZER_DIR=<dir>`：HGN 自动构建子词表时显式指定包含 `tokenizer.json` 的目录。
-- `QWENOX_DRAFT_Q2=0`：禁用 `ht4`/`ht4r` (`d=2048`) 的 Q2 粗筛 + Top-16 块精确 HT4 重算草稿头，退回 `IQ4_NL` 子词表。
+- `QWENOX_DRAFT_Q2=1` 为表中的 2560 维输出头启用 Q2。启动命令为 `QWENOX_DRAFT_Q2=1 bash start_gguf.sh` 或 `QWENOX_DRAFT_Q2=1 bash start_hgn.sh`。设为 `0` 时，HT 使用 Q4CP，HT4R / HT4 和 Q8 使用 IQ4_NL。显式保留 Q8 的设置优先。
 - `QWENOX_DRAFT_LM_Q8=1`：当 `lm_head` 为 `q8g32` 时保留草稿子表的 `q8g32` 编码，不做 `IQ4_NL` 量化。
 
 ### 验证阶段小批量优化
@@ -55,7 +65,16 @@ GGUF 与 HGN + MTP 部署默认自动构建高频子词表（GGUF 读取内嵌�
 MTP_GAMMA=2 bash start_hgn.sh    # GGUF 权重用 start_gguf.sh
 ```
 
-**修改 γ 只需重启引擎，不需要重新编译。** 启动器在 `MTP_GAMMA > 0` 时把它导出为 `QWENOX_SPEC_GAMMA`；手动启动引擎时也可以直接设 `QWENOX_SPEC_GAMMA=2`。当外置 V2 草稿头携带全部 5 张 `mtp.spec_cost.*`（`cal_g` / `abar_g` / `cal_s` / `abar_s` / `t`）f32 校准张量时，这些小张量留宿主机不占 GPU 权重池，并**默认启用校准边际成本门控**（greedy auto 上限为 7；以稳态每 token 耗时 `T` 结合几何验证耗时表 `v_ms[1..8]` 与草稿步耗时 `H` 逐 step 判定保留/丢弃尾 token 及是否继续起草，`ctx >= 16384` 自动叠加线性注意力行成本；可用 `QWENOX_SPEC_COST=0` 退回固定置信门 θ = 0.9 / 0.95 / 0.98，或用 `QWENOX_SPEC_COST_T=Tg[,Ts]` 显式覆盖 `T`）。
+### 成本与部署设置
+
+**修改 γ 只需重启引擎，不需要重新编译。** 启动器在 `MTP_GAMMA > 0` 时把它导出为 `QWENOX_SPEC_GAMMA`；手动启动引擎时也可以直接设 `QWENOX_SPEC_GAMMA=2`。当外置 V2 草稿头携带全部 5 张 `mtp.spec_cost.*`（`cal_g` / `abar_g` / `cal_s` / `abar_s` / `t`）f32 校准张量时，这些小张量留宿主机不占 GPU 权重池，并**默认启用校准边际成本门控**（离线 `--gamma 0` 贪心上限为 7；以稳态每 token 耗时 `T` 结合几何验证耗时表 `v_ms[1..8]` 与草稿步耗时 `H` 逐 step 判定保留/丢弃尾 token 及是否继续起草，`ctx >= 16384` 自动叠加线性注意力行成本；可用 `QWENOX_SPEC_COST=0` 退回固定置信门 θ = 0.9 / 0.95 / 0.98，或用 `QWENOX_SPEC_COST_T=Tg[,Ts]` 显式覆盖 `T`）。
+
+单路 Qwen3.8 Flash Next 可用[解码基准](BENCHMARK.md#mtp-解码)评估 7 步上限。服务端未设置 `QWENOX_SPEC_GAMMA` 时贪心默认上限为 4。显式设置 7 允许高置信轮继续起草，成本门或置信门仍可提前收链。`QWENOX_SPEC_COST_T=16,13.36` 仅对带校准张量的草稿头生效，分别给出贪心和采样每 token 的毫秒预算。使用前应核对所用草稿头日志中的校准值。改变上限或预算后，近并列的贪心输出以及固定种子的采样序列可能变化。
+
+```bash
+QWENOX_DRAFT_Q2=1 MTP_GAMMA=7 QWENOX_SPEC_COST_T=16,13.36 bash start_hgn.sh
+QWENOX_DRAFT_Q2=1 MTP_GAMMA=7 bash start_gguf.sh
+```
 
 - **成本门控无损 Prompt Lookup（`QWENOX_PLD_SAMPLED` / `QWENOX_PLD_GREEDY`）**：单路 MTP 轮在调用草稿头前默认尝试在最近 16K 历史中做 `>= 4`-gram 后缀匹配与全接受续拷指针（0 ms 草稿开销，最多 7 个 token），按请求级在线逐位伯努利 EWMA 接受率与成本净收益 `E(m)·T - v_ms[m+1] - c_ov > 0` 决定长度 `m*`（净收益不大于 0 时自动让回 MTP 头并温和回拉先验）。采样模式下对 1-hot 提案执行严格无损拒绝采样与残差重采样，输出分布与串行采样一致；设 `QWENOX_PLD_SAMPLED=0` 或 `QWENOX_PLD_GREEDY=0` 可分别关闭。
 
@@ -131,13 +150,29 @@ QWENOX_GGUF_MTP="$DRAFT" QWENOX_INDEX_Q8=1 QWENOX_KV_PAGED=1 \
 - `tools/mtp/gamma_force_check.sh`：让 greedy spec 对照参考序列验收，所有 γ 配置生成完全相同的 token，成对比较只剩计时噪声（约 ±1%）。直接比较不同 γ 时 greedy 轨迹会在近并列处分叉，单 prompt 可差 ±15–27%，不适合当对照。
 - `tools/mtp/gamma_sample_check.sh`：采样模式多起点 × 多 seed 汇总（采样轨迹无法固定）。
 
-一键自检（kernel 单测 + greedy 逐 token 冒烟 + 采样冒烟，约 3 分钟，结尾输出 PASS/FAIL）：
+### 解码算子与模型自检
+
+修改草稿打分、采样或验证时，在 Linux gfx1151 运行以下检查。独立算子测试需要 TheRock 10.1.0 的 `hipcc`、Python 3 和 Bash。它提取引擎中的算子，按单翻译单元方式编译，对照 CPU 检查并列、词表尾部最大值、全负无穷行的 argmax、含候选溢出回退的基数 top-k，以及惩罚修正的逐位一致性。预期输出 `PASS` 且退出码为零，临时目录退出时清理。测试还用同一份 HIP 图重放不同的词块选择，覆盖缺失 ID、偏置与历史重叠、空修正列表，要求完整词表和紧凑词表的结果都与 CPU 参考逐位一致。
 
 ```bash
-bash tools/mtp/tg_verify.sh
+(
+  set -euo pipefail
+  mkdir -p build/tmp
+  t=$(mktemp -d build/tmp/tg.XXXXXXXX)
+  trap 'rm -f "$t/tg_kernels.inc" "$t/tgtest"; rmdir "$t"' EXIT
+  sed -n '/\[tgk-begin\]/,/\[tgk-end\]/p' src/engine/parts/21_kernels_ple.inc > "$t/tg_kernels.inc"
+  hipcc --offload-arch=gfx1151 -O3 -I"$t" tools/mtp/tg_kernels_test.cu -o "$t/tgtest"
+  python3 tools/power/power_guard.py --track-child --abort-on-violation -- "$t/tgtest"
+)
 ```
 
-前置依赖：`build/qwenox-engine` 和 `build/qwenox-api` 已编译（`bash build.sh`）、`data/ppbench/tok8192.txt` 存在（如缺失，可从 `data/qsa-oracle/8192.tokens` 补齐）。可选 `BASE=build/qwenox.base` 指定旧二进制做逐 token 一致性对比。
+完整冒烟还需要 `bash build.sh` 的引擎与 API 产物、`service.conf` 配置的 HGN 主模型和草稿头，以及 `data/ppbench/tok8192.txt`（缺失时可用 `data/qsa-oracle/8192.tokens`）。脚本运行算子测试、8K 提示的贪心 MTP 和 chain，以及三个种子的 chain 采样。可设 `BASE=build/qwenox.base` 要求贪心 MTP 的 ID 序列一致。除温度检查外，还要确认 `logs/tg_verify.out` 末行为 `PASS`。结束后只清理该次生成的 `logs/tgv_*` 文件与汇总文件。测试自动退出，不留常驻服务。
+
+```bash
+HIPCC="$(command -v hipcc)" python3 tools/power/power_guard.py \
+  --proc-name qwenox-engine --abort-on-violation -- bash tools/mtp/tg_verify.sh
+test "$(tail -1 logs/tg_verify.out)" = PASS
+```
 
 ## DFlash2 草稿头
 

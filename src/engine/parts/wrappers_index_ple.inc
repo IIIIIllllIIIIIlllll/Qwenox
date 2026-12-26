@@ -183,8 +183,8 @@ QWENOX_TU_API void launch_k_f32_copy_vec4_hdr(dim3 g_, dim3 b_, size_t lds_, hip
   k_f32_copy_vec4_hdr<<<g_, b_, lds_, st_>>>(dst, src, n, hdr);
 }
 
-QWENOX_TU_API void launch_k_corr_apply_hdr(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, float* x, int stride, const int* ci, const float* cv, const int* hdr) {
-  k_corr_apply_hdr<<<g_, b_, lds_, st_>>>(x, stride, ci, cv, hdr);
+QWENOX_TU_API void launch_k_corr_apply_hdr(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, float* x, int stride, const int* ci, const float* cv, const int* hdr, const int* q2_blocks) {
+  k_corr_apply_hdr<<<g_, b_, lds_, st_>>>(x, stride, ci, cv, hdr, q2_blocks);
 }
 
 QWENOX_TU_API void launch_k_tk_init_hdr(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, int* ctrl, const int* hdr) {

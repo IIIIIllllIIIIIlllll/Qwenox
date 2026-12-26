@@ -93,6 +93,45 @@ always governed by `service.conf`:
 | `QWENOX_PURGE_STANDBY` | off | Windows only: purge the system standby page cache before each prefill sample to measure the true cold state; needs administrator privileges, warns and continues on failure |
 | `PREFILL_CHUNK` | `0` | Prefill chunk size; `0` uses the platform default |
 
+### MTP decode
+
+Set the model and draft files in `service.conf`. Run from the Linux repository root on gfx1151, one process at a time. Keep the tokenizer, PLE, KV type and model files fixed within each format. This compares the [draft tables](MTP_EN.md#draft-head-shortlist-vocabulary-qdv1) on the same binary. For a full-engine comparison, also run the same command with the reference binary and its default draft table.
+
+```bash
+for fmt in hgn gguf; do
+  (
+    unset QWENOX_SPEC_COST_T
+    if [[ "$fmt" == hgn ]]; then
+      export QWENOX_SPEC_COST_T=16,13.36
+    fi
+    for q2 in 0 1; do
+      QWENOX_BENCH_FORMAT="$fmt" QWENOX_DRAFT_Q2="$q2" MTP_GAMMA=7 \
+      MAX_CONTEXT=16384 PREFILL_CHUNK=4096 BENCH_PREFILL=0 BENCH_SERIAL=1 \
+      BENCH_DECODE_REPEATS=3 BENCH_DECODE_TOKENS=128 \
+        python3 tools/power/power_guard.py --track-child --interval 0.25 \
+        --abort-on-violation -- build/qwenox-engine --bench || exit 1
+    done
+  ) || exit 1
+done
+```
+
+Check for `q2+top16-rescore` in the enabled run. Report all three scenarios, weighted TG, acceptance and serial speed. Timing excludes model loading, warmup and prompt prefill. Use `--spec-gen 256 --gamma 0` with a fixed prompt for automatic planning. For greedy timing at fixed output, set `QWENOX_SPEC_FORCE` to a file of reference token IDs after the first prefill prediction. This replaces verification decisions and cannot test natural output agreement. For sampling, compare several seeds using `QWENOX_SPEC_SAMPLE=1,20,0.95,42` with the last field varied. Compare total tokens divided by total time. Monitor the chip temperature for each run and stop above 100 °C. No model files are generated.
+
+To isolate verification cost, alternate the two binaries in A/B/B/A order with identical reference tokens and `--spec-gen 256 --gamma 0`. Compare `verify` in the `spec time` lines and check that the number of rounds and the acceptance by depth match. For a separate diagnostic run, set `QWENOX_KPROF=1 QWENOX_KPROF_V=1`. Match `base` and `P` before comparing timings. The GDN projection times are part of `gdn`. For GGUF with parallel shared experts, `moe:shared` can include routed expert execution. Profiling changes graph execution and its timings should be kept separate from TG results.
+
+Single-sequence reference in tok/s for `QWENOX_DRAFT_Q2=1`, thinking enabled and the settings above. Linux 6.18.20, TheRock 10.1.0, Ryzen AI MAX+ 395 / Radeon 8060S (gfx1151), paged BF16 KV, PLE enabled and `ROUTER_Q8=0`. HGN uses Qwen3.8 Flash Next HT43 and the r2 HT4 draft head. GGUF uses Dongfangshuo Qwen3.8 Flash Next UD-Q4_K_XL, Q4_K_M MTP, external BF16 PLE and `GGUF_NATIVE=bf16`. The models have different chat templates and prompt lengths. Compare results within each format.
+
+To isolate the batch plan, keep the binary and Q2 setting fixed. Test ceilings of four and seven, leaving `QWENOX_SPEC_COST_T` unset for both runs. Then test the HGN override separately. A ceiling of seven allows the target to verify up to eight rows including the current token. The draft head may stop earlier. A lower acceptance ratio can coincide with more committed tokens per verification. Check `commit/round` and throughput together. The benchmark uses a fixed ceiling of four when `MTP_GAMMA=0`.
+
+| Format | Python | Creative writing | Common sense | Weighted TG | Acceptance | Serial |
+|---|---:|---:|---:|---:|---:|---:|
+| HGN | 79.6 | 68.2 | 71.3 | 72.7 | 73.1% | 40.5 |
+| GGUF | 49.9 | 37.4 | 60.8 | 47.5 | 68.1% | 28.0 |
+
+#### Low-acceptance prompts
+
+For sampling, leave the floor off. Run the same prompt with `QWENOX_DRAFT_Q2=1`, `--spec-gen 160 --gamma 7` and `QWENOX_SPEC_SAMPLE=1,20,0.95,42,1.0,0.2`. Repeat with seeds 43 and 44. The last two fields set presence and frequency penalties. Use a separate control with both penalties zero. Compare binaries within the same penalty settings. Modifying the draft distribution can change individual seeded outputs. The [graph tests](MTP_EN.md#decode-kernel-and-model-checks) check the correction math against a CPU reference.
+
 ### BF16 cache for dense weights
 
 Set `QWENOX_DENSE_SHADOW=device` to dequantize quantized 2D linear attention, self-attention and shared expert projections in the main HGN or GGUF model into one HIP device allocation at load time. Prefill GEMMs read these BF16 copies directly. Merged gate/up and GDN a/b projections can reuse adjacent copies. Eligible matrices have at least two rows and take at most 64 MiB each after conversion. Native BF16 tensors, routed experts, HC, vocabulary and draft weights are excluded. Single-token decode keeps reading the original weights.

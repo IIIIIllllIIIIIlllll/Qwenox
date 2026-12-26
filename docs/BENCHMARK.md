@@ -83,6 +83,45 @@ build/qwenox-engine-win.exe --bench
 | `QWENOX_PURGE_STANDBY` | 关 | 仅 Windows：每次 prefill 采样前清空系统 Standby 页缓存，量真冷态；需要管理员权限，失败打警告后继续 |
 | `PREFILL_CHUNK` | `0` | prefill 分段大小；`0` 使用平台默认值 |
 
+### MTP 解码
+
+在 `service.conf` 指定主模型和草稿文件。在 Linux gfx1151 仓库根目录逐个运行进程，同一格式固定 tokenizer、PLE、KV 类型和权重文件。以下命令对比同一程序的[草稿子表](MTP.md#草稿头高频子词表qdv1)。对比完整引擎时，另用基线二进制和默认草稿表运行同一命令。
+
+```bash
+for fmt in hgn gguf; do
+  (
+    unset QWENOX_SPEC_COST_T
+    if [[ "$fmt" == hgn ]]; then
+      export QWENOX_SPEC_COST_T=16,13.36
+    fi
+    for q2 in 0 1; do
+      QWENOX_BENCH_FORMAT="$fmt" QWENOX_DRAFT_Q2="$q2" MTP_GAMMA=7 \
+      MAX_CONTEXT=16384 PREFILL_CHUNK=4096 BENCH_PREFILL=0 BENCH_SERIAL=1 \
+      BENCH_DECODE_REPEATS=3 BENCH_DECODE_TOKENS=128 \
+        python3 tools/power/power_guard.py --track-child --interval 0.25 \
+        --abort-on-violation -- build/qwenox-engine --bench || exit 1
+    done
+  ) || exit 1
+done
+```
+
+启用时检查日志中的 `q2+top16-rescore`。同时报告三个场景、加权 TG、接受率和串行速度。模型加载、预热和提示预填充不计入 TG。自动规划用固定提示配合 `--spec-gen 256 --gamma 0`。测固定输出下的贪心耗时时，将 `QWENOX_SPEC_FORCE` 指向参考序列文件，文件从预填充首个预测之后的 token ID 开始。此模式覆盖验收结果，不能用于证明自然输出一致。采样对照可设 `QWENOX_SPEC_SAMPLE=1,20,0.95,42`，更换末尾种子多次运行，按总输出 token 数除以总耗时比较。每轮记录芯片温度，超过 100 °C 立即中止。测试不生成权重。
+
+单独测量验证耗时时，使用相同的参考序列和 `--spec-gen 256 --gamma 0`，按 A/B/B/A 的顺序交错运行两份二进制，比较 `spec time` 中的 `verify`，同时核对轮数和各深度接受率。分段诊断另设 `QWENOX_KPROF=1 QWENOX_KPROF_V=1`，对齐 `base` 和 `P` 再比较。GDN 投影时间已包含在 `gdn` 中。GGUF 并行共享专家路径的 `moe:shared` 计时可包含路由专家执行时间。分段计时会影响图执行，须与 TG 吞吐分开测量。
+
+单路参考值（tok/s）采用上面的命令，`QWENOX_DRAFT_Q2=1`，开启思考。Linux 6.18.20、TheRock 10.1.0、Ryzen AI MAX+ 395 / Radeon 8060S（gfx1151），分页 BF16 KV、PLE 开启、`ROUTER_Q8=0`。HGN 使用 Qwen3.8 Flash Next HT43 和 r2 HT4 草稿头。GGUF 使用 Dongfangshuo Qwen3.8 Flash Next UD-Q4_K_XL、Q4_K_M MTP、外置 BF16 PLE 和 `GGUF_NATIVE=bf16`。两种模型的聊天模板和提示长度不同，应在同一格式内比较。
+
+单独评估批次规划时，固定二进制与 Q2 设置，先取消 `QWENOX_SPEC_COST_T`，分别测试 4 步和 7 步上限，再单独测 HGN 的预算覆盖。7 步上限对应包含当前 token 在内的最多 8 行验证。草稿头可以提前收链。接受率下降时，每次验证提交的 token 数仍可能增加，应结合 `commit/round` 和吞吐判断。`--bench` 在 `MTP_GAMMA=0` 时使用固定的 4 步上限。
+
+| 格式 | Python | 创意写作 | 常识问答 | 加权 TG | 接受率 | 串行 |
+|---|---:|---:|---:|---:|---:|---:|
+| HGN | 79.6 | 68.2 | 71.3 | 72.7 | 73.1% | 40.5 |
+| GGUF | 49.9 | 37.4 | 60.8 | 47.5 | 68.1% | 28.0 |
+
+#### 低接受率提示
+
+采样测试保持下限关闭。使用相同提示，设置 `QWENOX_DRAFT_Q2=1`、`--spec-gen 160 --gamma 7` 和 `QWENOX_SPEC_SAMPLE=1,20,0.95,42,1.0,0.2`，再换种子 43 和 44。末两项分别是存在和频率惩罚。另做两项惩罚均为零的对照，在相同惩罚设置下比较两份二进制。提案分布变化后固定种子也可能生成不同序列，修正计算的 CPU 对照见[图重放测试](MTP.md#解码算子与模型自检)。
+
 ### 稠密权重的 BF16 缓存
 
 环境变量 `QWENOX_DENSE_SHADOW=device` 让 HGN 和 GGUF 在加载时将主模型线性注意力、自注意力和共享专家的量化二维投影解量化到同一块 HIP 设备内存。预填充 GEMM 直接读取 BF16 副本，合并的 gate/up、GDN a/b 投影可复用相邻副本。只缓存解量化后不超过 64 MiB 且至少两行的矩阵。原生 BF16、路由专家、HC、词表和草稿模型不占用这块缓存。单 token 解码仍读原权重。
