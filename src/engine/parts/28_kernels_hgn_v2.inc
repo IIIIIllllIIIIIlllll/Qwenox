@@ -979,11 +979,8 @@ __global__ __launch_bounds__(256) void k_ht_gemv_multi_p(const float* __restrict
 // (gfx1151 B(k,c): lane c and lane 16+c both hold col c) -> one permlanex16
 // swap completes it. A(r,k) (r<8: lane 2r, r>=8: lane 17+2(r-8)) is read
 // from the f16 x^ chunk in LDS. C(r,c) = lane c + 16*(r>=8), elem r%8.
-// NPT == 1 (P <= 16): every A lane loads (rows >= P read row P-1, then select
-// zero), so the loop body has no exec branch per column group: one basic
-// block per tile for the scheduler, 3-5% faster at P <= 8 than a guarded
-// load (11-10 ht2 test). Built as a vector + select; plain clamped loads
-// without the select, or A registers kept across groups, scheduled worse.
+// NPT == 1 (P <= 16): clamp dummy A rows to P-1 to keep loads in
+// bounds without branching. HT4R and HT4 mask the unused lanes to zero.
 // LDS: max(P*(tpc*128+8) f16 x^ chunk, P*128 f32 z).
 
 template <int NPT, typename TX, int HMode = 0>
@@ -1104,7 +1101,10 @@ __global__ __launch_bounds__(256) void k_ht_wmma(const uint8_t* __restrict__ cod
           const __half* ap = xh + (size_t)arow[pt] * RS + tc * 128 + g * 16;
           const uint4 lo = *(const uint4*)ap, hi = *(const uint4*)(ap + 8);
           av = (htw_v8u){lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
-          if (pt * 16 + qrowA >= P) av = (htw_v8u)(0u);  // rows >= P: zero
+          // Each accumulator row only depends on its own A row. The
+          // clamped dummy rows never reach zl, including in split-K.
+          if constexpr (HMode != 0)
+            if (qrowA >= P) av = (htw_v8u)(0u);
         } else {  // larger batches: the guarded load is faster (3 selects per group)
           av = (htw_v8u)(0u);
           if (pt * 16 + qrowA < P) {
@@ -6787,7 +6787,7 @@ __global__ __launch_bounds__(256) void k_router_q8_topk_p1(
 }
 
 // Fused verify P=2..8 router (BF16 exact or Q8) GEMM + parallel wave-per-token softmax/top-K +
-// optional x_rot (FWHT-128 -> f16/f32) + optional LDS bitonic k_moe_group.
+// optional x_rot (FWHT-128 -> f16/f32) + optional stable expert grouping in LDS.
 // Replaces 4 launches/layer (router_gemm + router_topk_w32 + k_moe_group + v2_rot)
 // with 1 launch/layer; bit-exact for both Q8 and BF16 modes.
 template <int E, int K, int MP, bool OutF16, bool IsBF16>
@@ -6931,7 +6931,8 @@ __global__ __launch_bounds__(256) void k_router_topk_group_b(
   }
 
   __shared__ int s_last;
-  __shared__ unsigned s_keys[128];
+  __shared__ unsigned s_expert[MP * K];
+  __shared__ unsigned s_present[J];
   __threadfence();
   __syncthreads();
   if (tid == 0) s_last = (atomicAdd(cnt, 1) == (kGrid - 1));
@@ -6939,7 +6940,7 @@ __global__ __launch_bounds__(256) void k_router_topk_group_b(
   if (!s_last) return;
   __threadfence();
 
-  if (gexp && tid < 128) s_keys[tid] = 0xFFFFFFFFu;
+  if (gexp && tid < J) s_present[tid] = 0;
   __syncthreads();
 
   if (wv < P) {
@@ -6999,7 +7000,7 @@ __global__ __launch_bounds__(256) void k_router_topk_group_b(
         idrow[r] = bi;
         if (gexp) {
           const unsigned sl = (unsigned)(wv * K + r);
-          s_keys[sl] = ((unsigned)bi << 9) | sl;
+          s_expert[sl] = (unsigned)bi;
         }
       }
       if ((bi & 31) == lane) {
@@ -7021,43 +7022,39 @@ __global__ __launch_bounds__(256) void k_router_topk_group_b(
   if (gexp) {
     __syncthreads();
     const int n = P * K;
-    int m = 1;
-    while (m < n) m <<= 1;
-    for (int size = 2; size <= m; size <<= 1) {
-      for (int stride = size >> 1; stride > 0; stride >>= 1) {
-        if (tid < m) {
-          const int j = tid ^ stride;
-          if (j > tid) {
-            const bool up = (tid & size) == 0;
-            const unsigned a = s_keys[tid], b = s_keys[j];
-            if ((a > b) == up) {
-              s_keys[tid] = b;
-              s_keys[j] = a;
-            }
-          }
-        }
-        __syncthreads();
-      }
-    }
-    if (tid == 0) {
-      int g = -1, last = -1;
-      for (int i = 0; i < n; i++) {
-        const int e = (int)(s_keys[i] >> 9);
-        if (e != last) {
-          g++;
-          last = e;
-          gexp[g] = e;
-          gn[g] = 0;
-        }
-        gsl[g * 48 + gn[g]++] = (int)(s_keys[i] & 0x1FFu);
-      }
-      *ngrp = g + 1;
-      atomicExch(cnt, 0);
-    }
-  } else {
+    // Each of the <= 80 (row, rank) slots contributes one expert bit.
+    // Rank the set bits in id order. Only the slots of the same expert
+    // count towards its member index, in the original row-major order.
+    const unsigned expert = tid < n ? s_expert[tid] : 0;
+    if (tid < n) atomicOr(s_present + (expert >> 5), 1u << (expert & 31));
     __syncthreads();
-    if (tid == 0) atomicExch(cnt, 0);
+    if (tid < n) {
+      int group = 0, total = 0;
+#pragma unroll
+      for (int j = 0; j < J; j++) {
+        const unsigned bits = s_present[j];
+        const int pc = __popc(bits);
+        total += pc;
+        if ((unsigned)j < (expert >> 5)) group += pc;
+      }
+      group += __popc(s_present[expert >> 5] & ((1u << (expert & 31)) - 1u));
+      int rank = 0, count = 0;
+#pragma unroll 8
+      for (int j = 0; j < n; j++) {
+        const int match = s_expert[j] == expert;
+        rank += (j < tid) ? match : 0;
+        count += match;
+      }
+      if (!rank) {
+        gexp[group] = (int)expert;
+        gn[group] = count;
+      }
+      gsl[group * 48 + rank] = tid;
+      if (!tid) *ngrp = total;
+    }
   }
+  __syncthreads();
+  if (!tid) atomicExch(cnt, 0);
 }
 
 // ---- Direction 2A: Router BF16 -> per-row symmetric Q8 (QWENOX_ROUTER_Q8=1) ----

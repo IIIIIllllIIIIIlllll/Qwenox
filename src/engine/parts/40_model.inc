@@ -4158,7 +4158,7 @@ struct GpuModel {
   bool moe_gguf(const GgExperts& g, const float* x, const int* topids, const float* topw,
                 float* acc, int P, const float* ey = nullptr, const float* sg = nullptr,
                 hipEvent_t se_wait = nullptr, bool ey_bf16 = false, bool out_bf16 = false,
-                int layer_idx = -1) {
+                int layer_idx = -1, bool grouped = false) {
     const int k = g_cfg.topk, E = g_cfg.experts, d = g_cfg.d, mid = g_cfg.moe_mid;
     // Small P (decode, spec verify): raw-block GEMVs, FP32 hid, weighted sum in
     // expert-rank order written straight to acc (26_kernels_moe_gguf.inc).
@@ -4208,6 +4208,7 @@ struct GpuModel {
                             (layer_idx >= mp_cfg.protect_ends &&
                              layer_idx < g_cfg.layers - mp_cfg.protect_ends);
       if (mp_cfg.on && &g != &g_ggx_mtp && layer_ok) {
+        grouped = false;  // pruning mutates the slot ids after routing
         launch_moe_gg_prune(const_cast<int*>(topids), const_cast<float*>(topw), P, k, 16,
                             mp_cfg.min_k, mp_cfg.max_k, mp_cfg.drop_ratio, mp_cfg.drop_mass,
                             mp_cfg.sing_ratio, mp_cfg.max_uniq, g_str);
@@ -4215,7 +4216,7 @@ struct GpuModel {
       if (moe_gg_gemv(g.tgu, g.tdn, g.gate, g.up, g.down, x, topids, topw,
                       P == 1 ? d_hid : d_hidb, acc, P, d, mid, 16, g_str,
                       uq ? d_gg_uq : nullptr, uq ? d_guvb : nullptr, k,
-                      uq ? ey : nullptr, uq ? sg : nullptr, uq ? se_wait : nullptr))
+                      uq ? ey : nullptr, uq ? sg : nullptr, uq ? se_wait : nullptr, grouped))
         return uq && ey && sg;  // dedup path consumes ey/sg directly into acc
     }
     if (se_wait) CK(hipStreamWaitEvent(g_str, se_wait, 0));
@@ -9471,7 +9472,7 @@ struct GpuModel {
     static const bool router_fuse_v = !env_zero("QWENOX_ROUTER_FUSE_V");
     static const bool ht4r_wmma_vseg = !env_zero("QWENOX_HT4R_WMMA_VSEG");
     static const bool g2_f16 = !env_zero("QWENOX_HT4R_G2_F16");
-    bool ht4r_pre_done = false;
+    bool ht4r_pre_done = false, gg_grouped = false;
     WView gu_pre{}, dn_pre{};
     bool have_gudn = false;
     if (router_fuse_v && P >= 2 && P <= 8 && rtw.dtype == 0 &&
@@ -9488,7 +9489,19 @@ struct GpuModel {
       const float* gu_suh = nullptr;
       void* xr = nullptr;
       int *gexp = nullptr, *gn = nullptr, *gsl = nullptr, *ngrp = nullptr;
-      if (!gg_on()) {
+      if (gg_on()) {
+        // GGUF GEMV uses the same 48-slot member stride as HT. Populate
+        // its private metadata directly in the last router block.
+        static const bool gg_uq = !env_zero("QWENOX_GG_UQ");
+        if (d_gg_uq && gg_uq) {
+          static_assert(moegg::kUqMaxP == 48, "router group member stride");
+          ngrp = d_gg_uq;
+          gexp = ngrp + 1;
+          gn = gexp + moegg::kUqNM;
+          gsl = gn + moegg::kUqNM;
+          gg_grouped = true;
+        }
+      } else {
         snprintf(buf, sizeof buf, "layers.%d.mlp.experts.gate_up_proj.weight", l);
         gu_pre = wview(ckpt.at(buf));
         snprintf(buf, sizeof buf, "layers.%d.mlp.experts.down_proj.weight", l);
@@ -9571,14 +9584,14 @@ struct GpuModel {
           ey_bf16_ = false;
         }
         if (!moe_gguf(g_ggx.at(l), d_xb, d_topidsb, d_topwb, d_yb, P, se_ey, se_sg,
-                      se_pv ? se_join_ev_ : nullptr, se_ey16, gg_bf16_io, l)) {
+                      se_pv ? se_join_ev_ : nullptr, se_ey16, gg_bf16_io, l, gg_grouped)) {
           // Non-dedup GEMV path (P=1 or QWENOX_GG_UQ=0): shared add runs separately on d_yb.
           if (se_pv) CK(hipStreamWaitEvent(g_str, se_join_ev_, 0));
           launch_k_axpy_sg((P * g_cfg.d + 255) / 256, 1, 1, 256, 0, d_yb,
                            se_ey, se_sg, g_cfg.d, P * g_cfg.d, g_str);
         }
       } else {
-        moe_gguf(g_ggx.at(l), d_xb, d_topidsb, d_topwb, acc, P, nullptr, nullptr, nullptr, false, false, l);
+        moe_gguf(g_ggx.at(l), d_xb, d_topidsb, d_topwb, acc, P, nullptr, nullptr, nullptr, false, false, l, gg_grouped);
         moe_b_shared(l, P, acc, direct_output);
       }
       return false;

@@ -939,7 +939,7 @@ bool moe_gg_gemv(int tgu, int tdn, const uint8_t* gate, const uint8_t* up,
                  float* hid, float* out, int P, int d, int mid, int id_stride,
                  hipStream_t st, int* uq_meta = nullptr, float* uq_pairs = nullptr,
                  int topk = 10, const float* ey = nullptr, const float* sg = nullptr,
-                 hipEvent_t se_wait = nullptr);
+                 hipEvent_t se_wait = nullptr, bool grouped = false);
 void launch_moe_gg_prune(int* ids, float* ws, int P, int kpt, int id_stride,
                          int min_k, int max_k, float drop_ratio, float drop_mass,
                          float sing_ratio, int max_uniq, hipStream_t st_);

@@ -1505,8 +1505,10 @@ __global__ __launch_bounds__(256) void k_ht43_moe_gu_mid_g2_h(
 
   constexpr bool kL3 = ht4r::is_l3_mode<Mode>();
   constexpr size_t kPairBytes = kL3 ? (16u * 768u) : (16u * 1024u);
-  __shared__ uint32_t s_tile[kL3 ? 3072 : 4096];
-  __shared__ float sz[2][5][128];
+  // After the last weight read, reuse the tile for the gate/up FWHT
+  // exchange. The end-of-pass barrier protects the next tile load.
+  __shared__ __attribute__((aligned(16))) uint32_t s_tile[kL3 ? 3072 : 4096];
+  auto sz = reinterpret_cast<float (*)[5][128]>(s_tile);
 
   const uint8_t* row_tiles =
       codes + ((size_t)e * (size_t)nty_half + (size_t)ty_pair) * (size_t)ntx * kPairBytes;
@@ -1559,6 +1561,7 @@ __global__ __launch_bounds__(256) void k_ht43_moe_gu_mid_g2_h(
         }
       }
     }
+    __syncthreads();  // s_tile -> sz
     ag += __shfl_xor(ag, 16, 32);
     au += __shfl_xor(au, 16, 32);
     if (lane < 16) {
@@ -1666,6 +1669,7 @@ __global__ __launch_bounds__(256) void k_ht43_moe_gu_mid_g2_h(
         }
       }
     }
+    __syncthreads();  // s_tile -> sz
     ag0 += __shfl_xor(ag0, 16, 32);
     au0 += __shfl_xor(au0, 16, 32);
     if (lane < 16) {
@@ -1735,7 +1739,7 @@ __global__ __launch_bounds__(256) void k_ht43_moe_gu_mid_g2_h(
 }
 
 // FP16-activation / v_dot2acc_f32_f16 expert-grouped verify down_proj -> FP32 pairs.
-// Single-pass up to TM=5 tokens per expert; Mode 1..4 use double-buffered uint4 -> LDS + tx+1 prefetch (1 sync/tx).
+// Single-pass up to TM=5 tokens per expert; HT and HT3 use double-buffered LDS.
 template <int Mode>
 __global__ __launch_bounds__(256, 3) void k_ht4r_moe_dn_g2_h(
     const uint8_t* __restrict__ codes, const float* __restrict__ svh,
@@ -1757,10 +1761,13 @@ __global__ __launch_bounds__(256, 3) void k_ht4r_moe_dn_g2_h(
   const int lane_hi8 = (lane >> 4) * 8;
 
   constexpr bool kL3 = ht4r::is_l3_mode<Mode>();
-  constexpr bool kUseLds = kL3;
+  // HT4 (mode 1) uses the same contiguous uint4 reads as HT3, with
+  // all threads loading the second half. HT4R and mode 3 stay direct.
+  constexpr bool kUseLds = kL3 || Mode == 1;
+  constexpr int kSecond = kL3 ? 128 : 256;
   constexpr size_t kGBytes = kL3 ? 768u : 1024u;
   constexpr size_t kTileBytes = 8u * kGBytes;
-  __shared__ uint32_t s_tile[2][kUseLds ? 1536 : 1];
+  __shared__ __attribute__((aligned(16))) uint32_t s_tile[2][kUseLds ? kTileBytes / 4 : 1];
   __shared__ float sz[5][128];
 
   const uint8_t* row_tiles =
@@ -1778,23 +1785,26 @@ __global__ __launch_bounds__(256, 3) void k_ht4r_moe_dn_g2_h(
       if (ntx > 0) {
         const uint4* sp = (const uint4*)row_tiles;
         uint4 p0 = sp[tid];
-        uint4 p1 = (tid < 128) ? sp[tid + 256] : make_uint4(0, 0, 0, 0);
+        uint4 p1 = (tid < kSecond) ? sp[tid + 256] : make_uint4(0, 0, 0, 0);
         for (int tx = 0; tx < ntx; tx++) {
           const int cur = tx & 1;
           uint4* dst4 = (uint4*)s_tile[cur];
           dst4[tid] = p0;
-          if (tid < 128) dst4[tid + 256] = p1;
+          if (tid < kSecond) dst4[tid + 256] = p1;
           ht4r::lds_sync();
           if (tx + 1 < ntx) {
             const uint4* sn = (const uint4*)(row_tiles + (size_t)(tx + 1) * kTileBytes);
             p0 = sn[tid];
-            if (tid < 128) p1 = sn[tid + 256];
+            if (tid < kSecond) p1 = sn[tid + 256];
           }
           const __half* htx = hp_base + tx * 128 + lane_hi8;
 #pragma unroll
           for (int g = 0; g < 8; g++) {
             uint32_t wh[4];
-            ht4r::decode_l3_lds_h4<Mode>(s_tile[cur] + g * 192 + w * 24, iw_end, iw_prev, rsh, wh);
+            if constexpr (kL3)
+              ht4r::decode_l3_lds_h4<Mode>(s_tile[cur] + g * 192 + w * 24, iw_end, iw_prev, rsh, wh);
+            else
+              ht4r::decode_cw_h4<Mode>(s_tile[cur][g * 256 + tid], lane, wh);
             a0 = ht4r::dot8_h4_h4(wh, htx + g * 16, a0);
           }
         }
@@ -1863,23 +1873,26 @@ __global__ __launch_bounds__(256, 3) void k_ht4r_moe_dn_g2_h(
       if (ntx > 0) {
         const uint4* sp = (const uint4*)row_tiles;
         uint4 p0 = sp[tid];
-        uint4 p1 = (tid < 128) ? sp[tid + 256] : make_uint4(0, 0, 0, 0);
+        uint4 p1 = (tid < kSecond) ? sp[tid + 256] : make_uint4(0, 0, 0, 0);
         for (int tx = 0; tx < ntx; tx++) {
           const int cur = tx & 1;
           uint4* dst4 = (uint4*)s_tile[cur];
           dst4[tid] = p0;
-          if (tid < 128) dst4[tid + 256] = p1;
+          if (tid < kSecond) dst4[tid + 256] = p1;
           ht4r::lds_sync();
           if (tx + 1 < ntx) {
             const uint4* sn = (const uint4*)(row_tiles + (size_t)(tx + 1) * kTileBytes);
             p0 = sn[tid];
-            if (tid < 128) p1 = sn[tid + 256];
+            if (tid < kSecond) p1 = sn[tid + 256];
           }
           const int base_col = tx * 128 + lane_hi8;
 #pragma unroll
           for (int g = 0; g < 8; g++) {
             uint32_t wh[4];
-            ht4r::decode_l3_lds_h4<Mode>(s_tile[cur] + g * 192 + w * 24, iw_end, iw_prev, rsh, wh);
+            if constexpr (kL3)
+              ht4r::decode_l3_lds_h4<Mode>(s_tile[cur] + g * 192 + w * 24, iw_end, iw_prev, rsh, wh);
+            else
+              ht4r::decode_cw_h4<Mode>(s_tile[cur][g * 256 + tid], lane, wh);
             const int col = base_col + g * 16;
             a0 = ht4r::dot8_h4_h4(wh, hp0 + col, a0);
             if (nb > 1) a1 = ht4r::dot8_h4_h4(wh, hp1 + col, a1);

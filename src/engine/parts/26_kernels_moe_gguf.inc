@@ -1472,12 +1472,12 @@ void k_moe_gg_uniq(const int* __restrict__ ids, int* __restrict__ meta, int P, i
 
 // gate/up: one wave per (unique expert u, row r); hid[member][r] as in
 // k_moe_gg_gemv_gu (same per-lane unit order -> same values).
-template <int T>
+template <int T, int CH = moegg::kUqChunk>
 __launch_bounds__(256) __global__
 void k_moe_gg_gemv_gu_uq(const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu,
                          const float* __restrict__ x, const int* __restrict__ meta,
                          float* __restrict__ hid, int m, int k, int kpt) {
-  constexpr int NM = moegg::kUqNM, MP = moegg::kUqMaxP, CH = moegg::kUqChunk;
+  constexpr int NM = moegg::kUqNM, MP = moegg::kUqMaxP;
   const int gw = (int)((blockIdx.x * blockDim.x + threadIdx.x) / warpSize);
   const int u = gw / m, r = gw - u * m;
   if (u >= meta[0]) return;
@@ -1487,6 +1487,21 @@ void k_moe_gg_gemv_gu_uq(const uint8_t* __restrict__ wg, const uint8_t* __restri
   const size_t rb = moegg::row_bytes<T>((size_t)k);
   const uint8_t* w = (half ? wu : wg) + ((size_t)e * m + r) * rb;
   const int nu = k / moegg::unit_elems<T>();
+  // A singleton does not need the member array, duplicate x pointers or
+  // the chunk loop. Keep the same unit order and half-wave reduction.
+  if constexpr (T == moegg::kQ4K && CH == 4) {
+    if (cnt == 1) {
+      const int slot = mem[0];
+      const float* xt = x + (size_t)(slot / kpt) * k;
+      float a = 0.f;
+      for (int uu = l16; uu < nu; uu += 16) a += moegg::unit_dot<T>(w, uu, xt);
+#pragma unroll
+      for (int off = 8; off > 0; off >>= 1) a += __shfl_down_sync(~0ull, a, off, 16);
+      const float up = __shfl_sync(~0ull, a, 16);
+      if (lane == 0) hid[(size_t)slot * m + r] = up * a * moegg::sigmoidf_(a);
+      return;
+    }
+  }
   for (int c0 = 0; c0 < cnt; c0 += CH) {  // member chunks (cnt is wave-uniform)
     const int cn = min(CH, cnt - c0);
     int sl[CH];
@@ -1518,12 +1533,12 @@ void k_moe_gg_gemv_gu_uq(const uint8_t* __restrict__ wg, const uint8_t* __restri
 }
 
 // down: one wave per (unique expert, RPW rows); unweighted pairs[member][r].
-template <int T, int LPR>
+template <int T, int LPR, int CH = moegg::kUqChunk>
 __launch_bounds__(256) __global__
 void k_moe_gg_gemv_dn_uq(const uint8_t* __restrict__ wd, const float* __restrict__ hid,
                          const int* __restrict__ meta, float* __restrict__ pairs, int m,
                          int k) {
-  constexpr int NM = moegg::kUqNM, MP = moegg::kUqMaxP, CH = moegg::kUqChunk, RPW = 32 / LPR;
+  constexpr int NM = moegg::kUqNM, MP = moegg::kUqMaxP, RPW = 32 / LPR;
   const int gw = (int)((blockIdx.x * blockDim.x + threadIdx.x) / warpSize);
   const int rpt = (m + RPW - 1) / RPW;
   const int u = gw / rpt;
@@ -1536,6 +1551,18 @@ void k_moe_gg_gemv_dn_uq(const uint8_t* __restrict__ wd, const float* __restrict
   const size_t rb = moegg::row_bytes<T>((size_t)k);
   const uint8_t* w = wd + ((size_t)e * m + (live ? r : 0)) * rb;
   const int nu = k / moegg::unit_elems<T>();
+  if constexpr (T == moegg::kQ51 && CH == 4) {
+    if (cnt == 1) {
+      const int slot = mem[0];
+      const float* xt = hid + (size_t)slot * k;
+      float a = 0.f;
+      for (int uu = ll; uu < nu; uu += LPR) a += moegg::unit_dot<T>(w, uu, xt);
+#pragma unroll
+      for (int off = LPR / 2; off > 0; off >>= 1) a += __shfl_down_sync(~0ull, a, off, LPR);
+      if (ll == 0 && live) pairs[(size_t)slot * m + r] = a;
+      return;
+    }
+  }
   for (int c0 = 0; c0 < cnt; c0 += CH) {  // member chunks (cnt is wave-uniform)
     const int cn = min(CH, cnt - c0);
     int sl[CH];
@@ -1836,15 +1863,20 @@ QWENOX_TU_API bool moe_gg_gemv(int tgu, int tdn, const uint8_t* gate, const uint
                         int topk QWENOX_DEF_ARG(10),
                         const float* ey QWENOX_DEF_ARG(nullptr),
                         const float* sg QWENOX_DEF_ARG(nullptr),
-                        hipEvent_t se_wait QWENOX_DEF_ARG(nullptr)) {
+                        hipEvent_t se_wait QWENOX_DEF_ARG(nullptr),
+                        bool grouped QWENOX_DEF_ARG(false)) {
   if (d % 256 || mid % 32) return false;
   if (!moegg::gemv_gu_ok(tgu) || !moegg::gemv_dn_ok(tdn)) return false;
   constexpr int LPR = MOE_GG_DN_LPR, RPW = 32 / LPR;
   auto run_kpt = [&](auto kpt_c) {
     constexpr int KPT = decltype(kpt_c)::value;
     if (uq_meta && uq_pairs && P >= 2 && P <= moegg::kUqMaxP) {
+      // Q4_K gate/up and Q5_1 down share one weight pass per four
+      // members. At P <= 8 even an expert selected by every row needs
+      // at most two passes. Unit and reduction order stay per member.
       // expert dedup (meta/pairs scratch: kUqInts ints, P*KPT*d floats)
-      k_moe_gg_uniq<<<1, 512, 0, st>>>(ids, uq_meta, P, KPT, id_stride);  // P*KPT <= 480
+      if (!grouped)
+        k_moe_gg_uniq<<<1, 512, 0, st>>>(ids, uq_meta, P, KPT, id_stride);  // P*KPT <= 480
       if (tgu == moegg::kBf16) {
         const unsigned gb_bf = (unsigned)((size_t)P * KPT * mid);
         k_moe_bf16_gemv_gu_brow_uq<<<gb_bf, 256, 0, st>>>(gate, up, x, uq_meta, hid, mid, d, KPT);
@@ -1852,12 +1884,27 @@ QWENOX_TU_API bool moe_gg_gemv(int tgu, int tdn, const uint8_t* gate, const uint
         const unsigned gb = (unsigned)(((size_t)P * KPT * mid + 7) / 8);
         moegg::with_gu_type(tgu, [&](auto tc_) {
           constexpr int T = decltype(tc_)::value;
+          if constexpr (T == moegg::kQ4K) {
+            if (P <= 8) {
+              const unsigned small_grid = (unsigned)(((size_t)P * KPT * mid + 1) / 2);
+              k_moe_gg_gemv_gu_uq<T, 4><<<small_grid, 64, 0, st>>>(
+                  gate, up, x, uq_meta, hid, mid, d, KPT);
+              return;
+            }
+          }
           k_moe_gg_gemv_gu_uq<T><<<gb, 256, 0, st>>>(gate, up, x, uq_meta, hid, mid, d, KPT);
         });
       }
       const unsigned db = (unsigned)(((size_t)P * KPT * ((d + RPW - 1) / RPW) + 7) / 8);
       moegg::with_dn_type(tdn, [&](auto tc_) {
         constexpr int T = decltype(tc_)::value;
+        if constexpr (T == moegg::kQ51) {
+          if (P <= 8) {
+            k_moe_gg_gemv_dn_uq<T, LPR, 4><<<db, 256, 0, st>>>(
+                down, hid, uq_meta, uq_pairs, d, mid);
+            return;
+          }
+        }
         k_moe_gg_gemv_dn_uq<T, LPR><<<db, 256, 0, st>>>(down, hid, uq_meta, uq_pairs, d, mid);
       });
       if (se_wait) (void)hipStreamWaitEvent(st, se_wait, 0);

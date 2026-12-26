@@ -6058,6 +6058,38 @@ int main() {
         if (ho_uq[i] != ho_p1[i]) moe_uq_err = 1.0;
       check("moe_bf16_gemv_p1_vs_ref", moe_ref_err, 1e-5);
       check("moe_bf16_gemv_uq_bitexact", moe_uq_err, 0.0);
+
+      // Reuse the routing fixture. Compare short Q4_K/Q5_1 verify batches
+      // with the first rows from the full 8-member-chunk kernel.
+      auto blocks = [](int bytes, int stride) {
+        std::vector<uint8_t> w(bytes);
+        for (int i = 0; i < bytes; i++) w[i] = (uint8_t)(i * 37 + i / 7);
+        for (int i = 0; i < bytes; i += stride) {
+          const __half scale = __float2half(0.0003f * (1 + (i / stride) % 5));
+          memcpy(w.data() + i, &scale, 2);
+          memcpy(w.data() + i + 2, &scale, 2);
+        }
+        return w;
+      };
+      auto q4 = blocks(ME * MMID * (MD / 256) * 144, 144);
+      auto q5 = blocks(ME * MD * (MMID / 32) * 24, 24);
+      TCK(hipMemcpy(dgate, q4.data(), q4.size(), hipMemcpyHostToDevice));
+      TCK(hipMemcpy(dup, q4.data(), q4.size(), hipMemcpyHostToDevice));
+      TCK(hipMemcpy(ddn, q5.data(), q5.size(), hipMemcpyHostToDevice));
+      auto run_verify = [&](int rows, float* out) {
+        const bool ok = moe_gg_gemv(moegg::kQ4K, moegg::kQ51, dgate, dup, ddn, dx, dids, dws,
+                                    dhid, out, rows, MD, MMID, MSTR, g_str, dmeta, dpairs, MK);
+        TCK(hipStreamSynchronize(g_str));
+        return ok;
+      };
+      bool same = run_verify(MP, dout_p1);
+      const auto full = dget(dout_p1, MP * MD);
+      for (int rows : {2, 5, 8}) {
+        same &= run_verify(rows, dout_uq);
+        const auto test = dget(dout_uq, rows * MD);
+        same &= memcmp(test.data(), full.data(), test.size() * sizeof(float)) == 0;
+      }
+      check("moe_q4k_q51_verify_exact", same ? 0. : 1., 0.);
       TCK(hipFree(dgate)); TCK(hipFree(dup)); TCK(hipFree(ddn));
       TCK(hipFree(dx)); TCK(hipFree(dids)); TCK(hipFree(dws));
       TCK(hipFree(dhid)); TCK(hipFree(dout_uq)); TCK(hipFree(dout_p1));
@@ -7356,6 +7388,59 @@ int main() {
       TCK(hipFree(dxr1)); TCK(hipFree(dxr2));
     }
 
+    // Cross-token routing, GGUF layout. Repeated rows share all ten
+    // experts. Disjoint rows span three waves of slots and include id 511.
+    {
+      constexpr int E = 512, K = 10, C = 256, P = 8, NM = moegg::kUqNM;
+      std::vector<uint16_t> w(E * C, 0);
+      for (int r = 0; r < P; r++)
+        for (int j = 0; j < K; j++)
+          w[(511 - r * 64 - j) * C + r] = bf16_bits(1.f + j * 0.125f);
+      auto* dw = dup(w);
+      auto* logit = dalloc(P * E);
+      auto* prob = dalloc(P * 16);
+      auto* ids = dup(std::vector<int>(P * 16, -1));
+      auto* cnt = dup(std::vector<int>(1, 0));
+      auto* meta = dup(std::vector<int>(moegg::kUqInts + 1, -1));
+      bool exact = true;
+      for (int distinct : {1, 3, 8}) {
+        std::vector<float> x(P * C, 0.f);
+        for (int r = 0; r < P; r++) x[r * C + r % distinct] = 1.f;
+        auto* dx = dup(x);
+        for (int rows : {2, 4, 5, 8}) {
+          launch_k_router_topk_group_b(dw, nullptr, dx, C, rows, logit, ids, prob, cnt,
+                                       VizTap{}, nullptr, nullptr, meta + 1, meta + 1 + NM,
+                                       meta + 1 + 2 * NM, meta, g_str, E, K, true, true);
+          TCK(hipStreamSynchronize(g_str));
+          std::vector<int> got(moegg::kUqInts + 1), top(P * 16);
+          TCK(hipMemcpy(got.data(), meta, got.size() * 4, hipMemcpyDeviceToHost));
+          TCK(hipMemcpy(top.data(), ids, top.size() * 4, hipMemcpyDeviceToHost));
+          int reset = -1;
+          TCK(hipMemcpy(&reset, cnt, 4, hipMemcpyDeviceToHost));
+          exact &= got.back() == -1 && reset == 0;
+          int group = 0;
+          for (int d = std::min(distinct, rows) - 1; d >= 0; d--) {
+            for (int j = K - 1; j >= 0; j--, group++) {
+              const int expert = 511 - d * 64 - j;
+              exact &= got[1 + group] == expert;
+              int count = 0;
+              for (int r = d; r < rows; r += distinct) {
+                exact &= top[r * 16 + K - 1 - j] == expert;
+                exact &= got[1 + 2 * NM + group * moegg::kUqMaxP + count] == r * K + K - 1 - j;
+                count++;
+              }
+              exact &= got[1 + NM + group] == count;
+            }
+          }
+          exact &= got[0] == group;
+        }
+        TCK(hipFree(dx));
+      }
+      check("router_group_e512_exact", exact ? 0. : 1., 0.);
+      TCK(hipFree(dw)); TCK(hipFree(logit)); TCK(hipFree(prob));
+      TCK(hipFree(ids)); TCK(hipFree(cnt)); TCK(hipFree(meta));
+    }
+
     // (i) DraftQ2Head: input-rotated Q2 coarse + Top-16 block exact HT4 rescore (n=1, n=4)
     {
       constexpr int O = 4096, K = 2048, NB = O / 128, N = 4;
@@ -7497,6 +7582,30 @@ int main() {
         for (size_t i = 0; i < a1.size(); i++) perr = std::max(perr, fabs((double)a1[i] - (double)b1[i]));
       }
       check("ht_wmma_pair_ys2_vs_single", perr, 2e-3);
+
+      // HT (dtype 16): compare every partial wave tile to a guarded
+      // two-tile launch. Keep both output strides and split-K identical.
+      ws[0].dtype = ws[1].dtype = 16;
+      constexpr int ref_rows = 17;
+      std::vector<float> act(ref_rows * K);
+      for (auto& v : act) v = frand();
+      float *input = dup(act), *a0 = dalloc(ref_rows * O0), *a1 = dalloc(ref_rows * O1);
+      bool exact = ht_wmma_pair(ws[0], ws[1], input, false, K, a0, a1, O0, ref_rows, O1);
+      TCK(hipStreamSynchronize(g_str));
+      const auto ref0 = dget(a0, ref_rows * O0), ref1 = dget(a1, ref_rows * O1);
+      for (int rows = 1; rows <= 16; rows++) {
+        TCK(hipMemsetAsync(a0, 0, ref_rows * O0 * sizeof(float), g_str));
+        TCK(hipMemsetAsync(a1, 0, ref_rows * O1 * sizeof(float), g_str));
+        exact &= ht_wmma_pair(ws[0], ws[1], input, false, K, a0, a1, O0, rows, O1);
+        TCK(hipStreamSynchronize(g_str));
+        const auto got0 = dget(a0, (rows + 1) * O0), got1 = dget(a1, (rows + 1) * O1);
+        exact &= memcmp(got0.data(), ref0.data(), rows * O0 * sizeof(float)) == 0;
+        exact &= memcmp(got1.data(), ref1.data(), rows * O1 * sizeof(float)) == 0;
+        for (int i = rows * O0; i < (rows + 1) * O0; i++) exact &= got0[i] == 0.f;
+        for (int i = rows * O1; i < (rows + 1) * O1; i++) exact &= got1[i] == 0.f;
+      }
+      check("ht_wmma_pair_partial_exact", exact ? 0. : 1., 0.);
+      TCK(hipFree(input)); TCK(hipFree(a0)); TCK(hipFree(a1));
       for (int m = 0; m < 3; m++) {
         TCK(hipFree((void*)ws[m].data)); TCK(hipFree((void*)ws[m].suh)); TCK(hipFree((void*)ws[m].svh));
       }
