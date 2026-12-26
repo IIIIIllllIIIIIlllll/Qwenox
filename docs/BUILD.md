@@ -96,6 +96,13 @@ bash build.sh test
 
 `dense_shadow_selection` 检查 64 MiB 边界、矩阵维度、权重类型及 HC 原地缩放路径的排除条件。`dense_shadow_q8g32_g4_exact` 逐位比较重排后 Q8 缓存与普通 Q8 解量化的 BF16 输出。完整模型按 [BF16 缓存对照方法](BENCHMARK.md#稠密权重的-bf16-缓存) 测试，并以相同 token、分段和 KV 配置比较两组 `--ppl` 的逐行 `ppl_token`。
 
+长 prefill 回归覆盖以下边界。运行 `QWENOX_GEMVMR_MAXP=48 bash build.sh test` 可同时覆盖 48 行的多行 GEMV 测试。整模速度与输出对拍见 [128K 验证](BENCHMARK.md#128k-完整预填充)。
+
+- `gdn_gn_padded_cut_exact` 对比 131 行连续扫描与第 64 行切分的带填充扫描。要求递归状态、有效 BF16 输出逐位一致，行尾哨兵保持不变。
+- `zone_pad_flat_exact` 和 `zone_pad_paged_exact` 比较 QSA 分区末趟门控的连续布局与填充布局，覆盖空末区、非空末区和平铺或重排的 KV 页。
+- `hc_scatter_padded_exact` 检查 10304 行距、填充哨兵与注入部分和。`hc_down_silu_bf16_exact` 和 `hc_up_full_bf16_exact` 对比 HC 融合路径与分步执行的 BF16 输出，分别覆盖 129 行尾块和完整 128 行块。Trellis 专家用 `ht4r_wmma_p117_*` 检查不满 128 行的分桶与两个 64 行桶逐位一致。
+- `index_q8_wmma32_tmax` 在 8192 和 32768 个键块下分别检查 1536 行和 384 行的查询批次。CPU 用整数点积和 FP32 分头缩放、求和独立计算参考值，以双精度保存最后两个 FP32 因子的精确乘积。VG 路径直接舍入至 FP32，`gfx1151` WMMA 路径直接舍入至 FP16。两种精度的分数各自要求零差异，选出的 512 个块须与 FP16 参考分数的选择结果完全一致。先舍入至 FP32 再转 FP16 可能改变临界分数的并列关系。
+
 这些测试不加载模型权重；CVEC、KV 等主机侧测试不需要 GPU，但 `ktest` 需要可用的 `gfx1151` GPU。router Q8 用例覆盖 256/512 专家形状以及 `P=2`、`P=16` 的量化与 GEMM 数值校验；GDN verify 回放用例覆盖 `hv=32/48/64` 动态行宽（`gdn_row_f`）下的 `rowsave`/`bf16_verify_pre_b`/`commit`（含 FP32/BF16 与越界哨兵校验）；原生 BF16 GGUF 用例覆盖 BF16 词嵌入查表（FP32 与 4-branch HC BF16）、BF16 多行/单行单块 GEMV（含 `kSilu` 融合与行不变性）、BF16 融合 HC up+combine、合并访存 BF16 MoE GEMV（`P=1` 精度与 `P=12` 去重位级一致）以及 `gguf_map::add_q8` 零拷贝/行列重排 BF16 直通；prefill 融合回归覆盖 GDN 融合块扫描与门控 RMSNorm（`k_gdn_fused<uint16_t, true>`，`amdgpu_waves_per_eu(16, 16)` 96 VGPR 双 WG/WGP 驻留，`QWENOX_GDN_FUSED_GN=0` 可关）、GDN 门控投影合并（支持量化与原生 BF16 权重，`QWENOX_GDN_AB_MERGE=0` 可退回 `in_proj_a`/`in_proj_b` 双 GEMM）、`N=8192, K=2048` BF16 输出 hipBLASLt 分半（`QWENOX_LT_SPLITN=0` 可退回单次调用）、GDN 滑窗卷积 L2Norm（`k_gdn_conv_l2n_b_strip`）、QSA 并集 WMMA（`k_qsa_wmma_u<..., 2>` 192 VGPR 双 WG/CU 驻留与门控融合尾声，`QWENOX_QSA_GATE_FUSE=0` 可关）以及 QSA 双 query 分区并集与末趟门控融合（`k_qsa_wmma_zone_u2`、`qsa_wmma_zone_gate`、`qsa_wmma_zone_u2_gate`，`QWENOX_QSA_ZONE_U2=0` 可退回单 query 分区核）。kernel 单测不能代替完整模型的数值和性能回归，完整回归见 [NGRAM.md](NGRAM.md) 的“复现”一节。
 
 ### 单独编译和运行组件测试

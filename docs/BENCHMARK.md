@@ -114,6 +114,53 @@ Linux 6.18.20，Ryzen AI MAX+ 395 / Radeon 8060S（`gfx1151`），TheRock 10.1.0
 | GGUF 关闭 | 223.1 | 355.0 | 531.1 | 801.7 | 1309.0 | 1563.0 |
 | GGUF device | 256.4 | 393.5 | 559.9 | 877.5 | 1410.2 | 1633.0 |
 
+### 128K 完整预填充
+
+`gfx1151` 上的 2560 维模型在长批次中使用以下路径。权重、KV 精度和选块预算保持不变。
+
+- GDN 融合门控归一化与全稀疏分区 QSA 的 BF16 门控输出可写到空闲的 QKV 工作区。每行 6144 个有效值，行距 6208 个 BF16 元素，hipBLASLt 仍按 K=6144 累加。该布局要求批次至少 8192 行、直接 BF16 输出、融合 HC 注入且未收集 Hessian。混合稠密与稀疏的 QSA 批次使用紧密布局。环境变量 `QWENOX_OPROJ_PAD=0` 关闭行距填充。
+- HC 下投影把 0.25 缩放与 SiLU 合入写回，FP32 累加值在激活后舍入到 BF16。融合注入保存分支部分和后，向量化归一化可复用 FP32 工作区存放 10240 列、行距 10304 的 BF16 残差，两次投影共用这一布局。`QWENOX_OPROJ_PAD=0` 同时关闭这项填充。仅写 BF16 的上投影可在 128 行完整块上省去尾部判断。
+- Trellis MoE 上投影以 wave 内异或交换拼接权重，128 行桶对整个 LDS 分块写入中间值，只向全局内存写有效行。Q8 索引器在查询数至少 8192、键块数 4096～32768 时，将分数矩阵按 24 MiB 上限分批，每批最多 1536 行，组最大值另计。
+
+以下 Linux 命令使用同一份 131072-token 输入的三个链接，每次从空状态测量，便于查看每轮速度。先在根目录的 `service.conf` 中将模型、PLE、MTP、tokenizer 等路径设为绝对路径。临时目录只存放链接，退出时清理。GGUF 对照将格式改为 `gguf`，并按下表设置分块与缓存。
+
+```bash
+set -euo pipefail
+root=$PWD
+mkdir -p build/tmp
+tmp=$(mktemp -d build/tmp/pp128.XXXXXXXX)
+tmp=$root/$tmp
+trap 'rm -f -- "$tmp"/data/qsa-oracle/131072_{1,2,3}.tokens "$tmp/service.conf"; rmdir "$tmp/data/qsa-oracle" "$tmp/data" "$tmp"' EXIT
+mkdir -p "$tmp/data/qsa-oracle"
+ln -s "$root/service.conf" "$tmp/service.conf"
+for i in 1 2 3; do
+  ln -s "$root/data/qsa-oracle/131072.tokens" "$tmp/data/qsa-oracle/131072_$i.tokens"
+done
+(
+  cd "$tmp"
+  MAX_CONTEXT=131072 PREFILL_CHUNK=32768 QWENOX_DENSE_SHADOW=device \
+  QWENOX_BENCH_FORMAT=hgn BENCH_PREFILL_REPEATS=1 BENCH_INCREMENT=0 \
+  BENCH_DECODE_REPEATS=1 BENCH_DECODE_TOKENS=32 MTP_GAMMA=4 \
+  python3 "$root/tools/power/power_guard.py" --track-child --abort-on-violation \
+    -- "$root/build/qwenox-engine" --bench
+)
+```
+
+对照时保持同一模型、分块、缓存、KV 和输入。每档报告全部样本与总 token 数除以总耗时的加权吞吐。以连续三次 `131072_*` 均严格大于 2000 tok/s 判定该配置达标。另用相同的 `--tokens-file` 和 `--ppl` 比较逐位置损失，并用 `--show --gen 32` 检查长输入后的生成结果。
+
+#### 128K 单路实测（tok/s）
+
+Linux 6.18.20、Ryzen AI MAX+ 395 / Radeon 8060S（`gfx1151`）、TheRock 10.1.0。使用上文增量测试的两种模型、MTP 和 PLE 文件，分页 BF16 KV，`PLE_URING=1`、`ROUTER_Q8=0`、`GGUF_NATIVE=bf16`、`GGUF_DENSE_Q6=0`。模型加载与预热不计入预填充时间。各行独立启动进程，同一行内连续测试三次。
+
+| 模型 | PREFILL_CHUNK | QWENOX_DENSE_SHADOW | 第一次 | 第二次 | 第三次 | 加权平均 |
+|---|---:|---|---:|---:|---:|---:|
+| HGN HT43 | 32768 | 0 | 2025.4 | 2029.4 | 2028.1 | 2027.6 |
+| HGN HT43 | 32768 | device | 2037.1 | 2036.2 | 2035.5 | 2036.3 |
+| GGUF UD-Q4_K_XL | 24576 | 0 | 2025.7 | 2061.5 | 2033.0 | 2040.0 |
+| GGUF UD-Q4_K_XL | 16384 | 0 | 1990.7 | 2010.8 | 2009.3 | 2003.5 |
+
+GGUF 的 16K 分块有一次低于目标。24K 分块的 GPU GTT 占用采样约为 33.9 GiB，16K 约为 26.7 GiB。GTT 读数不含全部主机映射权重，不能用来估计整机所需内存。吞吐结果仅适用于上述单路配置。
+
 ### 其他配置
 
 GGUF 基准同时读取 `service.conf` 的 `ROUTER_Q8`、`GGUF_NATIVE` 与 `GGUF_DENSE_Q6` 并传递给引擎；对比稠密层格式时，应保持模型、KV、上下文和并发等其他配置一致。

@@ -1246,7 +1246,8 @@ void qsa_wmma_zone_st(bool paged, int kvt, const float* q_sparse, const void* kc
                       int first_abs, int nsparse, int nb_max, int b_zone,
                       const int* ptab, hipStream_t st,
                       const uint16_t* qg_bf16 = nullptr,
-                      uint16_t* out_bf16 = nullptr, bool use_u2 = true);
+                      uint16_t* out_bf16 = nullptr, bool use_u2 = true,
+                      int out_pad = 0);
 void launch_k_convst_snap_vseg(int gx, int gy, int gz, int nb, int lds, const float* qkvb, GdnVSegs sg, int qkv, size_t snaptstride, hipStream_t st_);
 void launch_k_convst_update_v2(int gx, int gy, int gz, int nb, int lds, float* convst, const float* x, int P, int qkv, hipStream_t st_);
 void launch_k_convst_update_v1(int gx, int gy, int gz, int nb, int lds, float* convst, const uint16_t* x, int P, int qkv, hipStream_t st_);
@@ -1259,7 +1260,7 @@ void launch_k_gdn_conv_l2n_b_v1(int gx, int gy, int gz, int nb, int lds, const u
 void launch_k_gdn_conv_l2n_vseg(int gx, int gy, int gz, int nb, int lds, const float* x, const float* cw, float* out, GdnVSegs sg, int qkv, int nqk, float qscale, hipStream_t st_);
 void launch_k_gdn_fused_v2(int gx, int gy, int gz, int nb, int lds, const float* qkv, const float* gb, const float* bb, float* Sg, float* out, int P, int qkvstride, hipStream_t st_);
 void launch_k_gdn_fused_v1(int gx, int gy, int gz, int nb, int lds, const uint16_t* qkv, const float* gb, const float* bb, float* Sg, uint16_t* out, int P, int qkvstride, hipStream_t st_);
-void launch_k_gdn_fused_gn_v1(int gx, int gy, int gz, int nb, int lds, const uint16_t* qkv, const float* gb, const float* bb, float* Sg, const uint16_t* zb, const float* gnw, float eps, int zstride, uint16_t* out_bf16, int P, int qkvstride, hipStream_t st_);
+void launch_k_gdn_fused_gn_v1(int gx, int gy, int gz, int nb, int lds, const uint16_t* qkv, const float* gb, const float* bb, float* Sg, const uint16_t* zb, const float* gnw, float eps, int zstride, uint16_t* out_bf16, int P, int qkvstride, int out_stride, hipStream_t st_);
 void launch_k_gdn_inter(int gx, int gy, int gz, int nb, int lds, const float* qkv, float* S, float* out, const float* ws, int P, int qkvstride, hipStream_t st_);
 void launch_k_gdn_inter_strip(int gx, int gy, int gz, int nb, int lds, const float* qkv, float* S, float* out, const float* ws, int P, int qkvstride, hipStream_t st_);
 void launch_k_gdn_intra_v2(int gx, int gy, int gz, int nb, int lds, const float* qkv, const float* gb, const float* bb, float* ws, int P, int qkvstride, hipStream_t st_);
@@ -1373,7 +1374,7 @@ void launch_k_f32_to_bf16_v4_bt_pd_v1(int gx, int gy, int gz, int nb, int lds, c
 void launch_k_f32_to_bf16_v4_bt_pd_v2(int gx, int gy, int gz, int nb, int lds, const float* x, uint16_t* out, const int* ptab, int P, int n, const int* dvb, hipStream_t st_);
 void launch_k_f32_to_bf16_v4_pd(int gx, int gy, int gz, int nb, int lds, const float* x, uint16_t* out, const int* ptab, int P, int n, const int* dvb, hipStream_t st_);
 void launch_k_gemm_wmma_v4(int gx, int gy, int gz, int nb, int lds, const uint16_t* X, const uint16_t* W, float* Y, int P, int K, int N, int gm, const uint16_t* Rh, uint16_t* Yb, const float* Sc, const float* Hw, unsigned ldA, unsigned ldB, unsigned zX, unsigned zW, size_t zY, hipStream_t st_);
-void launch_k_gemm_wmma_v7(int gx, int gy, int gz, int nb, int lds, const uint16_t* X, const uint16_t* W, float* Y, int P, int K, int N, int gm, const uint16_t* Rh, uint16_t* Yb, const float* Sc, const float* Hw, unsigned ldA, unsigned ldB, unsigned zX, unsigned zW, size_t zY, hipStream_t st_);
+void launch_k_gemm_wmma_v7(int gx, int gy, int gz, int nb, int lds, const uint16_t* X, const uint16_t* W, float* Y, int P, int K, int N, int gm, const uint16_t* Rh, uint16_t* Yb, const float* Sc, const float* Hw, unsigned ldA, unsigned ldB, unsigned zX, unsigned zW, size_t zY, hipStream_t st_, int rh_pad = 0);
 void launch_k_gemm_wmma_v6(int gx, int gy, int gz, int nb, int lds, const uint16_t* X, const uint16_t* W, float* Y, int P, int K, int N, int gm, const uint16_t* Rh, uint16_t* Yb, const float* Sc, const float* Hw, unsigned ldA, unsigned ldB, unsigned zX, unsigned zW, size_t zY, hipStream_t st_);
 void launch_k_gemm_wmma_v5(int gx, int gy, int gz, int nb, int lds, const uint16_t* X, const uint16_t* W, float* Y, int P, int K, int N, int gm, const uint16_t* Rh, uint16_t* Yb, const float* Sc, const float* Hw, unsigned ldA, unsigned ldB, unsigned zX, unsigned zW, size_t zY, hipStream_t st_);
 void launch_k_gemm_wmma_v2(int gx, int gy, int gz, int nb, int lds, const uint16_t* X, const uint16_t* W, float* Y, int P, int K, int N, int gm, const uint16_t* Rh, uint16_t* Yb, const float* Sc, const float* Hw, unsigned ldA, unsigned ldB, unsigned zX, unsigned zW, size_t zY, hipStream_t st_);
@@ -1396,7 +1397,7 @@ void launch_k_gr_scatter_norm_inj_bf16_v7(int gx, int gy, int gz, int nb, int ld
 void launch_k_gr_scatter_norm_inj_bf16_v6(int gx, int gy, int gz, int nb, int lds, const float* pfull, const float* pin, uint16_t* R, const float* y, const float* w, uint16_t* Rhat, const uint16_t* winj, float* pout, int d, int P, float eps, float* sc, const float* cdir, float cs, hipStream_t st_);
 void launch_k_gr_scatter_norm_inj_bf16_v5(int gx, int gy, int gz, int nb, int lds, const float* pfull, const float* pin, uint16_t* R, const uint16_t* y, const float* w, uint16_t* Rhat, const uint16_t* winj, float* pout, int d, int P, float eps, float* sc, const float* cdir, float cs, hipStream_t st_);
 void launch_k_gr_scatter_norm_inj_bf16_v2_v2(int gx, int gy, int gz, int nb, int lds, const float* pfull, const float* pin, uint16_t* R, const float* y, const float* w, uint16_t* Rhat, const uint16_t* winj, float* pout, int d, int P, float eps, float* sc, hipStream_t st_);
-void launch_k_gr_scatter_norm_inj_bf16_v2_v1(int gx, int gy, int gz, int nb, int lds, const float* pfull, const float* pin, uint16_t* R, const uint16_t* y, const float* w, uint16_t* Rhat, const uint16_t* winj, float* pout, int d, int P, float eps, float* sc, hipStream_t st_);
+void launch_k_gr_scatter_norm_inj_bf16_v2_v1(int gx, int gy, int gz, int nb, int lds, const float* pfull, const float* pin, uint16_t* R, const uint16_t* y, const float* w, uint16_t* Rhat, const uint16_t* winj, float* pout, int d, int P, float eps, float* sc, hipStream_t st_, int rh_pad = 0);
 void launch_k_gr_scatter_norm_inj_bf16_v2_d2048_v2(int gx, int gy, int gz, int nb, int lds, const float* pfull, const float* pin, uint16_t* R, const float* y, const float* w, uint16_t* Rhat, const uint16_t* winj, float* pout, int d, int P, float eps, float* sc, hipStream_t st_);
 void launch_k_gr_scatter_norm_inj_bf16_v2_d2048_v1(int gx, int gy, int gz, int nb, int lds, const float* pfull, const float* pin, uint16_t* R, const uint16_t* y, const float* w, uint16_t* Rhat, const uint16_t* winj, float* pout, int d, int P, float eps, float* sc, hipStream_t st_);
 void launch_k_gr_write_b(int gx, int gy, int gz, int nb, int lds, const float* w4, float* R, const float* y, int d, int branches, int P, hipStream_t st_);

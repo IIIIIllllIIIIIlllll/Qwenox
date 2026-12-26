@@ -469,6 +469,61 @@ int main() {
     TCK(hipFree(dy));
   }
 
+  // HC down keeps FP32 through SiLU. Include a partial tile and guard row.
+  {
+    constexpr int P = 129, D = 2560, RB = 4 * D, GR = 320;
+    std::mt19937 gen(731);
+    auto input = [&](size_t n) {
+      std::vector<uint16_t> v(n);
+      for (auto& x : v) x = bf16_bits(std::uniform_real_distribution<float>(-0.1f, 0.1f)(gen));
+      return dup(v);
+    };
+    auto rh = input(P * RB), w = input(GR * RB);
+    constexpr int pad = GpuModel::kOprojPad, stride = RB + pad;
+    std::vector<uint16_t> packed(P * RB), padded(P * stride, 0xa5a5);
+    auto rhp = dup(padded), r0 = input(P * RB), r1 = input(P * RB);
+    TCK(hipMemcpy(r1, r0, P * RB * 2, hipMemcpyDeviceToDevice));
+    auto residual = input(P * D), inj = input(4 * RB);
+    auto norm = dalloc(RB), gates = dalloc(P * 4);
+    auto partial0 = dalloc(P * 16), partial1 = dalloc(P * 16);
+    k_gr_scatter_norm_inj_bf16_v2<8, true, uint16_t, 5><<<4 * ((P + 7) / 8), 256>>>(
+        gates, nullptr, r0, residual, norm, rh, inj, partial0, D, P, 1e-6f);
+    launch_k_gr_scatter_norm_inj_bf16_v2_v1(4 * ((P + 1) / 2), 1, 1, 256, 0, gates,
+        nullptr, r1, residual, norm, rhp, inj, partial1, D, P, 1e-6f, nullptr, nullptr, pad);
+    TCK(hipMemcpy(packed.data(), rh, packed.size() * 2, hipMemcpyDeviceToHost));
+    TCK(hipMemcpy(padded.data(), rhp, padded.size() * 2, hipMemcpyDeviceToHost));
+    bool exact = dget(partial0, P * 16) == dget(partial1, P * 16);
+    for (int t = 0; t < P; t++)
+      for (int j = 0; j < stride; j++)
+        exact &= padded[t * stride + j] == (j < RB ? packed[t * RB + j] : 0xa5a5);
+    check("hc_scatter_padded_exact", exact ? 0 : 1, 0);
+    auto tmp = dalloc(P * GR);
+    std::vector<uint16_t> ref((P + 1) * GR, 0xa5a5), got = ref;
+    auto x0 = dup(ref), x1 = dup(got);
+    const int grid = ((P + 63) / 64) * 2;
+    k_gemm_wmma<64, 160, 2, 2, 2, 5, 64, 128><<<grid, 128>>>(rh, w, tmp, P, RB, GR, 1);
+    k_silu_scale<<<(P * GR + 255) / 256, 256>>>(tmp, 0.25f, P * GR);
+    k_f32_to_bf16_v4<<<(P * GR / 4 + 255) / 256, 256>>>(tmp, x0, GR, P, GR);
+    launch_k_gemm_wmma_v1(grid, 1, 1, 128, 0, rhp, w, nullptr, P, RB, GR, 1,
+                          nullptr, x1, nullptr, nullptr, stride, 0, 0, 0, 0, nullptr);
+    TCK(hipMemcpy(ref.data(), x0, ref.size() * 2, hipMemcpyDeviceToHost));
+    TCK(hipMemcpy(got.data(), x1, got.size() * 2, hipMemcpyDeviceToHost));
+    check("hc_down_silu_bf16_exact", ref == got ? 0 : 1, 0);
+
+    // Full-tile specialization must retain the four-branch accumulation order.
+    ref.resize(128 * D);
+    got.resize(ref.size());
+    auto y0 = dup(ref), y1 = dup(got);
+    k_gemm_wmma<128, 128, 4, 2, 2, 4, 32, 256, 1, 3><<<RB / 128, 256>>>(
+        x0, w, nullptr, 128, GR, RB, 2, rh, y0);
+    k_gemm_wmma<128, 128, 4, 2, 2, 4, 32, 256, 1, 3, true><<<RB / 128, 256>>>(
+        x1, w, nullptr, 128, GR, RB, 2, rhp, y1, nullptr, nullptr, 0, 0, 0, 0, 0, pad);
+    TCK(hipMemcpy(ref.data(), y0, ref.size() * 2, hipMemcpyDeviceToHost));
+    TCK(hipMemcpy(got.data(), y1, got.size() * 2, hipMemcpyDeviceToHost));
+    check("hc_up_full_bf16_exact", ref == got ? 0 : 1, 0);
+    for (auto p : {rh, rhp, r0, r1, residual, inj, w, x0, x1, y0, y1}) TCK(hipFree(p));
+    for (auto p : {tmp, norm, gates, partial0, partial1}) TCK(hipFree(p));
+  }
   // ---- 1b. BF16 HC scatter+norm and mixed sigmoid combine ----
   {
     const int P = 3, G = 4, N = 2560;
@@ -3815,6 +3870,32 @@ int main() {
              tname, mabsz, mrelz, mabs5z, tola, tolr,
              (mabsz <= tola && mrelz <= tolr) ? "PASS" : "FAIL");
       if (mabsz > tola || mrelz > tolr) fails++;
+      if (HQ == 24) {
+        // Exercise both the live and the empty final zone for a fused gate.
+        const int cols = HQ * DH, stride = cols + GpuModel::kOprojPad;
+        std::vector<uint16_t> gate((size_t)NSPARSE * 2 * cols);
+        for (auto& v : gate) v = bf16_bits(u9c());
+        auto dg = dup(gate);
+        bool exact = true;
+        for (int end : {NB_MAX, NB_MAX + B_ZONE}) {
+          std::vector<uint16_t> ref((size_t)NSPARSE * cols, 0);
+          std::vector<uint16_t> pad((size_t)NSPARSE * stride, 0xa5a5);
+          auto dr = dup(ref), dp = dup(pad);
+          for (int extra : {0, GpuModel::kOprojPad})
+            qsa_wmma_zone_st(paged, 1, dq + (size_t)FIRST * cols, dkc, dvct, doutz,
+                             dq16, dml, HKV, HQ, sel0, FIRST, NSPARSE, end, B_ZONE,
+                             dptab, nullptr, dg, extra ? dp : dr, false, extra);
+          TCK(hipMemcpy(ref.data(), dr, ref.size() * 2, hipMemcpyDeviceToHost));
+          TCK(hipMemcpy(pad.data(), dp, pad.size() * 2, hipMemcpyDeviceToHost));
+          for (int t = 0; t < NSPARSE; t++)
+            for (int j = 0; j < stride; j++)
+              exact &= pad[t * stride + j] == (j < cols ? ref[t * cols + j] : 0xa5a5);
+          TCK(hipFree(dr));
+          TCK(hipFree(dp));
+        }
+        check(paged ? "zone_pad_paged_exact" : "zone_pad_flat_exact", exact ? 0 : 1, 0);
+        TCK(hipFree(dg));
+      }
       TCK(hipFree(dq));
       TCK(hipFree(dkc));
       TCK(hipFree(dvc));
@@ -4616,6 +4697,23 @@ int main() {
       printf("%-28s s_bitexact=%d rel=%.3e  %s\n", "gdn_fused_gn_fp16",
              (int)s_exact, rel, ok ? "PASS" : "FAIL");
       fails += !ok;
+      constexpr int stride = ZS + GpuModel::kOprojPad;
+      std::vector<uint16_t> padded((size_t)P * stride, 0xa5a5);
+      uint16_t* dp = dup(padded);
+      TCK(hipMemcpy(ds2, hs0.data(), hs0.size() * sizeof(float), hipMemcpyHostToDevice));
+      for (int start : {0, 64}) {
+        const int count = start ? P - start : 64;
+        launch_k_gdn_fused_gn_v1(HV, 1, 1, 1024, 0, dx2 + start * QKV, dg + start * HV,
+                                 db + start * HV, ds2, dz + start * ZS, dgnw, 1e-6f, ZS,
+                                 dp + start * stride, count, QKV, stride, nullptr);
+      }
+      TCK(hipMemcpy(padded.data(), dp, padded.size() * 2, hipMemcpyDeviceToHost));
+      bool exact = dget(ds2, hs0.size()) == s2;
+      for (int t = 0; t < P; t++)
+        for (int j = 0; j < stride; j++)
+          exact &= padded[t * stride + j] == (j < ZS ? o2[t * ZS + j] : 0xa5a5);
+      check("gdn_gn_padded_cut_exact", exact ? 0 : 1, 0);
+      TCK(hipFree(dp));
       TCK(hipFree(dx1));
       TCK(hipFree(dx2));
       TCK(hipFree(dz));
@@ -5038,9 +5136,14 @@ int main() {
         if (memcmp(spf.data(), spt.data(), 512 * 4) != 0) p1_sel_bad++;
         TCK(hipFree(dtmax16)); TCK(hipFree(dsel_p1_full)); TCK(hipFree(dsel_p1_tmax));
       }
-      // Verify wmma32_q8 + select_tmax bitwise parity vs vg_q8 scores rounded to f16 + select_rs/2p
-      // (run on all `count` rows via chunked vg_q8 -> f16 reference)
+      // On gfx1151, v_fma_mix*_f16 rounds the final scale product once to
+      // FP16. Converting the VG kernel's FP32 output to FP16 would round twice
+      // at half-way points and can change the 512th block. Check both formats
+      // independently against integer dot products and an exact scale product.
       std::vector<uint16_t> hsc16((size_t)count * nb, 0);
+      std::vector<uint16_t> tiled((size_t)nb_blocks * count_pad * 128);
+      TCK(hipMemcpy(tiled.data(), dout_t, tiled.size() * 2, hipMemcpyDeviceToHost));
+      size_t mismatch32 = 0, mismatch16 = 0;
       float* dsc_chunk = dalloc((size_t)16 * nb);
       for (int off = 0; off < count; off += 16) {
         int c = std::min(16, count - off);
@@ -5049,8 +5152,22 @@ int main() {
         std::vector<float> hc = dget(dsc_chunk, (size_t)c * nb);
         for (int q = 0; q < c; q++) {
           int nq = std::min(nb, (first + off + q + 1) / 4);
-          for (int b = 0; b < nq; b++)
-            hsc16[(size_t)(off + q) * nb + b] = __half_as_ushort(__float2half_rn(hc[(size_t)q * nb + b]));
+          const int row = off + q;
+          for (int b = 0; b < nq; b++) {
+            float score = 0.f;
+            for (int h = 0; h < 4; h++) {
+              const int head = row * 4 + h;
+              int dot = 0;
+              for (int d = 0; d < 128; d++)
+                dot += (int)hq8[head * 128 + d] * (int)hk8[b * 128 + d];
+              score += fmaxf(0.f, (float)dot * (hqs[head] * hks[b]));
+            }
+            const double scaled = (double)score * 0.08838834764831845f;
+            const uint16_t bits = __builtin_bit_cast(uint16_t, (_Float16)scaled);
+            mismatch32 += hc[(size_t)q * nb + b] != (float)scaled;
+            mismatch16 += tiled[((size_t)(b / 128) * count_pad + row) * 128 + b % 128] != bits;
+            hsc16[(size_t)row * nb + b] = bits;
+          }
         }
       }
       uint16_t* dsc16 = dup(hsc16);
@@ -5062,10 +5179,11 @@ int main() {
       std::vector<int> a((size_t)count * 512), b((size_t)count * 512);
       TCK(hipMemcpy(a.data(), sel_ref, a.size() * 4, hipMemcpyDeviceToHost));
       TCK(hipMemcpy(b.data(), sel_fast, b.size() * 4, hipMemcpyDeviceToHost));
-      bool exact = (p1_bad == 0) && (p1_sel_bad == 0) && (memcmp(a.data(), b.data(), a.size() * 4) == 0);
-      printf("%-28s nb=%d cnt=%d first=%d ties=%d p1bad=%d selbad=%d exact=%d  %s\n",
-             "index_q8_wmma32_tmax", nb, count, first, (int)zero_ties, p1_bad, p1_sel_bad, (int)exact,
-             exact ? "PASS" : "FAIL");
+      bool exact = !mismatch32 && !mismatch16 && !p1_bad && !p1_sel_bad &&
+                   memcmp(a.data(), b.data(), a.size() * 4) == 0;
+      printf("%-28s nb=%d cnt=%d first=%d ties=%d p1bad=%d selbad=%d fp32=%zu fp16=%zu exact=%d  %s\n",
+             "index_q8_wmma32_tmax", nb, count, first, (int)zero_ties, p1_bad, p1_sel_bad,
+             mismatch32, mismatch16, (int)exact, exact ? "PASS" : "FAIL");
       if (!exact) fails17++;
       TCK(hipFree(dq8)); TCK(hipFree(dk8)); TCK(hipFree(dk8p));
       TCK(hipFree(dqs)); TCK(hipFree(dks)); TCK(hipFree(dksp));
@@ -5078,6 +5196,8 @@ int main() {
     run_wmma32_q8(4096, 67, 16000, false);
     run_wmma32_q8(16384, 65, 65000, false);
     run_wmma32_q8(16384, 35, 65000, true);
+    run_wmma32_q8(8192, 1536, 32768 - 1536, false);
+    run_wmma32_q8(32768, 384, 131072 - 384, false);
     fails += fails17;
   }
 

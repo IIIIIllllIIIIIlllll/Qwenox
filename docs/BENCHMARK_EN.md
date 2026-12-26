@@ -124,6 +124,53 @@ For reproduction, use an isolated test tree with only the repository's `2048.tok
 | GGUF off | 223.1 | 355.0 | 531.1 | 801.7 | 1309.0 | 1563.0 |
 | GGUF device | 256.4 | 393.5 | 559.9 | 877.5 | 1410.2 | 1633.0 |
 
+### 128K full prefill
+
+The following paths apply to 2560-wide models on `gfx1151`. Weight formats, KV precision and the selected block budget stay fixed.
+
+- Fused GDN gated normalization and the BF16 gate of fully zoned sparse QSA can write to the idle QKV workspace. Each row contains 6144 live BF16 values with a stride of 6208. hipBLASLt still accumulates K=6144. This requires at least 8192 rows, direct BF16 output, fused HC injection and no Hessian collection. Mixed dense and sparse QSA batches use packed rows. Set `QWENOX_OPROJ_PAD=0` to disable padding.
+- The HC down projection applies the 0.25 scale and SiLU in its epilogue, rounding FP32 to BF16 after activation. After fused injection saves the branch partials, vectorized normalization can reuse the FP32 workspace for 10240-wide BF16 residuals with a stride of 10304. Both projections use this layout. `QWENOX_OPROJ_PAD=0` also disables HC padding. BF16-only HC up projections can skip tail checks for full 128-row tiles.
+- Trellis MoE uses a wave XOR shuffle to assemble up-projection weights. The 128-row buckets write complete intermediate tiles into LDS and store only live rows in global memory. For at least 8192 queries and 4096–32768 key blocks the Q8 indexer batches up to 1536 rows within a 24 MiB score budget, excluding group maxima.
+
+The Linux command below links the same 131072-token input three times for separate measurements from an empty state. Set absolute paths for the weights, PLE, MTP and tokenizer in the root `service.conf`. The temporary directory contains links only and is removed on exit. For GGUF, change the format to `gguf` and use the chunk and cache settings in the table.
+
+```bash
+set -euo pipefail
+root=$PWD
+mkdir -p build/tmp
+tmp=$(mktemp -d build/tmp/pp128.XXXXXXXX)
+tmp=$root/$tmp
+trap 'rm -f -- "$tmp"/data/qsa-oracle/131072_{1,2,3}.tokens "$tmp/service.conf"; rmdir "$tmp/data/qsa-oracle" "$tmp/data" "$tmp"' EXIT
+mkdir -p "$tmp/data/qsa-oracle"
+ln -s "$root/service.conf" "$tmp/service.conf"
+for i in 1 2 3; do
+  ln -s "$root/data/qsa-oracle/131072.tokens" "$tmp/data/qsa-oracle/131072_$i.tokens"
+done
+(
+  cd "$tmp"
+  MAX_CONTEXT=131072 PREFILL_CHUNK=32768 QWENOX_DENSE_SHADOW=device \
+  QWENOX_BENCH_FORMAT=hgn BENCH_PREFILL_REPEATS=1 BENCH_INCREMENT=0 \
+  BENCH_DECODE_REPEATS=1 BENCH_DECODE_TOKENS=32 MTP_GAMMA=4 \
+  python3 "$root/tools/power/power_guard.py" --track-child --abort-on-violation \
+    -- "$root/build/qwenox-engine" --bench
+)
+```
+
+Use identical model, chunk size, cache, KV settings and input for both builds. Report all samples and divide total tokens by combined time for the weighted rate. A configuration meets the target if three consecutive `131072_*` runs each exceed 2000 tok/s. Use the same `--tokens-file` with `--ppl` to compare per-position losses and `--show --gen 32` to check generation after a long input.
+
+#### Single-sequence 128K results (tok/s)
+
+Linux 6.18.20, Ryzen AI MAX+ 395 / Radeon 8060S (`gfx1151`), TheRock 10.1.0. The model, MTP and PLE files match the increment benchmark above. Settings are paged BF16 KV, `PLE_URING=1`, `ROUTER_Q8=0`, `GGUF_NATIVE=bf16` and `GGUF_DENSE_Q6=0`. Timing excludes loading and warmup. Each row uses a fresh process and three consecutive runs.
+
+| Model | PREFILL_CHUNK | QWENOX_DENSE_SHADOW | Run 1 | Run 2 | Run 3 | Weighted average |
+|---|---:|---|---:|---:|---:|---:|
+| HGN HT43 | 32768 | 0 | 2025.4 | 2029.4 | 2028.1 | 2027.6 |
+| HGN HT43 | 32768 | device | 2037.1 | 2036.2 | 2035.5 | 2036.3 |
+| GGUF UD-Q4_K_XL | 24576 | 0 | 2025.7 | 2061.5 | 2033.0 | 2040.0 |
+| GGUF UD-Q4_K_XL | 16384 | 0 | 1990.7 | 2010.8 | 2009.3 | 2003.5 |
+
+One GGUF run with 16K chunks fell below target. GPU GTT samples were about 33.9 GiB for 24K chunks and 26.7 GiB for 16K chunks. GTT excludes some host-mapped weights and cannot measure total system memory requirements. These rates apply only to the single-sequence settings above.
+
 ### Other settings
 
 GGUF benchmarks also read `ROUTER_Q8`, `GGUF_NATIVE`, and `GGUF_DENSE_Q6` from `service.conf` and pass them to the engine. When comparing dense-weight formats, keep the model, KV type, context, concurrency, and other settings unchanged.

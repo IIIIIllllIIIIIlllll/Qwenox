@@ -67,6 +67,12 @@ GGUF 权重可在加载时重压缩稠密层以降低解码带宽占用（不影
 
 短增量 prefill 较多、内存充裕时，可在启动引擎前设置环境变量 `QWENOX_DENSE_SHADOW=device`，例如 `QWENOX_DENSE_SHADOW=device bash start_hgn.sh` 或 `QWENOX_DENSE_SHADOW=device bash start_gguf.sh`。它为注意力和共享专家的量化投影额外保存 BF16 副本，可能多占数 GiB。查看启动日志中的 `dense shadow:` 确认大小。默认关闭，取消变量或设为 `0` 并重启即可关闭。详见[基准对照方法](BENCHMARK.md#稠密权重的-bf16-缓存)。
 
+### 128K 单路预填充
+
+在 Linux `gfx1151` 上，Qwen3.8 Flash Next HT43 可用 `PREFILL_CHUNK=32768`，UD-Q4_K_XL 可用 `PREFILL_CHUNK=24576`。分块越大，预填充工作区越大。为视觉或并发留出空间时可减小分块。上述取值仅用于单路调优，启动器默认值及并发分块上限由原配置控制。
+
+大批次的 GDN、QSA 和 HC 投影自动使用带行间隔的 BF16 工作区。可在引擎启动前设置环境变量 `QWENOX_OPROJ_PAD=0` 单独关闭行距填充，无需改动模型文件。实测条件与复现方法见 [128K 完整预填充](BENCHMARK.md#128k-完整预填充)。
+
 ## 3. 启动网页启动器
 
 ### Windows

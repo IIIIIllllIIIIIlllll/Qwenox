@@ -5817,8 +5817,17 @@ struct GpuModel {
   static bool lt_bf16_on(int bit = 0) {
     return (lt_bf16_mask() & (1 << bit)) != 0;
   }
+  // Break the 12 KiB row stride of the 6144-wide output projection input.
+  // The extra cache line is padding only. GEMM still reduces exactly K values.
+  static constexpr int kOprojPad = 64;
+  bool pad_oproj(int P) const {
+    static const bool enabled = !env_zero("QWENOX_OPROJ_PAD") && !getenv("QWENOX_GEMM_RB");
+    return enabled && P >= 8192 && g_cfg.d == 2560 && gr_bf16 && lt_bf16_on(1) &&
+           inj_fuse_on() && hess_out_path_.empty();
+  }
+
   void gemm_lt_bf16_run(const uint16_t* wp, const uint16_t* xp, uint16_t* y_bf16,
-                        uint64_t N, uint64_t K, int P, uint64_t ldC = 0) {
+                        uint64_t N, uint64_t K, int P, uint64_t ldC = 0, bool padded = false) {
     static const bool split_n8k = !env_zero("QWENOX_LT_SPLITN");
     if (split_n8k && ldC == 0 && N == 8192 && K == 2048 && P >= 1024) {
       // On gfx1151, N=4096 K=2048 with ldC=8192 hits ~42 TFLOPS (hres[52]/[53])
@@ -5828,6 +5837,7 @@ struct GpuModel {
       return;
     }
     const uint64_t ldc = ldC ? ldC : N;
+    const uint64_t ldb = padded ? K + kOprojPad : K;
     static const bool lt_bucket = [] {
       const char* s = getenv("QWENOX_LT_BUCKET");
       return !s || strcmp(s, "0") != 0;
@@ -5835,7 +5845,9 @@ struct GpuModel {
     const int Pb = !lt_bucket ? P
                    : P < 1024  ? ((P + 63) / 64) * 64
                                : ((P + 255) / 256) * 256;
-    const uint64_t ldc_mix = (ldc == N) ? 0ULL : ((ldc << 48) ^ (ldc << 13) ^ 0x9e3779b97f4a7c15ULL);
+    // Padded and contiguous inputs require distinct descriptors and heuristics.
+    const uint64_t ldc_mix = padded ? (1ULL << 63) : (ldc == N) ? 0ULL
+        : ((ldc << 48) ^ (ldc << 13) ^ 0x9e3779b97f4a7c15ULL);
     uint64_t key = ((N << 40) ^ (K << 20) ^ (uint64_t)P) ^ ldc_mix;
     float one = 1.f, zero = 0.f;
     auto it = lt_algos_bf16.find(key);
@@ -5846,7 +5858,7 @@ struct GpuModel {
       hipblasLtMatmulDescSetAttribute(e.opd, HIPBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
       hipblasLtMatmulDescSetAttribute(e.opd, HIPBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
       hipblasLtMatrixLayoutCreate(&e.Al, HIP_R_16BF, K, N, K);
-      hipblasLtMatrixLayoutCreate(&e.Bl, HIP_R_16BF, K, P, K);
+      hipblasLtMatrixLayoutCreate(&e.Bl, HIP_R_16BF, K, P, ldb);
       hipblasLtMatrixLayoutCreate(&e.Cl, HIP_R_16BF, N, P, ldc);
       hipblasLtMatrixLayoutCreate(&e.Dl, HIP_R_16BF, N, P, ldc);
       const uint64_t bkey = ((N << 40) ^ (K << 20) ^ (uint64_t)Pb) ^ ldc_mix;
@@ -5855,7 +5867,7 @@ struct GpuModel {
         e.algo = bt->second;
       } else {
         hipblasLtMatrixLayout_t bBl, bCl, bDl;
-        hipblasLtMatrixLayoutCreate(&bBl, HIP_R_16BF, K, Pb, K);
+        hipblasLtMatrixLayoutCreate(&bBl, HIP_R_16BF, K, Pb, ldb);
         hipblasLtMatrixLayoutCreate(&bCl, HIP_R_16BF, N, Pb, ldc);
         hipblasLtMatrixLayoutCreate(&bDl, HIP_R_16BF, N, Pb, ldc);
         hipblasLtMatmulPreference_t pref;
@@ -6494,7 +6506,7 @@ struct GpuModel {
            ((((uintptr_t)d_t320b | (uintptr_t)d_xbf16b) & 15) == 0);
   }
   bool hc_up_fused(const WView& w, int P, const float* sc = nullptr,
-                   const float* hw = nullptr, bool x_ready = false) {
+                   const float* hw = nullptr, bool x_ready = false, int rh_pad = 0) {
     static const bool on = !env_zero("QWENOX_HC_FUSE") &&
                            getenv("QWENOX_GEMM_RB") == nullptr;
     const uint64_t N = w.rows, K = w.cols;
@@ -6512,7 +6524,10 @@ struct GpuModel {
     // between paired bm tiles (5.86 -> 3.67 ms at P=16384 with gm=1, bit-exact).
     const unsigned grid = (unsigned)(((P + 127) / 128) * (int)(N / 128));
     const int hc_gm = (N == 8192) ? 1 : 2;
-    launch_k_gemm_wmma_v7(grid, 1, 1, 256, 0, d_xbf16b, wp, hc_skip_xb_f32_ ? nullptr : d_xb, P, (int)K, (int)N, hc_gm, sc ? (const uint16_t*)d_Rb : d_Rhatbf16, d_xbf16, sc, hw, 0, 0, 0, 0, 0, g_str);
+    const uint16_t* rh = rh_pad ? reinterpret_cast<const uint16_t*>(d_Rhatb)
+                               : sc ? (const uint16_t*)d_Rb : d_Rhatbf16;
+    launch_k_gemm_wmma_v7(grid, 1, 1, 256, 0, d_xbf16b, wp, hc_skip_xb_f32_ ? nullptr : d_xb,
+                          P, (int)K, (int)N, hc_gm, rh, d_xbf16, sc, hw, 0, 0, 0, 0, 0, g_str, rh_pad);
     if (prof)
       p_gemm += std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - pt0)
@@ -6521,7 +6536,7 @@ struct GpuModel {
   }
 
   void gr_mix_b(const std::string& prefix, int P, float* hw = nullptr,
-                bool norhat = false) {
+                bool norhat = false, int rh_pad = 0) {
     char buf[128];
     snprintf(buf, sizeof buf, "%s.input_mix_weight_down.weight", prefix.c_str());
     static const bool mixsplit = !env_zero("QWENOX_HC_MIXSPLIT");
@@ -6678,6 +6693,25 @@ struct GpuModel {
           return;
         }
       }
+      // Feed the HC up projection directly from the down projection epilogue.
+      // Keep the FP32 accumulator through SiLU even with BF16 output enabled.
+      if (P >= 8192 && prefill_fused && gr_bf16 && bf16_hc_fuse &&
+          !getenv("QWENOX_GEMM_RB") && !getenv("QWENOX_GEMM_NO_K64") &&
+          wdn.rows == 320 && wdn.cols == 10240 && gr == 320 && gd == 2560 && br == 4) {
+        const uint16_t* wd = gemm_wbf16(wdn);
+        const uint16_t* rh = rh_pad ? reinterpret_cast<const uint16_t*>(d_Rhatb) : d_Rhatbf16;
+        launch_k_gemm_wmma_v1((unsigned)(((P + 63) / 64) * 2), 1, 1, 128, 0, rh, wd,
+                              nullptr, P, rb, gr, 1, nullptr, d_xbf16b, nullptr, nullptr,
+                              rb + rh_pad, 0, 0, 0, 0, g_str);
+        snprintf(buf, sizeof buf, "%s.input_mix_weight_up.weight", prefix.c_str());
+        if (hc_up_fused(wview(ckpt.at(buf)), P, nullptr, nullptr, /*x_ready=*/true, rh_pad)) {
+          xf16_src = d_xb;
+          xf16_xs = xf16_K = gd;
+          xf16_P = P;
+          return;
+        }
+      }
+      if (rh_pad) throw std::runtime_error("HC padded mix requires fused 10240 x 320 projections");
       gemm(wdn, d_Rhatb, d_t320b, P, 0,
            gr_bf16 ? d_Rhatbf16 : nullptr);
     }
@@ -6838,6 +6872,7 @@ struct GpuModel {
       throw std::runtime_error("gr_write_read_b: fused HC write but read site can't fuse");
     if (!wn && have_p && !write_done)  // partials exist but this site can't fuse (defensive)
       launch_k_inj_psum((P * 4 + 255) / 256, 1, 1, 256, 0, d_injp[injp_cur], d_w4b, P, g_str);
+    int rh_pad = 0;
     if (wn) {
       static bool said = false;
       if (!said) { said = true; fprintf(stderr, "[hc-inj-fuse] on (inject GEMM folded into scatter_norm)\n"); }
@@ -6981,9 +7016,17 @@ struct GpuModel {
         KP_SUB("hc:scat");
         if (scat_vec && (g_cfg.d == 2560 || g_cfg.d == 2048) && P >= 1024) {
           if (g_cfg.d == 2560) {
-            if (y16)
-              launch_k_gr_scatter_norm_inj_bf16_v2_v1(4 * ((P + 7) / 8), 1, 1, 256, 0, pfull, pin, (uint16_t*)d_Rb, (const uint16_t*)y, hw, rh, wn, d_injp[nxt], g_cfg.d, P, g_cfg.norm_eps, sc, g_str);
-            else
+            if (y16) {
+              // Injection partials are already saved. Only HC down/up consume
+              // this Rhat, so reuse the idle FP32 buffer for padded BF16 rows.
+              if (!nr && d_Rb != d_Rhatb && g_cfg.gr_rank == 320 && pad_oproj(P) &&
+                  !getenv("QWENOX_GEMM_NO_K64") && !env_zero("QWENOX_HC_FUSE"))
+                rh_pad = kOprojPad;
+              uint16_t* dst = rh_pad ? reinterpret_cast<uint16_t*>(d_Rhatb) : rh;
+              launch_k_gr_scatter_norm_inj_bf16_v2_v1(4 * ((P + 1) / 2), 1, 1, 256, 0, pfull,
+                  pin, (uint16_t*)d_Rb, (const uint16_t*)y, hw, dst, wn, d_injp[nxt], g_cfg.d,
+                  P, g_cfg.norm_eps, sc, g_str, rh_pad);
+            } else
               launch_k_gr_scatter_norm_inj_bf16_v2_v2(4 * ((P + 7) / 8), 1, 1, 256, 0, pfull, pin, (uint16_t*)d_Rb, y, hw, rh, wn, d_injp[nxt], g_cfg.d, P, g_cfg.norm_eps, sc, g_str);
           } else {
             if (y16)
@@ -7010,7 +7053,7 @@ struct GpuModel {
       launch_k_gr_scatter_norm_b_v2(4 * P, 1, 1, 1024, 0, d_w4b, d_Rb, d_yb, hw, d_Rhatb, g_cfg.d, g_cfg.branches, P, g_cfg.norm_eps, nullptr, cdir, csc, g_str);
     if (!wn) injp_cur = -1;
     if (xf16_src == d_Rhatb) xf16_src = nullptr;
-    gr_mix_b(read_prefix, P, hw, wn && hc_norhat(P));
+    gr_mix_b(read_prefix, P, hw, wn && hc_norhat(P), rh_pad);
     df2_hc_capture(write_prefix, P);
   }
 
@@ -7192,7 +7235,8 @@ struct GpuModel {
     KP_SUB_END();
     return ab_is_merged;
   }
-  void gdn_proj_out_b(int l, int P, float* convb, float* yb, uint16_t* xbf16b) {
+  void gdn_proj_out_b(int l, int P, float* convb, float* yb, uint16_t* xbf16b,
+                      bool padded = false) {
     char buf[128];
     KP_SUB("gdn:oproj");
     if (xbf16b) hess_acc_bf16_l(l, "attn_out", xbf16b, P, g_cfg.gdn_v());
@@ -7200,8 +7244,12 @@ struct GpuModel {
     snprintf(buf, sizeof buf, "layers.%d.linear_attn.out_proj.weight", l);
     const bool direct_yb16 = P >= 1024 && lt_bf16_on(1) && gr_bf16 && inj_fuse_on() &&
                              yb == d_yb && !getenv("QWENOX_GEMM_RB");
-    gemm(wview(ckpt.at(buf)), convb + 4096, yb, P, g_cfg.gdn_nqkv() /*row stride*/,
-         xbf16b, direct_yb16 ? (uint16_t*)yb : nullptr);
+    const WView w = wview(ckpt.at(buf));
+    if (padded)
+      gemm_lt_bf16_run(gemm_wbf16(w), xbf16b, (uint16_t*)yb, w.rows, w.cols, P, 0, true);
+    else
+      gemm(w, convb + 4096, yb, P, g_cfg.gdn_nqkv() /*row stride*/,
+           xbf16b, direct_yb16 ? (uint16_t*)yb : nullptr);
     if (direct_yb16) yb_bf16_ = true;
     KP_SUB_END();
   }
@@ -7411,7 +7459,8 @@ struct GpuModel {
       static const bool gdn_fused_gn_on = !env_zero("QWENOX_GDN_FUSED_GN");
       const bool gdn_sk2 = !state_only && !lt_bf16_on(1) && sk_fuse && sk_gemm_ok &&
                            gemm_splitk_on() && g_cfg.d == 2560 && gv == 6144 && P >= 8192 && d_skx;
-      uint16_t* const gdn_op_in = gdn_sk2 ? d_skx : xbf16b;
+      int out_stride = gv;
+      uint16_t* gdn_op_in = gdn_sk2 ? d_skx : xbf16b;
       bool gdn_gn_done = false;
       KP_SUB("gdn:scan");
       if (usnap && P <= 65) {
@@ -7436,6 +7485,12 @@ struct GpuModel {
 #else
         const bool fuse_gn = gdn_fused_gn_on && gdn_conv_f16 && !gdn_sk2 && !state_only;
 #endif
+        // Convolution and its state saves have consumed qkvb on g_str.
+        // Its P x nqkv float allocation fits P x (gv + 64) BF16 values.
+        if (fuse_gn && !r0 && gv == 6144 && yb == d_yb && pad_oproj(P)) {
+          out_stride += kOprojPad;
+          gdn_op_in = reinterpret_cast<uint16_t*>(qkvb);
+        }
         const uint16_t* const zb16 = reinterpret_cast<const uint16_t*>(zb);
         // one launch for all of P unless in-pass cuts split the recurrent scan
         if (cutr && bs == bound_ && !chunk_cuts_.empty()) {
@@ -7445,7 +7500,7 @@ struct GpuModel {
             if (seg > 0) {
               if (fuse_gn) {
                 const uint16_t* c16 = reinterpret_cast<const uint16_t*>(convb) + (size_t)prev * nqkv;
-                launch_k_gdn_fused_gn_v1(hv, 1, 1, 1024, 0, c16, g48b + (size_t)prev * hv, beta48b + (size_t)prev * hv, S, zb16 + (size_t)prev * gv, gnw, g_cfg.norm_eps, gv, gdn_op_in + (size_t)prev * gv, seg, nqkv, g_str);
+                launch_k_gdn_fused_gn_v1(hv, 1, 1, 1024, 0, c16, g48b + (size_t)prev * hv, beta48b + (size_t)prev * hv, S, zb16 + (size_t)prev * gv, gnw, g_cfg.norm_eps, gv, gdn_op_in + (size_t)prev * out_stride, seg, nqkv, out_stride, g_str);
               } else if (gdn_conv_f16) {
                 uint16_t* c16 = reinterpret_cast<uint16_t*>(convb) + (size_t)prev * nqkv;
                 launch_k_gdn_fused_v1(hv, 1, 1, 1024, 0, c16, g48b + (size_t)prev * hv, beta48b + (size_t)prev * hv, S, c16, seg, nqkv, g_str);
@@ -7467,7 +7522,7 @@ struct GpuModel {
           if (prev < P) {
             if (fuse_gn) {
               const uint16_t* c16 = reinterpret_cast<const uint16_t*>(convb) + (size_t)prev * nqkv;
-              launch_k_gdn_fused_gn_v1(hv, 1, 1, 1024, 0, c16, g48b + (size_t)prev * hv, beta48b + (size_t)prev * hv, S, zb16 + (size_t)prev * gv, gnw, g_cfg.norm_eps, gv, gdn_op_in + (size_t)prev * gv, P - prev, nqkv, g_str);
+              launch_k_gdn_fused_gn_v1(hv, 1, 1, 1024, 0, c16, g48b + (size_t)prev * hv, beta48b + (size_t)prev * hv, S, zb16 + (size_t)prev * gv, gnw, g_cfg.norm_eps, gv, gdn_op_in + (size_t)prev * out_stride, P - prev, nqkv, out_stride, g_str);
             } else if (gdn_conv_f16) {
               uint16_t* c16 = reinterpret_cast<uint16_t*>(convb) + (size_t)prev * nqkv;
               launch_k_gdn_fused_v1(hv, 1, 1, 1024, 0, c16, g48b + (size_t)prev * hv, beta48b + (size_t)prev * hv, S, c16, P - prev, nqkv, g_str);
@@ -7478,7 +7533,7 @@ struct GpuModel {
           if (fuse_gn) gdn_gn_done = true;
         } else if (fuse_gn) {
           const uint16_t* c16 = reinterpret_cast<const uint16_t*>(convb);
-          launch_k_gdn_fused_gn_v1(hv, 1, 1, 1024, 0, c16, g48b, beta48b, S, zb16, gnw, g_cfg.norm_eps, gv, gdn_op_in, P, nqkv, g_str);
+          launch_k_gdn_fused_gn_v1(hv, 1, 1, 1024, 0, c16, g48b, beta48b, S, zb16, gnw, g_cfg.norm_eps, gv, gdn_op_in, P, nqkv, out_stride, g_str);
           gdn_gn_done = true;
         } else if (gdn_conv_f16) {
           uint16_t* c16 = reinterpret_cast<uint16_t*>(convb);
@@ -7548,7 +7603,7 @@ struct GpuModel {
           launch_k_gdn_gatednorm_b_v1(hv, (P + 31) / 32, 1, 128, 0, convb + 4096, zb, gnw, nullptr, g_cfg.norm_eps, nqkv, gv, gdn_op_in, P, g_str);
         KP_SUB_END();
       }
-      if (!state_only) gdn_proj_out_b(l, P, convb, yb, gdn_op_in);
+      if (!state_only) gdn_proj_out_b(l, P, convb, yb, gdn_op_in, out_stride != gv);
       return;
     }
     if (state_only)
@@ -7653,7 +7708,7 @@ struct GpuModel {
                    const int* ptab = nullptr, const int* dvb = nullptr,
                    int row0 = 0, int spec_ovr = -1, bool expanded_q8 = false,
                    const uint16_t* qg_bf16 = nullptr,
-                   uint16_t* out_bf16 = nullptr) {
+                   uint16_t* out_bf16 = nullptr, bool* padded = nullptr) {
     // D2-S1c: row0 shifts the batch-local row bases of the [BP] workspaces
     // (d_qsb/d_attnb/d_iselected) so one segment of a multi-segment verify
     // batch reads/writes only its own rows; spec_ovr >= 0 overrides the
@@ -7734,13 +7789,17 @@ struct GpuModel {
                 reinterpret_cast<float2*>(d_kbb + (size_t)row0 * 512);
             const uint16_t* const z_qg =
                 f_qg ? (f_qg + sp_off * (size_t)(2 * qq)) : nullptr;
-            uint16_t* const z_out =
-                f_out ? (f_out + sp_off * (size_t)qq) : nullptr;
+            // Only a wholly zoned batch may use the padded projection input.
+            // Mixed dense/sparse batches share the original packed output.
+            const bool pad = padded && fuse_gate && !sp_off && !dense_P && hq == 24 && hkv == 2;
+            if (pad) *padded = true;
+            uint16_t* const z_out = pad ? reinterpret_cast<uint16_t*>(d_qkvb)
+                                       : f_out ? (f_out + sp_off * (size_t)qq) : nullptr;
             qsa_wmma_zone_st(ptab != nullptr, qsa_kvt_id<KVT>(),
                              qsb + sp_off * qq, kc, vc_transposed,
                              attnb + sp_off * qq, q16_ws, ml_ws, hkv, hq, sel,
                              first_abs, nsparse, nb_max, b_zone, ptab, g_str,
-                             z_qg, z_out, zone_u2);
+                             z_qg, z_out, zone_u2, pad ? kOprojPad : 0);
           } else if (qsa_union8 > 0 && hq / hkv == 8 && !dvb &&
                      (qsa_union8 >= 2 || base + P > 65536)) {
             const int ga = (first_abs + 7) & ~7;
@@ -8205,8 +8264,12 @@ struct GpuModel {
       return false;
     const int nb_blocks = (nb + 127) / 128;
     const int tmax_stride = nb_blocks * 8;
-    int ib = (12 * 1024 * 1024) / (std::max(1, nb_blocks) * 256) / 32 * 32;
-    ib = std::max(64, std::min(512, ib));
+    // More query tiles per launch for long prefill. Keep the score tiles
+    // within 24 MiB on gfx1151 and preserve each row's absolute causal limit.
+    const bool wide = total_count >= 8192 && nb >= 4096 && nb <= 32768;
+    const int budget = (wide ? 24 : 12) * 1024 * 1024;
+    const int rows = budget / (nb_blocks * 256) / 32 * 32;
+    const int ib = std::clamp(rows, 64, wide ? 1536 : 512);
     const size_t iscores_cap =
         (size_t)std::min(maxctx, INDEX_BATCH) * 4 * index_blocks * 4;
     const int max_cpad = std::min(ib, (total_count + 31) & ~31);
@@ -8849,6 +8912,7 @@ struct GpuModel {
     KvSeqTable& seq = slot_kv_seq(bs);
     const int* const ptabc = slot_ptab_eff(bs, P);
     const int sovr = vseg ? (slot_spec_snap(bs) ? 1 : 0) : -1;
+    bool padded = false;
     const uint16_t* attn_bf = nullptr;  // gated o_proj input already in bf16
     static const bool gate_bf16_on = !env_zero("QWENOX_QSA_GATE_BF16");
     const bool verify_qsa = spec_row_invariant &&
@@ -9158,11 +9222,13 @@ struct GpuModel {
         KP_SUB_END();
         if (defer_attn) return;  // KV is stored; attention + gate batched later
         KP_SUB("qsa:flash");
-        gate_fused_done = qsa_flash_b(kc, vc, P, dense_P, base, vct, ptabc, dvb, r0, sovr, false, fg_qg, fg_out);
+        const bool allow_pad = !vseg && !state_only && !r0 && yb == d_yb && pad_oproj(P);
+        gate_fused_done = qsa_flash_b(kc, vc, P, dense_P, base, vct, ptabc, dvb, r0, sovr,
+                                      false, fg_qg, fg_out, allow_pad ? &padded : nullptr);
         KP_SUB_END();
       }
       if (gate_fused_done) {
-        attn_bf = xbf16b;
+        attn_bf = padded ? reinterpret_cast<const uint16_t*>(d_qkvb) : xbf16b;
       } else {
         KP_SUB("qsa:gate");
         if (gate_bf16) {  // see qsplit above
@@ -9239,8 +9305,11 @@ struct GpuModel {
     snprintf(buf, sizeof buf, "layers.%d.self_attn.o_proj.weight", l);
     const bool direct_yb16 = P >= 1024 && lt_bf16_on(1) && gr_bf16 && inj_fuse_on() &&
                              !vseg && yb == d_yb && !getenv("QWENOX_GEMM_RB");
-    gemm(wview(ckpt.at(buf)), attnb, yb, P, 0, attn_bf,
-         direct_yb16 ? (uint16_t*)yb : nullptr);
+    const WView w = wview(ckpt.at(buf));
+    if (padded)
+      gemm_lt_bf16_run(gemm_wbf16(w), attn_bf, (uint16_t*)yb, w.rows, w.cols, P, 0, true);
+    else
+      gemm(w, attnb, yb, P, 0, attn_bf, direct_yb16 ? (uint16_t*)yb : nullptr);
     if (direct_yb16) yb_bf16_ = true;
     KP_SUB_END();
     }

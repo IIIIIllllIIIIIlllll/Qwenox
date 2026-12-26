@@ -68,6 +68,12 @@ If your filenames or directories differ from the defaults, change them in the we
 
 For frequent short prefill increments on systems with spare memory, set `QWENOX_DENSE_SHADOW=device` before launching the engine. Run `QWENOX_DENSE_SHADOW=device bash start_hgn.sh` or `QWENOX_DENSE_SHADOW=device bash start_gguf.sh`. The engine keeps BF16 copies of quantized attention and shared expert projections, which can require several extra GiB. Check the `dense shadow:` startup line for the size. The cache defaults to off. To disable it, unset the variable or set it to `0` and restart. See the [benchmark comparison](BENCHMARK_EN.md#bf16-cache-for-dense-weights).
 
+### Single-sequence 128K prefill
+
+On Linux `gfx1151`, try `PREFILL_CHUNK=32768` for Qwen3.8 Flash Next HT43 or `PREFILL_CHUNK=24576` for UD-Q4_K_XL. Larger chunks require a larger prefill workspace. Reduce the chunk size to leave room for vision or concurrent requests. These settings target single-sequence performance. The launcher defaults and concurrent chunk cap follow the deployment configuration.
+
+Large GDN, QSA and HC projections automatically use padded BF16 rows when eligible. To disable row padding alone, set `QWENOX_OPROJ_PAD=0` before starting the engine. No model file changes are required. See [128K full prefill](BENCHMARK_EN.md#128k-full-prefill) for the test conditions and reproduction steps.
+
 ## 3. Start the Web Launcher
 
 ### Windows

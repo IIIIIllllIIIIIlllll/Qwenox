@@ -187,7 +187,8 @@ QWENOX_TU_API void qsa_wmma_zone_st(bool paged, int kvt, const float* q_sparse,
                                     int nsparse, int nb_max, int b_zone,
                                     const int* ptab, hipStream_t st,
                                     const uint16_t* qg_bf16,
-                                    uint16_t* out_bf16, bool use_u2) {
+                                    uint16_t* out_bf16, bool use_u2,
+                                    int out_pad QWENOX_DEF_ARG(0)) {
   const size_t tot4 = (size_t)nsparse * hq * 64;
   const unsigned pgrid = (unsigned)std::min<size_t>(1024, (tot4 + 255) / 256);
   if (kvt == 2)
@@ -206,7 +207,7 @@ QWENOX_TU_API void qsa_wmma_zone_st(bool paged, int kvt, const float* q_sparse,
           k_qsa_wmma_zone<PG, KV, HQK, true><<<(unsigned)nsparse, 128, 0, st>>>( \
               q16_ws, (const KV*)kc, vct, out_sparse, ml_ws, sel_sparse,       \
               first_abs, nsparse, hkv, hq, kvh, z * b_zone, (z + 1) * b_zone,  \
-              nb_max, ptab, qg_bf16, out_bf16);                                \
+              nb_max, ptab, qg_bf16, out_bf16, out_pad);                       \
         else                                                                   \
           k_qsa_wmma_zone<PG, KV, HQK, false><<<(unsigned)nsparse, 128, 0, st>>>( \
               q16_ws, (const KV*)kc, vct, out_sparse, ml_ws, sel_sparse,       \

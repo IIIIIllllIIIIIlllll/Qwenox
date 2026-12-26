@@ -837,14 +837,14 @@ __global__ void __launch_bounds__(256) k_gr_scatter_norm_inj_bf16(
 // Vectorized 2xBF16 (dword-coalesced) variant of k_gr_scatter_norm_inj_bf16 for
 // d == J*512 (J=5: 2560, J=4: 2048), !Cvec: Jx uint32_t (2 BF16) loads/stores
 // per thread (full 128B cache-line coalescing per wave32), warp-shuffle RMS
-// reduction (1 barrier vs 8), and T=8 weight amortization. Opt-out: QWENOX_SCAT_VEC=0.
+// reduction and T-token weight reuse (T=2 for 2560-wide BF16 inputs). Opt-out: QWENOX_SCAT_VEC=0.
 template <int T, bool Write = true, class TY = float, int J = 5>
 __global__ void __launch_bounds__(256) k_gr_scatter_norm_inj_bf16_v2(
     const float* __restrict__ pfull, const float* __restrict__ pin,
     uint16_t* __restrict__ R, const TY* __restrict__ y,
     const float* __restrict__ w, uint16_t* __restrict__ Rhat,
     const uint16_t* __restrict__ winj, float* __restrict__ pout, int d, int P,
-    float eps, float* __restrict__ sc = nullptr) {
+    float eps, float* __restrict__ sc = nullptr, int rh_pad = 0) {
   const int b = blockIdx.x & 3;
   const int t0 = (blockIdx.x >> 2) * T;
   const int lane = threadIdx.x;
@@ -882,7 +882,7 @@ __global__ void __launch_bounds__(256) k_gr_scatter_norm_inj_bf16_v2(
     if (t >= P) break;
     uint32_t* Rg2 = reinterpret_cast<uint32_t*>(R + ((size_t)t * 4 + b) * d);
     const TY* yg = Write ? y + (size_t)t * d : nullptr;
-    uint32_t* og2 = Rhat ? reinterpret_cast<uint32_t*>(Rhat + ((size_t)t * 4 + b) * d) : nullptr;
+    uint32_t* og2 = Rhat ? reinterpret_cast<uint32_t*>(Rhat + (size_t)t * (4 * d + rh_pad) + b * d) : nullptr;
     const float inject = Write ? s_inj[i] : 0.f;
     float values[2 * J];
     float ss = 0.f;
@@ -3283,7 +3283,7 @@ __global__ void __launch_bounds__(128)
                     int nsparse, int hkv, int hq, int kvh, int blo, int bhi,
                     int nb_max, const int* __restrict__ ptab = nullptr,
                     const uint16_t* __restrict__ qg_bf16 = nullptr,
-                    uint16_t* __restrict__ out_bf16 = nullptr) {
+                    uint16_t* __restrict__ out_bf16 = nullptr, int out_pad = 0) {
   (void)ptab;
   constexpr int dh = 256;
   const int qidx = (int)blockIdx.x;
@@ -3348,9 +3348,8 @@ __global__ void __launch_bounds__(128)
           const uint16_t o1 = f2bf(v.y / (1.f + expf(-__uint_as_float(u.x & 0xFFFF0000u))));
           const uint16_t o2 = f2bf(v.z / (1.f + expf(-__uint_as_float((u.y & 0xFFFFu) << 16))));
           const uint16_t o3 = f2bf(v.w / (1.f + expf(-__uint_as_float(u.y & 0xFFFF0000u))));
-          *reinterpret_cast<uint2*>(out_bf16 +
-                                    ((size_t)qidx * hq + h_abs) * dh +
-                                    64 * w + dq) =
+          *reinterpret_cast<uint2*>(out_bf16 + (size_t)qidx * (hq * dh + out_pad) +
+                                    h_abs * dh + 64 * w + dq) =
               make_uint2((uint32_t)o0 | ((uint32_t)o1 << 16),
                          (uint32_t)o2 | ((uint32_t)o3 << 16));
         }
@@ -3620,9 +3619,8 @@ __global__ void __launch_bounds__(128)
         const uint16_t o1 = f2bf(cur_v.y / (1.f + expf(-__uint_as_float(u.x & 0xFFFF0000u))));
         const uint16_t o2 = f2bf(cur_v.z / (1.f + expf(-__uint_as_float((u.y & 0xFFFFu) << 16))));
         const uint16_t o3 = f2bf(cur_v.w / (1.f + expf(-__uint_as_float(u.y & 0xFFFF0000u))));
-        *reinterpret_cast<uint2*>(out_bf16 +
-                                  ((size_t)qidx * hq + h_abs) * dh +
-                                  64 * w + dq) =
+        *reinterpret_cast<uint2*>(out_bf16 + (size_t)qidx * (hq * dh + out_pad) +
+                                  h_abs * dh + 64 * w + dq) =
             make_uint2((uint32_t)o0 | ((uint32_t)o1 << 16),
                        (uint32_t)o2 | ((uint32_t)o3 << 16));
         continue;
@@ -4234,7 +4232,7 @@ __device__ __forceinline__ uint4 gw_stage_normA(const uint16_t* p, int arow,
 // shapes (o_proj L2 hit 13.6%, served from MALL/DRAM). Same LDS double
 // buffer, same K order -> bit-identical to PF=1.
 template <int BM, int BP, int MW, int PW, int WM, int WP, int KST, int NT,
-          int Epi = 0, int PF = 1>
+          int Epi = 0, int PF = 1, bool FullHcUp = false>
 __global__ void __launch_bounds__(NT)
     k_gemm_wmma(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W,
                 float* __restrict__ Y, int P, int K, int N, int gm,
@@ -4247,7 +4245,19 @@ __global__ void __launch_bounds__(NT)
                 unsigned ldA = 0, unsigned ldB = 0,
                 // aggr 10-05: blockIdx.y slices (one launch for several
                 // independent K-slice GEMMs): X += y*zX, W += y*zW, Y += y*zY.
-                unsigned zX = 0, unsigned zW = 0, size_t zY = 0) {
+                unsigned zX = 0, unsigned zW = 0, size_t zY = 0, int rh_pad = 0) {
+  // Full HC up tiles consume materialized Rhat and only emit BF16.
+  // The wrapper checks the shape and excludes K slices and partial tiles.
+  if constexpr (FullHcUp) {
+    static_assert(Epi == 1 && BM == 128 && BP == 128, "HC up tile");
+    Y = nullptr;
+    Sc = nullptr;
+    Hw = nullptr;
+    K = 320;
+    N = 10240;
+    ldA = ldB = zX = zW = 0;
+    zY = 0;
+  }
   static_assert(Epi != 1 || (WP == 4 && PW * WP * 16 == BP), "hc epi layout");
   if (zX | zW | zY) {
     X += (size_t)blockIdx.y * zX;
@@ -4437,8 +4447,8 @@ __global__ void __launch_bounds__(NT)
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
         const int p = p0 + e;
-        if (p < P) {
-          const uint16_t* Rt = Rh + (size_t)p * 4 * d + c;
+        if (FullHcUp || p < P) {
+          const uint16_t* Rt = Rh + (size_t)p * (4 * d + rh_pad) + c;
           float4 s4 = make_float4(1.f, 1.f, 1.f, 1.f);
           if (Sc) s4 = __ldg((const float4*)(Sc + (size_t)p * 4));
           const float sv[4] = {s4.x, s4.y, s4.z, s4.w};
@@ -4470,7 +4480,11 @@ __global__ void __launch_bounds__(NT)
             // Epi==3（B3 split-K 第二片）：原子加进第一片已写好的 Y。每个
             // 输出元素两次 launch 各属唯一 CTA → 恰好一次 RMW，跨 run 逐
             // bit 确定；与全 K 顺序不同（非逐 bit，KLD 门槛）。
-            if constexpr (Epi == 3)
+            if constexpr (Epi == 4) {
+              // Match k_silu_scale followed by k_f32_to_bf16_v4. Round once.
+              const float x = acc[i][j][e] * 0.25f;
+              Yb[(size_t)(p0 + e) * N + n] = gw_f2bf(x / (1.f + expf(-x)));
+            } else if constexpr (Epi == 3)
               Y[(size_t)(p0 + e) * N + n] += acc[i][j][e];
             else
               Y[(size_t)(p0 + e) * N + n] = acc[i][j][e];
@@ -4618,8 +4632,14 @@ QWENOX_TU_API void launch_k_gemm_wmma_v4(int gx, int gy, int gz, int nb, int lds
   k_gemm_wmma<128, 128, 2, 2, 4, 4, 32, 128, 0, 1><<<dim3(gx, gy, gz), nb, lds, st_>>>(X, W, Y, P, K, N, gm, Rh, Yb, Sc, Hw, ldA, ldB, zX, zW, zY);
 }
 QWENOX_TU_API void launch_k_gemm_wmma_v7(int gx, int gy, int gz, int nb, int lds, const uint16_t* X, const uint16_t* W, float* Y, int P, int K, int N, int gm, const uint16_t* Rh, uint16_t* Yb, const float* Sc, const float* Hw, unsigned ldA, unsigned ldB, unsigned zX, unsigned zW, size_t zY,
-                               hipStream_t st_) {
-  k_gemm_wmma<128, 128, 4, 2, 2, 4, 32, 256, 1, 3><<<dim3(gx, gy, gz), nb, lds, st_>>>(X, W, Y, P, K, N, gm, Rh, Yb, Sc, Hw, ldA, ldB, zX, zW, zY);
+                               hipStream_t st_, int rh_pad QWENOX_DEF_ARG(0)) {
+  if (!Y && !Sc && K == 320 && N == 10240 && P >= 8192 && P % 128 == 0 &&
+      !ldA && !ldB && !zX && !zW && !zY) {
+    k_gemm_wmma<128, 128, 4, 2, 2, 4, 32, 256, 1, 3, true>
+        <<<dim3(gx, gy, gz), nb, lds, st_>>>(X, W, Y, P, K, N, gm, Rh, Yb, nullptr, nullptr, 0, 0, 0, 0, 0, rh_pad);
+    return;
+  }
+  k_gemm_wmma<128, 128, 4, 2, 2, 4, 32, 256, 1, 3><<<dim3(gx, gy, gz), nb, lds, st_>>>(X, W, Y, P, K, N, gm, Rh, Yb, Sc, Hw, ldA, ldB, zX, zW, zY, rh_pad);
 }
 QWENOX_TU_API void launch_k_gemm_wmma_v6(int gx, int gy, int gz, int nb, int lds, const uint16_t* X, const uint16_t* W, float* Y, int P, int K, int N, int gm, const uint16_t* Rh, uint16_t* Yb, const float* Sc, const float* Hw, unsigned ldA, unsigned ldB, unsigned zX, unsigned zW, size_t zY,
                                hipStream_t st_) {
@@ -4639,6 +4659,11 @@ QWENOX_TU_API void launch_k_gemm_wmma_v3(int gx, int gy, int gz, int nb, int lds
 }
 QWENOX_TU_API void launch_k_gemm_wmma_v1(int gx, int gy, int gz, int nb, int lds, const uint16_t* X, const uint16_t* W, float* Y, int P, int K, int N, int gm, const uint16_t* Rh, uint16_t* Yb, const float* Sc, const float* Hw, unsigned ldA, unsigned ldB, unsigned zX, unsigned zW, size_t zY,
                                hipStream_t st_) {
+  if (Yb && !Y) {
+    k_gemm_wmma<64, 160, 2, 2, 2, 5, 64, 128, 4, 1>
+        <<<dim3(gx, gy, gz), nb, lds, st_>>>(X, W, Y, P, K, N, gm, Rh, Yb, Sc, Hw, ldA, ldB);
+    return;
+  }
   k_gemm_wmma<64, 160, 2, 2, 2, 5, 64, 128, 0, 1><<<dim3(gx, gy, gz), nb, lds, st_>>>(X, W, Y, P, K, N, gm, Rh, Yb, Sc, Hw, ldA, ldB, zX, zW, zY);
 }
 QWENOX_TU_API void launch_k_gemm_wmma_v8(int gx, int gy, int gz, int nb, int lds, const uint16_t* X, const uint16_t* W, float* Y, int P, int K, int N, int gm, const uint16_t* Rh, uint16_t* Yb, const float* Sc, const float* Hw, unsigned ldA, unsigned ldB, unsigned zX, unsigned zW, size_t zY,
@@ -4710,8 +4735,8 @@ QWENOX_TU_API void launch_k_gr_scatter_norm_inj_bf16_v2_v2(int gx, int gy, int g
   k_gr_scatter_norm_inj_bf16_v2<8, true, float, 5><<<dim3(gx, gy, gz), nb, lds, st_>>>(pfull, pin, R, y, w, Rhat, winj, pout, d, P, eps, sc);
 }
 QWENOX_TU_API void launch_k_gr_scatter_norm_inj_bf16_v2_v1(int gx, int gy, int gz, int nb, int lds, const float* pfull, const float* pin, uint16_t* R, const uint16_t* y, const float* w, uint16_t* Rhat, const uint16_t* winj, float* pout, int d, int P, float eps, float* sc,
-                               hipStream_t st_) {
-  k_gr_scatter_norm_inj_bf16_v2<8, true, uint16_t, 5><<<dim3(gx, gy, gz), nb, lds, st_>>>(pfull, pin, R, y, w, Rhat, winj, pout, d, P, eps, sc);
+                               hipStream_t st_, int rh_pad QWENOX_DEF_ARG(0)) {
+  k_gr_scatter_norm_inj_bf16_v2<2, true, uint16_t, 5><<<dim3(gx, gy, gz), nb, lds, st_>>>(pfull, pin, R, y, w, Rhat, winj, pout, d, P, eps, sc, rh_pad);
 }
 QWENOX_TU_API void launch_k_gr_scatter_norm_inj_bf16_v2_d2048_v2(int gx, int gy, int gz, int nb, int lds, const float* pfull, const float* pin, uint16_t* R, const float* y, const float* w, uint16_t* Rhat, const uint16_t* winj, float* pout, int d, int P, float eps, float* sc,
                                hipStream_t st_) {

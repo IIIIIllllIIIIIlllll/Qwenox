@@ -122,6 +122,13 @@ see the "Reproduction" section of NGRAM_EN.md).
 
 `dense_shadow_selection` checks the 64 MiB limit, matrix dimensions, weight types and exclusion of in-place HC scaling. `dense_shadow_q8g32_g4_exact` compares the BF16 cache output for repacked Q8 against standard Q8 dequantization bit for bit. Run the [full-model BF16 cache comparison](BENCHMARK_EN.md#bf16-cache-for-dense-weights) and compare the `ppl_token` rows from `--ppl` with identical tokens, chunk sizes and KV settings.
 
+Run `QWENOX_GEMVMR_MAXP=48 bash build.sh test` for the long prefill cases below and the 48-row GEMV tests. See [128K validation](BENCHMARK_EN.md#128k-full-prefill) for full-model timing and output checks.
+
+- `gdn_gn_padded_cut_exact` compares a 131-row scan with a padded scan split at row 64. The recurrent state and live BF16 values must match bit for bit, with untouched padding sentinels.
+- `zone_pad_flat_exact` and `zone_pad_paged_exact` compare contiguous and padded outputs of the final gated QSA zone, including empty and nonempty final zones with flat or permuted KV pages.
+- `hc_scatter_padded_exact` checks the 10304-element stride, padding sentinels and injection partials. `hc_down_silu_bf16_exact` and `hc_up_full_bf16_exact` compare the HC fast paths with the reference BF16 outputs for 129 rows with a partial tile and 128 rows with a full tile. The `ht4r_wmma_p117_*` tests check bitwise agreement of a partial 128-row bucket with two 64-row buckets for Trellis experts.
+- `index_q8_wmma32_tmax` checks batches of 1536 and 384 queries against 8192 and 32768 key blocks respectively. The CPU reference uses integer dot products, FP32 per-head scaling and summation, then keeps the exact product of the last two FP32 factors in double precision. The VG path rounds directly to FP32 and the `gfx1151` WMMA path directly to FP16. Both require zero score mismatches at their respective precisions. All 512 selected IDs must match selection on the reference FP16 scores. Rounding to FP32 before converting to FP16 can change ties at the cutoff.
+
 ## Prefill stall regression
 
 Run after changes to prefill events, [stall detection](CRASHDIAG_EN.md#prefill-stalls)

@@ -2435,8 +2435,7 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_gu_mid(
         ht4r::decode_cw_h4<Mode>(cw_g[gi], lane, own);
 #pragma unroll
         for (int j = 0; j < 4; j++) {
-          const uint32_t oth = (uint32_t)__builtin_amdgcn_permlanex16(
-              (int)own[j], (int)own[j], 0x76543210, (int)0xfedcba98, false, false);
+          const uint32_t oth = __shfl_xor(own[j], 16, 32);
           bw[j] = hi ? oth : own[j];
           bw[4 + j] = hi ? own[j] : oth;
         }
@@ -2447,8 +2446,7 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_gu_mid(
         ht4r::decode_cw_h4<Mode>(cw_u[gi], lane, own);
 #pragma unroll
         for (int j = 0; j < 4; j++) {
-          const uint32_t oth = (uint32_t)__builtin_amdgcn_permlanex16(
-              (int)own[j], (int)own[j], 0x76543210, (int)0xfedcba98, false, false);
+          const uint32_t oth = __shfl_xor(own[j], 16, 32);
           bw[j] = hi ? oth : own[j];
           bw[4 + j] = hi ? own[j] : oth;
         }
@@ -2497,7 +2495,8 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_gu_mid(
 #pragma unroll
       for (int ee = 0; ee < 8; ee++) {
         const int loc = ee * 2 + half;
-        if (loc < ns) {
+        // Both 16-row LDS halves are allocated. Only live rows reach global memory.
+        if (BN == 128 || loc < ns) {
           smem.z[loc * kZStride + w * 16 + qrowA] = acc_g[pt][ee];
           smem.z[(16 + loc) * kZStride + w * 16 + qrowA] = acc_u[pt][ee];
         }
@@ -2905,7 +2904,8 @@ __global__ __launch_bounds__(256) void k_ht4r_wmma_dn256m(
 #pragma unroll
       for (int ee = 0; ee < 8; ee++) {
         const int loc = ee * 2 + half;
-        if (loc < ns) {
+        // Both 16-row LDS halves are allocated. Only live rows reach global memory.
+        if (BN == 128 || loc < ns) {
           smem.z[loc * kZStride + w * 16 + qrowA] = acc0[pt][ee];
           smem.z[(16 + loc) * kZStride + w * 16 + qrowA] = acc1[pt][ee];
         }

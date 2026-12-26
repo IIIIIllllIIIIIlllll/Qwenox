@@ -1582,7 +1582,8 @@ k_gdn_fused(const TIO* __restrict__ qkv, const float* __restrict__ gb,
             TIO* __restrict__ out, int P, int qkvstride,
             const uint16_t* __restrict__ zb = nullptr,
             const float* __restrict__ gnw = nullptr, float eps = 1e-6f,
-            int zstride = 0, uint16_t* __restrict__ out_bf16 = nullptr) {
+            int zstride = 0, uint16_t* __restrict__ out_bf16 = nullptr,
+            int out_stride = 0) {
   constexpr int CH = 64, DK = 128;
   const int h = blockIdx.x, hv = gridDim.x, kh = h / (hv >> 4);
   const int tid0 = threadIdx.x;
@@ -2029,7 +2030,7 @@ k_gdn_fused(const TIO* __restrict__ qkv, const float* __restrict__ gb,
             s = __shfl_sync(~0ull, s, 0);
             const float inv = rsqrtf(s / 128.f + eps);
             const uint16_t* zh = zb + (size_t)(t0 + rr) * zstride + h * 128;
-            uint16_t* bp = out_bf16 + ((size_t)(t0 + rr) * hv + h) * 128;
+            uint16_t* bp = out_bf16 + (size_t)(t0 + rr) * (out_stride ? out_stride : hv * 128) + h * 128;
             auto rdz = [](uint16_t v) {
               return __uint_as_float((uint32_t)v << 16);
             };
@@ -2669,9 +2670,9 @@ QWENOX_TU_API void launch_k_gdn_fused_v1(int gx, int gy, int gz, int nb, int lds
                                hipStream_t st_) {
   k_gdn_fused<uint16_t, false><<<dim3(gx, gy, gz), nb, lds, st_>>>(qkv, gb, bb, Sg, out, P, qkvstride);
 }
-QWENOX_TU_API void launch_k_gdn_fused_gn_v1(int gx, int gy, int gz, int nb, int lds, const uint16_t* qkv, const float* gb, const float* bb, float* Sg, const uint16_t* zb, const float* gnw, float eps, int zstride, uint16_t* out_bf16, int P, int qkvstride,
+QWENOX_TU_API void launch_k_gdn_fused_gn_v1(int gx, int gy, int gz, int nb, int lds, const uint16_t* qkv, const float* gb, const float* bb, float* Sg, const uint16_t* zb, const float* gnw, float eps, int zstride, uint16_t* out_bf16, int P, int qkvstride, int out_stride,
                                hipStream_t st_) {
-  k_gdn_fused<uint16_t, true><<<dim3(gx, gy, gz), nb, lds, st_>>>(qkv, gb, bb, Sg, nullptr, P, qkvstride, zb, gnw, eps, zstride, out_bf16);
+  k_gdn_fused<uint16_t, true><<<dim3(gx, gy, gz), nb, lds, st_>>>(qkv, gb, bb, Sg, nullptr, P, qkvstride, zb, gnw, eps, zstride, out_bf16, out_stride);
 }
 QWENOX_TU_API void launch_k_gdn_inter(int gx, int gy, int gz, int nb, int lds, const float* qkv, float* S, float* out, const float* ws, int P, int qkvstride,
                                hipStream_t st_) {
