@@ -963,6 +963,12 @@ int run(const char* argv0, int argc, char** argv) {
     const int maxctx = config_int(config, "MAX_CONTEXT", 262144);
     if (maxctx < 1) throw std::runtime_error("MAX_CONTEXT must be positive");
     hip_configure_sync_policy();
+    const std::string budget = config_value(config, "QSA_INDEXER_BUDGET", "0");
+    if (!budget.empty() && budget != "0" && budget != "4096")
+      throw std::runtime_error("QSA_INDEXER_BUDGET must be 0 or 4096");
+    const char* effective = getenv("QWENOX_INDEXER_BUDGET");
+    if (!effective || !*effective) effective = budget == "4096" ? "4096" : "2048";
+    if (!init_index_budget(effective)) return 2;
     LoadedModel loaded = load_model(paths, maxctx);
     GpuModel& model = *loaded.model;
     std::vector<int> warm((size_t)model.maxbatch, 0);

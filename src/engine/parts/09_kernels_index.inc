@@ -1809,12 +1809,15 @@ __device__ __forceinline__ isel_i32x4 isel_ld16_i8(const int8_t* p) {
   return v;
 }
 
+// Top-1024 preserves the VG path's FP32 ranking. Write row-major scores
+// directly for the exact radix selectors, without an intermediate half conversion.
+template <class Score>
 __global__ void __launch_bounds__(256, 2)
 k_index_scores_wmma32_q8(const int8_t* __restrict__ q8,
                          const float* __restrict__ qs,
                          const int8_t* __restrict__ keys8,
                          const float* __restrict__ ks,
-                         uint16_t* __restrict__ out_tiled,
+                         Score* __restrict__ out_tiled,
                          uint16_t* __restrict__ tmax_row,
                          int nb, int count, int first, int count_pad,
                          int tmax_stride) {
@@ -1937,9 +1940,17 @@ k_index_scores_wmma32_q8(const int8_t* __restrict__ q8,
                  fmaxf(0.f, (float)acc[i][j][5] * (qs5 * ksc)) +
                  fmaxf(0.f, (float)acc[i][j][6] * (qs6 * ksc)) +
                  fmaxf(0.f, (float)acc[i][j][7] * (qs7 * ksc));
+      const int tok0 = (wm0 >> 2) + i * 4 + hhalf * 2;
+      if constexpr (sizeof(Score) == sizeof(float)) {
+        const int row = q0 + tok0;
+        if (row < count && n0 + col < nb)
+          out_tiled[(size_t)row * nb + n0 + col] = s0 * 0.08838834764831845f;
+        if (row + 1 < count && n0 + col < nb)
+          out_tiled[(size_t)(row + 1) * nb + n0 + col] = s1 * 0.08838834764831845f;
+        continue;
+      }
       const uint16_t h0 = isel_f2h(s0 * 0.08838834764831845f);
       const uint16_t h1 = isel_f2h(s1 * 0.08838834764831845f);
-      const int tok0 = (wm0 >> 2) + i * 4 + hhalf * 2;
       smem.u.O.OutS[tok0][col] = h0;
       smem.u.O.OutS[tok0 + 1][col] = h1;
       const int g0_abs = q0 + tok0, g1_abs = g0_abs + 1;
@@ -1959,14 +1970,16 @@ k_index_scores_wmma32_q8(const int8_t* __restrict__ q8,
       }
     }
   }
-  idx_lds_sync();
-  uint16_t* dst_base = out_tiled + ((size_t)bx * count_pad + q0) * 128;
-  const uint4* src4 = reinterpret_cast<const uint4*>(&smem.u.O.OutS[0][0]);
-  uint4* dst4 = reinterpret_cast<uint4*>(dst_base);
-  dst4[tid] = src4[tid];
-  dst4[tid + 256] = src4[tid + 256];
-  if (tid < 32 && q0 + tid < count) {
-    *(uint4*)(tmax_row + (size_t)(q0 + tid) * tmax_stride + (bx << 3)) =
-        *(const uint4*)(&smem.u.O.TmaxS[tid][0]);
+  if constexpr (sizeof(Score) == sizeof(uint16_t)) {
+    idx_lds_sync();
+    uint16_t* dst_base = out_tiled + ((size_t)bx * count_pad + q0) * 128;
+    const uint4* src4 = reinterpret_cast<const uint4*>(&smem.u.O.OutS[0][0]);
+    uint4* dst4 = reinterpret_cast<uint4*>(dst_base);
+    dst4[tid] = src4[tid];
+    dst4[tid + 256] = src4[tid + 256];
+    if (tid < 32 && q0 + tid < count) {
+      *(uint4*)(tmax_row + (size_t)(q0 + tid) * tmax_stride + (bx << 3)) =
+          *(const uint4*)(&smem.u.O.TmaxS[tid][0]);
+    }
   }
 }

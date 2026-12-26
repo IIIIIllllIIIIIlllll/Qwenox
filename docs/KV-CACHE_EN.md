@@ -29,22 +29,23 @@ The engine selects storage precisions for the **main model trunk** and the **MTP
 - The sparse indexer and GDN states keep their own storage precisions
   regardless of the KV choice. By default the indexer uses `q8_128` 8-bit
   quantization (symmetric INT8 per 128-dim block plus one FP32 scale,
-  `132 B/block`): decode uses 8-lane `uint4` + `sudot4` scoring with 16-block
-  group-maxima (`tmax16`) exact-pruned Top-512 selection; prefill uses `iu8`
-  WMMA tiled scoring with `k_index_select_tmax`; verify and small batches use
-  row-wise-equivalent `k_index_scores_vg_q8`. SSD snapshots isolate `q8_128`
+  `132 B/block`). Decode uses 8-lane `uint4` + `sudot4` scoring and can prune long sequences exactly using 16-block group maxima (`tmax16`).
+  Large single-sequence prefill batches use tiled `iu8` WMMA scoring. The 2048 budget uses FP16 scores and `k_index_select_tmax` to select 512 blocks.
+  The 4096 budget keeps FP32 scores and uses radix or two-pass selection for 1024 blocks, resolving ties by smaller block ID.
+  Both include incomplete four-token tails. Sparse selection starts at zero-based position 2051 or 4099 respectively.
+  Verify and small batches use `k_index_scores_vg_q8`. SSD snapshots separate the two budgets and isolate `q8_128`
   (`has_ik=2`) from FP32/FP16 indexer snapshots (`has_ik=1`) so they cannot be
   restored into one another. Setting `QWENOX_INDEX_Q8=0` falls back to the
   FP32/FP16 indexer (`QWENOX_INDEX_F16=0` or `QWENOX_INDEX_FAST=0` disables the
   respective FP16/fast stages).
 - BF16 and FP16 allocate the full-context transposed V cache (BTV) with WMMA
-  sparse prefill enabled by default: within a single 32 MiB MALL zone (`<= 32K`
-  tokens by default) sparse prefill uses query-group block union (`4-query`
-  union when `hq/hkv == 12`, `8-query` union controlled by `QWENOX_QSA_UNION8`
-  when `hq/hkv == 8`), and above 32K context (`nb_max > 8192` blocks by default)
+  sparse prefill enabled by default. At 4096 the default is per-query attention. Set `QWENOX_QSA_UNION=1` to allow a different floating-point reduction order and use the grouping and zone rules below. The 2048 budget enables these rules by default.
+  With grouping enabled, `QWENOX_QSA_ZONE=0` keeps the union path at all lengths. Value `2` forces the zone path for eligible batches (at least 64 sparse queries, two KV heads, 8 or 12 query heads per KV head, available scratch and no verification snapshot). Keep this setting fixed when using SSD snapshots because the fingerprint does not distinguish zone widths or thresholds.
+  Within a single 32 MiB MALL zone (`<= 32K`
+  tokens by default) sparse prefill uses query-group block union (four queries by default, with eight-query union controlled by `QWENOX_QSA_UNION8` for the 2048 budget when `hq/hkv == 8`), and above 32K context (`nb_max > 8192` blocks by default)
   it uses `QWENOX_QSA_ZONE` (default `b_zone = 4096` blocks = 16 MiB per KV head,
   leaving half of MALL for Q and output traffic) for MALL-pinned zone-split reduction with in-place FP32 online-softmax
-  accumulation; when `hq/hkv == 8`, the zone path defaults to the 2-query-per-block
+  accumulation. The 4096 budget uses a single query per block. For the 2048 budget when `hq/hkv == 8`, the zone path defaults to the 2-query-per-block
   zoned union kernel `k_qsa_wmma_zone_u2` (~9 KiB LDS, filling all 16 WMMA M-rows
   and merging two sorted block lists on-chip; `QWENOX_QSA_ZONE_U2=0` falls back
   to single-query `k_qsa_wmma_zone`) (`QWENOX_QSA_WMMA=0`, `QWENOX_QSA_UNION=0`,
@@ -128,8 +129,7 @@ references, paged/contiguous identity, and verify future-row masking
 including poisoned NaNs. These check implementation correctness, not model
 quality.
 
-The host snapshot harness supports both 16-bit formats without a model or
-GPU:
+The Linux host harness tests saving, restart indexing and restore for both 16-bit formats and checks that QSA budgets and the two 4096 attention modes have different fingerprints. It needs Bash, g++, ASan and UBSan. No model or GPU is required. Use dedicated temporary directories because the script clears each path and its `.index` sibling. Both commands must exit 0 and print `KVSNAP HOST TEST: PASS`. Clean up the test directories, their `.index` siblings and the build and log files created by the run in `/tmp/kvsnap-host-build`.
 
 ```bash
 bash tools/kv/kvsnap_host/run.sh . /tmp/kvsnap-bf16-test bf16

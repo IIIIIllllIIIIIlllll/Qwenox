@@ -1,5 +1,17 @@
 // ============================ host side =====================================
 
+// Per-chunk scratch in bytes, shared by the allocator and the Windows arena estimate.
+struct QsaUnionWorkspace {
+  size_t blocks, masks, counts;
+};
+static QsaUnionWorkspace qsa_union_workspace(size_t rows) {
+  const size_t groups = rows / 4 + 1;
+  const size_t entries = groups * qsa_union_cap();
+  const size_t bytes8 = g_index_budget == 512 && g_cfg.qsa_hq / g_cfg.qsa_hkv == 8
+                            ? (rows / 8 + 1) * QSA_UCAP8 * 4 : 0;
+  return {std::max(entries * 4, bytes8), std::max(entries * 2, bytes8), groups * 4};
+}
+
 static inline bool is_ht_dtype(uint32_t dt) { return dt == 16 || dt == 26 || dt == 27; }
 
 // --- Windows 单 arena 分配器 ------------------------------------------------
@@ -312,29 +324,18 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
       const size_t rows = (mc + 3) & ~(size_t)3;
       add(rows * 512 * 2);  // one layer's BF16 K
       add(rows * 512 * 2);  // one layer's transposed BF16 V
-      if (g_index_budget == 512) {
-        const size_t ng = (size_t)BP / 4 + 1;
-        const size_t ng8 = (size_t)BP / 8 + 1;
-        const bool u8 = (g_cfg.qsa_hq / g_cfg.qsa_hkv == 8);
-        add(u8 ? std::max(ng * QSA_UCAP * 4, ng8 * QSA_UCAP8 * 4) : ng * QSA_UCAP * 4);
-        add(u8 ? std::max(ng * QSA_UCAP * 2, ng8 * QSA_UCAP8 * 4) : ng * QSA_UCAP * 2);
-        add(ng * 4);
-      }
     }
   } else if (kv_fp32) {
     add(2 * nqsa * kv_rows * 512 * 4);      // trunk d_kc + d_vc
   } else {
     add(2 * nqsa * kv_rows * 512 * 2);      // trunk d_kcb + d_vcb
     if (btv) add(nqsa * ((kv_rows + 3) / 4) * 2 * 256 * 4 * 2);  // d_vcbt
-    // QSA union: d_ublk (uint32) + d_umask (uint16 / uint32) + d_ucount（按单 chunk 组数）
-    if (btv && g_index_budget == 512) {
-      const size_t ng = (size_t)BP / 4 + 1;
-      const size_t ng8 = (size_t)BP / 8 + 1;
-      const bool u8 = (g_cfg.qsa_hq / g_cfg.qsa_hkv == 8);
-      add(u8 ? std::max(ng * QSA_UCAP * 4, ng8 * QSA_UCAP8 * 4) : ng * QSA_UCAP * 4);
-      add(u8 ? std::max(ng * QSA_UCAP * 2, ng8 * QSA_UCAP8 * 4) : ng * QSA_UCAP * 2);
-      add(ng * 4);
-    }
+  }
+  if (btv || q8_prefill_expand_env()) {
+    const auto ws = qsa_union_workspace(BP);
+    add(ws.blocks);
+    add(ws.masks);
+    add(ws.counts);
   }
   if (mtp_on) {
     const size_t mtp_row_b = mtp_kvt == KvType::NVFP4 ? KV_NVFP4_ROW_BYTES

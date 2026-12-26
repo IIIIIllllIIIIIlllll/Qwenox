@@ -78,6 +78,7 @@ always governed by `service.conf`:
 | Variable | Default | Meaning |
 | --- | ---: | --- |
 | `QWENOX_BENCH_FORMAT` | auto | Force `hgn` or `gguf` (can also be set as `BENCH_FORMAT` in `service.conf`; the environment variable wins; when unset, follows the launcher's `# start_win: weights=` marker in `service.conf` before falling back to `MODEL_FILE` / `GGUF_FILE` existence) |
+| `QSA_INDEXER_BUDGET` | 0 | 0 selects 2048 tokens and 4096 selects 4096 tokens. An explicit `QWENOX_INDEXER_BUDGET` (2048 or 4096) takes precedence. Check the `qsa: indexer budget` log before comparing runs. |
 | `BENCH_PREFILL` | `1` | Run the prefill and increment stages (`0` skips both) |
 | `BENCH_PREFILL_REPEATS` | `2` | Samples per prefill prompt |
 | `BENCH_INCREMENT` | `1` | Run the increment prefill stage (`0` disables) |
@@ -189,7 +190,7 @@ for i in 1 2 3; do
 done
 (
   cd "$tmp"
-  MAX_CONTEXT=131072 PREFILL_CHUNK=32768 QWENOX_DENSE_SHADOW=device \
+  QWENOX_INDEXER_BUDGET=2048 MAX_CONTEXT=131072 PREFILL_CHUNK=32768 QWENOX_DENSE_SHADOW=device \
   QWENOX_BENCH_FORMAT=hgn BENCH_PREFILL_REPEATS=1 BENCH_INCREMENT=0 \
   BENCH_DECODE_REPEATS=1 BENCH_DECODE_TOKENS=32 MTP_GAMMA=4 \
   python3 "$root/tools/power/power_guard.py" --track-child --abort-on-violation \
@@ -199,9 +200,11 @@ done
 
 Use identical model, chunk size, cache, KV settings and input for both builds. Report all samples and divide total tokens by combined time for the weighted rate. A configuration meets the target if three consecutive `131072_*` runs each exceed 2000 tok/s. Use the same `--tokens-file` with `--ppl` to compare per-position losses and `--show --gen 32` to check generation after a long input.
 
+For a 4096-token budget change only `QWENOX_INDEXER_BUDGET` to `4096`. Compare prefill at fixed input and chunk size. The 4096 default uses per-query attention. To check the optional grouped path, compare per-position losses with `QWENOX_QSA_UNION=0` and `1`. Grouping changes floating-point reduction order and can change generated IDs. The throughput target above applies to the default 2048-token budget.
+
 #### Single-sequence 128K results (tok/s)
 
-Linux 6.18.20, Ryzen AI MAX+ 395 / Radeon 8060S (`gfx1151`), TheRock 10.1.0. The model, MTP and PLE files match the increment benchmark above. Settings are paged BF16 KV, `PLE_URING=1`, `ROUTER_Q8=0`, `GGUF_NATIVE=bf16` and `GGUF_DENSE_Q6=0`. Timing excludes loading and warmup. Each row uses a fresh process and three consecutive runs.
+Linux 6.18.20, Ryzen AI MAX+ 395 / Radeon 8060S (`gfx1151`), TheRock 10.1.0. The model, MTP and PLE files match the increment benchmark above. Settings are paged BF16 KV, `PLE_URING=1`, `ROUTER_Q8=0`, `GGUF_NATIVE=bf16` and `GGUF_DENSE_Q6=0`. Timing excludes loading and warmup. The table uses a 2048-token QSA budget with three consecutive runs per process.
 
 | Model | PREFILL_CHUNK | QWENOX_DENSE_SHADOW | Run 1 | Run 2 | Run 3 | Weighted average |
 |---|---:|---|---:|---:|---:|---:|
@@ -211,6 +214,21 @@ Linux 6.18.20, Ryzen AI MAX+ 395 / Radeon 8060S (`gfx1151`), TheRock 10.1.0. The
 | GGUF UD-Q4_K_XL | 16384 | 0 | 1990.7 | 2010.8 | 2009.3 | 2003.5 |
 
 One GGUF run with 16K chunks fell below target. GPU GTT samples were about 33.9 GiB for 24K chunks and 26.7 GiB for 16K chunks. GTT excludes some host-mapped weights and cannot measure total system memory requirements. These rates apply only to the single-sequence settings above.
+
+Use the same platform, weights and KV settings with `QWENOX_INDEXER_BUDGET=4096` and `QWENOX_DENSE_SHADOW=0`. For the default per-query path, create two links and run once. For the optional grouped path, set `QWENOX_QSA_UNION=1`, keep a single link and run twice in separate processes. The table covers single-sequence prefill only.
+
+| Model | PREFILL_CHUNK | QWENOX_QSA_UNION | Run 1 | Run 2 | Weighted average (tok/s) |
+|---|---:|---|---:|---:|---:|
+| HGN HT43 | 32768 | unset | 1672.9 | 1672.5 | 1672.7 |
+| GGUF UD-Q4_K_XL | 24576 | unset | 1643.7 | 1663.3 | 1653.4 |
+| HGN HT43 | 32768 | 1 | 1816.7 | 1820.9 | 1818.8 |
+| GGUF UD-Q4_K_XL | 24576 | 1 | 1835.1 | 1869.4 | 1852.1 |
+
+HGN HT43 with 32768-token chunks, `QWENOX_QSA_UNION=1 QWENOX_QSA_ZONE=2` and two links in one process measures 1844.6 and 1846.5 tok/s (weighted 1845.5). This forces eligible batches into zones even within the first 32K tokens. The default mode is preferable when preserving the per-query result matters.
+
+For a numerical diagnostic, use the same weights, paged BF16 KV and `QWENOX_INDEXER_BUDGET=4096` with `QWENOX_PREFILL_CHUNK=8192` and `--tokens-file data/qsa-oracle/8192.tokens --maxctx 8256 --ppl`. With per-query and grouped attention respectively, HGN PPL is 26.1389 and 27.2256, GGUF PPL is 7.2556 and 7.2541. The 8191 scored positions serve as a numerical regression check. This input does not measure general model quality.
+
+For HGN use `data/qsa-oracle/65536.tokens`, `--maxctx 65600` and `QWENOX_PREFILL_CHUNK=32768` for 65535 scored positions. At 4096 the per-query PPL is 62.9445. With `QWENOX_QSA_UNION=1` and `QWENOX_QSA_ZONE=0/1/2` (union only, automatic switch, forced zones) it is 68.3335, 76.7060 and 60.1133 respectively. Forced zones give 24.0292 on the 8K input. Both automatic and forced zones can produce different greedy IDs. Use per-query attention when reproducing the reference output.
 
 ### Other settings
 

@@ -31,6 +31,7 @@ guarantee. See [Determinism](#determinism) for concurrent GGUF limitations.
 | `KV_TYPE` | q8 | Main model trunk KV data type (bf16 ≈ 37.5 KiB per token, q8 about half, nvfp4 ~41% smaller than q8; a 1M-token 12-layer trunk pool is ~12.7 GiB for q8 and ~7.5 GiB for nvfp4, less on 10-layer 35B) |
 | `MTP_KV_TYPE` | bf16 | Standalone MTP draft-head KV data type (default `bf16`, also `fp16` / `q8`; 1 layer only, ~2.0 GiB `bf16`/`fp16` or ~1.0 GiB `q8` at 1M pool; decoupled from trunk `KV_TYPE`, unused when MTP is off) |
 | `RCKPT_MAX` | 8 | Upper bound on RAM checkpoints (GDN state), ~118 MB each |
+| `QSA_INDEXER_BUDGET` | 0 | All slots share one budget. SSD snapshots for 2048 (0) and 4096 use distinct fingerprints because both KV and recurrent states depend on the selected blocks. The 4096 budget also separates per-query and grouped modes. Both budgets reject untagged snapshots. |
 | `KVSNAP_MAX_GB` | 0 | SSD KV snapshot capacity limit; 0 = off |
 
 Note: when `PARALLEL` / `KV_POOL_TOKENS` are absent (an older service.conf

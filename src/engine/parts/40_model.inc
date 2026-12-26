@@ -645,18 +645,22 @@ struct GpuModel {
   bool qsa_wmma6 = !qsa_kv_fp16 && g_index_budget == 512 && qsa_wmma_btv &&
                    getenv("QWENOX_QSA_WMMA6") != nullptr;
   // 4-query 块并集 WMMA prefill（k_qsa_union_merge + k_qsa_wmma_u），叠加在转置 V
-  // 路径上；组边缘回退 k_qsa_wmma<true>。默认常开（32-bit 块号，QWENOX_QSA_UNION=0 可关）。
+  // 路径上；组边缘回退 k_qsa_wmma<true>。2048 默认开，4096 需显式启用以允许归约顺序变化。
   // D2-S1b: spec verify chunks (spec_snap) never take the union path — group
   // membership depends on (base+P)&~3, i.e. on gamma, breaking row invariance
   // (γ=2 vs γ=3 near-tie flip at pos 8193; d2s1b_vgd_* probes pcL3).
-  bool qsa_union = !env_zero("QWENOX_QSA_UNION") && g_index_budget == 512 && qsa_wmma_btv && (g_cfg.qsa_hq == 24 || g_cfg.qsa_hq == 16);
+  static bool qsa_union_enabled() {
+    const char* opt = getenv("QWENOX_QSA_UNION");
+    return g_index_budget == 512 ? !env_zero("QWENOX_QSA_UNION") : opt && !strcmp(opt, "1");
+  }
+  bool qsa_union = qsa_union_enabled() && qsa_wmma_btv && (g_cfg.qsa_hq == 24 || g_cfg.qsa_hq == 16);
   int qsa_union8 = getenv("QWENOX_QSA_UNION8") ? atoi(getenv("QWENOX_QSA_UNION8")) : 1;
   int qsa_zone = getenv("QWENOX_QSA_ZONE") ? atoi(getenv("QWENOX_QSA_ZONE")) : 1;
   bool q8_prefill_expand = q8_prefill_expand_env();
-  bool q8_prefill_union = q8_prefill_expand && g_index_budget == 512 && (g_cfg.qsa_hq == 24 || g_cfg.qsa_hq == 16);
+  bool q8_prefill_union = q8_prefill_expand && qsa_union_enabled() && (g_cfg.qsa_hq == 24 || g_cfg.qsa_hq == 16);
   int q8_prefill_min = q8_prefill_min_env();
-  uint32_t* d_ublk = nullptr;  // [ngroups][QSA_UCAP] 并集块号
-  uint16_t* d_umask = nullptr; // [ngroups][QSA_UCAP] 4 query x 4 slot 掩码
+  uint32_t* d_ublk = nullptr;  // [ngroups][qsa_union_cap()] 并集块号
+  uint16_t* d_umask = nullptr; // [ngroups][qsa_union_cap()] 4 query x 4 slot 掩码
   int* d_ucount = nullptr;     // [ngroups] 并集块数（含 pad，4 的倍数）
   size_t qsa_vt_blocks = 0;
   // Per-QSA-layer base of the transposed V cache (nullptr unless BTV).
@@ -2054,13 +2058,10 @@ struct GpuModel {
       }
     }
     if (qsa_union || q8_prefill_union) {
-        // 并集工作区按单 chunk 的组数分配（4-query 组或 hq/hkv==8 时的 8-query 组）
-        const size_t ng = (size_t)maxbatch_cap / 4 + 1;
-        const size_t ng8 = (size_t)maxbatch_cap / 8 + 1;
-        const bool u8 = (g_cfg.qsa_hq / g_cfg.qsa_hkv == 8);
-        DALLOC(&d_ublk, u8 ? std::max(ng * QSA_UCAP * 4, ng8 * QSA_UCAP8 * 4) : ng * QSA_UCAP * 4);
-        DALLOC(&d_umask, u8 ? std::max(ng * QSA_UCAP * 2, ng8 * QSA_UCAP8 * 4) : ng * QSA_UCAP * 2);
-        DALLOC(&d_ucount, ng * 4);
+      const auto ws = qsa_union_workspace(maxbatch_cap);
+      DALLOC(&d_ublk, ws.blocks);
+      DALLOC(&d_umask, ws.masks);
+      DALLOC(&d_ucount, ws.counts);
     }
     if (kv_paged)  // A2: the guard page must read as finite data (zeros)
       kv_guard_regions([&](void* p, size_t n) { CK(hipMemset(p, 0, n)); });
@@ -7828,8 +7829,8 @@ struct GpuModel {
                              qsb + sp_off * qq, kc, vc_transposed,
                              attnb + sp_off * qq, q16_ws, ml_ws, hkv, hq, sel,
                              first_abs, nsparse, nb_max, b_zone, ptab, g_str,
-                             z_qg, z_out, zone_u2, pad ? kOprojPad : 0);
-          } else if (qsa_union8 > 0 && hq / hkv == 8 && !dvb &&
+                             z_qg, z_out, zone_u2 && g_index_budget == 512, pad ? kOprojPad : 0);
+          } else if (g_index_budget == 512 && qsa_union8 > 0 && hq / hkv == 8 && !dvb &&
                      (qsa_union8 >= 2 || base + P > 65536)) {
             const int ga = (first_abs + 7) & ~7;
             const int ge = (base + P) & ~7;
@@ -7851,11 +7852,11 @@ struct GpuModel {
                 ngroups = std::max(ngroups, (((r + P) & ~3) - ((r + 3) & ~3)) >> 2);
             }
             if (ngroups > 0) {
-              launch_k_qsa_union_merge(ngroups, 1, 1, 128, 0, iselb, ga, d_ublk, d_umask, d_ucount, QSA_UCAP, base, P, dvb, g_str);
+              launch_k_qsa_union_merge(ngroups, 1, 1, 128, 0, iselb, ga, d_ublk, d_umask, d_ucount, qsa_union_cap(), base, P, dvb, g_str);
               if (ptab)
-                qsa_wmma_u_st(true, qsa_kvt_id<KVT>(), qsb, kc, vc_transposed, attnb, 256, hkv, hq, d_ublk, d_umask, d_ucount, QSA_UCAP, ga, base, ptab, P, dvb, ngroups, hkv, g_str, f_qg, f_out);
+                qsa_wmma_u_st(true, qsa_kvt_id<KVT>(), qsb, kc, vc_transposed, attnb, 256, hkv, hq, d_ublk, d_umask, d_ucount, qsa_union_cap(), ga, base, ptab, P, dvb, ngroups, hkv, g_str, f_qg, f_out);
               else
-                qsa_wmma_u_st(false, qsa_kvt_id<KVT>(), qsb, kc, vc_transposed, attnb, 256, hkv, hq, d_ublk, d_umask, d_ucount, QSA_UCAP, ga, base, nullptr, P, dvb, ngroups, hkv, g_str, f_qg, f_out);
+                qsa_wmma_u_st(false, qsa_kvt_id<KVT>(), qsb, kc, vc_transposed, attnb, 256, hkv, hq, d_ublk, d_umask, d_ucount, qsa_union_cap(), ga, base, nullptr, P, dvb, ngroups, hkv, g_str, f_qg, f_out);
             }
             if (dvb) {
               for (int ek = 2; ek >= 1; ek--) {
@@ -8288,7 +8289,7 @@ struct GpuModel {
                                 const int8_t* k8, const float* ks,
                                 int* sel_out, int nb, int a0, int total_count) {
     if (!index_fused2 || !index_q8() || !index_fast || ws_lent_ ||
-        g_index_budget != 512 || getenv("QWENOX_INDEX_OLDSEL") != nullptr ||
+        getenv("QWENOX_INDEX_OLDSEL") != nullptr ||
         total_count < 32 || nb <= 0)
       return false;
     const int nb_blocks = (nb + 127) / 128;
@@ -8297,16 +8298,30 @@ struct GpuModel {
     // within 24 MiB on gfx1151 and preserve each row's absolute causal limit.
     const bool wide = total_count >= 8192 && nb >= 4096 && nb <= 32768;
     const int budget = (wide ? 24 : 12) * 1024 * 1024;
-    const int rows = budget / (nb_blocks * 256) / 32 * 32;
+    const bool fp32_scores = g_index_budget == 1024;
+    const int rows = budget / (nb_blocks * (fp32_scores ? 512 : 256)) / 32 * 32;
     const int ib = std::clamp(rows, 64, wide ? 1536 : 512);
     const size_t iscores_cap =
         (size_t)std::min(maxctx, INDEX_BATCH) * 4 * index_blocks * 4;
     const int max_cpad = std::min(ib, (total_count + 31) & ~31);
-    if ((size_t)nb_blocks * max_cpad * 136 * 2 > iscores_cap) return false;
+    const size_t bytes_per_row = fp32_scores ? (size_t)nb * sizeof(float)
+                                            : (size_t)nb_blocks * 136 * sizeof(uint16_t);
+    if (bytes_per_row * max_cpad > iscores_cap) return false;
     uint16_t* const sc_buf = reinterpret_cast<uint16_t*>(d_iscores);
     for (int off = 0; off < total_count; off += ib) {
       const int cnt = std::min(ib, total_count - off);
       const int cpad = (cnt + 31) & ~31;
+      if (fp32_scores) {
+        launch_k_index_scores_wmma32_q8_f32(
+            dim3((unsigned)nb_blocks, (unsigned)(cpad / 32)), 256, 0, g_str,
+            q8 + (size_t)off * 512, qs + (size_t)off * 4, k8, ks, d_iscores, nb, cnt, a0 + off);
+        int* selrow = sel_out + (size_t)off * g_index_budget;
+        if ((a0 + off + cnt) / 4 <= 8192)
+          launch_k_index_select_rs_true(cnt, 256, 0, g_str, d_iscores, nb, selrow, a0 + off);
+        else
+          launch_k_index_select_2p(cnt, 256, 0, g_str, d_iscores, nb, selrow, a0 + off);
+        continue;
+      }
       uint16_t* const out_t = sc_buf;
       uint16_t* const tmax_r = sc_buf + (size_t)nb_blocks * cpad * 128;
       launch_k_index_scores_wmma32_q8(
@@ -8482,7 +8497,7 @@ struct GpuModel {
           const float* const qas = iqs + (size_t)(a0 - base) * 4;
           int* const sela = iselb + (size_t)(a0 - base) * g_index_budget;
           bool done = false;
-          if (!verify && total_count >= 32 && !ws_lent_ && g_index_budget == 512) {
+          if (!verify && total_count >= 32 && !ws_lent_) {
             const int8_t* sk8 = keys8;
             const float* sks = keys_s;
             if (kv_paged && ptabc) {
@@ -13691,7 +13706,7 @@ struct GpuModel {
           const float* const qas = d_iqs + (size_t)(a0 - base) * 4;
           int* const sela = d_iselected + (size_t)(a0 - base) * g_index_budget;
           bool done = false;
-          if (total_count >= 32 && !ws_lent_ && g_index_budget == 512) {
+          if (total_count >= 32 && !ws_lent_) {
             const int8_t* sk8 = d_mik8;
             const float* sks = d_miks;
             if (kv_paged) {

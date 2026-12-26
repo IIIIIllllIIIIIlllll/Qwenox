@@ -126,6 +126,9 @@ QWENOX_TU_API void launch_k_index_scores_wmma32_false(dim3 g_, dim3 b_, size_t l
 QWENOX_TU_API void launch_k_index_scores_wmma32_q8(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const int8_t* q8, const float* qs, const int8_t* keys8, const float* ks, uint16_t* out_tiled, uint16_t* tmax_row, int nb, int count, int first, int count_pad, int tmax_stride) {
   k_index_scores_wmma32_q8<<<g_, b_, lds_, st_>>>(q8, qs, keys8, ks, out_tiled, tmax_row, nb, count, first, count_pad, tmax_stride);
 }
+QWENOX_TU_API void launch_k_index_scores_wmma32_q8_f32(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const int8_t* q8, const float* qs, const int8_t* keys8, const float* ks, float* scores, int nb, int count, int first) {
+  k_index_scores_wmma32_q8<<<g_, b_, lds_, st_>>>(q8, qs, keys8, ks, scores, nullptr, nb, count, first, 0, 0);
+}
 
 QWENOX_TU_API void launch_k_index_select_tmax(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const uint16_t* out_tiled, const uint16_t* tmax_row, int nb, int count_pad, int tmax_stride, int* selected, int first) {
   k_index_select_tmax<<<g_, b_, lds_, st_>>>(out_tiled, tmax_row, nb, count_pad, tmax_stride, selected, first);

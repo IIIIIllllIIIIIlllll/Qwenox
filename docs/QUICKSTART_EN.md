@@ -72,6 +72,10 @@ For frequent short prefill increments on systems with spare memory, set `QWENOX_
 
 On Linux `gfx1151`, try `PREFILL_CHUNK=32768` for Qwen3.8 Flash Next HT43 or `PREFILL_CHUNK=24576` for UD-Q4_K_XL. Larger chunks require a larger prefill workspace. Reduce the chunk size to leave room for vision or concurrent requests. These settings target single-sequence performance. The launcher defaults and concurrent chunk cap follow the deployment configuration.
 
+Set `QSA_INDEXER_BUDGET=0` (2048 tokens) or `4096` in `service.conf` and restart the engine. Each selected block covers four tokens. The larger budget retains more context and costs more prefill time. Linux launch scripts and the built-in benchmark give an explicit `QWENOX_INDEXER_BUDGET=2048` or `4096` precedence over the service setting. Direct engine runs use that environment variable. Check the `qsa: indexer budget` line in the engine log. SSD snapshots without a budget tag require a fresh prefill. On Linux, `bash start_hgn.sh --check` and `bash start_gguf.sh --check` print the effective environment without starting the service.
+
+At 4096 the default uses per-query attention and FP32 index scores. Set `QWENOX_QSA_UNION=1` before launch to opt into grouped and zoned prefill. This changes reduction order and may change predictions. At 2048, grouped prefill is on by default. See [benchmark results](BENCHMARK_EN.md#128k-full-prefill).
+
 Large GDN, QSA and HC projections automatically use padded BF16 rows when eligible. To disable row padding alone, set `QWENOX_OPROJ_PAD=0` before starting the engine. No model file changes are required. See [128K full prefill](BENCHMARK_EN.md#128k-full-prefill) for the test conditions and reproduction steps.
 
 ## 3. Start the Web Launcher

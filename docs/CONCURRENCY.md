@@ -25,6 +25,7 @@
 | `KV_TYPE` | q8 | 主模型本体 KV 数据类型（bf16 每 token 约 37.5 KiB，q8 约减半，nvfp4 再减约 41%；1M 池 12 层本体 q8 约 12.7 GiB、nvfp4 约 7.5 GiB，10 层 35B 更低） |
 | `MTP_KV_TYPE` | bf16 | MTP 草稿头独立 KV 数据类型（默认 `bf16`，可选 `fp16` / `q8`；仅 1 层，1M 池 `bf16`/`fp16` 约 2.0 GiB、`q8` 约 1.0 GiB；与本体解耦，关闭 MTP 时不生效） |
 | `RCKPT_MAX` | 8 | RAM 检查点（GDN 状态）个数上限，单个约 118 MB |
+| `QSA_INDEXER_BUDGET` | 0 | 全槽共享。2048（配置值 0）与 4096 的检索结果影响 KV 和递归状态，SSD 快照按预算隔离指纹。4096 档还区分逐 query 与并集模式。两档都不复用未标记预算的快照。 |
 | `KVSNAP_MAX_GB` | 0 | SSD KV 快照容量上限，0 = 关闭 |
 
 注意：`PARALLEL` / `KV_POOL_TOKENS` 缺省缺省值（旧版 service.conf 没有这两项时）

@@ -92,6 +92,8 @@ static size_t kv_format_row_bytes(int format) {
   return (size_t)512 * (format == 16 ? 2 : format);
 }
 static int g_index_budget = 512;
+// Four sorted lists plus a possible causal tail block, padded to a multiple of four.
+static int qsa_union_cap() { return 4 * g_index_budget + 4; }
 static int g_index_tokens = 2048;
 static int g_index_first = 2051;
 static int g_index_sparse = 2052;

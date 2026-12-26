@@ -68,6 +68,7 @@ build/qwenox-engine-win.exe --bench
 | 变量 | 默认值 | 说明 |
 |---|---:|---|
 | `QWENOX_BENCH_FORMAT` | 自动 | 强制选择 `hgn` 或 `gguf`（也可写在 `service.conf` 的 `BENCH_FORMAT` 里，环境变量优先；均未指定时优先遵循启动器写入 `service.conf` 的 `# start_win: weights=` 权重类型，其次按文件存在性在 `MODEL_FILE` / `GGUF_FILE` 间自动选择） |
+| `QSA_INDEXER_BUDGET` | 0 | 0 取 2048 token，4096 取 4096 token。显式 `QWENOX_INDEXER_BUDGET`（2048 或 4096）优先。对比前核对日志 `qsa: indexer budget`。 |
 | `BENCH_PREFILL` | `1` | 是否运行 prefill 与增量段（`0` 两段一起跳过） |
 | `BENCH_PREFILL_REPEATS` | `2` | 每个 prefill prompt 的采样次数 |
 | `BENCH_INCREMENT` | `1` | 是否运行增量 prefill 段（`0` 关闭） |
@@ -179,7 +180,7 @@ for i in 1 2 3; do
 done
 (
   cd "$tmp"
-  MAX_CONTEXT=131072 PREFILL_CHUNK=32768 QWENOX_DENSE_SHADOW=device \
+  QWENOX_INDEXER_BUDGET=2048 MAX_CONTEXT=131072 PREFILL_CHUNK=32768 QWENOX_DENSE_SHADOW=device \
   QWENOX_BENCH_FORMAT=hgn BENCH_PREFILL_REPEATS=1 BENCH_INCREMENT=0 \
   BENCH_DECODE_REPEATS=1 BENCH_DECODE_TOKENS=32 MTP_GAMMA=4 \
   python3 "$root/tools/power/power_guard.py" --track-child --abort-on-violation \
@@ -189,9 +190,11 @@ done
 
 对照时保持同一模型、分块、缓存、KV 和输入。每档报告全部样本与总 token 数除以总耗时的加权吞吐。以连续三次 `131072_*` 均严格大于 2000 tok/s 判定该配置达标。另用相同的 `--tokens-file` 和 `--ppl` 比较逐位置损失，并用 `--show --gen 32` 检查长输入后的生成结果。
 
+测 4096 档时仅把 `QWENOX_INDEXER_BUDGET` 改为 `4096`，固定输入与分块比较预填充。4096 默认使用逐 query 注意力。检查可选并集路径时分别设置 `QWENOX_QSA_UNION=0` 和 `1`，比较逐位置损失。分组会改变浮点归约顺序，生成 ID 可能不同。上面的吞吐门槛适用于默认 2048 档。
+
 #### 128K 单路实测（tok/s）
 
-Linux 6.18.20、Ryzen AI MAX+ 395 / Radeon 8060S（`gfx1151`）、TheRock 10.1.0。使用上文增量测试的两种模型、MTP 和 PLE 文件，分页 BF16 KV，`PLE_URING=1`、`ROUTER_Q8=0`、`GGUF_NATIVE=bf16`、`GGUF_DENSE_Q6=0`。模型加载与预热不计入预填充时间。各行独立启动进程，同一行内连续测试三次。
+Linux 6.18.20、Ryzen AI MAX+ 395 / Radeon 8060S（`gfx1151`）、TheRock 10.1.0。使用上文增量测试的两种模型、MTP 和 PLE 文件，分页 BF16 KV，`PLE_URING=1`、`ROUTER_Q8=0`、`GGUF_NATIVE=bf16`、`GGUF_DENSE_Q6=0`。模型加载与预热不计入预填充时间。下表 QSA 预算为 2048，每行独立启动进程，同一行内连续测试三次。
 
 | 模型 | PREFILL_CHUNK | QWENOX_DENSE_SHADOW | 第一次 | 第二次 | 第三次 | 加权平均 |
 |---|---:|---|---:|---:|---:|---:|
@@ -201,6 +204,21 @@ Linux 6.18.20、Ryzen AI MAX+ 395 / Radeon 8060S（`gfx1151`）、TheRock 10.1.0
 | GGUF UD-Q4_K_XL | 16384 | 0 | 1990.7 | 2010.8 | 2009.3 | 2003.5 |
 
 GGUF 的 16K 分块有一次低于目标。24K 分块的 GPU GTT 占用采样约为 33.9 GiB，16K 约为 26.7 GiB。GTT 读数不含全部主机映射权重，不能用来估计整机所需内存。吞吐结果仅适用于上述单路配置。
+
+同一平台、权重与 KV 设置下，使用 `QWENOX_INDEXER_BUDGET=4096` 和 `QWENOX_DENSE_SHADOW=0`。默认逐 query 路径创建两个输入链接，在一个进程内连续测量。可选并集路径设 `QWENOX_QSA_UNION=1`，只保留一个链接，独立启动两次。下表仅统计单路预填充。
+
+| 模型 | PREFILL_CHUNK | QWENOX_QSA_UNION | 第一次 | 第二次 | 加权平均（tok/s） |
+|---|---:|---|---:|---:|---:|
+| HGN HT43 | 32768 | 未设置 | 1672.9 | 1672.5 | 1672.7 |
+| GGUF UD-Q4_K_XL | 24576 | 未设置 | 1643.7 | 1663.3 | 1653.4 |
+| HGN HT43 | 32768 | 1 | 1816.7 | 1820.9 | 1818.8 |
+| GGUF UD-Q4_K_XL | 24576 | 1 | 1835.1 | 1869.4 | 1852.1 |
+
+HGN HT43 分块 32768，设 `QWENOX_QSA_UNION=1 QWENOX_QSA_ZONE=2`，在同一进程内用两个链接测得 1844.6、1846.5 tok/s，加权平均 1845.5。此设置在前 32K 也对符合条件的批次使用分区。优先保证逐 query 数值一致时应保留默认模式。
+
+数值诊断使用相同权重、分页 BF16 KV、`QWENOX_INDEXER_BUDGET=4096`、`QWENOX_PREFILL_CHUNK=8192`，引擎参数为 `--tokens-file data/qsa-oracle/8192.tokens --maxctx 8256 --ppl`。按逐 query、并集的顺序，HGN PPL 为 26.1389、27.2256，GGUF 为 7.2556、7.2541。8191 个计分位置仅用于数值回归，该输入不能衡量模型综合质量。
+
+HGN 长输入对拍改用 `data/qsa-oracle/65536.tokens`、`--maxctx 65600`、`QWENOX_PREFILL_CHUNK=32768`，共 65535 个计分位置。4096 档逐 query 的 PPL 为 62.9445。设 `QWENOX_QSA_UNION=1` 后，`QWENOX_QSA_ZONE=0/1/2`（仅并集、自动切换、强制分区）分别为 68.3335、76.7060、60.1133。8K 输入强制分区为 24.0292。自动切换和强制分区都可能改变贪心输出 ID，需要复现对照结果时使用逐 query 路径。
 
 ### 其他配置
 

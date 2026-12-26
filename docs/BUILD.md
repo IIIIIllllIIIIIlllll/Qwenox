@@ -99,6 +99,7 @@ bash build.sh test
 长 prefill 回归覆盖以下边界。运行 `QWENOX_GEMVMR_MAXP=48 bash build.sh test` 可同时覆盖 48 行的多行 GEMV 测试。整模速度与输出对拍见 [128K 验证](BENCHMARK.md#128k-完整预填充)。
 
 - `gdn_gn_padded_cut_exact` 对比 131 行连续扫描与第 64 行切分的带填充扫描。要求递归状态、有效 BF16 输出逐位一致，行尾哨兵保持不变。
+- `index_q8_top1024_exact` 将 Top-1024 升序块号与 CPU 排序逐项比较，包含同分情况。Q8 WMMA 的 FP32 评分须与参考值完全一致。两档预算都覆盖四路并集掩码，以及连续和分页 KV 的分区注意力。注意力对 CPU 参考使用测试打印的误差界。
 - `zone_pad_flat_exact` 和 `zone_pad_paged_exact` 比较 QSA 分区末趟门控的连续布局与填充布局，覆盖空末区、非空末区和平铺或重排的 KV 页。
 - `spec_greedy_floor` 覆盖禁用、严格阈值边界、首个候选排除、尾部截断及与成本门控的组合。Q2 紧凑词表修正的索引和图重放另见 [MTP 采样算子测试](MTP.md#解码算子与模型自检)。
 - `router_group_e512_exact` 检查 512 专家、top-10 的 GGUF 去重分组布局。覆盖 2、4、5、8 行以及全部共享、部分共享、互不共享的输入，逐项核对专家编号、成员数、槽位顺序、计数器复位和边界哨兵。

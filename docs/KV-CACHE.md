@@ -22,17 +22,21 @@
   主干格式一致而仅 MTP KV 格式变化时，主干前缀仍可完整命中恢复、仅跳过旧 MTP 层缓存。
 - 稀疏 indexer 与 GDN 状态保持各自的存储精度，与 KV 选择无关。indexer 默认采用
   `q8_128` 8-bit 量化（按 128 维块对称 INT8 + 每块 1 个 FP32 scale，`132 B/block`）：
-  decode 使用 8-lane `uint4` + `sudot4` 评分与 16-block 组最大值（`tmax16`）精确剪枝
-  Top-512 选择；prefill 使用 `iu8` WMMA 分块评分与 `k_index_select_tmax` 选择；
-  verify 与小批量回退使用逐行等价的 `k_index_scores_vg_q8`。SSD 快照通过
+  decode 使用 8-lane `uint4` + `sudot4` 评分，长序列可按 16 块组最大值（`tmax16`）精确剪枝。
+  单路大批次 prefill 用 `iu8` WMMA 分块评分。预算 2048 使用 FP16 分数和 `k_index_select_tmax` 选择 512 块。
+  预算 4096 保留 FP32 分数，按有效块数使用基数选择或两趟选择取 1024 块，同分优先小块号。
+  两档都保留未满 4 个 token 的尾部，首个稀疏位置分别为 2051 和 4099（从零起算）。
+  verify 与小批量回退使用 `k_index_scores_vg_q8`。SSD 快照按检索预算隔离，并通过
   `has_ik=2` 字段与 FP32/FP16 indexer 快照（`has_ik=1`）严格隔离，不可互读。
   设 `QWENOX_INDEX_Q8=0` 可回退至 FP32/FP16 indexer（其 FP16 WMMA 与快速选择阶段
   仍可分别由 `QWENOX_INDEX_F16=0`、`QWENOX_INDEX_FAST=0` 关闭）。
-- BF16 与 FP16 分配全上下文的转置 V 缓存（BTV），默认开启 WMMA 稀疏 prefill：
+- BF16 与 FP16 分配全上下文的转置 V 缓存（BTV），默认开启 WMMA 稀疏 prefill。
+  4096 档默认逐 query 计算，设 `QWENOX_QSA_UNION=1` 允许改变浮点归约顺序并使用以下并集和分区规则。2048 档默认使用这些规则。
+  开启并集后，`QWENOX_QSA_ZONE=0` 在各长度保留并集路径，`2` 对符合条件的批次强制走分区路径（至少 64 个稀疏 query、两个 KV 头、每个 KV 头对应 8 或 12 个 query 头、工作区可用且非验证快照）。SSD 快照指纹不区分分区宽度与阈值，使用快照时应固定该设置。
   单层 KV 在单个 32 MiB MALL 分区以内（默认 `<= 32K` token）时走 query 块并集
-  （`hq/hkv == 12` 为 4-query 并集，`hq/hkv == 8` 可由 `QWENOX_QSA_UNION8` 控制 8-query
+  （默认 4-query 并集，预算 2048 且 `hq/hkv == 8` 可由 `QWENOX_QSA_UNION8` 控制 8-query
   并集）；超过 32K 上下文（`nb_max > 8192` 块）时默认走
-  `QWENOX_QSA_ZONE`（默认 `b_zone = 4096` 块 = 16 MiB/KV 头，为 Q 与输出留出一半 MALL 空间）按 KV 分区逐趟归并并在 FP32 输出缓冲区上按 online softmax 原地合成；其中 `hq/hkv == 8` 默认启用每块双 query 分区并集核 `k_qsa_wmma_zone_u2`（约 9 KiB LDS，填满 16 行 WMMA 并在片上合并两路有序块表，设 `QWENOX_QSA_ZONE_U2=0` 可回退至单 query `k_qsa_wmma_zone`）
+  `QWENOX_QSA_ZONE`（默认 `b_zone = 4096` 块 = 16 MiB/KV 头，为 Q 与输出留出一半 MALL 空间）按 KV 分区逐趟归并并在 FP32 输出缓冲区上按 online softmax 原地合成；其中预算 4096 走单 query 分区，预算 2048 且 `hq/hkv == 8` 默认启用每块双 query 分区并集核 `k_qsa_wmma_zone_u2`（约 9 KiB LDS，填满 16 行 WMMA 并在片上合并两路有序块表，设 `QWENOX_QSA_ZONE_U2=0` 可回退至单 query `k_qsa_wmma_zone`）
   （保持各趟 KV 分区常驻 MALL；`QWENOX_QSA_WMMA=0`、`QWENOX_QSA_UNION=0`、`QWENOX_QSA_UNION8=0`、
   `QWENOX_QSA_ZONE=0` 可分别关闭对应路径，`QWENOX_QSA_ZONE>=512` 指定分区块宽）。
   在 `q_proj` 输出为 BF16 时，非分区与分区（末趟）路径均将输出 sigmoid 门控与 BF16 转换直接融合进 WMMA 注意力尾声（`QWENOX_QSA_GATE_FUSE=0` 可关闭并回退到独立门控核）。
@@ -93,7 +97,7 @@ SSD 快照标签为 `32`（320 B/行）并带独立 schema 指纹，与 BF16/FP1
 稠密/稀疏 decode、原生 WMMA 对 CPU attention 参照、分页/连续一致性、
 verify 未来行掩码（含投毒 NaN）。这些检查实现正确性，不检查模型质量。
 
-主机快照 harness 支持两种 16 位格式，不需要模型或 GPU：
+Linux 主机快照测试检查两种 16 位格式的保存、重启索引与恢复，并验证两档 QSA 预算和 4096 档的两种注意力模式之间指纹不同。需要 Bash、g++、ASan 和 UBSan，无需模型或 GPU。目录参数必须是专用临时路径，脚本会清空该目录和同名 `.index` 目录。两条命令都应退出 0 并打印 `KVSNAP HOST TEST: PASS`。结束后清理本次产生的测试目录、对应 `.index` 及 `/tmp/kvsnap-host-build` 内的本次编译与日志文件。
 
 ```bash
 bash tools/kv/kvsnap_host/run.sh . /tmp/kvsnap-bf16-test bf16

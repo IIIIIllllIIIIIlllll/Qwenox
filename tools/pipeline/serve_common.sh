@@ -25,6 +25,12 @@ serve_init() {
   source "$ROOT/service.conf"
   ENGINE_HOST="${ENGINE_HOST:-127.0.0.1}"
   # 旧版 service.conf 没有这几项时的缺省值（与 service.conf 相同）
+  QSA_INDEXER_BUDGET="${QSA_INDEXER_BUDGET:-0}"
+  [[ "$QSA_INDEXER_BUDGET" =~ ^(0|4096)$ ]] || fail 'QSA_INDEXER_BUDGET 只允许 0 或 4096'
+  local budget=2048
+  if [[ "$QSA_INDEXER_BUDGET" == 4096 ]]; then budget=4096; fi
+  export QWENOX_INDEXER_BUDGET="${QWENOX_INDEXER_BUDGET:-$budget}"
+  [[ "$QWENOX_INDEXER_BUDGET" =~ ^(2048|4096)$ ]] || fail 'QWENOX_INDEXER_BUDGET 只允许 2048 或 4096'
   KV_PAGED="${KV_PAGED:-1}"
   KV_TYPE="${KV_TYPE:-bf16}"
   MTP_KV_TYPE="${MTP_KV_TYPE:-bf16}"

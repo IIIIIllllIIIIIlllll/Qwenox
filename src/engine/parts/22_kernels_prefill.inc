@@ -2406,7 +2406,7 @@ __global__ void __launch_bounds__(128)
 
 // --- QWENOX_QSA_UNION: 4-query 块并集 WMMA 稀疏 prefill attention ---------------
 // 移植自 llama.cpp-strix-halo qsa.cu 的 qsa3 rows/merge/attn（同模型、同 GPU
-// 验证过），适配引擎数据布局。4 个连续（4 对齐）稀疏 token 的 top-512 块列表
+// 验证过），适配引擎数据布局。4 个连续（4 对齐）稀疏 token 的 Top-K 块列表
 // 由 k_qsa_union_merge 合成并集（实测重叠 ~2/3，K/V gather 量约 ÷3），
 // k_qsa_wmma_u 一个 block 处理 1 组 × 1 个 KV 头：48 个 Q 行（4 token x 12 头
 // = 3 个 16 行 WMMA tile）共享同一条 K/V 流。
@@ -2415,7 +2415,7 @@ __global__ void __launch_bounds__(128)
 //    （参考的 key 交错/掩码映射与该布局自洽，照搬）；
 //  - K 走行主序 bf16 cache 按键 gather（同 k_qsa_wmma），V 走 vct 转置
 //    cache（[block][kvh][dim][slot]，与参考 packed pv 同构）；不上 packed K；
-//  - 引擎选择列表是块粒度且升序、无无效项（稀疏 token n>512），merge 直接
+//  - 引擎选择列表是块粒度且升序、无无效项（稀疏 token n>K），merge 直接
 //    4 路归并块号，整块快路径退化为常数；省掉参考的 rows 排序 kernel；
 //  - 参考的尾部 key 由 mask 张量表达；引擎的 dense 尾部 = 组内自身块的
 //    slot 0..qi（qi<3），attn 内对自身块做因果覆盖（slot cc 对 query qi<3
@@ -2426,15 +2426,16 @@ __global__ void __launch_bounds__(128)
 #define QSA_UCAP 2052   // 每组并集容量（块）：4x512 + 自身块补登，pad 到 4 倍数
 #define QSA_UCAP8 4104  // 8-query 组并集容量（块）：8x512 + 2 自身块补登，pad 到 4 倍数
 
-// 4 条升序 top-512 块号列表 -> 并集 + 每 query 有效性掩码（整块 0xF）。
+// 4 条升序 Top-K 块号列表 -> 并集 + 每 query 有效性掩码（整块 0xF）。
 // 128 lanes：lane 负责块号子区间（row0 分位数划分，真实负载均衡）；两遍归并
-// （pass1 计数 + Hillis-Steele 前缀和，pass2 写出），pad 0xFFFF。
+// （pass1 计数 + Hillis-Steele 前缀和，pass2 写出），补位掩码为 0。
+template <int K = 512>
 __global__ void __launch_bounds__(128)
     k_qsa_union_merge(const int* __restrict__ sel, int g0,
                       uint32_t* __restrict__ ublk, uint16_t* __restrict__ umask,
                       int* __restrict__ ucount, int cap, int sbase = 0,
                       int dvb_P = 0, const int* __restrict__ dvb = nullptr) {
-  __shared__ int rows_s[4][512];
+  __shared__ int rows_s[4][K];
   __shared__ int scan_s[128];
   const int lane = threadIdx.x, g = blockIdx.x;
   // P3-B: dvb carries the batch base on device (graph capture); g0/sbase are
@@ -2446,27 +2447,27 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
   for (int qi = 0; qi < 4; ++qi) {
     // sel 行号 = 绝对 token - kb（A1b：d_iselected 按 batch 局部行存放）
-    const int* src = sel + (size_t)(t0 + qi - kb) * 512;
-    for (int j = lane; j < 512; j += 128) rows_s[qi][j] = src[j];
+    const int* src = sel + (size_t)(t0 + qi - kb) * K;
+    for (int j = lane; j < K; j += 128) rows_s[qi][j] = src[j];
   }
   __syncthreads();
   const int own = t0 >> 2;
-  int kmax = rows_s[0][511];
+  int kmax = rows_s[0][K - 1];
 #pragma unroll
-  for (int qi = 1; qi < 4; ++qi) kmax = max(kmax, rows_s[qi][511]);
+  for (int qi = 1; qi < 4; ++qi) kmax = max(kmax, rows_s[qi][K - 1]);
   // lane 的块号子区间 [lo, hi)：row0 的分位数
-  const int lo = lane == 0 ? 0 : rows_s[0][4 * lane];
-  const int hi = lane == 127 ? kmax + 1 : rows_s[0][4 * (lane + 1)];
+  const int lo = lane == 0 ? 0 : rows_s[0][(K / 128) * lane];
+  const int hi = lane == 127 ? kmax + 1 : rows_s[0][(K / 128) * (lane + 1)];
   int p[4], pe[4];
 #pragma unroll
   for (int qi = 0; qi < 4; ++qi) {
-    int a = 0, b = 512;
+    int a = 0, b = K;
     while (a < b) {
       const int mid = (a + b) >> 1;
       if (rows_s[qi][mid] < lo) a = mid + 1; else b = mid;
     }
     p[qi] = a;
-    b = 512;
+    b = K;
     while (a < b) {
       const int mid = (a + b) >> 1;
       if (rows_s[qi][mid] < hi) a = mid + 1; else b = mid;
@@ -2538,7 +2539,7 @@ __global__ void __launch_bounds__(128)
     // 防御：自身块必须落在并集里（qi<3 的 dense 尾部挂在它的 slot 上）。
     // 正常总被 token g+3 选中（row3 末位即 own）；万一缺失则补登，
     // mask=0：qi=3 不可见它（与逐 token 路径一致），qi<3 靠因果覆盖。
-    if (rows_s[3][511] != own) {
+    if (rows_s[3][K - 1] != own) {
       ob[t] = (uint32_t)own;
       om[t] = 0;
       ++t;
@@ -3288,7 +3289,8 @@ __global__ void __launch_bounds__(128)
   constexpr int dh = 256;
   const int qidx = (int)blockIdx.x;
   if (qidx >= nsparse) return;
-  const int* qsel = sel_sparse + (size_t)qidx * 512;
+  const int budget = g_index_budget_d;
+  const int* qsel = sel_sparse + (size_t)qidx * budget;
   const int t_abs = first_abs + qidx, own = t_abs >> 2, rem = t_abs & 3;
   const int has_own_in_zone =
       (rem < 3 && own < nb_max && own >= blo && own < bhi) ? 1 : 0;
@@ -3298,18 +3300,18 @@ __global__ void __launch_bounds__(128)
             hi = lane >> 4;
   if (tid == 0) {
     int i0 = 0, i1 = 0;
-    if (qsel[511] < blo) {
-      i0 = 512;
-      i1 = 512;
+    if (qsel[budget - 1] < blo) {
+      i0 = budget;
+      i1 = budget;
     } else if (qsel[0] < bhi) {
-      int a = 0, b = 512;
+      int a = 0, b = budget;
       while (a < b) {
         const int mid = (a + b) >> 1;
         if (qsel[mid] < blo) a = mid + 1;
         else b = mid;
       }
       i0 = a;
-      b = 512;
+      b = budget;
       while (a < b) {
         const int mid = (a + b) >> 1;
         if (qsel[mid] < bhi) a = mid + 1;
@@ -4792,7 +4794,10 @@ QWENOX_TU_API void launch_k_qsa_flash_combine_v2(int gx, int gy, int gz, int nb,
 }
 QWENOX_TU_API void launch_k_qsa_union_merge(int gx, int gy, int gz, int nb, int lds, const int* sel, int g0, uint32_t* ublk, uint16_t* umask, int* ucount, int cap, int sbase, int dvb_P, const int* dvb,
                                hipStream_t st_) {
-  k_qsa_union_merge<<<dim3(gx, gy, gz), nb, lds, st_>>>(sel, g0, ublk, umask, ucount, cap, sbase, dvb_P, dvb);
+  if (cap == 4 * 1024 + 4)
+    k_qsa_union_merge<1024><<<dim3(gx, gy, gz), nb, lds, st_>>>(sel, g0, ublk, umask, ucount, cap, sbase, dvb_P, dvb);
+  else
+    k_qsa_union_merge<<<dim3(gx, gy, gz), nb, lds, st_>>>(sel, g0, ublk, umask, ucount, cap, sbase, dvb_P, dvb);
 }
 QWENOX_TU_API void launch_k_qsa_union_merge8(int gx, int gy, int gz, int nb, int lds, const int* sel, int g0, uint32_t* ublk, uint32_t* umask, int* ucount, int cap, int sbase, int dvb_P, const int* dvb,
                                 hipStream_t st_) {

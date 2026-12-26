@@ -92,6 +92,7 @@ struct Cfg0 {
   int gdn_nqkv() const { return 10240; }
   int rb() const { return 10240; }
 } g_cfg;
+static int g_index_budget = 512;
 static int g_str = 0;
 static bool g_gguf_dense = false;
 namespace gguf_map {
@@ -137,6 +138,7 @@ static size_t count_image_runs(const T* t, size_t n) {
 
 static const int MAXCTX = 4096;
 struct GpuModel {
+  bool qsa_union = false, q8_prefill_union = false;
   // geometry: nqsa = 1 QSA layer + 1 MTP layer, 16-bit KV, indexer keys on
   bool qsa_kv_q8 = false, qsa_kv_nvfp4 = false, qsa_kv_fp16 = false, qsa_kv_fp32 = false, qsa_wmma_btv = false,
        mtp_kv_q8 = false, mtp_kv_nvfp4 = false, mtp_kv_fp16 = false, mtp_kv_fp32 = false,
@@ -603,6 +605,13 @@ int main(int argc, char** argv) {
     m.mtp_kv_fp16 = true;
   }
   const auto original_fp = kvsnap::fingerprint(m);
+  g_index_budget = 1024;
+  const auto wide_fp = kvsnap::fingerprint(m);
+  check(wide_fp != original_fp, "QSA 4096 / 2048 snapshot fingerprints differ");
+  m.qsa_union = true;
+  check(kvsnap::fingerprint(m) != wide_fp, "QSA 4096 grouped / per-query fingerprints differ");
+  m.qsa_union = false;
+  g_index_budget = 512;
   m.qsa_kv_fp16 = !m.qsa_kv_fp16;
   check(kvsnap::fingerprint(m) != original_fp, "FP16 / BF16 snapshot fingerprints differ");
   m.qsa_kv_fp16 = !m.qsa_kv_fp16;

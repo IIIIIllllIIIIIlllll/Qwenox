@@ -125,6 +125,7 @@ see the "Reproduction" section of NGRAM_EN.md).
 Run `QWENOX_GEMVMR_MAXP=48 bash build.sh test` for the long prefill cases below and the 48-row GEMV tests. See [128K validation](BENCHMARK_EN.md#128k-full-prefill) for full-model timing and output checks.
 
 - `gdn_gn_padded_cut_exact` compares a 131-row scan with a padded scan split at row 64. The recurrent state and live BF16 values must match bit for bit, with untouched padding sentinels.
+- `index_q8_top1024_exact` compares ascending Top-1024 block IDs against a CPU sort including ties. Q8 WMMA scores must match the FP32 reference exactly. Both budgets exercise four-query union masks and zone attention with flat and paged KV. Attention uses the CPU tolerance reported by the test.
 - `zone_pad_flat_exact` and `zone_pad_paged_exact` compare contiguous and padded outputs of the final gated QSA zone, including empty and nonempty final zones with flat or permuted KV pages.
 - `spec_greedy_floor` checks the disabled state, strict threshold boundary, first-token exclusion, tail truncation and interaction with calibrated costs. Run the [MTP sampling kernel tests](MTP_EN.md#decode-kernel-and-model-checks) for compact Q2 correction indexing and replay.
 - `router_group_e512_exact` checks the layout consumed by the GGUF deduplicated kernels for 512 experts and top-10 routing at 2, 4, 5 and 8 rows. Shared, mixed and disjoint inputs must produce the exact expert IDs, counts, slot order, reset counter and untouched boundary sentinel.

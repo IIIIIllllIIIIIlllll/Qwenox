@@ -71,6 +71,10 @@ GGUF 权重可在加载时重压缩稠密层以降低解码带宽占用（不影
 
 在 Linux `gfx1151` 上，Qwen3.8 Flash Next HT43 可用 `PREFILL_CHUNK=32768`，UD-Q4_K_XL 可用 `PREFILL_CHUNK=24576`。分块越大，预填充工作区越大。为视觉或并发留出空间时可减小分块。上述取值仅用于单路调优，启动器默认值及并发分块上限由原配置控制。
 
+在 `service.conf` 中将 `QSA_INDEXER_BUDGET` 设为 `0`（默认 2048 token）或 `4096`，重启引擎生效。每块覆盖 4 个 token。较大预算保留更多上下文，预填充开销也更高。Linux 启动脚本和内置基准优先采用显式的 `QWENOX_INDEXER_BUDGET=2048` 或 `4096`。直接调用引擎也使用该环境变量。以引擎日志的 `qsa: indexer budget` 行为准。未标记预算的 SSD 快照不能命中，首次使用需要重新预填充。Linux 下可用 `bash start_hgn.sh --check` 或 `bash start_gguf.sh --check` 查看实际环境，不启动服务。
+
+4096 档默认使用逐 query 注意力和 FP32 索引评分。启动前设 `QWENOX_QSA_UNION=1` 可启用并集和分区预填充，归约顺序不同可能改变预测结果。2048 档默认开启并集。详见[实测结果](BENCHMARK.md#128k-完整预填充)。
+
 大批次的 GDN、QSA 和 HC 投影自动使用带行间隔的 BF16 工作区。可在引擎启动前设置环境变量 `QWENOX_OPROJ_PAD=0` 单独关闭行距填充，无需改动模型文件。实测条件与复现方法见 [128K 完整预填充](BENCHMARK.md#128k-完整预填充)。
 
 ## 3. 启动网页启动器

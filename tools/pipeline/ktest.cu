@@ -3337,16 +3337,18 @@ int main() {
   }
 
   // ---- 9h. k_qsa_wmma_u（4-token 块并集, QWENOX_QSA_UNION）vs 9g 基线 + CPU ref ----
-  // Same sparse setup as 9g with P=2064: tokens 2052..2063 form three aligned
-  // groups that go through k_qsa_union_merge + k_qsa_wmma_u. Group 1's last
+  // Three aligned groups per budget exercise the merge and WMMA kernels. Group 1's last
   // token list deliberately excludes its own block to exercise the merge
   // append + causal-override path. The merge output is checked exactly against
   // a host-side union; attention output uses the same 3x bound as 9g anchored
   // on qsa_wmma_btv (the union stream's key order differs per query, so the
   // result is not bitwise-equal to the per-token kernel).
-  {
-    const int P = 2064, HQ = 24, HKV = 2, DH = 256, FIRST = 2051, G0 = 2052;
-    const int NG = (P - G0) / 4;  // 3 groups: 2052..2063
+  for (int budget : {512, 1024}) {
+    const auto saved_rng = rng;
+    TCK(hipMemcpyToSymbol(g_index_budget_d, &budget, sizeof(budget)));
+    const int tokens = 4 * budget, cap = tokens + 4;
+    const int P = tokens + 16, HQ = 24, HKV = 2, DH = 256, FIRST = tokens + 3, G0 = tokens + 4;
+    const int NG = (P - G0) / 4;
     std::vector<float> q((size_t)P * HQ * DH), k((size_t)P * HKV * DH),
         v((size_t)P * HKV * DH);
     for (auto& x : q) x = frand();
@@ -3361,18 +3363,18 @@ int main() {
       vb[i] = bf16_bits(v[i]);
       vr[i] = bf16_round(v[i]);
     }
-    std::vector<int> sel((size_t)P * 512, -1);
+    std::vector<int> sel((size_t)P * budget, -1);
     for (int t = FIRST; t < P; t++) {
       int n = (t + 1) / 4;
       int own = t / 4;
       std::vector<int> blocks;
-      // group 1's last token (2059): exclude its own block (append path)
+      // group 1's last token: exclude its own block (append path)
       int nmax = (t == G0 + 7) ? own : n;
       for (int i = 0; i < nmax; i++) blocks.push_back(i);
       std::shuffle(blocks.begin(), blocks.end(), rng);
-      blocks.resize(512);
+      blocks.resize(budget);
       std::sort(blocks.begin(), blocks.end());
-      for (int i = 0; i < 512; i++) sel[(size_t)t * 512 + i] = blocks[i];
+      for (int i = 0; i < budget; i++) sel[(size_t)t * budget + i] = blocks[i];
     }
     std::vector<uint16_t> vct(((size_t)(P + 3) / 4) * HKV * DH * 4, 0);
     for (int t = 0; t < P; t++)
@@ -3388,22 +3390,23 @@ int main() {
     uint32_t* dublk;
     uint16_t* dumask;
     int* ducount;
-    TCK(hipMalloc(&dublk, (size_t)NG * QSA_UCAP * 4));
-    TCK(hipMalloc(&dumask, (size_t)NG * QSA_UCAP * 2));
+    TCK(hipMalloc(&dublk, (size_t)NG * cap * 4));
+    TCK(hipMalloc(&dumask, (size_t)NG * cap * 2));
     TCK(hipMalloc(&ducount, NG * 4));
-    const int* sel0 = dsel + (size_t)FIRST * 512;
+    const int* sel0 = dsel + (size_t)FIRST * budget;
     k_qsa_wmma<true><<<dim3(P - FIRST, HKV), 256>>>(dq, dkc, dvc, dvct, dout5, P,
                                                     DH, HKV, HQ, sel0, FIRST);
     TCK(hipGetLastError());
-    k_qsa_union_merge<<<NG, 128>>>(dsel, G0, dublk, dumask, ducount, QSA_UCAP);
+    launch_k_qsa_union_merge(NG, 1, 1, 128, 0, dsel, G0, dublk, dumask, ducount,
+                             cap, 0, P, nullptr, nullptr);
     TCK(hipGetLastError());
     k_qsa_wmma_u<<<dim3(NG, HKV), 256>>>(dq, dkc, dvct, doutu, DH, HKV, HQ,
-                                         dublk, dumask, ducount, QSA_UCAP, G0, 0);
+                                         dublk, dumask, ducount, cap, G0, 0);
     TCK(hipGetLastError());
     // host 侧精确校验 merge 输出（升序并集 + 掩码 + 自身块补登 + pad）
     {
-      std::vector<uint32_t> hblk((size_t)NG * QSA_UCAP);
-      std::vector<uint16_t> hmsk((size_t)NG * QSA_UCAP);
+      std::vector<uint32_t> hblk((size_t)NG * cap);
+      std::vector<uint16_t> hmsk((size_t)NG * cap);
       std::vector<int> hcnt(NG);
       TCK(hipMemcpy(hblk.data(), dublk, hblk.size() * 4, hipMemcpyDeviceToHost));
       TCK(hipMemcpy(hmsk.data(), dumask, hmsk.size() * 2, hipMemcpyDeviceToHost));
@@ -3413,21 +3416,21 @@ int main() {
         const int t0 = G0 + 4 * g, own = t0 / 4;
         std::map<int, uint32_t> u;
         for (int qi = 0; qi < 4; qi++)
-          for (int i = 0; i < 512; i++) {
-            int b = sel[(size_t)(t0 + qi) * 512 + i];
+          for (int i = 0; i < budget; i++) {
+            int b = sel[(size_t)(t0 + qi) * budget + i];
             u[b] |= 0xFu << (4 * qi);
           }
         std::vector<std::pair<int, uint32_t>> exp(u.begin(), u.end());
         if (u.find(own) == u.end() || !(u[own] & (0xFu << 12)))
           exp.push_back({own, 0});  // 补登（mask=0）
         while (exp.size() & 3) exp.push_back({own - 1, 0});
-        if ((int)exp.size() > QSA_UCAP || hcnt[g] != (int)exp.size()) {
+        if ((int)exp.size() > cap || hcnt[g] != (int)exp.size()) {
           merge_bad++;
           continue;
         }
         for (size_t i = 0; i < exp.size(); i++)
-          if (hblk[(size_t)g * QSA_UCAP + i] != (uint32_t)exp[i].first ||
-              hmsk[(size_t)g * QSA_UCAP + i] != (uint16_t)exp[i].second)
+          if (hblk[(size_t)g * cap + i] != (uint32_t)exp[i].first ||
+              hmsk[(size_t)g * cap + i] != (uint16_t)exp[i].second)
             merge_bad++;
       }
       printf("%-28s %s\n", "qsa_union_merge", merge_bad ? "FAIL" : "PASS");
@@ -3439,8 +3442,8 @@ int main() {
     float scale = 1.f / sqrtf((float)DH);
     for (int t = G0; t < P; t++) {
       int visible = t + 1;
-      int ntok = 2048 + visible % 4;
-      const int* blocks = sel.data() + (size_t)t * 512;
+      int ntok = tokens + visible % 4;
+      const int* blocks = sel.data() + (size_t)t * budget;
       for (int h = 0; h < HQ; h++) {
         int kvh = h / (HQ / HKV);
         const float* qh = qr.data() + ((size_t)t * HQ + h) * DH;
@@ -3448,8 +3451,8 @@ int main() {
         std::vector<float> s(ntok);
         std::vector<int> src(ntok);
         for (int p = 0; p < ntok; p++) {
-          src[p] = p < 2048 ? 4 * blocks[p / 4] + p % 4
-                            : (visible / 4) * 4 + p - 2048;
+          src[p] = p < tokens ? 4 * blocks[p / 4] + p % 4
+                            : (visible / 4) * 4 + p - tokens;
           const float* kp = kr.data() + ((size_t)src[p] * HKV + kvh) * DH;
           float a = 0;
           for (int i = 0; i < DH; i++) a += qh[i] * kp[i];
@@ -3515,7 +3518,7 @@ int main() {
           dq, dkc, dvc, dvct, dout5, P, DH, HKV, HQ, sel0, FIRST, 0, nullptr,
           nullptr, 0, dqg, dg5_fus);
       k_qsa_wmma_u<<<dim3(NG, HKV), 256>>>(
-          dq, dkc, dvct, doutu, DH, HKV, HQ, dublk, dumask, ducount, QSA_UCAP,
+          dq, dkc, dvct, doutu, DH, HKV, HQ, dublk, dumask, ducount, cap,
           G0, 0, nullptr, 0, nullptr, dqg, dgu_fus);
       TCK(hipGetLastError());
       std::vector<uint16_t> g5r((size_t)P * QDIM), g5f((size_t)P * QDIM),
@@ -3550,7 +3553,9 @@ int main() {
     TCK(hipFree(dublk));
     TCK(hipFree(dumask));
     TCK(hipFree(ducount));
+    if (budget == 1024) rng = saved_rng;
   }
+  TCK(hipMemcpyToSymbol(g_index_budget_d, &g_index_budget, sizeof(g_index_budget)));
 
   // ---- 9b. 8-query union (HQ=16, HKV=2): k_qsa_union_merge8 + k_qsa_wmma_u8 ----
   {
@@ -3729,9 +3734,11 @@ int main() {
   }
 
   // ---- 9c. MALL zone-split sparse QSA (HQ=16 & HQ=24, unpaged & paged) ----
-  for (int HQ : {16, 24}) {
+  for (int budget : {1024, 512}) for (int HQ : {16, 24}) {
+    TCK(hipMemcpyToSymbol(g_index_budget_d, &budget, sizeof(budget)));
+    const int tokens = 4 * budget;
     for (int paged : {0, 1}) {
-      const int P = 2103, DH = 256, HKV = 2, FIRST = 2051, NSPARSE = P - FIRST,
+      const int P = tokens + 55, DH = 256, HKV = 2, FIRST = tokens + 3, NSPARSE = P - FIRST,
                 NB_MAX = (P + 3) / 4, B_ZONE = 128;
       std::mt19937 r9c(9900 + HQ * 10 + paged);
       auto u9c = [&]() {
@@ -3751,15 +3758,15 @@ int main() {
         kr[i] = bf16_round(xk);
         vr[i] = bf16_round(xv);
       }
-      std::vector<int> sel((size_t)P * 512, -1);
+      std::vector<int> sel((size_t)P * budget, -1);
       for (int t = FIRST; t < P; t++) {
         int nblk = (t + 1) / 4;
         std::vector<int> pool(nblk);
         std::iota(pool.begin(), pool.end(), 0);
         std::shuffle(pool.begin(), pool.end(), r9c);
-        std::vector<int> blocks(pool.begin(), pool.begin() + 512);
+        std::vector<int> blocks(pool.begin(), pool.begin() + budget);
         std::sort(blocks.begin(), blocks.end());
-        for (int i = 0; i < 512; i++) sel[(size_t)t * 512 + i] = blocks[i];
+        for (int i = 0; i < budget; i++) sel[(size_t)t * budget + i] = blocks[i];
       }
       const int npages = (P + KV_PAGE - 1) / KV_PAGE;
       std::vector<int> ptab(npages);
@@ -3791,7 +3798,7 @@ int main() {
       float2* dml;
       TCK(hipMalloc(&dq16, (size_t)NSPARSE * HQ * DH * sizeof(uint16_t)));
       TCK(hipMalloc(&dml, (size_t)NSPARSE * HQ * sizeof(float2)));
-      const int* sel0 = dsel + (size_t)FIRST * 512;
+      const int* sel0 = dsel + (size_t)FIRST * budget;
       if (paged)
         k_qsa_wmma<true, true><<<dim3(NSPARSE, HKV), 256>>>(
             dq, dkc, dvc, dvct, dout5, P, DH, HKV, HQ, sel0, FIRST, 0, dptab);
@@ -3838,8 +3845,8 @@ int main() {
       float scale = 1.f / sqrtf((float)DH);
       for (int t = FIRST; t < P; t++) {
         int visible = t + 1;
-        int ntok = 2048 + visible % 4;
-        const int* blocks = sel.data() + (size_t)t * 512;
+        int ntok = tokens + visible % 4;
+        const int* blocks = sel.data() + (size_t)t * budget;
         for (int h = 0; h < HQ; h++) {
           int kvh = h / (HQ / HKV);
           const float* qh = qr.data() + ((size_t)t * HQ + h) * DH;
@@ -3847,8 +3854,8 @@ int main() {
           std::vector<float> s(ntok);
           std::vector<int> src(ntok);
           for (int p = 0; p < ntok; p++) {
-            src[p] = p < 2048 ? 4 * blocks[p / 4] + p % 4
-                              : (visible / 4) * 4 + p - 2048;
+            src[p] = p < tokens ? 4 * blocks[p / 4] + p % 4
+                              : (visible / 4) * 4 + p - tokens;
             const float* kp = kr.data() + ((size_t)src[p] * HKV + kvh) * DH;
             float a = 0;
             for (int i = 0; i < DH; i++) a += qh[i] * kp[i];
@@ -3880,7 +3887,7 @@ int main() {
         }
       double tola = std::min(3 * mabs5, 1e-2), tolr = 3 * mrel5;
       char tname[64];
-      snprintf(tname, sizeof(tname), "qsa_wmma_zone_hq%d_%s", HQ,
+      snprintf(tname, sizeof(tname), "qsa_wmma_zone_%d_hq%d_%s", tokens, HQ,
                paged ? "pg" : "unpg");
       printf("%-28s maxabs=%.3e maxrel=%.3e |o5-oz|=%.3e tol=(%.1e, %.1e)  %s\n",
              tname, mabsz, mrelz, mabs5z, tola, tolr,
@@ -5159,6 +5166,37 @@ int main() {
       std::vector<uint16_t> hsc16((size_t)count * nb, 0);
       std::vector<uint16_t> tiled((size_t)nb_blocks * count_pad * 128);
       TCK(hipMemcpy(tiled.data(), dout_t, tiled.size() * 2, hipMemcpyDeviceToHost));
+      float* dwide = dalloc((size_t)count * nb);
+      launch_k_index_scores_wmma32_q8_f32(dim3(nb_blocks, count_pad / 32), 256, 0, nullptr,
+                                           dq8, dqs, dk8, dks, dwide, nb, count, first);
+      const auto wide = dget(dwide, (size_t)count * nb);
+      // Include near-boundary rows, ties and a partial final WMMA tile.
+      if (first >= 4099) {
+        constexpr int k = 1024;
+        TCK(hipMemcpyToSymbol(g_index_budget_d, &k, sizeof(k)));
+        int* ids = (int*)dalloc((size_t)count * k);
+        if ((first + count) / 4 <= 8192)
+          k_index_select_rs<true><<<count, 256>>>(dwide, nb, ids, first);
+        else
+          k_index_select_2p<<<count, 256>>>(dwide, nb, ids, first);
+        std::vector<int> selected((size_t)count * k);
+        TCK(hipMemcpy(selected.data(), ids, selected.size() * sizeof(int), hipMemcpyDeviceToHost));
+        TCK(hipFree(ids));
+        TCK(hipMemcpyToSymbol(g_index_budget_d, &g_index_budget, sizeof(g_index_budget)));
+        bool match = true;
+        for (int row : {0, count / 2, count - 1}) {
+          std::vector<int> order((first + row + 1) / 4);
+          std::iota(order.begin(), order.end(), 0);
+          const float* scores = wide.data() + (size_t)row * nb;
+          std::partial_sort(order.begin(), order.begin() + k, order.end(), [&](int a, int b) {
+            return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
+          });
+          std::sort(order.begin(), order.begin() + k);
+          match &= std::equal(order.begin(), order.begin() + k, selected.begin() + (size_t)row * k);
+        }
+        check("index_q8_top1024_exact", match ? 0 : 1, 0);
+      }
+      TCK(hipFree(dwide));
       size_t mismatch32 = 0, mismatch16 = 0;
       float* dsc_chunk = dalloc((size_t)16 * nb);
       for (int off = 0; off < count; off += 16) {
@@ -5181,6 +5219,7 @@ int main() {
             const double scaled = (double)score * 0.08838834764831845f;
             const uint16_t bits = __builtin_bit_cast(uint16_t, (_Float16)scaled);
             mismatch32 += hc[(size_t)q * nb + b] != (float)scaled;
+            mismatch32 += wide[(size_t)row * nb + b] != (float)scaled;
             mismatch16 += tiled[((size_t)(b / 128) * count_pad + row) * 128 + b % 128] != bits;
             hsc16[(size_t)row * nb + b] = bits;
           }
@@ -5209,6 +5248,7 @@ int main() {
       TCK(hipFree(sel_ref));
     };
     run_wmma32_q8(525, 37, 2042, false);
+    run_wmma32_q8(1034, 37, 4099, true);
     run_wmma32_q8(4096, 67, 16000, false);
     run_wmma32_q8(16384, 65, 65000, false);
     run_wmma32_q8(16384, 35, 65000, true);

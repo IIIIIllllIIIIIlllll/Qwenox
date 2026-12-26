@@ -1768,6 +1768,10 @@ static uint64_t fingerprint(const GpuModel& m) {
                      bits(g_cfg.rope.beta_fast), bits(g_cfg.rope.beta_slow),
                      bits(g_cfg.rope.attention_factor)})
     add(v);
+  // Untagged snapshots can come from either budget. Both KV and GDN depend on it.
+  add(0x5153410000000000ULL | (uint64_t)g_index_budget);
+  if (g_index_budget == 1024 && (m.qsa_union || m.q8_prefill_union))
+    add(0x515341554e494f4eULL);
   if (m.qsa_kv_q8) add(0x4b56513847333201ULL);     // Q8 group32 schema v1
   if (m.qsa_kv_nvfp4) add(0x4b56465034473136ULL);  // NVFP4 E2M1 group16 FP16-scale schema v1
   // 控制向量（33_cvec.inc）：只在开启时混入，保留关闭状态的既有指纹；参数或向量

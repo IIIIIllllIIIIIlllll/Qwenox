@@ -1661,6 +1661,7 @@ void launch_k_ik_gather8(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const i
 void launch_k_index_scores_wmma16_false(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const uint16_t* q, const uint16_t* keys, uint16_t* out, int nb, int count, int first);
 void launch_k_index_scores_wmma32_false(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const uint16_t* q, const uint16_t* keys, uint16_t* out_tiled, uint16_t* tmax_row, int nb, int count, int first, int count_pad, int tmax_stride);
 void launch_k_index_scores_wmma32_q8(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const int8_t* q8, const float* qs, const int8_t* keys8, const float* ks, uint16_t* out_tiled, uint16_t* tmax_row, int nb, int count, int first, int count_pad, int tmax_stride);
+void launch_k_index_scores_wmma32_q8_f32(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const int8_t* q8, const float* qs, const int8_t* keys8, const float* ks, float* scores, int nb, int count, int first);
 void launch_k_index_select_tmax(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const uint16_t* out_tiled, const uint16_t* tmax_row, int nb, int count_pad, int tmax_stride, int* selected, int first);
 void launch_k_index_select_rs_true___half(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const __half* scores, int stride, int* selected, int first, const int* pos = nullptr);
 void launch_k_index_select_2p_half(dim3 g_, dim3 b_, size_t lds_, hipStream_t st_, const __half* scores, int stride, int* selected, int first, int cap = ISEL_CAP, const int* pos = nullptr);
